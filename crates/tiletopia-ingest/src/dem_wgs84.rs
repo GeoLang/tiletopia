@@ -249,9 +249,7 @@ fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestErr
     let longitude_wraps = outline
         .windows(2)
         .any(|pair| (pair[1].x - pair[0].x).abs() > 180.0);
-    // projicio answers -180.07 for a point just past the antimeridian in UTM zone 1, with no wrap
-    let longitude_runs_past_180 = outline.iter().any(|point| point.x.abs() > 180.0);
-    if longitude_wraps || longitude_runs_past_180 {
+    if longitude_wraps {
         return Err(IngestError::DemRefused(format!(
             "dem_crosses_antimeridian: the EPSG:{source_epsg} grid crosses longitude 180 or contains a pole, and bounds run west to east within -180 to 180"
         )));
@@ -273,14 +271,13 @@ fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestErr
         },
     );
 
-    // a whole grid of Coord3D is three times the size of the elevations
-    let inverse = Transformer::new(wgs84, source_crs);
+    let inverse = Transformer::new(wgs84, source_crs)
+        .route()
+        .map_err(refuse)?;
     let mut elevations = Vec::with_capacity(source.elevations.len());
     for latitude in axis_positions(bounds[3], bounds[1], source.height) {
-        let row: Vec<Coord3D> = axis_positions(bounds[0], bounds[2], source.width)
-            .map(|longitude| edge(longitude, latitude))
-            .collect();
-        for projected in inverse.transform_batch(&row).map_err(refuse)? {
+        for longitude in axis_positions(bounds[0], bounds[2], source.width) {
+            let projected = inverse.apply(edge(longitude, latitude)).map_err(refuse)?;
             elevations.push(
                 source
                     .elevation_at(projected.x, projected.y)

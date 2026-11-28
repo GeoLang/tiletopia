@@ -3,8 +3,10 @@
 //! Transforms coordinates between arbitrary coordinate reference systems.
 //! Supports EPSG codes, WKT, and PROJ strings.
 
+use projicio_core::iso19111::Crs;
+use projicio_core::iso19111::authority_factory::create_coordinate_reference_system;
 use projicio_core::{
-    Ellipsoid, GeocentricCoord, Transform, epsg, geocentric_to_geodetic, geodetic_to_geocentric,
+    Ellipsoid, GeocentricConversion, GeocentricCoord, GeodeticCoord, Transform, epsg,
 };
 
 const WGS84_GEODETIC_EPSG: u32 = 4326;
@@ -51,7 +53,12 @@ impl CrsDef {
             Self::Proj(definition) => return metres_per_proj4_axis_unit(definition),
             Self::Wkt(definition) => epsg::parse_wkt_epsg(definition)?,
         };
-        metres_per_proj4_axis_unit(epsg::proj4_definition(code)?)
+        match create_coordinate_reference_system(code).ok()? {
+            Crs::Projected(projected) => {
+                Some(projected.coordinate_system.axes[0].unit.conversion_to_si)
+            }
+            _ => None,
+        }
     }
 
     fn definition(&self) -> String {
@@ -83,7 +90,7 @@ pub enum Route {
     GeodeticToGeocentric,
     GeocentricToGeodetic,
     /// projicio transforms x and y, z is carried through untouched.
-    HorizontalOnly(Transform),
+    HorizontalOnly(Box<Transform>),
 }
 
 impl Transformer {
@@ -112,12 +119,9 @@ impl Transformer {
             (CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG), CrsDef::Epsg(WGS84_GEODETIC_EPSG)) => {
                 Ok(Route::GeocentricToGeodetic)
             }
-            // any other geocentric pairing would run 3D coordinates through a 2D transform
-            (CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG), _)
-            | (_, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)) => {
-                Err(ReprojError::UnsupportedTransform)
-            }
-            (source, target) => Ok(Route::HorizontalOnly(build_transform(source, target)?)),
+            (source, target) => Ok(Route::HorizontalOnly(Box::new(build_transform(
+                source, target,
+            )?))),
         }
     }
 }
@@ -127,12 +131,15 @@ impl Route {
         match self {
             Self::Identity => Ok(coord),
             Self::GeodeticToGeocentric => {
-                let geocentric = geodetic_to_geocentric(
-                    coord.y.to_radians(),
-                    coord.x.to_radians(),
-                    coord.z,
-                    &Ellipsoid::WGS84,
-                );
+                let geocentric = GeocentricConversion::new(&Ellipsoid::WGS84)
+                    .and_then(|wgs84| {
+                        wgs84.forward(GeodeticCoord {
+                            longitude: coord.x.to_radians(),
+                            latitude: coord.y.to_radians(),
+                            height: coord.z,
+                        })
+                    })
+                    .map_err(|error| ReprojError::Projicio(error.to_string()))?;
                 Ok(Coord3D {
                     x: geocentric.x,
                     y: geocentric.y,
@@ -145,17 +152,19 @@ impl Route {
                     y: coord.y,
                     z: coord.z,
                 };
-                let (latitude, longitude, height) =
-                    geocentric_to_geodetic(&geocentric, &Ellipsoid::WGS84);
+                let geodetic = GeocentricConversion::new(&Ellipsoid::WGS84)
+                    .map_err(|error| ReprojError::Projicio(error.to_string()))?
+                    .inverse(geocentric);
                 Ok(Coord3D {
-                    x: longitude.to_degrees(),
-                    y: latitude.to_degrees(),
-                    z: height,
+                    x: geodetic.longitude.to_degrees(),
+                    y: geodetic.latitude.to_degrees(),
+                    z: geodetic.height,
                 })
             }
             Self::HorizontalOnly(transform) => {
+                // gdal's proj_create_crs_to_crs falls back to the ballpark operation outside every area of use
                 let (x, y) = transform
-                    .convert(coord.x, coord.y)
+                    .convert_allowing_ballpark(coord.x, coord.y)
                     .map_err(|error| ReprojError::Projicio(error.to_string()))?;
                 Ok(Coord3D { x, y, z: coord.z })
             }
@@ -163,54 +172,16 @@ impl Route {
     }
 }
 
-const MOST_DEFINITION_BYTES: usize = 64 * 1024;
-const MOST_DEFINITION_NESTING: usize = 32;
-
-fn refuse_oversized_definition(definition: &str) -> Result<(), ReprojError> {
-    if definition.len() > MOST_DEFINITION_BYTES {
-        return Err(ReprojError::DefinitionRefused(format!(
-            "the CRS definition is {} bytes, past the {MOST_DEFINITION_BYTES} byte limit",
-            definition.len()
-        )));
-    }
-    let mut nesting = 0usize;
-    let mut in_quotes = false;
-    for byte in definition.bytes() {
-        match byte {
-            b'"' => in_quotes = !in_quotes,
-            // proj4wkt skips quoted names, so a `]` in one closes nothing and must not lower the count
-            _ if in_quotes => {}
-            b'[' | b'(' => nesting += 1,
-            b']' | b')' => nesting = nesting.saturating_sub(1),
-            _ => {}
-        }
-        if nesting > MOST_DEFINITION_NESTING {
-            return Err(ReprojError::DefinitionRefused(format!(
-                "the CRS definition has nesting past the {MOST_DEFINITION_NESTING} level limit"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn build_transform(source: &CrsDef, target: &CrsDef) -> Result<Transform, ReprojError> {
-    let source = source.definition();
-    let target = target.definition();
-    // proj4wkt 0.1.1 recurses once per `[` with no limit, and a stack overflow aborts the process
-    refuse_oversized_definition(&source)?;
-    refuse_oversized_definition(&target)?;
-    Transform::new(&source, &target).map_err(|error| ReprojError::Projicio(error.to_string()))
+    Transform::new(&source.definition(), &target.definition())
+        .map_err(|error| ReprojError::Projicio(error.to_string()))
 }
 
 /// Reprojection errors.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ReprojError {
-    #[error("unsupported CRS transform")]
-    UnsupportedTransform,
     #[error("projicio error: {0}")]
     Projicio(String),
-    #[error("{0}")]
-    DefinitionRefused(String),
 }
 
 #[cfg(test)]
@@ -222,9 +193,14 @@ mod tests {
 
     #[test]
     fn axis_units_come_from_the_crs_definition() {
+        // sqlite3 /usr/share/proj/proj.db "select conv_factor from unit_of_measure where code='9003'"
+        const PROJ_DB_US_SURVEY_FOOT_METRES: f64 = 0.304_800_609_601_219_24;
         let metres = |crs: CrsDef| crs.metres_per_axis_unit();
         assert_eq!(metres(CrsDef::Epsg(32632)), Some(1.0));
-        assert_eq!(metres(CrsDef::Epsg(2248)), Some(US_SURVEY_FOOT_METRES));
+        assert_eq!(
+            metres(CrsDef::Epsg(2248)),
+            Some(PROJ_DB_US_SURVEY_FOOT_METRES)
+        );
         assert_eq!(metres(CrsDef::Epsg(4326)), None);
         assert_eq!(metres(CrsDef::Epsg(99999)), None);
         assert_eq!(
@@ -328,44 +304,37 @@ mod tests {
         assert!((r.z - 12.0).abs() < 1e-9);
     }
 
-    fn refusal_of(definition: String) -> String {
+    #[test]
+    fn deeply_nested_wkt_raises_instead_of_overflowing_the_stack() {
         let origin = Coord3D {
             x: 0.0,
             y: 0.0,
             z: 0.0,
         };
-        Transformer::new(CrsDef::Wkt(definition), CrsDef::Epsg(WGS84_GEODETIC_EPSG))
-            .transform(origin)
-            .unwrap_err()
-            .to_string()
-    }
-
-    #[test]
-    fn nesting_past_the_limit_is_refused_before_any_parse() {
-        let error = refusal_of("A[".repeat(MOST_DEFINITION_NESTING + 1));
-        assert!(error.contains("nesting"), "{error}");
-
-        assert!(refuse_oversized_definition(&"A[".repeat(MOST_DEFINITION_NESTING)).is_ok());
-    }
-
-    #[test]
-    fn a_closing_bracket_inside_a_quoted_name_does_not_hide_nesting() {
-        let error = refusal_of("A[\"]\",".repeat(MOST_DEFINITION_NESTING + 1));
+        let error = Transformer::new(
+            CrsDef::Wkt("A[".repeat(100_000)),
+            CrsDef::Epsg(WGS84_GEODETIC_EPSG),
+        )
+        .transform(origin)
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("nesting"), "{error}");
     }
 
     #[test]
-    fn parentheses_count_as_nesting() {
-        let error = refusal_of("A(".repeat(MOST_DEFINITION_NESTING + 1));
-        assert!(error.contains("nesting"), "{error}");
-    }
-
-    #[test]
-    fn a_definition_past_the_byte_limit_is_refused() {
-        let error = refusal_of(" ".repeat(MOST_DEFINITION_BYTES + 1));
-        assert!(error.contains("byte limit"), "{error}");
-
-        assert!(refuse_oversized_definition(&" ".repeat(MOST_DEFINITION_BYTES)).is_ok());
+    fn geocentric_pairs_other_than_wgs84_geographic_raise_naming_the_kind() {
+        let error = Transformer::new(
+            CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
+            CrsDef::Epsg(32632),
+        )
+        .transform(Coord3D {
+            x: 6_378_137.0,
+            y: 0.0,
+            z: 0.0,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("geocentric"), "{error}");
     }
 
     #[test]

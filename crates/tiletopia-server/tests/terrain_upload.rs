@@ -513,11 +513,13 @@ async fn a_projected_geotiff_is_reprojected_through_projicio() {
 
     let coord = deepest_tile_at(&layer, (west + east) / 2.0, (south + north) / 2.0);
     let tile = fetch_tile(&state, &root, &coord).await;
-    let to_utm = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(UTM_32_NORTH as u32));
+    let to_utm = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(UTM_32_NORTH as u32))
+        .route()
+        .unwrap();
     let mut compared = 0;
     for [longitude, latitude, height] in tile.vertices(&coord) {
         let utm = to_utm
-            .transform(Coord3D {
+            .apply(Coord3D {
                 x: longitude,
                 y: latitude,
                 z: 0.0,

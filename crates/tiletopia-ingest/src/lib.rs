@@ -252,7 +252,7 @@ pub fn read_point_cloud_wgs84(path: &std::path::Path) -> Result<Vec<Point3D>, In
     ) {
         reproject_positions(&mut points, |coords| {
             crs_detect::reproject_to_wgs84(coords, &crs)
-        });
+        })?;
     }
     Ok(points)
 }

@@ -261,14 +261,14 @@ pub fn detect_crs(path: &Path) -> DetectedCrs {
 }
 
 /// Reproject a slice of 3D points from source CRS to WGS84 (lon, lat, height).
-pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) {
+pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result<(), ReprojError> {
     let src_epsg = match from.to_epsg() {
         Some(epsg) => epsg,
-        None => return,
+        None => return Ok(()),
     };
 
     if src_epsg == 4326 {
-        return;
+        return Ok(());
     }
 
     let transformer = Transformer::new(CrsDef::Epsg(src_epsg), CrsDef::Epsg(4326));
@@ -281,15 +281,14 @@ pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) {
         })
         .collect();
 
-    let Ok(transformed) = transformer.transform_batch(&coords) else {
-        return;
-    };
+    let transformed = transformer.transform_batch(&coords)?;
 
     for (pt, out) in points.iter_mut().zip(transformed) {
         pt[0] = out.x;
         pt[1] = out.y;
         pt[2] = out.z;
     }
+    Ok(())
 }
 
 pub fn reproject_to_ecef(points: &mut [[f64; 3]], source_epsg: u32) -> Result<(), ReprojError> {
@@ -443,7 +442,8 @@ mod tests {
                 zone: 32,
                 north: true,
             },
-        );
+        )
+        .unwrap();
 
         // Should be roughly lon=8.5, lat=47.4
         assert!((points[0][0] - 8.5).abs() < 0.5, "lon={}", points[0][0]);
@@ -455,7 +455,7 @@ mod tests {
         // ECEF for roughly (lat=0, lon=0, h=0) → (WGS84_A, 0, 0)
         let a = 6_378_137.0;
         let mut points = [[a, 0.0, 0.0]];
-        reproject_to_wgs84(&mut points, &DetectedCrs::Ecef);
+        reproject_to_wgs84(&mut points, &DetectedCrs::Ecef).unwrap();
 
         assert!((points[0][0]).abs() < 0.001, "lon={}", points[0][0]);
         assert!((points[0][1]).abs() < 0.001, "lat={}", points[0][1]);
