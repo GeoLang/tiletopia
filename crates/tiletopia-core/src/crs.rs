@@ -5,12 +5,7 @@
 
 use projicio_core::iso19111::Crs;
 use projicio_core::iso19111::authority_factory::create_coordinate_reference_system;
-use projicio_core::{
-    Ellipsoid, GeocentricConversion, GeocentricCoord, GeodeticCoord, Transform, epsg,
-};
-
-const WGS84_GEODETIC_EPSG: u32 = 4326;
-const EARTH_CENTERED_EARTH_FIXED_EPSG: u32 = 4978;
+use projicio_core::{Coord3d, Transform, epsg};
 
 /// Supported CRS definitions.
 #[derive(Debug, Clone)]
@@ -46,6 +41,16 @@ fn metres_per_proj4_axis_unit(definition: &str) -> Option<f64> {
     }
 }
 
+fn metres_per_projected_axis_unit(crs: &Crs) -> Option<f64> {
+    match crs {
+        Crs::Projected(projected) => {
+            Some(projected.coordinate_system.axes[0].unit.conversion_to_si)
+        }
+        Crs::Compound(compound) => metres_per_projected_axis_unit(compound.components.first()?),
+        _ => None,
+    }
+}
+
 impl CrsDef {
     pub fn metres_per_axis_unit(&self) -> Option<f64> {
         let code = match self {
@@ -53,12 +58,26 @@ impl CrsDef {
             Self::Proj(definition) => return metres_per_proj4_axis_unit(definition),
             Self::Wkt(definition) => epsg::parse_wkt_epsg(definition)?,
         };
-        match create_coordinate_reference_system(code).ok()? {
-            Crs::Projected(projected) => {
-                Some(projected.coordinate_system.axes[0].unit.conversion_to_si)
-            }
-            _ => None,
+        metres_per_projected_axis_unit(&create_coordinate_reference_system(code).ok()?)
+    }
+
+    pub fn metres_per_height_unit(&self) -> Result<f64, ReprojError> {
+        let crs = match self {
+            Self::Epsg(code) => create_coordinate_reference_system(*code),
+            Self::Proj(definition) => Crs::from_proj_string(definition),
+            Self::Wkt(definition) => Crs::from_wkt(definition),
         }
+        .map_err(|error| ReprojError::Projicio(error.to_string()))?;
+        if let Some(vertical) = crs.extract_vertical_crs() {
+            return Ok(vertical.coordinate_system.axes[0].unit.conversion_to_si);
+        }
+        let height_axis = match &crs {
+            Crs::Geographic(geographic) => geographic.coordinate_system.axes.get(2),
+            Crs::Projected(projected) => projected.coordinate_system.axes.get(2),
+            _ => None,
+        };
+        // proj passes the z of a 2D CRS through unchanged
+        Ok(height_axis.map_or(1.0, |axis| axis.unit.conversion_to_si))
     }
 
     fn definition(&self) -> String {
@@ -87,10 +106,7 @@ pub struct Coord3D {
 /// How a source/target pair is transformed.
 pub enum Route {
     Identity,
-    GeodeticToGeocentric,
-    GeocentricToGeodetic,
-    /// projicio transforms x and y, z is carried through untouched.
-    HorizontalOnly(Box<Transform>),
+    Projicio(Box<Transform>),
 }
 
 impl Transformer {
@@ -113,15 +129,7 @@ impl Transformer {
     pub fn route(&self) -> Result<Route, ReprojError> {
         match (&self.source, &self.target) {
             (CrsDef::Epsg(source), CrsDef::Epsg(target)) if source == target => Ok(Route::Identity),
-            (CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)) => {
-                Ok(Route::GeodeticToGeocentric)
-            }
-            (CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG), CrsDef::Epsg(WGS84_GEODETIC_EPSG)) => {
-                Ok(Route::GeocentricToGeodetic)
-            }
-            (source, target) => Ok(Route::HorizontalOnly(Box::new(build_transform(
-                source, target,
-            )?))),
+            (source, target) => Ok(Route::Projicio(Box::new(build_transform(source, target)?))),
         }
     }
 }
@@ -130,43 +138,11 @@ impl Route {
     pub fn apply(&self, coord: Coord3D) -> Result<Coord3D, ReprojError> {
         match self {
             Self::Identity => Ok(coord),
-            Self::GeodeticToGeocentric => {
-                let geocentric = GeocentricConversion::new(&Ellipsoid::WGS84)
-                    .and_then(|wgs84| {
-                        wgs84.forward(GeodeticCoord {
-                            longitude: coord.x.to_radians(),
-                            latitude: coord.y.to_radians(),
-                            height: coord.z,
-                        })
-                    })
+            Self::Projicio(transform) => {
+                let Coord3d { x, y, z } = transform
+                    .convert(Coord3d::new(coord.x, coord.y, coord.z))
                     .map_err(|error| ReprojError::Projicio(error.to_string()))?;
-                Ok(Coord3D {
-                    x: geocentric.x,
-                    y: geocentric.y,
-                    z: geocentric.z,
-                })
-            }
-            Self::GeocentricToGeodetic => {
-                let geocentric = GeocentricCoord {
-                    x: coord.x,
-                    y: coord.y,
-                    z: coord.z,
-                };
-                let geodetic = GeocentricConversion::new(&Ellipsoid::WGS84)
-                    .map_err(|error| ReprojError::Projicio(error.to_string()))?
-                    .inverse(geocentric);
-                Ok(Coord3D {
-                    x: geodetic.longitude.to_degrees(),
-                    y: geodetic.latitude.to_degrees(),
-                    z: geodetic.height,
-                })
-            }
-            Self::HorizontalOnly(transform) => {
-                // gdal's proj_create_crs_to_crs falls back to the ballpark operation outside every area of use
-                let (x, y) = transform
-                    .convert_allowing_ballpark(coord.x, coord.y)
-                    .map_err(|error| ReprojError::Projicio(error.to_string()))?;
-                Ok(Coord3D { x, y, z: coord.z })
+                Ok(Coord3D { x, y, z })
             }
         }
     }
@@ -187,14 +163,16 @@ pub enum ReprojError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use projicio_core::Ellipsoid;
 
     // the content of a typical ESRI .prj: NAD83 UTM zone 18N
     const UTM_18N_WKT: &str = r#"PROJCS["NAD_1983_UTM_Zone_18N",GEOGCS["GCS_North_American_1983",DATUM["D_North_American_1983",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-75.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
 
+    // sqlite3 /usr/share/proj/proj.db "select conv_factor from unit_of_measure where code='9003'"
+    const PROJ_DB_US_SURVEY_FOOT_METRES: f64 = 0.304_800_609_601_219_24;
+
     #[test]
     fn axis_units_come_from_the_crs_definition() {
-        // sqlite3 /usr/share/proj/proj.db "select conv_factor from unit_of_measure where code='9003'"
-        const PROJ_DB_US_SURVEY_FOOT_METRES: f64 = 0.304_800_609_601_219_24;
         let metres = |crs: CrsDef| crs.metres_per_axis_unit();
         assert_eq!(metres(CrsDef::Epsg(32632)), Some(1.0));
         assert_eq!(
@@ -203,6 +181,11 @@ mod tests {
         );
         assert_eq!(metres(CrsDef::Epsg(4326)), None);
         assert_eq!(metres(CrsDef::Epsg(99999)), None);
+        assert_eq!(metres(CrsDef::Epsg(7415)), Some(1.0));
+        assert_eq!(
+            metres(CrsDef::Epsg(8747)),
+            Some(PROJ_DB_US_SURVEY_FOOT_METRES)
+        );
         assert_eq!(
             metres(CrsDef::Proj("+proj=tmerc +to_meter=0.5".to_string())),
             Some(0.5)
@@ -288,10 +271,7 @@ mod tests {
 
     #[test]
     fn test_transform_from_wkt_definition() {
-        let t = Transformer::new(
-            CrsDef::Wkt(UTM_18N_WKT.to_string()),
-            CrsDef::Epsg(WGS84_GEODETIC_EPSG),
-        );
+        let t = Transformer::new(CrsDef::Wkt(UTM_18N_WKT.to_string()), CrsDef::Epsg(4326));
         let c = Coord3D {
             x: 500_000.0,
             y: 4_510_000.0,
@@ -311,30 +291,91 @@ mod tests {
             y: 0.0,
             z: 0.0,
         };
-        let error = Transformer::new(
-            CrsDef::Wkt("A[".repeat(100_000)),
-            CrsDef::Epsg(WGS84_GEODETIC_EPSG),
-        )
-        .transform(origin)
-        .unwrap_err()
-        .to_string();
+        let error = Transformer::new(CrsDef::Wkt("A[".repeat(100_000)), CrsDef::Epsg(4326))
+            .transform(origin)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("nesting"), "{error}");
     }
 
+    const TOLERANCE_METRES: f64 = 1e-6;
+    const GEOGRAPHIC_TOLERANCE_DEGREES: f64 = 1e-10;
+
+    fn assert_converts_to(
+        crs_pair: (CrsDef, CrsDef),
+        point: [f64; 3],
+        expected: [f64; 3],
+        horizontal_tolerance: f64,
+    ) {
+        let (from, to) = crs_pair;
+        let [x, y, z] = point;
+        let converted = Transformer::new(from, to)
+            .transform(Coord3D { x, y, z })
+            .unwrap();
+        assert!(
+            (converted.x - expected[0]).abs() < horizontal_tolerance
+                && (converted.y - expected[1]).abs() < horizontal_tolerance
+                && (converted.z - expected[2]).abs() < TOLERANCE_METRES,
+            "{converted:?} is not {expected:?}"
+        );
+    }
+
     #[test]
-    fn geocentric_pairs_other_than_wgs84_geographic_raise_naming_the_kind() {
-        let error = Transformer::new(
-            CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
-            CrsDef::Epsg(32632),
-        )
-        .transform(Coord3D {
-            x: 6_378_137.0,
-            y: 0.0,
-            z: 0.0,
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("geocentric"), "{error}");
+    fn a_geocentric_point_reaches_a_utm_zone_with_its_height_as_cs2cs() {
+        // echo 4223142.711736059 668880.094808960 4716950.644597953 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:4978 EPSG:32632
+        assert_converts_to(
+            (CrsDef::Epsg(4978), CrsDef::Epsg(32632)),
+            [
+                4_223_142.711_736_059,
+                668_880.094_808_96,
+                4_716_950.644_597_953,
+            ],
+            [500_000.0, 5_316_300.224_451_495, 99.999_999_999],
+            TOLERANCE_METRES,
+        );
+    }
+
+    #[test]
+    fn wgs84_3d_heights_reach_a_utm_zone_as_cs2cs() {
+        // echo 51.05 3.72 45.5 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:4979 EPSG:32631
+        assert_converts_to(
+            (CrsDef::Epsg(4979), CrsDef::Epsg(32631)),
+            [3.72, 51.05, 45.5],
+            [550_467.514_243_125, 5_655_631.711_398_396, 45.5],
+            TOLERANCE_METRES,
+        );
+    }
+
+    #[test]
+    fn a_dutch_compound_height_reaches_wgs84_3d_as_cs2cs_without_grids() {
+        // echo 155000 463000 10 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 12 EPSG:7415 EPSG:4979
+        assert_converts_to(
+            (CrsDef::Epsg(7415), CrsDef::Epsg(4979)),
+            [155_000.0, 463_000.0, 10.0],
+            [5.387_203_508_483, 52.155_172_302_577, 10.0],
+            GEOGRAPHIC_TOLERANCE_DEGREES,
+        );
+    }
+
+    #[test]
+    fn a_us_survey_foot_compound_height_reaches_wgs84_3d_in_metres_as_cs2cs() {
+        // echo 1268515.15 489532.10 99.9998 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 12 EPSG:8747 EPSG:4979
+        assert_converts_to(
+            (CrsDef::Epsg(8747), CrsDef::Epsg(4979)),
+            [1_268_515.15, 489_532.10, 99.9998],
+            [-77.154_207_807_441, 39.010_739_489_249, 30.48],
+            GEOGRAPHIC_TOLERANCE_DEGREES,
+        );
+    }
+
+    #[test]
+    fn height_units_come_from_the_vertical_part_of_the_crs() {
+        let metres = |crs: CrsDef| crs.metres_per_height_unit().unwrap();
+        assert_eq!(metres(CrsDef::Epsg(8747)), PROJ_DB_US_SURVEY_FOOT_METRES);
+        assert_eq!(metres(CrsDef::Epsg(7415)), 1.0);
+        assert_eq!(metres(CrsDef::Epsg(4979)), 1.0);
+        assert_eq!(metres(CrsDef::Epsg(2248)), 1.0);
+        assert!(CrsDef::Epsg(99999).metres_per_height_unit().is_err());
     }
 
     #[test]

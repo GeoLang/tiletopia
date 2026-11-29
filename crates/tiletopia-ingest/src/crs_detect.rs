@@ -7,6 +7,7 @@ use std::path::Path;
 use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Transformer};
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
+pub const WGS84_GEOGRAPHIC_3D_EPSG: u32 = 4979;
 const EARTH_CENTERED_EARTH_FIXED_EPSG: u32 = 4978;
 
 /// Detected coordinate reference system.
@@ -300,15 +301,13 @@ pub fn reproject_to_ecef(points: &mut [[f64; 3]], source_epsg: u32) -> Result<()
             z: pt[2],
         })
         .collect();
-    // the source z passes through unchanged as the ellipsoidal height
+    // projicio takes the z of a 2D source CRS as the ellipsoidal height
     // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
-    let geodetic = Transformer::new(CrsDef::Epsg(source_epsg), CrsDef::Epsg(WGS84_GEODETIC_EPSG))
-        .transform_batch(&coords)?;
     let ecef = Transformer::new(
-        CrsDef::Epsg(WGS84_GEODETIC_EPSG),
+        CrsDef::Epsg(source_epsg),
         CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
     )
-    .transform_batch(&geodetic)?;
+    .transform_batch(&coords)?;
 
     for (pt, out) in points.iter_mut().zip(ecef) {
         pt[0] = out.x;
@@ -459,6 +458,81 @@ mod tests {
 
         assert!((points[0][0]).abs() < 0.001, "lon={}", points[0][0]);
         assert!((points[0][1]).abs() < 0.001, "lat={}", points[0][1]);
+    }
+
+    const ECEF_TOLERANCE_METRES: f64 = 1e-3;
+
+    fn assert_ecef_near(got: [f64; 3], expected: [f64; 3]) {
+        assert!(
+            got.iter()
+                .zip(expected)
+                .all(|(value, wanted)| (value - wanted).abs() < ECEF_TOLERANCE_METRES),
+            "{got:?} is not {expected:?}"
+        );
+    }
+
+    #[test]
+    fn a_las_file_tagged_wgs84_3d_reaches_ecef_with_its_heights_as_cs2cs() {
+        const GEOGRAPHIC_TYPE_GEO_KEY: u16 = 2048;
+        const LAS_GEO_KEY_DIRECTORY_RECORD_ID: u16 = 34735;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        let mut builder = las::Builder::new(Default::default()).unwrap();
+        builder.version = las::Version::new(1, 2);
+        let scaled = |scale| las::Transform { scale, offset: 0.0 };
+        builder.transforms = las::Vector {
+            x: scaled(1e-7),
+            y: scaled(1e-7),
+            z: scaled(0.001),
+        };
+        builder.vlrs.push(las::Vlr {
+            user_id: "LASF_Projection".to_string(),
+            record_id: LAS_GEO_KEY_DIRECTORY_RECORD_ID,
+            description: String::new(),
+            data: [1, 1, 0, 1, GEOGRAPHIC_TYPE_GEO_KEY, 0, 1, 4979]
+                .iter()
+                .flat_map(|value: &u16| value.to_le_bytes())
+                .collect(),
+        });
+        let mut writer = las::Writer::from_path(&path, builder.into_header().unwrap()).unwrap();
+        writer
+            .write_point(las::Point {
+                x: 3.72,
+                y: 51.05,
+                z: 45.5,
+                ..Default::default()
+            })
+            .unwrap();
+        writer.close().unwrap();
+
+        let points = crate::read_point_cloud_ecef(&path, None).unwrap();
+
+        // echo 51.05 3.72 45.5 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:4979 EPSG:4978
+        assert_ecef_near(
+            [points[0].x, points[0].y, points[0].z],
+            [
+                4_009_269.671_293_989,
+                260_673.222_825_159,
+                4_937_078.674_223_913,
+            ],
+        );
+    }
+
+    #[test]
+    fn dutch_compound_points_reach_ecef_with_their_heights_as_cs2cs_without_grids() {
+        let mut points = [[155_000.0, 463_000.0, 10.0]];
+
+        reproject_to_ecef(&mut points, 7415).unwrap();
+
+        // echo 155000 463000 10 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:7415 EPSG:4978
+        assert_ecef_near(
+            points[0],
+            [
+                3_904_025.804_142_007,
+                368_159.390_888_434,
+                5_013_422.717_840_361,
+            ],
+        );
     }
 
     #[test]

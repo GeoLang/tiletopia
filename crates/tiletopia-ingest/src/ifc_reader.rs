@@ -1,6 +1,6 @@
 //! IFC geometry reader.
 
-use crate::crs_detect::{WGS84_GEODETIC_EPSG, parse_epsg_code};
+use crate::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code};
 use crate::dxf_reader::cross;
 use crate::ifc_elements::{IfcScan, RelationRecord, ScannedRelation, ScannedSpan};
 use crate::{BYTES_HELD_PER_MESH, BYTES_HELD_PER_VERTEX, IngestError, MeshData};
@@ -770,8 +770,9 @@ struct MapPosition {
     latitude: f64,
     elevation: f64,
     grid_north_from_true_north_radians: f64,
-    crs_origin: [f64; 2],
+    crs_origin: [f64; 3],
     projected_crs_unit_metres: Option<f64>,
+    crs_height_unit_metres: f64,
 }
 
 const GRID_NORTH_PROBE_CRS_UNITS: f64 = 1000.0;
@@ -821,16 +822,18 @@ fn map_position(
         projected_crs_unit_metres.map_or(1.0, |crs_unit_metres| map_unit_metres / crs_unit_metres);
     let x = georef.eastings * crs_units_per_map_unit;
     let y = georef.northings * crs_units_per_map_unit;
+    let crs_height_unit_metres = crs.metres_per_height_unit()?;
+    let z = georef.orthogonal_height * map_unit_metres / crs_height_unit_metres;
 
-    let transformer = Transformer::new(crs, CrsDef::Epsg(WGS84_GEODETIC_EPSG));
-    let origin = transformer.transform(Coord3D { x, y, z: 0.0 })?;
+    let transformer = Transformer::new(crs, CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG));
+    let origin = transformer.transform(Coord3D { x, y, z })?;
     let grid_north_from_true_north_radians = if is_geographic {
         0.0
     } else {
         let north_of_origin = transformer.transform(Coord3D {
             x,
             y: y + GRID_NORTH_PROBE_CRS_UNITS,
-            z: 0.0,
+            z,
         })?;
         let east = (north_of_origin.x - origin.x).to_radians() * origin.y.to_radians().cos();
         let north = (north_of_origin.y - origin.y).to_radians();
@@ -840,10 +843,11 @@ fn map_position(
     Ok(MapPosition {
         longitude: origin.x,
         latitude: origin.y,
-        elevation: georef.orthogonal_height * map_unit_metres,
+        elevation: origin.z,
         grid_north_from_true_north_radians,
-        crs_origin: [x, y],
+        crs_origin: [x, y, z],
         projected_crs_unit_metres,
+        crs_height_unit_metres,
     })
 }
 
@@ -911,8 +915,9 @@ const FLAT_FRAME_SHARE_OF_PLACEMENT_TOLERANCE: f64 = 0.5;
 pub struct MapConversionPlacement {
     pub origin: SitePlacement,
     to_geodetic: Route,
-    crs_origin: [f64; 2],
+    crs_origin: [f64; 3],
     crs_unit_metres: f64,
+    crs_height_unit_metres: f64,
     x_axis: [f64; 2],
     east_north_up_to_ecef: [f64; 16],
 }
@@ -934,9 +939,10 @@ pub fn map_conversion_placement(
     };
     let origin = placement_at(georef, &position);
     Ok(Some(MapConversionPlacement {
-        to_geodetic: Transformer::new(crs, CrsDef::Epsg(WGS84_GEODETIC_EPSG)).route()?,
+        to_geodetic: Transformer::new(crs, CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG)).route()?,
         crs_origin: position.crs_origin,
         crs_unit_metres,
+        crs_height_unit_metres: position.crs_height_unit_metres,
         x_axis: [georef.x_axis_abscissa, georef.x_axis_ordinate],
         east_north_up_to_ecef: enu_to_ecef_matrix(
             origin.latitude.to_radians(),
@@ -962,13 +968,9 @@ impl MapConversionPlacement {
         let geodetic = self.to_geodetic.apply(Coord3D {
             x: self.crs_origin[0] + (abscissa * x - ordinate * y) / self.crs_unit_metres,
             y: self.crs_origin[1] + (ordinate * x + abscissa * y) / self.crs_unit_metres,
-            z: 0.0,
+            z: self.crs_origin[2] + up / self.crs_height_unit_metres,
         })?;
-        let ecef = geodetic_to_ecef(
-            geodetic.y.to_radians(),
-            geodetic.x.to_radians(),
-            self.origin.elevation + up,
-        );
+        let ecef = geodetic_to_ecef(geodetic.y.to_radians(), geodetic.x.to_radians(), geodetic.z);
         let frame = &self.east_north_up_to_ecef;
         let offset: [f64; 3] = std::array::from_fn(|axis| ecef[axis] - frame[12 + axis]);
         Ok(std::array::from_fn(|column| {
@@ -1721,6 +1723,72 @@ END-ISO-10303-21;
             "{placement:?}"
         );
         assert!((placement.elevation - 30.48).abs() < 1e-3, "{placement:?}");
+    }
+
+    const COMPOUND_DEGREE_TOLERANCE: f64 = 1e-9;
+    // cs2cs EPSG:7415 EPSG:4979 moves a point 0.015 mm north for each metre of height
+    const ONE_METRE_UP_TOLERANCE_METRES: f64 = 1e-4;
+
+    #[test]
+    fn a_compound_map_crs_places_the_model_with_its_height_as_cs2cs_without_grids() {
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}\
+             #60=IFCPROJECTEDCRS('EPSG:7415',$,$,$,$,$,$);\n\
+             #61=IFCMAPCONVERSION(#10,#60,155000.,463000.,10.,1.,0.,1.);\n"
+        ));
+
+        let placement = site_placement(&source).unwrap().expect("a placement");
+        let one_metre_up = map_conversion_placement(&source)
+            .unwrap()
+            .expect("a map conversion placement")
+            .east_north_up_of([0.0, 0.0, 1.0])
+            .unwrap();
+
+        // echo 155000 463000 10 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 12 EPSG:7415 EPSG:4979
+        assert!(
+            (placement.longitude - 5.387_203_508_483).abs() < COMPOUND_DEGREE_TOLERANCE
+                && (placement.latitude - 52.155_172_302_577).abs() < COMPOUND_DEGREE_TOLERANCE,
+            "{placement:?}"
+        );
+        assert!(
+            (placement.elevation - 10.0).abs() < HEIGHT_TOLERANCE_METRES,
+            "{placement:?}"
+        );
+        assert!(
+            one_metre_up
+                .iter()
+                .zip([0.0, 0.0, 1.0])
+                .all(|(got, expected)| (got - expected).abs() < ONE_METRE_UP_TOLERANCE_METRES),
+            "{one_metre_up:?}"
+        );
+    }
+
+    #[test]
+    fn a_compound_map_crs_takes_the_height_in_its_vertical_unit_as_cs2cs() {
+        let source = ifc_file(&format!(
+            "#1=IFCPROJECT('0Project00000000000000',$,'Test',$,$,$,$,(#10),#7);\n\
+             #7=IFCUNITASSIGNMENT((#62));\n\
+             #10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#11,$);\n\
+             #11=IFCAXIS2PLACEMENT3D(#12,$,$);\n\
+             #12=IFCCARTESIANPOINT((0.,0.,0.));\n\
+             {FOOT_UNIT_AS_ENTITY_62}\
+             #60=IFCPROJECTEDCRS('EPSG:8747',$,$,$,$,$,$);\n\
+             #61=IFCMAPCONVERSION(#10,#60,1268515.15,489532.10,100.,1.,0.,1.);\n"
+        ));
+
+        let placement = site_placement(&source).unwrap().expect("a placement");
+
+        // one international foot is 0.999998 US survey feet
+        // echo 1268512.6129697 489531.1209358 99.9998 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 12 EPSG:8747 EPSG:4979
+        assert!(
+            (placement.longitude + 77.154_216_730_085).abs() < COMPOUND_DEGREE_TOLERANCE
+                && (placement.latitude - 39.010_736_789_275).abs() < COMPOUND_DEGREE_TOLERANCE,
+            "{placement:?}"
+        );
+        assert!(
+            (placement.elevation - 30.48).abs() < HEIGHT_TOLERANCE_METRES,
+            "{placement:?}"
+        );
     }
 
     const SITE_WITH_COORDINATES: &str = "#2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),$,$,$);\n";

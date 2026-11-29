@@ -1,9 +1,8 @@
 use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_ingest::MeshData;
-use tiletopia_ingest::crs_detect::{parse_epsg_code, reproject_to_ecef};
+use tiletopia_ingest::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code, reproject_to_ecef};
 
-const WGS84_GEODETIC_EPSG: u32 = 4326;
 pub(crate) const UTM_NORTH_EPSG_BASE: u32 = 32600;
 pub(crate) const UTM_SOUTH_EPSG_BASE: u32 = 32700;
 pub(crate) const UTM_ZONES: std::ops::RangeInclusive<u32> = 1..=60;
@@ -110,13 +109,14 @@ pub(crate) fn place_in_east_north_up(
         ]
     };
     let origin = absolute(local_center(meshes));
-    let origin_geodetic = Transformer::new(CrsDef::Epsg(epsg), CrsDef::Epsg(WGS84_GEODETIC_EPSG))
-        .transform(Coord3D {
-            x: origin[0],
-            y: origin[1],
-            z: origin[2],
-        })
-        .map_err(|e| format!("EPSG:{epsg} to WGS84: {e}"))?;
+    let origin_geodetic =
+        Transformer::new(CrsDef::Epsg(epsg), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
+            .transform(Coord3D {
+                x: origin[0],
+                y: origin[1],
+                z: origin[2],
+            })
+            .map_err(|e| format!("EPSG:{epsg} to WGS84: {e}"))?;
     let frame = enu_to_ecef_matrix(
         origin_geodetic.y.to_radians(),
         origin_geodetic.x.to_radians(),
