@@ -143,7 +143,7 @@ async fn a_bundle_built_with_a_cesium_dir_set_carries_the_library() {
 
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let names: Vec<String> = (0..archive.len())
-        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
         .collect();
     for name in CESIUM_BUILD_FILES {
         assert!(names.contains(&format!("cesium/{name}")), "{names:?}");

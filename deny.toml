@@ -4,7 +4,11 @@ all-features = true
 [advisories]
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and comes through cron, dae-parser, las and object_store, so tiletopia-server converts to it only to call cron" },
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, and comes only through zarrs, pulp, rav1e and wasmtime" },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, and comes only through zarrs, pulp and rav1e" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.36 comes only through dae-parser 0.11.0, whose minidom-14 0.17.0 requires quick-xml 0.36, and both are the newest releases" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.36 comes only through dae-parser 0.11.0, whose minidom-14 0.17.0 requires quick-xml 0.36, and both are the newest releases" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, and comes through martin-core 0.19.0 and object_store 0.14.2, the newest releases of both" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained, and comes only through martin-core 0.19.0, the newest release, under its postgres feature" },
 ]
 
 [licenses]

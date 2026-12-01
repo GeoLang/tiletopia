@@ -76,7 +76,7 @@ ifc-lite-core = "28.2"
 ifc-lite-geometry = "28.2"
 
 # XML parsing (CityGML, KML)
-quick-xml = "0.39"
+quick-xml = "0.41"
 
 # HTTP client (webhooks, STAC, COG)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -104,9 +104,6 @@ argon2 = { version = "0.5", features = ["std"] }
 # Cron parsing (scheduler)
 cron = "0.15"
 
-# WASM plugin runtime (wasm-plugins feature)
-wasmtime = "30"
-
 # Martin tile serving (martin feature — MBTiles, PMTiles, PostGIS tile sources)
 martin-core = { version = "0.19", default-features = false, features = ["mbtiles", "pmtiles", "postgres"] }
 martin-tile-utils = "0.9"
@@ -118,7 +115,7 @@ object_store = { version = "0.14", features = ["fs"] }
 grokj2k-sys = { git = "https://github.com/GrokImageCompression/grok.git", tag = "v21.1.0" }
 
 # GeoLang ecosystem crates
-nubis-core = { git = "https://github.com/GeoLang/nubis.git", tag = "v0.1.0" }
+nubis-core = { git = "https://github.com/GeoLang/nubis.git", branch = "master" }
 terrano-core = { git = "https://github.com/GeoLang/terrano.git", branch = "master", features = ["turbojpeg"] }
 geoplumb = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master" }
 topoi-core = { git = "https://github.com/GeoLang/topoi.git", branch = "master" }

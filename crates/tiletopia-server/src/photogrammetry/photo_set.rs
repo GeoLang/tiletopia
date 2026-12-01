@@ -48,7 +48,10 @@ pub(super) fn for_each_photo(
         let mut entry = archive
             .by_index(index)
             .map_err(|e| format!("zip entry {index}: {e}"))?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("zip entry {index}: {e}"))?
+            .into_owned();
         if entry.is_dir() {
             continue;
         }

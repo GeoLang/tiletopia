@@ -73,7 +73,7 @@ pub(crate) fn open_zip(zip_path: &Path) -> Result<OpenedZip, String> {
 pub(crate) fn enclosed_entry_path(
     entry: &zip::read::ZipFile<'_, BufReader<File>>,
 ) -> Result<PathBuf, String> {
-    let entry_name = entry.name();
+    let entry_name = entry.name().map_err(|e| format!("a zip entry name: {e}"))?;
     if entry.is_symlink() {
         return Err(format!(
             "{entry_name}: a symbolic link, which a zip upload may not hold"
@@ -125,7 +125,10 @@ pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<Unpacked
             continue;
         }
 
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("zip entry {index}: {e}"))?
+            .into_owned();
         let path = destination.join(&relative_path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{entry_name}: {e}"))?;

@@ -233,11 +233,12 @@ fn extract_reconstruction(
         if !entry.is_file() {
             continue;
         }
+        let name = entry
+            .name()
+            .map_err(|e| format!("NodeODM's result entry {index}: {e}"))?
+            .into_owned();
         let path = entry.enclosed_name().ok_or_else(|| {
-            format!(
-                "NodeODM's result names {}, which leaves its own directory",
-                entry.name()
-            )
+            format!("NodeODM's result names {name}, which leaves its own directory")
         })?;
         if !is_kept_result(&path) {
             continue;

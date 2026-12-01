@@ -3,9 +3,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use quick_xml::Reader;
 use quick_xml::escape::{escape, resolve_predefined_entity};
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -269,7 +269,7 @@ fn opened_node(start: &BytesStart<'_>) -> Result<XmlNode, String> {
         let attribute = attribute.map_err(|error| error.to_string())?;
         let name = String::from_utf8_lossy(attribute.key.local_name().as_ref()).into_owned();
         let value = attribute
-            .unescape_value()
+            .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|error| error.to_string())?
             .into_owned();
         attributes.push((name, value));

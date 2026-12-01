@@ -81,7 +81,7 @@ impl Point3D {
             r: 0,
             g: 0,
             b: 0,
-            classification: p.classification as u8,
+            classification: p.classification.to_u8(),
             intensity: p.intensity,
         }
     }

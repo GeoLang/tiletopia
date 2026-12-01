@@ -54,10 +54,9 @@ cron = { workspace = true }
 chrono = { version = "0.4", default-features = false }
 las = { workspace = true, features = ["laz"] }
 # photo set uploads are deflated zips
-zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 kamadak-exif = "0.6"
 tempfile = "3"
-wasmtime = { workspace = true, optional = true }
 martin-core = { workspace = true, optional = true }
 martin-tile-utils = { workspace = true, optional = true }
 tilejson = { workspace = true, optional = true }
@@ -71,7 +70,6 @@ libc = { workspace = true }
 
 [features]
 default = []
-wasm-plugins = ["wasmtime"]
 martin = ["martin-core", "martin-tile-utils", "tilejson", "object_store"]
 jp2 = ["grokj2k-sys"]
 

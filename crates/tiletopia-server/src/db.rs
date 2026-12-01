@@ -164,11 +164,12 @@ fn enum_to_str<T: Serialize>(val: &T) -> String {
 }
 
 fn parse_datetime(s: &str) -> Timestamp {
-    s.parse().unwrap_or_default()
+    s.parse()
+        .unwrap_or_else(|error| panic!("timestamp column holds {s:?}, not RFC 3339: {error}"))
 }
 
 fn parse_optional_datetime(s: Option<String>) -> Option<Timestamp> {
-    s.and_then(|s| s.parse().ok())
+    s.map(|s| parse_datetime(&s))
 }
 
 impl Database {
@@ -2642,5 +2643,31 @@ fn row_to_plugin(row: &sqlx::sqlite::SqliteRow) -> crate::plugin_registry::Insta
         installed_at: parse_datetime(&installed_at_str),
         enabled: enabled != 0,
         config: serde_json::from_str(&config_str).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_timestamps_read_back_as_written() {
+        let written: Timestamp = "2026-08-04T12:30:00.5Z".parse().unwrap();
+        let stored = crate::rfc3339::format(written);
+        assert_eq!(parse_datetime(&stored), written);
+        assert_eq!(parse_optional_datetime(Some(stored)), Some(written));
+        assert_eq!(parse_optional_datetime(None), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "not RFC 3339")]
+    fn a_stored_timestamp_that_is_not_rfc_3339_panics() {
+        parse_datetime("2026-08-04 12:30:00");
+    }
+
+    #[test]
+    #[should_panic(expected = "not RFC 3339")]
+    fn an_optional_stored_timestamp_that_is_not_rfc_3339_panics() {
+        parse_optional_datetime(Some("yesterday".to_string()));
     }
 }

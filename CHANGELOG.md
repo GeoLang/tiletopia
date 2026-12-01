@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-01: quick-xml 0.41 reads BCF attribute values with XML attribute normalization, so a literal tab, carriage return or line feed inside an attribute of an imported BCF reads as a space. `&#10;` and the other character references still read as the character.
+
 - 2026-12-01: the `jp2` feature builds against Grok 21.1.0, pinned by its `v21.1.0` tag in `Cargo.toml`, the Dockerfile and CI. Its library is `libgrokj2k.so.3`, so a Grok built for the old pin has to be rebuilt. Grok 21 stops configuring without cargo unless `-DGRK_BUILD_MERCURY=OFF` is passed, and the Docker image passes it.
 - 2026-12-01: the `martin` feature builds on martin-core 0.19, martin-tile-utils 0.9, mbtiles 0.24 and pmtiles 0.28, where it used martin-core 0.11. mbtiles 0.24 takes sqlite-compressions 0.4, which accepts rusqlite 0.42 and 0.43, so the build links one libsqlite3-sys beside geoplumb's rusqlite 0.43. A PostGIS source now needs PostgreSQL 15 and PostGIS 3.5, up from 11 and 3.0, and adding one still fails when PostGIS is missing or older. A zoom above 30 in a source's TileJSON is served as 30. A PMTiles archive whose metadata holds `minzoom` or `maxzoom` as numbers serves the header's zooms, where the metadata's numbers used to win. An MBTiles tile that starts with an MLT layer of tag 2 is detected as MLT, where it was read as MVT or JPEG XL. chrono no longer comes in through martin-core.
 - 2026-12-01: geoplumb locked to 3a37db9, with projicio-core at 91621bb, terrano-core at c814f8e, geotiff-reader at 34b82a5, and libsqlite3-sys at 0.40, which geoplumb's rusqlite 0.43 links and sqlx shares. A reproject finds its source window as GDAL's `ComputeSourceWindow` does and leaves an output pixel whose centre does not transform at nodata. A window too few points of which transform fails its imagery or analysis tile with 500 and geoplumb's error in the log, where the window was read unprojected. The imagery and DEM sources report their extent, the image in its own CRS and the whole globe for the staged DEM, and a reproject into web mercator sizes its grid from that extent as gdalwarp does, with the staged DEM's whole globe clamped to latitude 85.05 first. An imagery layer keeps its grid at the manifest's `mercator_resolution`.
@@ -434,6 +436,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-01: a stored timestamp that is not RFC 3339 panics naming the value,
+  where a required one read as 1970-01-01 and an optional one as absent.
 - 2026-11-05: an IFC placed by a map conversion to a projected CRS, too wide for
   one flat east-north-up frame, has each vertex taken through the map CRS,
   projicio and ECEF into the east-north-up frame at the conversion origin. The
@@ -585,6 +589,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-01: the `wasm-plugins` feature and its wasmtime 30 dependency. Nothing called wasmtime, so the feature built the runtime and ran no plugin.
 - 2026-11-05: breaking: `GET /v1/tokens` and `POST /v1/tokens`. The first answered
   a fixed token and the second a random string that authenticated nothing. Ion's
   scopes name asset routes that API keys cannot reach, so `/api/v1/api-keys` stays

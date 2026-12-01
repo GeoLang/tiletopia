@@ -954,7 +954,7 @@ mod tests {
 
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert!(names.contains(&"layer.json".to_string()));
         assert!(names.iter().any(|n| n.ends_with(".terrain")));
@@ -969,7 +969,7 @@ mod tests {
 
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert_eq!(names, vec!["tileset.json".to_string()]);
         let mut entry = archive.by_name("tileset.json").unwrap();
@@ -995,7 +995,7 @@ mod tests {
     fn zip_entries(path: &std::path::Path) -> Vec<String> {
         let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect()
     }
 

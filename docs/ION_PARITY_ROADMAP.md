@@ -129,8 +129,8 @@ Each item below says whether it is done or still open.
 - **Need**: concurrent editing. No merge or CRDT code exists
 
 ### 4.4 Plugin marketplace
-- **Current**: `plugin_registry` installs from an owner-controlled registry, admin only, and the `wasm-plugins` feature runs a plugin under wasmtime
-- **Need**: discovery and a public listing
+- **Current**: `/api/v1/plugins/registry` stores the plugin manifests an admin posts. Nothing fetches, loads or runs a plugin
+- **Need**: a runtime that runs installed plugins, discovery and a public listing
 
 ### 4.5 Self-hosted Ion API compatibility
 - **Current**: `/v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` answer, so asset id and endpoint resolution work. A terrain asset resolves to a bundle named after the asset id, which a DEM upload builds itself, and a CZML asset resolves to its document. `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` resolves one id to the global terrain and new assets never take it, so with that id set to 1 this server answers the endpoint request `createWorldTerrainAsync` makes in the CesiumJS 1.147 source. No CesiumJS run has loaded it yet. `POST /v1/assets` answers an S3 location on this server and `POST /v1/assets/{id}/uploadComplete` queues the tiling job. `position` on `POINT_CLOUD` places a Gaussian splat PLY, and `BIM_CAD` takes a DXF that names its unit, since Ion's spec has no `units` option. A source is one zip or several files uploaded under the prefix, and the one file whose extension the source type takes is the main file. Object keys with subdirectories answer 403. An IFC gets a per-asset element store, and `/v1/assets/{id}/elements` and `/tree` serve list with filter, get, search, aggregate with `groupBy`, properties and property-index, with GlobalIds as element ids and IFC's spatial tree mapped onto Ion's node kinds. `/v1/assets/{id}/section` answers each element's cross-section on an axis-aligned plane as polygons in the tileset's local frame, for a viewer to fill the section caps CesiumJS clipping planes leave open. These need a JWT that passes `may_view_asset`
