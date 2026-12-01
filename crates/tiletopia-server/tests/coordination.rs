@@ -1260,6 +1260,30 @@ async fn retention_removes_older_versions_past_the_byte_limit_and_never_the_newe
         .unwrap();
     // a sparse file has a length past the limit and takes no disk blocks
     let sparse = std::fs::File::create(state.data_dir.join(older.to_string()).join("big")).unwrap();
+    // ntfs reserves the whole length of set_len on disk unless the file is marked sparse first
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let mut bytes_returned = 0;
+        let marked = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                sparse.as_raw_handle(),
+                windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            marked,
+            0,
+            "FSCTL_SET_SPARSE failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     sparse.set_len(21 * 1024 * 1024 * 1024).unwrap();
 
     model_versions::apply_retention(&state.db, &state.data_dir, &state.webhooks, newest)

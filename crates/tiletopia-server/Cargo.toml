@@ -92,3 +92,6 @@ jiff = { workspace = true }
 sqlx = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
