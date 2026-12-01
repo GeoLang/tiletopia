@@ -20,7 +20,7 @@ use geoplumb::element::{Source, Transform};
 use geoplumb::elements::Reproject;
 use geoplumb::resample::resample_to_grid;
 use geoplumb::tile::{TILE_PX, XyzTile};
-use geoplumb::window::{Bbox, GridSpec, WindowReq};
+use geoplumb::window::{Bbox, DirtyArea, GridSpec, WindowReq};
 use geoplumb::{Engine, Graph, NodeId, RasterBands};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -1246,8 +1246,8 @@ fn write_source_cog(
     bands: BandLayout,
 ) -> Result<(), String> {
     let (decoded, grid) = onto_square_pixels(asset_dir, decoded, georeference.grid)?;
-    let geo_keys = Crs(georeference.epsg)
-        .geo_keys()
+    let geo_keys = Crs::from_epsg(georeference.epsg)
+        .and_then(|crs| crs.geo_keys())
         .map_err(|e| e.to_string())?;
     let DecodedRaster {
         scratch,
@@ -1595,7 +1595,6 @@ fn read_cog_chunk(
     let row_end = row_end.min(cog_level.height);
 
     let mut bands: Vec<Vec<f64>> = vec![vec![f64::NAN; cols * rows]; cog_level.samples];
-    // geoplumb's CogSrc allocates the whole chunk at level resolution, however little the file covers
     if col_start < col_end && row_start < row_end {
         let window = reader.read_window_bands(
             level.index,
@@ -1669,7 +1668,7 @@ impl Source for ImageryCogSource {
         Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
             dtypes: SetField::one(BandDtypes::from(Dtype::F64)),
             bands: SetField::one(self.bands),
-            crs: SetField::one(self.crs),
+            crs: SetField::one(self.crs.clone()),
             resolution: ResRange::at_least(self.resolution),
             chunk_px: SetField::Any,
             value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
@@ -1685,11 +1684,21 @@ impl Source for ImageryCogSource {
         }
     }
 
+    fn extent(&self) -> Option<Bbox> {
+        let base = &self.reader.levels()[0];
+        Some(Bbox::new(
+            self.origin_x,
+            self.origin_y - base.height as f64 * self.resolution,
+            self.origin_x + base.width as f64 * self.resolution,
+            self.origin_y,
+        ))
+    }
+
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
         let reader = Arc::clone(&self.reader);
         let level = level_for(&self.levels, req.resolution);
         let origin = (self.origin_x, self.origin_y);
-        let crs = self.crs;
+        let crs = self.crs.clone();
         let req = *req;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
@@ -1752,25 +1761,31 @@ impl Transform for FootprintReproject {
         self.reproject.configure(input, output)
     }
 
-    fn output_grid(&self, input: &GridSpec) -> GridSpec {
-        GridSpec {
-            // geoplumb's Reproject measures its scale 1000 pixels from the corner, past a small image's CRS domain
+    fn output_grid(
+        &self,
+        input: &GridSpec,
+        input_extent: Option<Bbox>,
+    ) -> geoplumb::Result<(GridSpec, Option<Bbox>)> {
+        let (grid, extent) = self.reproject.output_grid(input, input_extent)?;
+        let grid = GridSpec {
+            // geoplumb's Reproject sizes its grid from the extent's diagonal, the manifest's max_zoom from the finest perimeter pixel
             base_resolution: self.mercator_resolution,
-            ..self.reproject.output_grid(input)
-        }
+            ..grid
+        };
+        Ok((grid, extent))
     }
 
-    fn plan(&self, out: &WindowReq) -> WindowReq {
+    fn plan(&self, out: &WindowReq) -> geoplumb::Result<WindowReq> {
         const CELLS_PER_SIDE: usize = 4;
         let inside = pixels_inside(out, &self.footprint).unwrap_or_else(|| {
             let (x, y) = (self.footprint.min_x, self.footprint.max_y);
             let corner_pixel = Bbox::new(x, y - out.resolution, x + out.resolution, y);
             out.with_window(corner_pixel, out.resolution)
         });
-        let whole = self.reproject.plan(&inside);
+        let whole = self.reproject.plan(&inside)?;
         let cell_width = inside.bbox.width() / CELLS_PER_SIDE as f64;
         let cell_height = inside.bbox.height() / CELLS_PER_SIDE as f64;
-        // geoplumb's Reproject projects eight points of a window's edge, which misses most of a ring around a pole
+        // geoplumb's Reproject takes the envelope of 21 points along each window edge, and a ring around a pole bulges past the chords between them
         let mut covered = whole.bbox;
         for row in 0..CELLS_PER_SIDE {
             for col in 0..CELLS_PER_SIDE {
@@ -1779,20 +1794,14 @@ impl Transform for FootprintReproject {
                 let cell = Bbox::new(min_x, min_y, min_x + cell_width, min_y + cell_height);
                 let planned = self
                     .reproject
-                    .plan(&inside.with_window(cell, inside.resolution))
-                    .bbox;
-                covered = Bbox::new(
-                    covered.min_x.min(planned.min_x),
-                    covered.min_y.min(planned.min_y),
-                    covered.max_x.max(planned.max_x),
-                    covered.max_y.max(planned.max_y),
-                );
+                    .plan(&inside.with_window(cell, inside.resolution))?;
+                covered = covered.union(&planned.bbox);
             }
         }
-        whole.with_window(covered, whole.resolution)
+        Ok(whole.with_window(covered, whole.resolution))
     }
 
-    fn spread(&self, dirty: &Bbox, resolution: f64) -> Bbox {
+    fn spread(&self, dirty: &Bbox, resolution: f64) -> DirtyArea {
         self.reproject.spread(dirty, resolution)
     }
 
@@ -1802,7 +1811,6 @@ impl Transform for FootprintReproject {
         let rows = (out.bbox.height() / res).round() as usize;
         let band_count = input.raster()?.bands.bands().len();
         let mut planes = vec![vec![f64::NAN; cols * rows]; band_count];
-        // geoplumb's Reproject fails the whole chunk when one pixel center is outside the source CRS's domain
         if let Some(inside) = pixels_inside(out, &self.footprint) {
             let warped = self.reproject.compute(&inside, input)?;
             let warped = warped.raster()?;
@@ -1825,7 +1833,7 @@ impl Transform for FootprintReproject {
             bands: RasterBands::from_rasters(rasters)?,
             bbox: out.bbox,
             resolution: res,
-            crs: Crs::WEB_MERCATOR,
+            crs: Crs::web_mercator(),
         }))
     }
 }
@@ -1852,14 +1860,14 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
         origin_x: manifest.origin_x,
         origin_y: manifest.origin_y,
         resolution: manifest.resolution,
-        crs: Crs(manifest.epsg),
+        crs: Crs::from_epsg(manifest.epsg)?,
     };
     let mut graph = Graph::new();
     let cog = graph.add_source(Box::new(source));
     let node = graph.add_transform(
         cog,
         Box::new(FootprintReproject {
-            reproject: Reproject::new(Crs::WEB_MERCATOR),
+            reproject: Reproject::new(Crs::web_mercator()),
             footprint: manifest.mercator_footprint(),
             mercator_resolution: manifest.mercator_resolution,
         }),
@@ -2109,6 +2117,7 @@ async fn imagery_tilejson(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geoplumb::caps::RasterCaps;
 
     fn gdal_fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/imagery_rgb_gdal_cog.tif")
@@ -2293,6 +2302,66 @@ mod tests {
         assert_eq!(level_for(&levels, 0.6).index, 1);
         assert_eq!(level_for(&levels, 1000.0).index, 1);
         assert_eq!(level_for(&levels, 0.1).index, 0);
+    }
+
+    #[test]
+    fn the_cog_source_extent_is_its_base_level_in_the_source_crs() {
+        let reader = CogReader::open(File::open(gdal_fixture()).unwrap()).unwrap();
+        let levels = level_scales(&reader, 0.001);
+        let source = ImageryCogSource {
+            reader: Arc::new(reader),
+            levels,
+            bands: 3,
+            origin_x: 7.0,
+            origin_y: 47.0,
+            resolution: 0.001,
+            crs: Crs::wgs84(),
+        };
+        // gdalinfo gives the fixture 512 by 512 pixels of 0.001 degrees from 7 east, 47 north
+        assert_eq!(
+            source.extent(),
+            Some(Bbox::new(7.0, 47.0 - 0.512, 7.0 + 0.512, 47.0))
+        );
+    }
+
+    #[test]
+    fn a_window_utm_cannot_reach_fails_the_footprint_plan() {
+        let caps = |crs: Crs| {
+            Caps::Raster(RasterCaps {
+                dtypes: BandDtypes::from(Dtype::F64),
+                bands: 1,
+                crs,
+                resolution: ResRange::ANY,
+                chunk_px: 256,
+                value_kinds: BandKinds::from(ValueKind::Continuous),
+            })
+        };
+        // utm zone 32n's transverse mercator has no image of the equator 90 degrees east of its 9 degree meridian
+        let window = Bbox::new(
+            mercator_x(97.0),
+            mercator_y(-1.0),
+            mercator_x(101.0),
+            mercator_y(1.0),
+        );
+        let mut footprint_reproject = FootprintReproject {
+            reproject: Reproject::new(Crs::web_mercator()),
+            footprint: window,
+            mercator_resolution: 10_000.0,
+        };
+        footprint_reproject
+            .configure(
+                &caps(Crs::from_epsg(32632).unwrap()),
+                &caps(Crs::web_mercator()),
+            )
+            .unwrap();
+        let error = footprint_reproject
+            .plan(&WindowReq {
+                bbox: window,
+                resolution: 10_000.0,
+                time: None,
+            })
+            .unwrap_err();
+        assert!(matches!(error, geoplumb::Error::Projection(_)), "{error}");
     }
 
     #[test]

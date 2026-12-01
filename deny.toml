@@ -3,7 +3,7 @@ all-features = true
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and comes through cron, dae-parser, las, martin-core and object_store, so tiletopia-server converts to it only to call cron" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, and comes through cron, dae-parser, las and object_store, so tiletopia-server converts to it only to call cron" },
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, and comes only through zarrs, pulp, rav1e and wasmtime" },
 ]
 

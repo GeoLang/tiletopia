@@ -5,13 +5,13 @@
 #[cfg(feature = "martin")]
 pub mod martin_backend {
     use martin_core::CacheZoomRange;
-    use martin_core::tiles::BoxedSource;
     use martin_core::tiles::mbtiles::MbtSource;
     use martin_core::tiles::pmtiles::{PmtCache, PmtCacheInstance, PmtilesSource};
     use martin_core::tiles::postgres::{
         PostgresPool, PostgresSource, PostgresSqlInfo, RetryTimeout,
     };
-    use martin_tile_utils::{TileCoord as MartinTileCoord, TileInfo};
+    use martin_core::tiles::{BackendSource, BoxedSource};
+    use martin_tile_utils::{TileCoord as MartinTileCoord, TileData, TileInfo, WEB_MERCATOR_QUAD};
     use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
@@ -77,7 +77,7 @@ pub mod martin_backend {
             self.sources
                 .write()
                 .await
-                .insert(id.clone(), Box::new(source));
+                .insert(id.clone(), BackendSource::Mbtiles(source).boxed());
             self.kinds
                 .write()
                 .await
@@ -122,7 +122,7 @@ pub mod martin_backend {
             self.sources
                 .write()
                 .await
-                .insert(id.clone(), Box::new(source));
+                .insert(id.clone(), BackendSource::Pmtiles(source).boxed());
             self.kinds
                 .write()
                 .await
@@ -162,6 +162,10 @@ pub mod martin_backend {
             )
             .await
             .map_err(|e| format!("PostGIS pool error: {e}"))?;
+            // PostgresPool::new returns before its PostGIS check ends, so a database without PostGIS passes it
+            pool.check_postgis()
+                .await
+                .map_err(|e| format!("PostGIS check failed: {e}"))?;
 
             // the caller's own sql: an empty tile promises nothing about its children, and
             // the query answers one mvt column with no etag beside it
@@ -182,12 +186,13 @@ pub mod martin_backend {
                     martin_tile_utils::Encoding::Uncompressed,
                 ),
                 CacheZoomRange::default(),
+                WEB_MERCATOR_QUAD,
             );
 
             self.sources
                 .write()
                 .await
-                .insert(id.clone(), Box::new(source));
+                .insert(id.clone(), BackendSource::Postgres(source).boxed());
             self.kinds
                 .write()
                 .await
@@ -231,11 +236,11 @@ pub mod martin_backend {
             z: u8,
             x: u32,
             y: u32,
-        ) -> Result<Vec<u8>, String> {
+        ) -> Result<TileData, String> {
             let sources = self.sources.read().await;
             let source = sources.get(source_id).ok_or("Source not found")?;
 
-            let coord = MartinTileCoord { z, x, y };
+            let coord = MartinTileCoord::new_unchecked(z, x, y);
             let data = source
                 .get_tile(coord, None)
                 .await

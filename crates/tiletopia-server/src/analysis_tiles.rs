@@ -56,7 +56,7 @@ use geoplumb::elements::{
 };
 use geoplumb::export::{COG_TILE_PX, ExportGrid, write_cog};
 use geoplumb::tile::{XyzTile, render_tile};
-use geoplumb::window::{GridSpec, WindowReq};
+use geoplumb::window::{Bbox, GridSpec, WindowReq};
 use geoplumb::{Engine, Graph, NodeId, RasterBands};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -437,11 +437,11 @@ fn build_engine(
             let src = StacSrc::open(&cfg.ndvi_search(jiff::Timestamp::now()))?;
             let s2 = graph.add_source(Box::new(src));
             let ndvi = graph.add_transform(s2, Box::new(BandMath::new(NDVI_EXPR)?));
-            graph.add_transform(ndvi, Box::new(Reproject::new(Crs::WEB_MERCATOR)))
+            graph.add_transform(ndvi, Box::new(Reproject::new(Crs::web_mercator())))
         }
         Op::Hillshade | Op::Slope => {
             let dem = graph.add_source(open_dem(source, elevation)?);
-            let merc = graph.add_transform(dem, Box::new(Reproject::new(Crs::WEB_MERCATOR)));
+            let merc = graph.add_transform(dem, Box::new(Reproject::new(Crs::web_mercator())));
             let element: Box<dyn Transform> = match key.op {
                 Op::Hillshade => Box::new(Hillshade::new(
                     key.azimuth as f64 / 10.0,
@@ -713,7 +713,7 @@ impl DemSource {
             bands: RasterBands::from_rasters(vec![band]).expect("one band"),
             bbox: req.bbox,
             resolution: res,
-            crs: Crs::WGS84,
+            crs: Crs::wgs84(),
         }
     }
 }
@@ -757,7 +757,7 @@ impl Source for DemSource {
         Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
             dtypes: SetField::one(BandDtypes::from(Dtype::F64)),
             bands: SetField::one(1),
-            crs: SetField::one(Crs::WGS84),
+            crs: SetField::one(Crs::wgs84()),
             resolution: ResRange::at_least(self.base_resolution),
             chunk_px: SetField::Any,
             value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
@@ -771,6 +771,11 @@ impl Source for DemSource {
             base_resolution: self.base_resolution,
             chunk_px: 256,
         }
+    }
+
+    fn extent(&self) -> Option<Bbox> {
+        // ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
+        Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
     }
 
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
@@ -789,7 +794,6 @@ impl Source for DemSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geoplumb::window::Bbox;
 
     use crate::elevation::{DemGrid, DemStore};
 
@@ -842,6 +846,19 @@ mod tests {
         assert_eq!(grid.origin_x, -180.0);
         assert_eq!(grid.origin_y, 90.0);
         assert_eq!(grid.base_resolution, SRTM_RESOLUTION_DEG);
+    }
+
+    #[test]
+    fn the_dem_spans_the_globe_and_a_mercator_engine_builds_over_it() {
+        let globe = Bbox::new(-180.0, -90.0, 180.0, 90.0);
+        for sources in [empty_sources(), grid_sources(0.5, 0.25)] {
+            assert_eq!(DemSource::new(sources.clone()).extent(), Some(globe));
+            // geoplumb's Engine::new fails a raster reproject whose input reports no extent
+            let key = EngineKey::new(Op::Slope, &TileParams::default()).expect("key");
+            if let Err(error) = build_engine(key, &SourceConfig::Staged, sources) {
+                panic!("a slope engine over the staged dem did not build: {error}");
+            }
+        }
     }
 
     /// A window is answered on exactly the requested grid: the engine chunks the

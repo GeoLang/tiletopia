@@ -132,7 +132,7 @@ async fn viewshed_handler(
         observer_height: req.height_m,
         radius: req.radius_m,
     };
-    let built = terrain_engine(&state, grid, move |graph, utm_dem| {
+    let built = terrain_engine(&state, &grid, move |graph, utm_dem| {
         onto_lonlat(graph, utm_dem, Box::new(viewshed), bbox, side)
     })
     .await?;
@@ -197,7 +197,7 @@ struct RasterOp {
 }
 
 fn raster_op(op: &str, params: &TerrainParams, grid: &UtmGrid) -> Result<RasterOp, Refusal> {
-    let (crs, region) = (grid.crs, grid.envelope);
+    let (crs, region) = (grid.crs.clone(), grid.envelope);
     Ok(match op {
         "slope" => RasterOp {
             element: Box::new(Slope),
@@ -268,7 +268,7 @@ async fn terrain(
         return contour_lines(&state, grid, bbox, side, req.params.interval).await;
     }
     let RasterOp { element, color } = raster_op(&req.op, &req.params, &grid)?;
-    let built = terrain_engine(&state, grid, move |graph, utm_dem| {
+    let built = terrain_engine(&state, &grid, move |graph, utm_dem| {
         onto_lonlat(graph, utm_dem, element, bbox, side)
     })
     .await?;
@@ -291,10 +291,10 @@ async fn contour_lines(
             "interval must be a positive number of metres, got {interval}"
         )));
     }
-    let dem_only = terrain_engine(state, grid, |_, utm_dem| utm_dem).await?;
+    let dem_only = terrain_engine(state, &grid, |_, utm_dem| utm_dem).await?;
     let dem = covered_utm_dem(&dem_only, &grid, bbox).await?;
     let interval = interval.unwrap_or_else(|| default_interval(&dem));
-    let built = terrain_engine(state, grid, move |graph, utm_dem| {
+    let built = terrain_engine(state, &grid, move |graph, utm_dem| {
         onto_lonlat(
             graph,
             utm_dem,
@@ -417,7 +417,6 @@ struct Utm {
     projection: Route,
 }
 
-#[derive(Clone, Copy)]
 struct UtmGrid {
     crs: Crs,
     envelope: Bbox,
@@ -434,8 +433,9 @@ impl Utm {
         } else {
             UTM_SOUTH_EPSG_BASE
         };
-        let crs = Crs(base + zone);
-        let projection = Transformer::new(CrsDef::Epsg(Crs::WGS84.0), CrsDef::Epsg(crs.0))
+        let code = base + zone;
+        let crs = Crs::from_epsg(code).map_err(analysis_failure)?;
+        let projection = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(code))
             .route()
             .map_err(|e| bad_request(format!("no projection from lon/lat into {crs}: {e}")))?;
         Ok(Utm { crs, projection })
@@ -495,7 +495,7 @@ impl Utm {
             )));
         }
         Ok(UtmGrid {
-            crs: self.crs,
+            crs: self.crs.clone(),
             envelope,
             cell_size_m,
         })
@@ -510,23 +510,21 @@ struct TerrainEngine {
 
 async fn terrain_engine(
     state: &AppState,
-    grid: UtmGrid,
+    grid: &UtmGrid,
     add_output: impl FnOnce(&mut Graph, NodeId) -> NodeId + Send + 'static,
 ) -> Result<TerrainEngine, Refusal> {
     let source = state.analysis_engines.source.clone();
     let elevation = state.elevation_sources();
+    let onto_utm = Reproject::onto_grid(
+        grid.crs.clone(),
+        grid.envelope.min_x,
+        grid.envelope.max_y,
+        grid.cell_size_m,
+    );
     tokio::task::spawn_blocking(move || -> geoplumb::Result<TerrainEngine> {
         let mut graph = Graph::new();
         let dem = graph.add_source(open_dem(&source, elevation)?);
-        let utm_dem = graph.add_transform(
-            dem,
-            Box::new(Reproject::onto_grid(
-                grid.crs,
-                grid.envelope.min_x,
-                grid.envelope.max_y,
-                grid.cell_size_m,
-            )),
-        );
+        let utm_dem = graph.add_transform(dem, Box::new(onto_utm));
         let output = add_output(&mut graph, utm_dem);
         Ok(TerrainEngine {
             engine: Engine::new(graph, CHUNK_BUDGET_BYTES)?,
@@ -551,7 +549,7 @@ fn onto_lonlat(
     graph.add_transform(
         result,
         Box::new(Reproject::onto_grid(
-            Crs::WGS84,
+            Crs::wgs84(),
             window.bbox.min_x,
             window.bbox.max_y,
             window.resolution,
@@ -1076,13 +1074,14 @@ mod tests {
             Utm::at_centre_of(bbox)
                 .unwrap_or_else(|_| panic!("{bbox:?} has a utm zone"))
                 .crs
+                .epsg()
         };
-        assert_eq!(zone_of([7.0, 46.0, 8.0, 47.0]), Crs(32632));
-        assert_eq!(zone_of([11.9, 46.0, 12.3, 47.0]), Crs(32633));
-        assert_eq!(zone_of([151.0, -34.0, 151.5, -33.5]), Crs(32756));
-        assert_eq!(zone_of([-180.0, 10.0, -179.5, 11.0]), Crs(32601));
+        assert_eq!(zone_of([7.0, 46.0, 8.0, 47.0]), Some(32632));
+        assert_eq!(zone_of([11.9, 46.0, 12.3, 47.0]), Some(32633));
+        assert_eq!(zone_of([151.0, -34.0, 151.5, -33.5]), Some(32756));
+        assert_eq!(zone_of([-180.0, 10.0, -179.5, 11.0]), Some(32601));
         // a viewshed square around an observer on the antimeridian centres on 180
-        assert_eq!(zone_of([179.5, 10.0, 180.5, 11.0]), Crs(32660));
+        assert_eq!(zone_of([179.5, 10.0, 180.5, 11.0]), Some(32660));
     }
 
     #[tokio::test]

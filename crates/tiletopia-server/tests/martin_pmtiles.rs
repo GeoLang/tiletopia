@@ -110,6 +110,16 @@ async fn pmtiles_tile_round_trips_through_the_route() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "image/png"
+    );
+    assert!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_ENCODING)
+            .is_none()
+    );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
