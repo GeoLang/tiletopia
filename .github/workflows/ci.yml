@@ -12,8 +12,8 @@ env:
   MAGO_VERSION: 1.16.2
   MAGO_SHA256: d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
   TIPPECANOE_VERSION: 2.79.0
-  # matches the grokj2k-sys rev in Cargo.toml
-  GROK_REV: 00f9baaed2f41a8dadef1c62cf009d8e80064e9d
+  # matches the grokj2k-sys tag in Cargo.toml
+  GROK_TAG: v21.1.0
 
 jobs:
   check:
@@ -88,7 +88,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/grok
-          key: grok-${{ env.GROK_REV }}-${{ runner.os }}
+          key: grok-${{ env.GROK_TAG }}-${{ runner.os }}
       # grok's cmake builds its mercury crate with cargo, under this workflow's RUSTFLAGS
       - name: Build Grok
         env:
@@ -99,7 +99,7 @@ jobs:
             src="$RUNNER_TEMP/grok-src"
             git init "$src"
             git -C "$src" remote add origin https://github.com/GrokImageCompression/grok.git
-            git -C "$src" fetch --depth 1 origin "$GROK_REV"
+            git -C "$src" fetch --depth 1 origin "$GROK_TAG"
             git -C "$src" checkout FETCH_HEAD
             git -C "$src" submodule update --init --recursive
             cmake -S "$src" -B "$src/build" \

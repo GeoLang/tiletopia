@@ -281,7 +281,7 @@ cargo build --release --bin tiletopia --features martin    # adds vector tileset
 cargo build --release --bin tiletopia --features jp2       # adds JPEG 2000 uploads, needs Grok
 ```
 
-The `jp2` feature links [Grok](https://github.com/GrokImageCompression/grok) through pkg-config, and bindgen needs libclang. Build Grok at the `rev` in `Cargo.toml` with cmake and g++ 12 or clang 16, install it with `-DGRK_BUILD_CODEC=OFF`, set `PKG_CONFIG_PATH` to its `lib/pkgconfig`, and put its `lib` on `LD_LIBRARY_PATH` to run the server. The Docker image has it.
+The `jp2` feature links [Grok](https://github.com/GrokImageCompression/grok) through pkg-config, and bindgen needs libclang. Build Grok at the `tag` in `Cargo.toml` with cmake and g++ 12 or clang 16, install it with `-DGRK_BUILD_CODEC=OFF`, set `PKG_CONFIG_PATH` to its `lib/pkgconfig`, and put its `lib` on `LD_LIBRARY_PATH` to run the server. The Docker image has it.
 
 ### Tile a point cloud
 
