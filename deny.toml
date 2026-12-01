@@ -2,7 +2,9 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, and comes only through zarrs, pulp, rav1e and wasmtime" },
+]
 
 [licenses]
 allow = [
