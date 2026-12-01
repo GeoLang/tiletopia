@@ -697,8 +697,8 @@ fn default_interval(dem: &Raster) -> f64 {
 // ── solar (clear-sky insolation model) ──────────────────────────────────────
 
 fn day_of_year(date: &str) -> Option<u32> {
-    let d = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    Some(chrono::Datelike::ordinal(&d))
+    let d = jiff::civil::Date::strptime("%Y-%m-%d", date).ok()?;
+    Some(u32::from(d.day_of_year().unsigned_abs()))
 }
 
 /// Clear-sky beam irradiance on each cell at solar noon (W/m2).
@@ -1018,6 +1018,16 @@ mod tests {
             }
         }
         if count == 0.0 { 0.0 } else { sum / count }
+    }
+
+    #[test]
+    fn day_of_year_reads_padded_and_unpadded_dates() {
+        assert_eq!(day_of_year("2026-01-01"), Some(1));
+        assert_eq!(day_of_year("2026-06-21"), Some(172));
+        assert_eq!(day_of_year("2026-6-1"), Some(152));
+        assert_eq!(day_of_year("2024-12-31"), Some(366));
+        assert_eq!(day_of_year("2026-02-30"), None);
+        assert_eq!(day_of_year("21/06/2026"), None);
     }
 
     #[test]

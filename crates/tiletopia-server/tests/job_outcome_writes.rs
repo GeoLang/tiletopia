@@ -18,7 +18,7 @@ async fn queued_point_cloud_job(state: &Arc<AppState>) -> JobRecord {
         name: "cloud.ply".to_string(),
         asset_type: AssetType::PointCloud,
         status: AssetStatus::Uploading,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
         description: String::new(),

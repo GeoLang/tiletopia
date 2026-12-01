@@ -241,9 +241,9 @@ async fn an_expired_key_is_unauthorized() {
             permissions: vec![Permission::Read],
             tier: RateLimitTier::Free,
             created_by: "root".into(),
-            created_at: chrono::Utc::now() - chrono::Duration::days(400),
+            created_at: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(400 * 24),
             last_used_at: None,
-            expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+            expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)),
             revoked: false,
         })
         .await

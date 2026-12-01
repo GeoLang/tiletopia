@@ -25,7 +25,7 @@ pub fn token(subject: &str, role: &str) -> String {
     use jsonwebtoken::{EncodingKey, Header, encode};
     let claims = serde_json::json!({
         "sub": subject,
-        "exp": chrono::Utc::now().timestamp() + 300,
+        "exp": jiff::Timestamp::now().as_second() + 300,
         "role": role,
     });
     encode(
@@ -69,7 +69,7 @@ pub async fn subscribe_to_job_events(state: &Arc<AppState>) -> ReceivedJobEvents
             secret: generate_secret(),
             created_by: subscriber.to_string(),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         })
         .await
         .unwrap();
@@ -100,7 +100,7 @@ pub async fn stored_admin(state: &Arc<AppState>) -> uuid::Uuid {
         name: "stored admin".to_string(),
         role: UserRole::Admin,
         org_id: None,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_login: None,
     };
     state.db.create_user(&user, "not-a-hash").await.unwrap();

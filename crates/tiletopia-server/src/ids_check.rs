@@ -185,7 +185,7 @@ pub async fn fail_interrupted_checks(db: &Database) -> Result<u64, String> {
          WHERE status = ?",
     )
     .bind(CheckStatus::Failed.stored_name())
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::rfc3339::format(jiff::Timestamp::now()))
     .bind(CheckStatus::Running.stored_name())
     .execute(&db.pool)
     .await
@@ -313,7 +313,7 @@ async fn settle_check(
     };
     sqlx::query("UPDATE ids_checks SET status = ?, checked_at = ?, error = ? WHERE asset_id = ?")
         .bind(status.stored_name())
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::rfc3339::format(jiff::Timestamp::now()))
         .bind(error)
         .bind(asset_id.to_string())
         .execute(&db.pool)

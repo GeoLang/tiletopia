@@ -380,7 +380,7 @@ pub async fn upload_asset(
         } else {
             AssetStatus::Uploading
         },
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes,
         description: String::new(),

@@ -11,9 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use chrono::{NaiveDateTime, Utc};
 use futures::StreamExt;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -426,40 +426,44 @@ async fn authenticated_upload(
         ));
     }
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     if now >= upload.expires_at {
         return Err(s3_error(
             StatusCode::BAD_REQUEST,
             "ExpiredToken",
             format!(
                 "these credentials expired at {}",
-                upload.expires_at.to_rfc3339()
+                crate::rfc3339::format(upload.expires_at)
             ),
         ));
     }
-    let amz_date = header_text(headers, "x-amz-date")?;
-    let signed_at = NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+    check_signing_time(header_text(headers, "x-amz-date")?, now)?;
+
+    Ok(upload)
+}
+
+fn check_signing_time(amz_date: &str, now: Timestamp) -> Result<(), S3Error> {
+    let signed_at = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", amz_date)
+        .and_then(|signed_at| jiff::tz::Offset::UTC.to_timestamp(signed_at))
         .map_err(|_| {
             s3_error(
                 StatusCode::BAD_REQUEST,
                 "InvalidArgument",
                 format!("x-amz-date {amz_date} is not a YYYYMMDDTHHMMSSZ time"),
             )
-        })?
-        .and_utc();
-    if (now - signed_at).num_seconds().abs() > MAX_CLOCK_SKEW_SECONDS {
+        })?;
+    if (now - signed_at).as_secs().abs() > MAX_CLOCK_SKEW_SECONDS {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
             "RequestTimeTooSkewed",
             format!(
                 "the request was signed at {}, more than 15 minutes from this server's clock at {}",
-                signed_at.to_rfc3339(),
-                now.to_rfc3339()
+                crate::rfc3339::format(signed_at),
+                crate::rfc3339::format(now)
             ),
         ));
     }
-
-    Ok(upload)
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -2228,6 +2232,45 @@ mod tests {
         assert!(disconnected);
         assert_eq!(std::fs::read(&stored).unwrap(), b"firstsecond");
         assert!(incoming_files(&target.parts).is_empty());
+    }
+
+    #[test]
+    fn the_signing_time_is_read_as_utc_and_held_to_the_clock_skew() {
+        let signed_at: Timestamp = "2026-11-05T06:12:35Z".parse().unwrap();
+        check_signing_time("20261105T061235Z", signed_at).unwrap();
+        check_signing_time(
+            "20261105T061235Z",
+            signed_at + jiff::SignedDuration::from_secs(MAX_CLOCK_SKEW_SECONDS),
+        )
+        .unwrap();
+
+        let late = check_signing_time(
+            "20261105T061235Z",
+            signed_at + jiff::SignedDuration::from_secs(MAX_CLOCK_SKEW_SECONDS + 1),
+        )
+        .unwrap_err();
+        assert_eq!(late.code, "RequestTimeTooSkewed");
+        assert!(
+            late.message.contains("signed at 2026-11-05T06:12:35+00:00"),
+            "{}",
+            late.message
+        );
+
+        let early = check_signing_time(
+            "20261105T061235Z",
+            signed_at - jiff::SignedDuration::from_secs(MAX_CLOCK_SKEW_SECONDS + 1),
+        )
+        .unwrap_err();
+        assert_eq!(early.code, "RequestTimeTooSkewed");
+
+        for malformed in [
+            "2026-11-05T06:12:35Z",
+            "20261105T061235",
+            "20261105T061235Z ",
+        ] {
+            let error = check_signing_time(malformed, signed_at).unwrap_err();
+            assert_eq!(error.code, "InvalidArgument", "{malformed}");
+        }
     }
 
     #[test]

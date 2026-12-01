@@ -82,7 +82,7 @@ fn interval(seconds: u64) -> serde_json::Value {
 fn one_shot_in(seconds: i64) -> serde_json::Value {
     serde_json::json!({
         "kind": "one_shot",
-        "at": (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339(),
+        "at": tiletopia_server::rfc3339::format(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds)),
     })
 }
 
@@ -132,7 +132,7 @@ async fn staged_asset(state: &Arc<AppState>, owner: &str) -> Uuid {
         name: "cube".into(),
         asset_type: AssetType::Model,
         status: AssetStatus::Ready,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes: CUBE_OBJ.len() as u64,
         description: String::new(),
@@ -150,7 +150,7 @@ async fn staged_asset(state: &Arc<AppState>, owner: &str) -> Uuid {
 /// A tiling job row that settled `days_ago`, which is what the prune action
 /// deletes.
 async fn settled_job_row(state: &Arc<AppState>, asset_id: Uuid, days_ago: i64) -> Uuid {
-    let settled_at = chrono::Utc::now() - chrono::Duration::days(days_ago);
+    let settled_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(days_ago * 24);
     let job = JobRecord {
         id: Uuid::new_v4(),
         asset_id,
@@ -380,10 +380,10 @@ async fn the_next_run_survives_a_restart() {
     );
 
     // and the run that happened put the next one an interval further out
-    let last_run = chrono::DateTime::parse_from_rfc3339(ran["last_run"].as_str().unwrap()).unwrap();
-    let next_run = chrono::DateTime::parse_from_rfc3339(ran["next_run"].as_str().unwrap()).unwrap();
+    let last_run: jiff::Timestamp = ran["last_run"].as_str().unwrap().parse().unwrap();
+    let next_run: jiff::Timestamp = ran["next_run"].as_str().unwrap().parse().unwrap();
     assert_eq!(
-        (next_run - last_run).num_seconds(),
+        (next_run - last_run).as_secs(),
         SHORT_INTERVAL_SECONDS as i64
     );
 }
@@ -866,7 +866,7 @@ async fn scheduling_refuses_an_action_and_a_schedule_the_server_does_not_run() {
     )
     .await;
     let next_run = accepted.body["job"]["next_run"].as_str().unwrap();
-    assert!(next_run.contains("T02:00:00"), "{next_run}");
+    assert!(next_run.ends_with("T02:00:00Z"), "{next_run}");
 }
 
 /// Every name the deleted scheduler had is gone from the tree, and the two routes

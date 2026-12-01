@@ -6,7 +6,7 @@
 //! bucket and a daily counter per key id, fed by the credential path in
 //! [`crate::auth`].
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -40,9 +40,12 @@ pub struct ApiKey {
     pub tier: RateLimitTier,
     /// JWT `sub` of the admin who created the key.
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub last_used_at: Option<Timestamp>,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub expires_at: Option<Timestamp>,
     pub revoked: bool,
 }
 
@@ -51,7 +54,7 @@ impl ApiKey {
         self.permissions.contains(&permission)
     }
 
-    pub fn expired_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn expired_at(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|expiry| expiry <= now)
     }
 
@@ -240,21 +243,21 @@ pub type Clock = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
 #[derive(Debug)]
 struct DailyCounter {
     requests: u64,
-    reset_at: DateTime<Utc>,
+    reset_at: Timestamp,
 }
 
 impl DailyCounter {
     fn new() -> Self {
         Self {
             requests: 0,
-            reset_at: Utc::now() + chrono::Duration::days(1),
+            reset_at: Timestamp::now() + SignedDuration::from_hours(24),
         }
     }
 
     fn maybe_reset(&mut self) {
-        if Utc::now() >= self.reset_at {
+        if Timestamp::now() >= self.reset_at {
             self.requests = 0;
-            self.reset_at = Utc::now() + chrono::Duration::days(1);
+            self.reset_at = Timestamp::now() + SignedDuration::from_hours(24);
         }
     }
 }
@@ -313,7 +316,7 @@ impl RateLimiter {
         if rate_limit.requests_per_day > 0 && counter.requests >= rate_limit.requests_per_day {
             return RateLimitResult::Denied {
                 reason: "daily request limit exceeded".into(),
-                retry_after_ms: (counter.reset_at - Utc::now()).num_milliseconds().max(0) as u64,
+                retry_after_ms: (counter.reset_at - Timestamp::now()).as_millis().max(0) as u64,
             };
         }
         counter.requests += 1;
@@ -343,7 +346,8 @@ pub enum RateLimitResult {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct UsageSnapshot {
     pub requests_today: u64,
-    pub resets_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub resets_at: Timestamp,
 }
 
 #[cfg(test)]
@@ -440,7 +444,7 @@ mod tests {
 
     #[test]
     fn an_expiry_in_the_past_is_expired() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let key = |expires_at| ApiKey {
             id: Uuid::new_v4(),
             name: "k".into(),
@@ -454,8 +458,8 @@ mod tests {
             revoked: false,
         };
         assert!(!key(None).expired_at(now));
-        assert!(!key(Some(now + chrono::Duration::seconds(1))).expired_at(now));
-        assert!(key(Some(now - chrono::Duration::seconds(1))).expired_at(now));
+        assert!(!key(Some(now + SignedDuration::from_secs(1))).expired_at(now));
+        assert!(key(Some(now - SignedDuration::from_secs(1))).expired_at(now));
         // the instant it expires, it is expired
         assert!(key(Some(now)).expired_at(now));
     }
@@ -469,7 +473,7 @@ mod tests {
             permissions: vec![Permission::Read],
             tier: RateLimitTier::Pro,
             created_by: "admin".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             last_used_at: None,
             expires_at: None,
             revoked: false,

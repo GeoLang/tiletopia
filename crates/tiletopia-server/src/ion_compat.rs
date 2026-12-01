@@ -127,7 +127,7 @@ pub(crate) fn to_ion_asset(
         description: asset.description.clone(),
         status: ion_status(&asset.status, awaiting_files),
         percent_complete: percent_complete(&asset.status, running_job_progress),
-        date_added: asset.created_at.to_rfc3339(),
+        date_added: crate::rfc3339::format(asset.created_at),
         bytes: asset.size_bytes,
     }
 }

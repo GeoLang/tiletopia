@@ -10,7 +10,7 @@ use axum::{
     response::Json,
     routing::{get, post, put},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -31,8 +31,10 @@ pub struct Story {
     pub slides: Vec<Slide>,
     pub is_public: bool,
     pub share_token: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +150,7 @@ async fn create_story(
         None
     };
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let story = Story {
         id: Uuid::new_v4(),
         title: req.title,
@@ -222,7 +224,7 @@ async fn update_story(
             story.share_token = Some(Uuid::new_v4().to_string().replace('-', ""));
         }
     }
-    story.updated_at = Utc::now();
+    story.updated_at = Timestamp::now();
 
     state
         .db

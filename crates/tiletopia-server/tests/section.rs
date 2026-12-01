@@ -331,7 +331,7 @@ async fn an_asset_that_is_not_a_tiled_ifc_answers_404() {
             name: "never tiled".to_string(),
             asset_type: AssetType::Model,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),

@@ -107,7 +107,9 @@ fn s3_request(
         location(created, "prefix")
     );
     let session_token = location(created, "sessionToken");
-    let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let amz_date = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
     let date = &amz_date[..8];
     let canonical_request = format!(
         "{method}\n{path}\n{canonical_query}\nhost:{HOST}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{session_token}\n\n{SIGNED_HEADERS}\n{payload_hash}"
@@ -368,7 +370,7 @@ async fn a_put_with_a_bad_or_expired_signature_is_refused() {
     assert!(String::from_utf8_lossy(&body).contains("SignatureDoesNotMatch"));
 
     sqlx::query("UPDATE ion_uploads SET expires_at = ?")
-        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(jiff::Timestamp::now().as_second() - 1)
         .execute(&state.db.pool)
         .await
         .unwrap();
@@ -494,7 +496,7 @@ async fn an_abandoned_upload_is_expired_by_the_sweep() {
     assert!(asset_dir(&state, &created).exists());
 
     sqlx::query("UPDATE ion_uploads SET expires_at = ?")
-        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(jiff::Timestamp::now().as_second() - 1)
         .execute(&state.db.pool)
         .await
         .unwrap();
@@ -750,7 +752,7 @@ async fn only_an_uploading_asset_nothing_can_finish_is_failed() {
         name: "stranded".into(),
         asset_type: AssetType::PointCloud,
         status: AssetStatus::Uploading,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
         description: String::new(),
@@ -1037,14 +1039,14 @@ async fn an_owner_at_the_cap_of_assets_awaiting_files_is_refused_until_one_expir
     assert_eq!(send(&state, another_editor).await.0, StatusCode::OK);
 
     sqlx::query("UPDATE ion_uploads SET expires_at = ?")
-        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(jiff::Timestamp::now().as_second() - 1)
         .execute(&state.db.pool)
         .await
         .unwrap();
     tiletopia_server::ion_upload::expire_abandoned_uploads(
         &state.db,
         &state.data_dir,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();

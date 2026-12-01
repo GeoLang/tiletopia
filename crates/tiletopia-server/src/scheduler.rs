@@ -22,7 +22,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -104,7 +104,17 @@ pub enum Schedule {
     /// Five standard cron fields, see [`parse_cron`].
     Cron { expression: String },
     /// Once, at this time.
-    OneShot { at: DateTime<Utc> },
+    OneShot {
+        #[serde(serialize_with = "crate::rfc3339::serialize")]
+        at: Timestamp,
+    },
+}
+
+fn next_cron_run(schedule: &cron::Schedule, after: Timestamp) -> Option<Timestamp> {
+    // cron takes and yields chrono times and matches whole seconds, so the fraction is dropped
+    let after = chrono::DateTime::from_timestamp(after.as_second(), 0)?;
+    let next = schedule.after(&after).next()?;
+    Timestamp::from_second(next.timestamp()).ok()
 }
 
 impl Schedule {
@@ -122,29 +132,28 @@ impl Schedule {
 
     /// When this schedule comes due after `after`, or `None` when it never does
     /// again.
-    pub fn next_run_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn next_run_after(&self, after: Timestamp) -> Option<Timestamp> {
         match self {
-            Schedule::Interval { seconds } => {
-                Some(after + chrono::Duration::seconds(*seconds as i64))
-            }
-            Schedule::Cron { expression } => parse_cron(expression).ok()?.after(&after).next(),
+            Schedule::Interval { seconds } => after
+                .checked_add(SignedDuration::from_secs(*seconds as i64))
+                .ok(),
+            Schedule::Cron { expression } => next_cron_run(&parse_cron(expression).ok()?, after),
             Schedule::OneShot { .. } => None,
         }
     }
 
     /// The first run this schedule asks for, or why it is not a schedule this
     /// server can keep.
-    pub fn first_run(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    pub fn first_run(&self, now: Timestamp) -> Result<Timestamp, String> {
         match self {
             Schedule::Interval { seconds } => {
                 if *seconds < MIN_INTERVAL_SECONDS {
                     return Err(format!("seconds must be at least {MIN_INTERVAL_SECONDS}"));
                 }
-                Ok(now + chrono::Duration::seconds(*seconds as i64))
+                now.checked_add(SignedDuration::from_secs(*seconds as i64))
+                    .map_err(|_| format!("{seconds} seconds from now is past the year 9999"))
             }
-            Schedule::Cron { expression } => parse_cron(expression)?
-                .after(&now)
-                .next()
+            Schedule::Cron { expression } => next_cron_run(&parse_cron(expression)?, now)
                 .ok_or_else(|| format!("'{expression}' has no run left in the future")),
             Schedule::OneShot { at } => {
                 if *at <= now {
@@ -222,10 +231,13 @@ pub struct ScheduledJob {
     pub enabled: bool,
     /// JWT `sub` of the editor who created it.
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
     /// When the worker runs it next, `None` when nothing will.
-    pub next_run: Option<DateTime<Utc>>,
-    pub last_run: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub next_run: Option<Timestamp>,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub last_run: Option<Timestamp>,
     pub last_outcome: Option<RunOutcome>,
     /// Runs the worker has finished, successful or not.
     pub run_count: u64,
@@ -235,7 +247,7 @@ pub struct ScheduledJob {
 /// The schedule state a row takes after a run.
 #[derive(Debug, PartialEq)]
 struct NextState {
-    next_run: Option<DateTime<Utc>>,
+    next_run: Option<Timestamp>,
     enabled: bool,
     consecutive_failures: u32,
 }
@@ -243,7 +255,7 @@ struct NextState {
 /// A success follows the schedule, and a schedule with nothing left disables the
 /// job. A failure comes back on the next tick until the attempts run out, and
 /// then the job is disabled too.
-fn next_state(job: &ScheduledJob, outcome: Outcome, finished_at: DateTime<Utc>) -> NextState {
+fn next_state(job: &ScheduledJob, outcome: Outcome, finished_at: Timestamp) -> NextState {
     match outcome {
         Outcome::Success => {
             let next_run = job.schedule.next_run_after(finished_at);
@@ -303,7 +315,7 @@ impl Scheduler {
                 if let Err(error) = crate::ion_upload::expire_abandoned_uploads(
                     &self.db,
                     &self.data_dir,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .await
                 {
@@ -317,7 +329,7 @@ impl Scheduler {
     /// Run every job that is due and write back what happened. Returns how many
     /// ran.
     pub async fn run_due(&self) -> usize {
-        let due = match self.db.due_scheduled_jobs(Utc::now()).await {
+        let due = match self.db.due_scheduled_jobs(Timestamp::now()).await {
             Ok(due) => due,
             Err(error) => {
                 tracing::error!("reading the due scheduled jobs failed: {error}");
@@ -345,7 +357,7 @@ impl Scheduler {
                 }
             };
 
-            let finished_at = Utc::now();
+            let finished_at = Timestamp::now();
             let next = next_state(&job, outcome.outcome, finished_at);
             if !next.enabled {
                 tracing::info!(
@@ -384,7 +396,11 @@ impl Scheduler {
                 prune_export_files(&self.data_dir, &self.export_engine, *older_than_days).await
             }
             ScheduledAction::PruneFinishedJobs { older_than_days } => {
-                let cutoff = Utc::now() - chrono::Duration::days(*older_than_days as i64);
+                let cutoff = Timestamp::now()
+                    .checked_sub(SignedDuration::from_hours(i64::from(*older_than_days) * 24))
+                    .map_err(|_| {
+                        format!("{older_than_days} days is further back than the clock goes")
+                    })?;
                 let deleted = self
                     .db
                     .delete_finished_jobs_before(cutoff)
@@ -514,7 +530,7 @@ async fn prune_export_files(
     export_engine: &crate::export::ExportEngine,
     older_than_days: u32,
 ) -> Result<String, String> {
-    export_engine.expire_due(Utc::now()).await;
+    export_engine.expire_due(Timestamp::now()).await;
     let expired: Vec<Uuid> = export_engine
         .list_exports(None)
         .await
@@ -622,7 +638,7 @@ mod tests {
             schedule,
             enabled: true,
             created_by: "editor".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             next_run: None,
             last_run: None,
             last_outcome: None,
@@ -689,29 +705,29 @@ mod tests {
 
     #[test]
     fn an_interval_comes_due_its_seconds_after_the_last_run() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let schedule = Schedule::Interval { seconds: 900 };
         assert_eq!(
             schedule.next_run_after(now),
-            Some(now + chrono::Duration::seconds(900))
+            Some(now + SignedDuration::from_secs(900))
         );
         assert_eq!(
             schedule.first_run(now).unwrap(),
-            now + chrono::Duration::seconds(900)
+            now + SignedDuration::from_secs(900)
         );
         assert!(Schedule::Interval { seconds: 0 }.first_run(now).is_err());
     }
 
     #[test]
     fn a_one_shot_runs_at_its_time_and_never_again() {
-        let now = Utc::now();
-        let at = now + chrono::Duration::hours(2);
+        let now = Timestamp::now();
+        let at = now + SignedDuration::from_hours(2);
         let schedule = Schedule::OneShot { at };
         assert_eq!(schedule.first_run(now).unwrap(), at);
         assert_eq!(schedule.next_run_after(at), None);
 
         let past = Schedule::OneShot {
-            at: now - chrono::Duration::seconds(1),
+            at: now - SignedDuration::from_secs(1),
         };
         assert!(past.first_run(now).unwrap_err().contains("in the future"));
     }
@@ -721,11 +737,9 @@ mod tests {
         let midnight = Schedule::Cron {
             expression: "0 0 * * *".into(),
         };
-        let from = DateTime::parse_from_rfc3339("2026-08-24T09:15:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let from: Timestamp = "2026-08-24T09:15:00Z".parse().unwrap();
         let next = midnight.next_run_after(from).unwrap();
-        assert_eq!(next.to_rfc3339(), "2026-08-25T00:00:00+00:00");
+        assert_eq!(crate::rfc3339::format(next), "2026-08-25T00:00:00+00:00");
         // the same answer whether it is the first run or a later one
         assert_eq!(midnight.first_run(from).unwrap(), next);
 
@@ -733,7 +747,12 @@ mod tests {
             expression: "30 * * * *".into(),
         };
         assert_eq!(
-            hourly.next_run_after(from).unwrap().to_rfc3339(),
+            crate::rfc3339::format(hourly.next_run_after(from).unwrap()),
+            "2026-08-24T09:30:00+00:00"
+        );
+        let just_before: Timestamp = "2026-08-24T09:29:59.5Z".parse().unwrap();
+        assert_eq!(
+            crate::rfc3339::format(hourly.next_run_after(just_before).unwrap()),
             "2026-08-24T09:30:00+00:00"
         );
 
@@ -762,7 +781,7 @@ mod tests {
 
     #[test]
     fn a_successful_run_follows_the_schedule_and_clears_the_failures() {
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
         let state = next_state(
             &job(Schedule::Interval { seconds: 60 }, 2),
             Outcome::Success,
@@ -771,7 +790,7 @@ mod tests {
         assert_eq!(
             state,
             NextState {
-                next_run: Some(finished_at + chrono::Duration::seconds(60)),
+                next_run: Some(finished_at + SignedDuration::from_secs(60)),
                 enabled: true,
                 consecutive_failures: 0,
             }
@@ -780,11 +799,11 @@ mod tests {
 
     #[test]
     fn a_one_shot_disables_itself_once_it_has_run() {
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
         let state = next_state(
             &job(
                 Schedule::OneShot {
-                    at: finished_at - chrono::Duration::seconds(1),
+                    at: finished_at - SignedDuration::from_secs(1),
                 },
                 0,
             ),
@@ -803,7 +822,7 @@ mod tests {
 
     #[test]
     fn a_failing_run_comes_back_next_tick_until_the_attempts_run_out() {
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
         for failures_before in 0..MAX_RUN_ATTEMPTS - 1 {
             let state = next_state(
                 &job(Schedule::Interval { seconds: 60 }, failures_before),
@@ -857,7 +876,9 @@ mod tests {
             Schedule::Cron {
                 expression: "0 2 * * *".into(),
             },
-            Schedule::OneShot { at: Utc::now() },
+            Schedule::OneShot {
+                at: Timestamp::now(),
+            },
         ];
         let kinds: Vec<&str> = schedules.iter().map(|schedule| schedule.kind()).collect();
         assert_eq!(kinds, Schedule::KINDS);
@@ -987,7 +1008,7 @@ mod tests {
             .await;
         let export = engine.execute_export(job.id, &dir).await.unwrap();
         engine
-            .set_expires_at(job.id, Utc::now() - chrono::Duration::minutes(1))
+            .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_mins(1))
             .await;
 
         // the file was written a moment ago, so the age rule alone would keep it

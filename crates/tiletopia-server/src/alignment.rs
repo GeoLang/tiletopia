@@ -145,7 +145,7 @@ mod tests {
             progress: 1.0,
             input_path: String::new(),
             output_format: "3dtiles".to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,

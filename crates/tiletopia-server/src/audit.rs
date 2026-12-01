@@ -26,7 +26,7 @@ use axum::{
     response::{Json, Response},
     routing::get,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -64,7 +64,8 @@ const SWEEP_MAX_BATCHES: usize = 50;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub timestamp: Timestamp,
     pub user_id: String,
     pub action: AuditAction,
     pub resource_type: String,
@@ -148,8 +149,8 @@ pub struct AuditQuery {
     pub user_id: Option<String>,
     pub action: Option<AuditAction>,
     pub resource_type: Option<String>,
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
     pub limit: Option<usize>,
 }
 
@@ -197,8 +198,9 @@ impl AuditLog {
 
     /// Delete everything older than `retention_days` before `now`. Returns how
     /// many rows went.
-    pub async fn sweep(&self, now: DateTime<Utc>, retention_days: i64) -> u64 {
-        let Some(cutoff) = now.checked_sub_signed(chrono::Duration::days(retention_days)) else {
+    pub async fn sweep(&self, now: Timestamp, retention_days: i64) -> u64 {
+        let Ok(cutoff) = now.checked_sub(jiff::SignedDuration::from_hours(retention_days * 24))
+        else {
             return 0;
         };
         let mut deleted = 0;
@@ -229,7 +231,7 @@ impl AuditLog {
         let days = retention_days_from_env()?;
         Some(tokio::spawn(async move {
             loop {
-                self.sweep(Utc::now(), days).await;
+                self.sweep(Timestamp::now(), days).await;
                 tokio::time::sleep(SWEEP_INTERVAL).await;
             }
         }))
@@ -626,7 +628,7 @@ pub async fn audit_middleware(
         .audit_log
         .record(AuditEntry {
             id: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             user_id: pending.user_id,
             action: pending.action,
             resource_type: pending.resource_type.to_owned(),
@@ -669,8 +671,8 @@ pub struct AuditQueryParams {
     pub user_id: Option<String>,
     pub action: Option<String>,
     pub resource_type: Option<String>,
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
     pub limit: Option<usize>,
 }
 

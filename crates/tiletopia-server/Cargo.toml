@@ -30,7 +30,7 @@ tokio-util = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 jsonwebtoken = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
@@ -50,6 +50,8 @@ quick-xml = { workspace = true }
 sqlx = { workspace = true }
 gltf = { workspace = true }
 cron = { workspace = true }
+# cron's schedule iterators take and yield chrono times
+chrono = { version = "0.4", default-features = false }
 las = { workspace = true, features = ["laz"] }
 # photo set uploads are deflated zips
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -86,7 +88,7 @@ ktx2 = { workspace = true }
 pmtiles = { version = "0.24", default-features = false, features = ["write"] }
 tiletopia-store = { path = "../tiletopia-store" }
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 sqlx = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }

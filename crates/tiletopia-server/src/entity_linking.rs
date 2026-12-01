@@ -14,8 +14,10 @@ pub struct EntityLink {
     pub asset_id: Uuid,
     pub position: Option<[f64; 3]>,
     pub metadata: HashMap<String, serde_json::Value>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: jiff::Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Type of external entity.
@@ -74,7 +76,7 @@ impl EntityLinkStore {
         if let Some(meta) = metadata {
             link.metadata.extend(meta);
         }
-        link.updated_at = chrono::Utc::now();
+        link.updated_at = jiff::Timestamp::now();
         Some(link)
     }
 
@@ -149,8 +151,8 @@ mod tests {
             asset_id: Uuid::new_v4(),
             position: Some(pos),
             metadata: HashMap::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 

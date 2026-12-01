@@ -1810,7 +1810,7 @@ mod tests {
             name: "Legacy".into(),
             role: UserRole::Viewer,
             org_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             last_login: None,
         };
         state
@@ -1864,7 +1864,7 @@ mod tests {
     async fn insert_user_created_at(
         state: &Arc<AppState>,
         email: &str,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
     ) {
         use tiletopia_server::users::{User, UserRole};
         let user = User {
@@ -1890,7 +1890,7 @@ mod tests {
             signups_per_address_per_hour: None,
             login_lockout_failures: None,
             account_lockout_failures: None,
-            login_lockout: chrono::Duration::minutes(15),
+            login_lockout: jiff::SignedDuration::from_mins(15),
             trusted_proxy_hops: 0,
         }
     }
@@ -2073,7 +2073,7 @@ mod tests {
                 ..account_limits()
             })
             .await;
-        insert_user_created_at(&state, "seeded@example.com", chrono::Utc::now()).await;
+        insert_user_created_at(&state, "seeded@example.com", jiff::Timestamp::now()).await;
         let (status, _) = try_signup(&state, "second@example.com").await;
         assert_eq!(status, StatusCode::CREATED);
 
@@ -2099,7 +2099,7 @@ mod tests {
         insert_user_created_at(
             &state,
             "yesterday@example.com",
-            chrono::Utc::now() - chrono::Duration::hours(2),
+            jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2),
         )
         .await;
         for email in ["rate-a@example.com", "rate-b@example.com"] {
@@ -2209,10 +2209,10 @@ mod tests {
                 .fetch_one(&state.db.pool)
                 .await
                 .unwrap();
-        assert!(locked_until.unwrap() > chrono::Utc::now().timestamp());
+        assert!(locked_until.unwrap() > jiff::Timestamp::now().as_second());
 
         sqlx::query("UPDATE login_failures SET locked_until = ? WHERE user_id = ?")
-            .bind(chrono::Utc::now().timestamp() - 1)
+            .bind(jiff::Timestamp::now().as_second() - 1)
             .bind(&uid)
             .execute(&state.db.pool)
             .await
@@ -2390,7 +2390,7 @@ mod tests {
                 name: "seeded".into(),
                 asset_type,
                 status: AssetStatus::Ready,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 tile_count: 0,
                 size_bytes: 0,
                 description: String::new(),
@@ -3838,7 +3838,7 @@ mod tests {
             name: "legacy.glb".into(),
             asset_type: AssetType::Model,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),
@@ -3944,7 +3944,7 @@ mod tests {
             name: "legacy.glb".into(),
             asset_type: AssetType::Model,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),
@@ -4485,7 +4485,7 @@ mod tests {
             name: "survey.ply".into(),
             asset_type: AssetType::PointCloud,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 7,
             size_bytes: 4096,
             description: "reopen me".into(),
@@ -4499,9 +4499,9 @@ mod tests {
             progress: 1.0,
             input_path: "/data/survey.ply".into(),
             output_format: "3dtiles".into(),
-            created_at: chrono::Utc::now(),
-            started_at: Some(chrono::Utc::now()),
-            completed_at: Some(chrono::Utc::now()),
+            created_at: jiff::Timestamp::now(),
+            started_at: Some(jiff::Timestamp::now()),
+            completed_at: Some(jiff::Timestamp::now()),
             error: None,
             points_processed: 42,
             tiles_written: 7,
@@ -4577,7 +4577,7 @@ mod tests {
             name: "cloud.ply".into(),
             asset_type: AssetType::PointCloud,
             status: AssetStatus::Uploading,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: PLY_FIXTURE.len() as u64,
             description: String::new(),
@@ -6092,7 +6092,7 @@ f 1 2 4\nf 1 3 2\n";
         )
         .bind(job_id.to_string())
         .bind(uuid::Uuid::new_v4().to_string())
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(tiletopia_server::rfc3339::format(jiff::Timestamp::now()))
         .execute(&db.pool)
         .await
         .unwrap();
@@ -6353,7 +6353,7 @@ f 1 2 4\nf 1 3 2\n";
                 name: "cloud.las".into(),
                 asset_type: AssetType::PointCloud,
                 status: AssetStatus::Ready,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 tile_count: 0,
                 size_bytes: 0,
                 description: String::new(),
@@ -6520,7 +6520,10 @@ f 1 2 4\nf 1 3 2\n";
             .unwrap();
         state
             .export_engine
-            .set_expires_at(job.id, chrono::Utc::now() - chrono::Duration::seconds(1))
+            .set_expires_at(
+                job.id,
+                jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
+            )
             .await;
 
         let (status, _, body) = get_export(

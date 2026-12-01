@@ -424,7 +424,7 @@ async fn create_report(
     .bind(from_asset.id.to_string())
     .bind(to_asset.id.to_string())
     .bind(ReportStatus::NotStarted.stored_name())
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::rfc3339::format(jiff::Timestamp::now()))
     .execute(&state.db.pool)
     .await
     .map_err(lookup_failed)?;

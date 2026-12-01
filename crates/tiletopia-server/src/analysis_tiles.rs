@@ -239,11 +239,11 @@ impl StacConfig {
         StacSearch::new(&self.api, STAC_COLLECTION, STAC_ASSET, self.bbox)
     }
 
-    fn ndvi_search(&self, now: chrono::DateTime<chrono::Utc>) -> StacSearch {
-        let start = now - chrono::Duration::days(NDVI_WINDOW_DAYS);
+    fn ndvi_search(&self, now: jiff::Timestamp) -> StacSearch {
+        let start = now - jiff::SignedDuration::from_hours(NDVI_WINDOW_DAYS * 24);
         let mut search = StacSearch::new(&self.api, S2_COLLECTION, S2_ASSETS[0], self.bbox);
         search.assets = S2_ASSETS.iter().map(|a| a.to_string()).collect();
-        search.datetime = Some(format!("{}/..", start.format("%Y-%m-%dT%H:%M:%SZ")));
+        search.datetime = Some(format!("{}/..", start.strftime("%Y-%m-%dT%H:%M:%SZ")));
         search.composite = Composite::Median;
         search.item_mask = Some(ItemMask {
             asset: S2_SCENE_CLASSIFICATION_ASSET.into(),
@@ -434,7 +434,7 @@ fn build_engine(
                     "ndvi tiles read sentinel-2 over stac, set {BBOX_VAR}"
                 )));
             };
-            let src = StacSrc::open(&cfg.ndvi_search(chrono::Utc::now()))?;
+            let src = StacSrc::open(&cfg.ndvi_search(jiff::Timestamp::now()))?;
             let s2 = graph.add_source(Box::new(src));
             let ndvi = graph.add_transform(s2, Box::new(BandMath::new(NDVI_EXPR)?));
             graph.add_transform(ndvi, Box::new(Reproject::new(Crs::WEB_MERCATOR)))
@@ -958,9 +958,7 @@ mod tests {
         let Ok(SourceConfig::Stac(cfg)) = source_config(Some("7,46,8,47"), None) else {
             panic!("expected a stac source");
         };
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-04T12:30:00Z")
-            .unwrap()
-            .to_utc();
+        let now: jiff::Timestamp = "2026-08-04T12:30:00Z".parse().unwrap();
         let search = cfg.ndvi_search(now);
         assert_eq!(search.collection, S2_COLLECTION);
         assert_eq!(search.assets, vec!["red".to_string(), "nir".to_string()]);

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Json,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
@@ -154,7 +154,7 @@ pub struct IonUpload {
     pub access_key: String,
     pub secret_access_key: String,
     pub session_token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub tiling: IonTiling,
 }
 
@@ -443,7 +443,7 @@ pub(crate) async fn create_asset(
         name: request.name,
         asset_type: source.asset_type.clone(),
         status: AssetStatus::Uploading,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
         description: request.description,
@@ -475,7 +475,7 @@ pub(crate) async fn create_asset(
         access_key: format!("TT{}", random_hex(9).to_uppercase()),
         secret_access_key: random_hex(20),
         session_token: random_hex(32),
-        expires_at: asset.created_at + chrono::Duration::seconds(CREDENTIAL_LIFETIME_SECONDS),
+        expires_at: asset.created_at + jiff::SignedDuration::from_secs(CREDENTIAL_LIFETIME_SECONDS),
         tiling,
     };
     let refusal = match state.db.create_ion_upload(&upload).await {
@@ -904,7 +904,7 @@ pub(crate) async fn upload_complete(
 pub async fn expire_abandoned_uploads(
     db: &Database,
     data_dir: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<usize, String> {
     let expired = db
         .take_expired_ion_uploads(now)

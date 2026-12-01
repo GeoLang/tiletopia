@@ -468,7 +468,7 @@ async fn add_dataset(
     };
 
     let asset_id = uuid::Uuid::new_v4();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let asset = crate::Asset {
         id: asset_id,

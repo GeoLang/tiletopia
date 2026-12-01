@@ -49,7 +49,7 @@ fn viewer_token() -> String {
     use jsonwebtoken::{EncodingKey, Header, encode};
     let claims = serde_json::json!({
         "sub": "martin-test-user",
-        "exp": chrono::Utc::now().timestamp() + 300,
+        "exp": jiff::Timestamp::now().as_second() + 300,
         "role": "viewer",
     });
     encode(

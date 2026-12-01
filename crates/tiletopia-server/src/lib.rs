@@ -51,6 +51,7 @@ pub mod plugin_registry;
 pub mod portal;
 pub mod premium_routes;
 pub mod realtime;
+pub mod rfc3339;
 pub mod scheduler;
 pub(crate) mod scratch_files;
 mod section;
@@ -157,7 +158,8 @@ pub struct Asset {
     pub name: String,
     pub asset_type: AssetType,
     pub status: AssetStatus,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: jiff::Timestamp,
     pub tile_count: u64,
     pub size_bytes: u64,
     #[serde(default)]
@@ -751,7 +753,7 @@ async fn create_annotation(
         longitude: body.longitude,
         latitude: body.latitude,
         height: body.height,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         created_by: Some(author),
     };
     state

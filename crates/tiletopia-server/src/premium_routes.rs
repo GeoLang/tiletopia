@@ -57,7 +57,7 @@ pub struct CreateApiKeyRequest {
     pub tier: String,
     /// RFC 3339, and in the future. Absent means the key never expires.
     #[serde(default)]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// Longest key name accepted, so a listing stays readable and a name cannot be
@@ -124,7 +124,7 @@ fn parse_create_request(
     }
 
     if let Some(expires_at) = request.expires_at
-        && expires_at <= chrono::Utc::now()
+        && expires_at <= jiff::Timestamp::now()
     {
         return Err(bad_json_request("expires_at is in the past".into()));
     }
@@ -162,7 +162,7 @@ async fn create_api_key_route(
         permissions,
         tier,
         created_by,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_used_at: None,
         expires_at: request.expires_at,
         revoked: false,
@@ -274,7 +274,7 @@ async fn get_usage(
             "requests_per_second": key.rate_limit().requests_per_second,
             "requests_per_day": key.rate_limit().requests_per_day,
             "requests_today": today.map(|today| today.requests_today).unwrap_or(0),
-            "resets_at": today.map(|today| today.resets_at),
+            "resets_at": today.map(|today| crate::rfc3339::format_zulu(today.resets_at)),
         }));
     }
     Ok(Json(serde_json::json!({ "usage": usage })))
@@ -438,7 +438,7 @@ async fn create_webhook(
         secret: webhooks::generate_secret(),
         created_by,
         active: request.active,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     state
         .db
@@ -679,7 +679,7 @@ async fn download_export(
             StatusCode::GONE,
             Json(serde_json::json!({
                 "error": "this export has expired and its files have been retired",
-                "expired_at": expired_at.to_rfc3339(),
+                "expired_at": crate::rfc3339::format(expired_at),
             })),
         )
             .into_response());
@@ -863,7 +863,7 @@ async fn create_scheduled_job(
             .ok_or_else(|| refuse_as_json(StatusCode::NOT_FOUND, format!("no asset {asset_id}")))?;
     }
     let first_run = schedule
-        .first_run(chrono::Utc::now())
+        .first_run(jiff::Timestamp::now())
         .map_err(bad_json_request)?;
 
     let job = scheduler::ScheduledJob {
@@ -873,7 +873,7 @@ async fn create_scheduled_job(
         schedule,
         enabled: request.enabled,
         created_by: claims.sub,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         next_run: Some(first_run),
         last_run: None,
         last_outcome: None,
@@ -904,7 +904,7 @@ async fn update_scheduled_job(
     let mut job = writable_scheduled_job(&state, id, &headers).await?;
 
     let next_run = if request.enabled {
-        job.schedule.first_run(chrono::Utc::now()).ok()
+        job.schedule.first_run(jiff::Timestamp::now()).ok()
     } else {
         job.next_run
     };

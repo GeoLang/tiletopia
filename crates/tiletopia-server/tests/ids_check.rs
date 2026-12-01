@@ -90,7 +90,7 @@ async fn model_asset(state: &Arc<AppState>, source_file_name: &str) -> Uuid {
             name: "model".to_string(),
             asset_type: AssetType::Model,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 1,
             size_bytes: 1,
             description: String::new(),
@@ -112,7 +112,7 @@ async fn model_asset(state: &Arc<AppState>, source_file_name: &str) -> Uuid {
             progress: 1.0,
             input_path,
             output_format: "3dtiles".to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,
@@ -303,7 +303,7 @@ async fn a_finished_check_answers_the_sidecar_report_verbatim() {
     assert_eq!(check["idsFileName"], IDS_FILE_NAME);
     assert_eq!(check["error"], Value::Null);
     let checked_at = check["checkedAt"].as_str().unwrap();
-    chrono::DateTime::parse_from_rfc3339(checked_at).unwrap();
+    checked_at.parse::<jiff::Timestamp>().unwrap();
     let body = String::from_utf8(settled.bytes.clone()).unwrap();
     assert!(body.contains(REPORT), "{body}");
     assert_eq!(
@@ -549,7 +549,7 @@ async fn a_new_version_copies_the_previous_ids_file_and_starts_the_check() {
     .bind(previous.to_string())
     .bind(IDS_FILE_NAME)
     .bind("done")
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(tiletopia_server::rfc3339::format(jiff::Timestamp::now()))
     .execute(&state.db.pool)
     .await
     .unwrap();

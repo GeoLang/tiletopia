@@ -84,7 +84,7 @@ fn settled_job(
     mut job: JobRecord,
     outcome: Result<TiledAsset, String>,
 ) -> (JobRecord, WebhookEvent) {
-    job.completed_at = Some(chrono::Utc::now());
+    job.completed_at = Some(jiff::Timestamp::now());
     match outcome {
         Ok(tiled) => {
             job.status = JobStatus::Done;
@@ -255,7 +255,7 @@ impl JobQueue {
 
     async fn run_job(self: &Arc<Self>, mut job: JobRecord) {
         job.status = JobStatus::Running;
-        job.started_at = Some(chrono::Utc::now());
+        job.started_at = Some(jiff::Timestamp::now());
         if let Err(e) = self.db.update_job(&job).await {
             tracing::error!("Failed to update job {}: {}", job.id, e);
             return;
@@ -502,7 +502,7 @@ impl JobQueue {
                 serde_json::json!({
                     "job_id": settled.id,
                     "asset_id": settled.asset_id,
-                    "completed_at": settled.completed_at,
+                    "completed_at": settled.completed_at.map(crate::rfc3339::format_zulu),
                     "tiles_written": settled.tiles_written,
                     "error": settled.error,
                 }),
@@ -531,7 +531,7 @@ impl JobQueue {
             progress: 0.0,
             input_path,
             output_format: output_format.to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,
@@ -1634,7 +1634,7 @@ mod tests {
             name: "scan.ply".to_string(),
             asset_type: AssetType::PointCloud,
             status: crate::AssetStatus::Uploading,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),
@@ -1838,7 +1838,7 @@ mod tests {
             progress: 0.0,
             input_path: input_path.to_string_lossy().into_owned(),
             output_format: "3dtiles".to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,

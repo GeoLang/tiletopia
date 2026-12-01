@@ -8,7 +8,7 @@
 //! - GeoJSON extracts
 //! - Offline viewer bundles (zip: the tileset plus a CesiumJS page)
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -155,9 +155,12 @@ pub struct ExportJob {
     pub progress_percent: u8,
     pub file_size_bytes: Option<u64>,
     pub download_url: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub completed_at: Option<Timestamp>,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub expires_at: Option<Timestamp>,
     pub bounds: Option<[f64; 4]>, // Optional crop bounds
 }
 
@@ -196,9 +199,11 @@ impl ExportEngine {
             progress_percent: 0,
             file_size_bytes: None,
             download_url: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             completed_at: None,
-            expires_at: Some(Utc::now() + chrono::Duration::days(EXPORT_LIFETIME_DAYS)),
+            expires_at: Some(
+                Timestamp::now() + SignedDuration::from_hours(EXPORT_LIFETIME_DAYS * 24),
+            ),
             bounds,
         };
         self.jobs.write().await.push(job.clone());
@@ -208,7 +213,7 @@ impl ExportEngine {
     /// Retire every ready job whose `expires_at` has passed. Both reads run this
     /// first, so a job that expired while the process sat idle never reads back
     /// as `Ready`.
-    pub async fn expire_due(&self, now: DateTime<Utc>) {
+    pub async fn expire_due(&self, now: Timestamp) {
         let mut jobs = self.jobs.write().await;
         for job in jobs.iter_mut() {
             if job.status != ExportStatus::Ready {
@@ -222,7 +227,7 @@ impl ExportEngine {
 
     /// Move a job's expiry. Nothing on a route path calls this: it is how a test
     /// reaches the expired paths without waiting a week.
-    pub async fn set_expires_at(&self, id: Uuid, at: DateTime<Utc>) {
+    pub async fn set_expires_at(&self, id: Uuid, at: Timestamp) {
         let mut jobs = self.jobs.write().await;
         if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
             job.expires_at = Some(at);
@@ -231,7 +236,7 @@ impl ExportEngine {
 
     /// List export jobs for a tenant.
     pub async fn list_exports(&self, tenant_id: Option<Uuid>) -> Vec<ExportJob> {
-        self.expire_due(Utc::now()).await;
+        self.expire_due(Timestamp::now()).await;
         let jobs = self.jobs.read().await;
         match tenant_id {
             Some(id) => jobs.iter().filter(|j| j.tenant_id == id).cloned().collect(),
@@ -241,7 +246,7 @@ impl ExportEngine {
 
     /// Get export job by ID.
     pub async fn get_export(&self, id: Uuid) -> Option<ExportJob> {
-        self.expire_due(Utc::now()).await;
+        self.expire_due(Timestamp::now()).await;
         self.jobs.read().await.iter().find(|j| j.id == id).cloned()
     }
 
@@ -272,7 +277,7 @@ impl ExportEngine {
                 let mut jobs = self.jobs.write().await;
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
                     j.status = ExportStatus::Failed(reason.clone());
-                    j.completed_at = Some(Utc::now());
+                    j.completed_at = Some(Timestamp::now());
                 }
                 return Err(reason);
             }
@@ -289,7 +294,7 @@ impl ExportEngine {
                 job.status = ExportStatus::Ready;
                 job.progress_percent = 100;
                 job.file_size_bytes = Some(file_size);
-                job.completed_at = Some(Utc::now());
+                job.completed_at = Some(Timestamp::now());
                 job.download_url = Some(format!("/api/v1/exports/download/{job_id}"));
             }
         }
@@ -316,7 +321,7 @@ impl ExportEngine {
                     "features": [],
                     "metadata": {
                         "asset_id": job.asset_id,
-                        "exported_at": Utc::now().to_rfc3339(),
+                        "exported_at": crate::rfc3339::format(Timestamp::now()),
                         "bounds": job.bounds,
                     }
                 });
@@ -330,7 +335,7 @@ impl ExportEngine {
                 let mut obj = format!(
                     "# TileTopia OBJ Export\n# Asset: {}\n# Exported: {}\n# Points: {}\n\n",
                     job.asset_id,
-                    Utc::now().to_rfc3339(),
+                    crate::rfc3339::format(Timestamp::now()),
                     points.len()
                 );
                 for p in &points {
@@ -452,9 +457,9 @@ impl ExportEngine {
                 progress_percent: 100,
                 file_size_bytes: Some(245 * 1024 * 1024), // 245 MB
                 download_url: Some("/api/v1/exports/download/abc123".into()),
-                created_at: Utc::now() - chrono::Duration::hours(3),
-                completed_at: Some(Utc::now() - chrono::Duration::hours(2)),
-                expires_at: Some(Utc::now() + chrono::Duration::days(6)),
+                created_at: Timestamp::now() - SignedDuration::from_hours(3),
+                completed_at: Some(Timestamp::now() - SignedDuration::from_hours(2)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(6 * 24)),
                 bounds: None,
             },
             ExportJob {
@@ -466,7 +471,7 @@ impl ExportEngine {
                 progress_percent: 67,
                 file_size_bytes: None,
                 download_url: None,
-                created_at: Utc::now() - chrono::Duration::minutes(20),
+                created_at: Timestamp::now() - SignedDuration::from_mins(20),
                 completed_at: None,
                 expires_at: None,
                 bounds: Some([-122.5, 37.7, -122.3, 37.9]),
@@ -1087,7 +1092,7 @@ mod tests {
         );
 
         engine
-            .set_expires_at(job.id, Utc::now() - chrono::Duration::seconds(1))
+            .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_secs(1))
             .await;
 
         assert_eq!(
@@ -1108,7 +1113,7 @@ mod tests {
             .create_export(Uuid::new_v4(), Uuid::new_v4(), ExportFormat::GeoJson, None)
             .await;
         engine
-            .set_expires_at(job.id, Utc::now() - chrono::Duration::days(1))
+            .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_hours(24))
             .await;
 
         assert_eq!(

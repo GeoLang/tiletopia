@@ -605,7 +605,7 @@ async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
             name: "N47E011.hgt".into(),
             asset_type: AssetType::Terrain,
             status: AssetStatus::Uploading,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),

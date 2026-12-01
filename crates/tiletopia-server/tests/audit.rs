@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use tiletopia_server::audit::{AuditAction, AuditEntry, AuditQuery};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
 use tower::ServiceExt;
@@ -60,7 +60,7 @@ async fn seed_asset(state: &Arc<AppState>, owner: &str) -> Uuid {
         name: "scan".into(),
         asset_type: AssetType::PointCloud,
         status: AssetStatus::Ready,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
         description: String::new(),
@@ -304,8 +304,7 @@ async fn an_admin_reads_back_the_filtered_trail() {
     assert_eq!(nonsense.status, StatusCode::BAD_REQUEST);
 
     // "Z" rather than "+00:00": a raw + in a query value decodes as a space
-    let tomorrow =
-        (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let tomorrow = format!("{:.0}", Timestamp::now() + SignedDuration::from_hours(24));
     let after_the_fact = read(&format!("?from={tomorrow}")).await;
     assert_eq!(after_the_fact.body.as_array().unwrap().len(), 0);
 }
@@ -365,7 +364,7 @@ async fn an_admin_puts_a_user_in_an_org() {
     let org = tiletopia_server::users::Organization {
         id: Uuid::new_v4(),
         name: "surveyors".into(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         max_storage_bytes: 0,
         max_assets: 0,
     };
@@ -436,11 +435,11 @@ async fn an_admin_puts_a_user_in_an_org() {
 #[tokio::test]
 async fn the_sweep_deletes_rows_past_the_window() {
     let state = common::test_state().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let entry = |age_days: i64| AuditEntry {
         id: Uuid::new_v4().to_string(),
-        timestamp: now - Duration::days(age_days),
+        timestamp: now - SignedDuration::from_hours(age_days * 24),
         user_id: "editor-1".into(),
         action: AuditAction::Delete,
         resource_type: "asset".into(),
@@ -464,7 +463,7 @@ async fn the_sweep_deletes_rows_past_the_window() {
     let left = all_entries(&state).await;
     assert!(
         left.iter()
-            .all(|entry| entry.timestamp > now - Duration::days(30)),
+            .all(|entry| entry.timestamp > now - SignedDuration::from_hours(30 * 24)),
         "{left:?}"
     );
 }
@@ -811,7 +810,7 @@ async fn seed_user_in_org(state: &Arc<AppState>, id: Uuid, org_id: Option<Uuid>)
         name: "the caller".into(),
         role: tiletopia_server::users::UserRole::Viewer,
         org_id,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         last_login: None,
     };
     state

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use platform_webhook::{PrivateHosts, WebhookUrl, pinned_client, signature};
 use serde::{Serialize, Serializer};
 use std::collections::VecDeque;
@@ -99,7 +99,8 @@ pub struct WebhookSubscription {
     /// JWT `sub` of the editor who created it.
     pub created_by: String,
     pub active: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
 }
 
 /// A finished delivery. One row per event per subscription, whatever the
@@ -115,8 +116,10 @@ pub struct WebhookDelivery {
     pub response_status: Option<u16>,
     /// Why the last attempt failed. Never the response body: that is not read.
     pub error: Option<String>,
-    pub queued_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub queued_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub finished_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -136,8 +139,8 @@ struct PendingDelivery {
     secret: String,
     body: Vec<u8>,
     attempts: u32,
-    next_attempt_at: DateTime<Utc>,
-    queued_at: DateTime<Utc>,
+    next_attempt_at: Timestamp,
+    queued_at: Timestamp,
 }
 
 /// A fresh signing secret: the prefix plus 32 bytes of OS randomness in hex.
@@ -249,10 +252,10 @@ impl WebhookQueue {
             }
         }
 
-        let queued_at = Utc::now();
+        let queued_at = Timestamp::now();
         let body = serde_json::to_vec(&serde_json::json!({
             "event": event.name(),
-            "occurred_at": queued_at.to_rfc3339(),
+            "occurred_at": crate::rfc3339::format(queued_at),
             "data": data,
         }))
         .expect("the event payload serializes");
@@ -286,7 +289,7 @@ impl WebhookQueue {
 
     /// Attempt every delivery whose next attempt is due.
     pub async fn deliver_due(&self) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let due = {
             let mut pending = self.pending.lock().await;
             let mut due = Vec::new();
@@ -361,9 +364,7 @@ impl WebhookQueue {
                     delivery.url,
                     delivery.attempts
                 );
-                delivery.next_attempt_at = Utc::now()
-                    + chrono::Duration::from_std(delay)
-                        .unwrap_or_else(|_| chrono::Duration::zero());
+                delivery.next_attempt_at = Timestamp::now() + delay;
                 self.pending.lock().await.push_back(delivery);
             }
             None => {
@@ -405,7 +406,7 @@ impl WebhookQueue {
             response_status,
             error,
             queued_at: delivery.queued_at,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
         });
     }
 
@@ -490,7 +491,7 @@ mod tests {
             secret: generate_secret(),
             created_by: "editor".into(),
             active: true,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         let json = serde_json::to_string(&subscription).unwrap();
         assert!(!json.contains(&subscription.secret), "{json}");

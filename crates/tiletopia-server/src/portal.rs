@@ -10,7 +10,7 @@ use axum::{
     response::Json,
     routing::{delete, get},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -36,8 +36,10 @@ pub struct PortalItem {
     pub sharing: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
-    pub created: DateTime<Utc>,
-    pub modified: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub modified: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent: Option<Extent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +121,7 @@ async fn create_item(
         .map(|u| u.name)
         .unwrap_or_default();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let item = PortalItem {
         id: Uuid::new_v4(),
         owner_id,

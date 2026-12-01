@@ -228,7 +228,7 @@ async fn tileset_revisions(
         let asset_dir = state.data_dir.join(member.id.to_string());
         visible.push(json!({
             "assetId": ion_id,
-            "creationTimestamp": member.created_at.to_rfc3339(),
+            "creationTimestamp": crate::rfc3339::format(member.created_at),
             "id": member.id,
             "baseAssetId": version.base_asset_id,
             "versionNumber": version.version_number,

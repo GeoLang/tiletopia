@@ -382,7 +382,7 @@ async fn authorize_api_key(
     if key.revoked {
         return Err(key_refusal(StatusCode::UNAUTHORIZED, "revoked api key"));
     }
-    if key.expired_at(chrono::Utc::now()) {
+    if key.expired_at(jiff::Timestamp::now()) {
         return Err(key_refusal(StatusCode::UNAUTHORIZED, "expired api key"));
     }
 
@@ -520,7 +520,7 @@ pub async fn auth_middleware(
         let db = Arc::clone(&state.db);
         let key_id = key.id;
         tokio::spawn(async move {
-            if let Err(error) = db.touch_api_key(key_id, chrono::Utc::now()).await {
+            if let Err(error) = db.touch_api_key(key_id, jiff::Timestamp::now()).await {
                 tracing::warn!("recording api key use failed: {error}");
             }
         });
@@ -546,7 +546,7 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     fn live_expiry() -> i64 {
-        chrono::Utc::now().timestamp() + 300
+        jiff::Timestamp::now().as_second() + 300
     }
 
     fn signed(claims: serde_json::Value) -> String {

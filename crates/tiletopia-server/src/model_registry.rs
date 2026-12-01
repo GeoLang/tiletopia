@@ -3,7 +3,7 @@
 //! Supports multiple model formats (ONNX, PyTorch, scikit-learn) with
 //! metadata, accuracy metrics, and A/B testing between model versions.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,7 +78,8 @@ pub struct RegisteredModel {
     /// Class labels this model predicts
     pub class_labels: Vec<String>,
     pub metrics: Option<ModelMetrics>,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
     pub is_default: bool,
     pub tags: HashMap<String, String>,
 }
@@ -94,7 +95,8 @@ pub struct AbTest {
     pub traffic_split: f64,
     pub results_a: AbTestResults,
     pub results_b: AbTestResults,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
     pub active: bool,
 }
 
@@ -140,7 +142,7 @@ impl ModelRegistry {
                 "noise".into(),
             ],
             metrics: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_default: true,
             tags: HashMap::new(),
         };
@@ -232,7 +234,7 @@ impl ModelRegistry {
             traffic_split: split.clamp(0.0, 1.0),
             results_a: AbTestResults::default(),
             results_b: AbTestResults::default(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             active: true,
         };
         let id = test.id;
@@ -409,7 +411,7 @@ mod tests {
             num_features: 8,
             class_labels: vec!["ground".into(), "building".into()],
             metrics: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_default: false,
             tags: HashMap::new(),
         };
@@ -432,7 +434,7 @@ mod tests {
             num_features: 8,
             class_labels: vec![],
             metrics: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_default: false,
             tags: HashMap::new(),
         };
@@ -489,7 +491,7 @@ mod tests {
             num_features: 8,
             class_labels: vec![],
             metrics: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             is_default: false,
             tags: HashMap::new(),
         };

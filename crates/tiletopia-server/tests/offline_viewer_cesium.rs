@@ -108,7 +108,7 @@ async fn a_bundle_built_with_a_cesium_dir_set_carries_the_library() {
             name: "cloud.las".into(),
             asset_type: AssetType::PointCloud,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),

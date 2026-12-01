@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
@@ -13,6 +13,7 @@ use crate::api_keys::{ApiKey, Permission, RateLimitTier};
 use crate::audit::{AuditAction, AuditEntry, AuditQuery};
 use crate::ion_upload::{IonUpload, MOST_ASSETS_AWAITING_FILES_PER_OWNER};
 use crate::photogrammetry::PhotogrammetryPreset;
+use crate::rfc3339;
 use crate::scheduler::{Outcome, RunOutcome, Schedule, ScheduledAction, ScheduledJob};
 use crate::users::{Organization, User, UserRole};
 use crate::webhooks::{WebhookEvent, WebhookSubscription};
@@ -40,9 +41,12 @@ pub struct JobRecord {
     pub progress: f64,
     pub input_path: String,
     pub output_format: String,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub started_at: Option<Timestamp>,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub completed_at: Option<Timestamp>,
     pub error: Option<String>,
     pub points_processed: u64,
     pub tiles_written: u64,
@@ -83,8 +87,10 @@ pub struct TilesetRecord {
     pub argv: Vec<String>,
     /// The built archive's size. 0 until the build succeeds.
     pub size_bytes: u64,
-    pub created_at: DateTime<Utc>,
-    pub built_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub built_at: Option<Timestamp>,
     /// The tail of tippecanoe's stderr when the build failed.
     pub error: Option<String>,
     /// JWT `sub` of the uploader. Never serialized: it is an authz field and
@@ -94,7 +100,7 @@ pub struct TilesetRecord {
     /// When the builder claimed this row. Set means a build already started,
     /// which is what keeps the worker from picking one row up twice.
     #[serde(skip_serializing)]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -114,7 +120,8 @@ pub struct AnnotationRecord {
     pub longitude: f64,
     pub latitude: f64,
     pub height: f64,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
 }
@@ -156,18 +163,12 @@ fn enum_to_str<T: Serialize>(val: &T) -> String {
         .to_string()
 }
 
-fn parse_datetime(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_default()
+fn parse_datetime(s: &str) -> Timestamp {
+    s.parse().unwrap_or_default()
 }
 
-fn parse_optional_datetime(s: Option<String>) -> Option<DateTime<Utc>> {
-    s.and_then(|s| {
-        DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
-    })
+fn parse_optional_datetime(s: Option<String>) -> Option<Timestamp> {
+    s.and_then(|s| s.parse().ok())
 }
 
 impl Database {
@@ -662,7 +663,7 @@ impl Database {
         let id = asset.id.to_string();
         let asset_type = enum_to_str(&asset.asset_type);
         let status = enum_to_str(&asset.status);
-        let created_at = asset.created_at.to_rfc3339();
+        let created_at = rfc3339::format(asset.created_at);
         let tags = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
 
         // one statement, so two creates at once take different numbers, and the
@@ -832,9 +833,9 @@ impl Database {
         let id = job.id.to_string();
         let asset_id = job.asset_id.to_string();
         let status = enum_to_str(&job.status);
-        let created_at = job.created_at.to_rfc3339();
-        let started_at = job.started_at.map(|dt| dt.to_rfc3339());
-        let completed_at = job.completed_at.map(|dt| dt.to_rfc3339());
+        let created_at = rfc3339::format(job.created_at);
+        let started_at = job.started_at.map(rfc3339::format);
+        let completed_at = job.completed_at.map(rfc3339::format);
 
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO jobs ({JOB_COLUMNS})
@@ -891,8 +892,8 @@ impl Database {
         let id = job.id.to_string();
         let asset_id = job.asset_id.to_string();
         let status = enum_to_str(&job.status);
-        let started_at = job.started_at.map(|dt| dt.to_rfc3339());
-        let completed_at = job.completed_at.map(|dt| dt.to_rfc3339());
+        let started_at = job.started_at.map(rfc3339::format);
+        let completed_at = job.completed_at.map(rfc3339::format);
 
         sqlx::query(
             "UPDATE jobs SET asset_id = ?, status = ?, progress = ?, input_path = ?, output_format = ?, started_at = ?, completed_at = ?, error = ?, points_processed = ?, tiles_written = ? WHERE id = ?",
@@ -946,9 +947,9 @@ impl Database {
         .bind(&tileset.layer_name)
         .bind(serde_json::to_string(&tileset.argv).unwrap_or_else(|_| "[]".into()))
         .bind(tileset.size_bytes as i64)
-        .bind(tileset.created_at.to_rfc3339())
-        .bind(tileset.started_at.map(|dt| dt.to_rfc3339()))
-        .bind(tileset.built_at.map(|dt| dt.to_rfc3339()))
+        .bind(rfc3339::format(tileset.created_at))
+        .bind(tileset.started_at.map(rfc3339::format))
+        .bind(tileset.built_at.map(rfc3339::format))
         .bind(&tileset.error)
         .bind(&tileset.owner_id)
         .execute(&self.pool)
@@ -1002,7 +1003,7 @@ impl Database {
              )
              RETURNING {TILESET_COLUMNS}"
         )))
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339::format(Timestamp::now()))
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1031,7 +1032,7 @@ impl Database {
         )
         .bind(enum_to_str(&tileset.status))
         .bind(tileset.size_bytes as i64)
-        .bind(tileset.built_at.map(|dt| dt.to_rfc3339()))
+        .bind(tileset.built_at.map(rfc3339::format))
         .bind(&tileset.error)
         .bind(tileset.id.to_string())
         .execute(&self.pool)
@@ -1065,9 +1066,9 @@ impl Database {
         .bind(&permissions)
         .bind(key.tier.name())
         .bind(&key.created_by)
-        .bind(key.created_at.to_rfc3339())
-        .bind(key.expires_at.map(|dt| dt.to_rfc3339()))
-        .bind(key.last_used_at.map(|dt| dt.to_rfc3339()))
+        .bind(rfc3339::format(key.created_at))
+        .bind(key.expires_at.map(rfc3339::format))
+        .bind(key.last_used_at.map(rfc3339::format))
         .bind(key.revoked as i64)
         .execute(&self.pool)
         .await?;
@@ -1119,9 +1120,9 @@ impl Database {
         Ok(result.rows_affected())
     }
 
-    pub async fn touch_api_key(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    pub async fn touch_api_key(&self, id: Uuid, at: Timestamp) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-            .bind(at.to_rfc3339())
+            .bind(rfc3339::format(at))
             .bind(id.to_string())
             .execute(&self.pool)
             .await?;
@@ -1145,7 +1146,7 @@ impl Database {
         .bind(&subscription.secret)
         .bind(&subscription.created_by)
         .bind(subscription.active as i64)
-        .bind(subscription.created_at.to_rfc3339())
+        .bind(rfc3339::format(subscription.created_at))
         .execute(&self.pool)
         .await?;
 
@@ -1229,8 +1230,8 @@ impl Database {
         .bind(to_json(&job.schedule))
         .bind(job.enabled as i64)
         .bind(&job.created_by)
-        .bind(job.created_at.to_rfc3339())
-        .bind(job.next_run.map(|at| at.to_rfc3339()))
+        .bind(rfc3339::format(job.created_at))
+        .bind(job.next_run.map(rfc3339::format))
         .execute(&self.pool)
         .await?;
 
@@ -1264,14 +1265,14 @@ impl Database {
     /// arrived. Oldest due first, so a backlog comes out in the order it built up.
     pub async fn due_scheduled_jobs(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<ScheduledJob>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT {SCHEDULED_JOB_COLUMNS} FROM scheduled_jobs \
              WHERE enabled = 1 AND next_run IS NOT NULL AND next_run <= ? \
              ORDER BY next_run"
         )))
-        .bind(now.to_rfc3339())
+        .bind(rfc3339::format(now))
         .fetch_all(&self.pool)
         .await?;
 
@@ -1287,8 +1288,8 @@ impl Database {
              WHERE id = ?",
         )
         .bind(job.enabled as i64)
-        .bind(job.next_run.map(|at| at.to_rfc3339()))
-        .bind(job.last_run.map(|at| at.to_rfc3339()))
+        .bind(job.next_run.map(rfc3339::format))
+        .bind(job.last_run.map(rfc3339::format))
         .bind(job.last_outcome.as_ref().map(|last| last.outcome.name()))
         .bind(job.last_outcome.as_ref().map(|last| last.detail.clone()))
         .bind(job.run_count as i64)
@@ -1306,12 +1307,12 @@ impl Database {
         &self,
         id: Uuid,
         enabled: bool,
-        next_run: Option<DateTime<Utc>>,
+        next_run: Option<Timestamp>,
     ) -> Result<u64, sqlx::Error> {
         let result =
             sqlx::query("UPDATE scheduled_jobs SET enabled = ?, next_run = ? WHERE id = ?")
                 .bind(enabled as i64)
-                .bind(next_run.map(|at| at.to_rfc3339()))
+                .bind(next_run.map(rfc3339::format))
                 .bind(id.to_string())
                 .execute(&self.pool)
                 .await?;
@@ -1331,15 +1332,12 @@ impl Database {
     /// Remove settled tiling job rows that finished before `cutoff`, which is
     /// what keeps the table from growing with every re-tile. Returns the rows
     /// removed.
-    pub async fn delete_finished_jobs_before(
-        &self,
-        cutoff: DateTime<Utc>,
-    ) -> Result<u64, sqlx::Error> {
+    pub async fn delete_finished_jobs_before(&self, cutoff: Timestamp) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
             "DELETE FROM jobs WHERE status IN ('done', 'failed') \
              AND completed_at IS NOT NULL AND completed_at < ?",
         )
-        .bind(cutoff.to_rfc3339())
+        .bind(rfc3339::format(cutoff))
         .execute(&self.pool)
         .await?;
 
@@ -1362,7 +1360,7 @@ impl Database {
         .bind(&upload.access_key)
         .bind(&upload.secret_access_key)
         .bind(&upload.session_token)
-        .bind(upload.expires_at.timestamp())
+        .bind(upload.expires_at.as_second())
         .bind(to_json(&upload.tiling))
         .bind(upload.asset_id.to_string())
         .bind(MOST_ASSETS_AWAITING_FILES_PER_OWNER)
@@ -1397,13 +1395,10 @@ impl Database {
         row.as_ref().map(row_to_ion_upload).transpose()
     }
 
-    pub async fn take_expired_ion_uploads(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    pub async fn take_expired_ion_uploads(&self, now: Timestamp) -> Result<Vec<Uuid>, sqlx::Error> {
         let asset_ids: Vec<String> =
             sqlx::query_scalar("DELETE FROM ion_uploads WHERE expires_at <= ? RETURNING asset_id")
-                .bind(now.timestamp())
+                .bind(now.as_second())
                 .fetch_all(&self.pool)
                 .await?;
 
@@ -1457,7 +1452,7 @@ impl Database {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&entry.id)
-        .bind(entry.timestamp.to_rfc3339())
+        .bind(rfc3339::format(entry.timestamp))
         .bind(&entry.user_id)
         .bind(entry.action.name())
         .bind(&entry.resource_type)
@@ -1508,10 +1503,10 @@ impl Database {
             query = query.bind(resource_type.clone());
         }
         if let Some(from) = filter.from {
-            query = query.bind(from.to_rfc3339());
+            query = query.bind(rfc3339::format(from));
         }
         if let Some(to) = filter.to {
-            query = query.bind(to.to_rfc3339());
+            query = query.bind(rfc3339::format(to));
         }
         let rows = query
             .bind(filter.effective_limit())
@@ -1531,14 +1526,14 @@ impl Database {
     /// removed, which is short of `batch` when there is no more to take.
     pub async fn delete_audit_entries_before(
         &self,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         batch: i64,
     ) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
             "DELETE FROM audit_entries WHERE id IN \
              (SELECT id FROM audit_entries WHERE timestamp < ? LIMIT ?)",
         )
-        .bind(cutoff.to_rfc3339())
+        .bind(rfc3339::format(cutoff))
         .bind(batch)
         .execute(&self.pool)
         .await?;
@@ -1556,7 +1551,7 @@ impl Database {
         max_users: Option<u64>,
         signups_per_hour: Option<u64>,
         signups_per_address_per_hour: Option<(&str, u64)>,
-        rate_window_start: DateTime<Utc>,
+        rate_window_start: Timestamp,
     ) -> Result<SignupOutcome, sqlx::Error> {
         let no_limit = |limit: Option<u64>| {
             limit
@@ -1565,10 +1560,10 @@ impl Database {
         };
         let id = user.id.to_string();
         let role = enum_to_str(&user.role);
-        let created_at = user.created_at.to_rfc3339();
-        let last_login = user.last_login.map(|dt| dt.to_rfc3339());
+        let created_at = rfc3339::format(user.created_at);
+        let last_login = user.last_login.map(rfc3339::format);
         let org_id = user.org_id.map(|id| id.to_string());
-        let rate_window_start = rate_window_start.to_rfc3339();
+        let rate_window_start = rfc3339::format(rate_window_start);
         let signup_address = signups_per_address_per_hour.map(|(address, _)| address);
 
         // an address is kept only while it counts toward the hourly limit
@@ -1640,9 +1635,9 @@ impl Database {
     pub async fn claim_login_attempt(
         &self,
         id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         failures_to_lock: u32,
-        lockout: chrono::Duration,
+        lockout: SignedDuration,
     ) -> Result<bool, sqlx::Error> {
         let claimed = sqlx::query(
             "UPDATE users SET
@@ -1652,9 +1647,9 @@ impl Database {
         )
         .bind(failures_to_lock)
         .bind(failures_to_lock)
-        .bind((now + lockout).timestamp())
+        .bind((now + lockout).as_second())
         .bind(id.to_string())
-        .bind(now.timestamp())
+        .bind(now.as_second())
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -1666,16 +1661,16 @@ impl Database {
         &self,
         id: Uuid,
         client_address: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         failures_to_lock: u32,
-        lockout: chrono::Duration,
+        lockout: SignedDuration,
     ) -> Result<bool, sqlx::Error> {
-        let now_seconds = now.timestamp();
+        let now_seconds = now.as_second();
         sqlx::query(
             "DELETE FROM login_failures
              WHERE updated_at <= ? AND (locked_until IS NULL OR locked_until <= ?)",
         )
-        .bind((now - lockout).timestamp())
+        .bind((now - lockout).as_second())
         .bind(now_seconds)
         .execute(&self.pool)
         .await?;
@@ -1699,7 +1694,7 @@ impl Database {
         )
         .bind(failures_to_lock)
         .bind(failures_to_lock)
-        .bind((now + lockout).timestamp())
+        .bind((now + lockout).as_second())
         .bind(now_seconds)
         .bind(id.to_string())
         .bind(client_address)
@@ -1734,8 +1729,8 @@ impl Database {
     pub async fn create_user(&self, user: &User, password_hash: &str) -> Result<(), sqlx::Error> {
         let id = user.id.to_string();
         let role = enum_to_str(&user.role);
-        let created_at = user.created_at.to_rfc3339();
-        let last_login = user.last_login.map(|dt| dt.to_rfc3339());
+        let created_at = rfc3339::format(user.created_at);
+        let last_login = user.last_login.map(rfc3339::format);
         let org_id = user.org_id.map(|id| id.to_string());
 
         sqlx::query(
@@ -1787,7 +1782,7 @@ impl Database {
     pub async fn update_user(&self, user: &User) -> Result<(), sqlx::Error> {
         let id = user.id.to_string();
         let role = enum_to_str(&user.role);
-        let last_login = user.last_login.map(|dt| dt.to_rfc3339());
+        let last_login = user.last_login.map(rfc3339::format);
         let org_id = user.org_id.map(|id| id.to_string());
 
         sqlx::query("UPDATE users SET name = ?, role = ?, org_id = ?, last_login = ? WHERE id = ?")
@@ -1837,7 +1832,7 @@ impl Database {
 
     pub async fn create_org(&self, org: &Organization) -> Result<(), sqlx::Error> {
         let id = org.id.to_string();
-        let created_at = org.created_at.to_rfc3339();
+        let created_at = rfc3339::format(org.created_at);
 
         sqlx::query(
             "INSERT INTO organizations (id, name, created_at, max_storage_bytes, max_assets)
@@ -1976,7 +1971,7 @@ impl Database {
     pub async fn create_annotation(&self, ann: &AnnotationRecord) -> Result<(), sqlx::Error> {
         let id = ann.id.to_string();
         let asset_id = ann.asset_id.to_string();
-        let created_at = ann.created_at.to_rfc3339();
+        let created_at = rfc3339::format(ann.created_at);
 
         sqlx::query(
             "INSERT INTO annotations (id, asset_id, text, longitude, latitude, height, created_at, created_by)
@@ -2032,8 +2027,8 @@ impl Database {
         let id = story.id.to_string();
         let slides = serde_json::to_string(&story.slides).unwrap_or_else(|_| "[]".into());
         let author_id = story.author_id.clone();
-        let created_at = story.created_at.to_rfc3339();
-        let updated_at = story.updated_at.to_rfc3339();
+        let created_at = rfc3339::format(story.created_at);
+        let updated_at = rfc3339::format(story.updated_at);
 
         sqlx::query(
             "INSERT INTO stories (id, title, description, author_id, slides, is_public, share_token, created_at, updated_at)
@@ -2082,7 +2077,7 @@ impl Database {
         let id = story.id.to_string();
         let slides = serde_json::to_string(&story.slides).unwrap_or_else(|_| "[]".into());
         let author_id = story.author_id.clone();
-        let updated_at = story.updated_at.to_rfc3339();
+        let updated_at = rfc3339::format(story.updated_at);
 
         sqlx::query(
             "UPDATE stories SET title = ?, description = ?, author_id = ?, slides = ?, is_public = ?, share_token = ?, updated_at = ? WHERE id = ?",
@@ -2130,7 +2125,7 @@ impl Database {
         plugin: &crate::plugin_registry::InstalledPlugin,
     ) -> Result<(), sqlx::Error> {
         let manifest = serde_json::to_string(&plugin.manifest).unwrap_or_else(|_| "{}".into());
-        let installed_at = plugin.installed_at.to_rfc3339();
+        let installed_at = rfc3339::format(plugin.installed_at);
         let config = serde_json::to_string(&plugin.config).unwrap_or_else(|_| "{}".into());
 
         sqlx::query(
@@ -2214,8 +2209,8 @@ impl Database {
     ) -> Result<(), sqlx::Error> {
         let id = item.id.to_string();
         let owner_id = item.owner_id.to_string();
-        let created_at = item.created.to_rfc3339();
-        let updated_at = item.modified.to_rfc3339();
+        let created_at = rfc3339::format(item.created);
+        let updated_at = rfc3339::format(item.modified);
         // display owner + viewer-only fields live in config json
         let config = serde_json::json!({
             "owner": item.owner,
@@ -2416,7 +2411,7 @@ fn row_to_ion_upload(row: &sqlx::sqlite::SqliteRow) -> Result<IonUpload, sqlx::E
     let expires_at_seconds: i64 = row.get("expires_at");
     let tiling_json: String = row.get("tiling");
 
-    let expires_at = DateTime::from_timestamp(expires_at_seconds, 0).ok_or_else(|| {
+    let expires_at = Timestamp::from_second(expires_at_seconds).map_err(|_| {
         sqlx::Error::Decode(format!("expires_at {expires_at_seconds} is out of range").into())
     })?;
     let tiling =

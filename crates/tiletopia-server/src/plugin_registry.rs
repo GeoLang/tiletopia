@@ -10,7 +10,7 @@ use axum::{
     response::Json,
     routing::get,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -45,7 +45,8 @@ pub enum PluginCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledPlugin {
     pub manifest: PluginManifest,
-    pub installed_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub installed_at: Timestamp,
     pub enabled: bool,
     pub config: serde_json::Value,
 }
@@ -126,7 +127,7 @@ async fn install_plugin(
 > {
     let plugin = InstalledPlugin {
         manifest: req.manifest,
-        installed_at: Utc::now(),
+        installed_at: Timestamp::now(),
         enabled: true,
         config: req.config,
     };

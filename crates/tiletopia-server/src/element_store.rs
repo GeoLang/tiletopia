@@ -330,7 +330,7 @@ impl StoreWriter {
     async fn finish(
         mut self,
         warnings: &ExtractionWarnings,
-        requested_at: chrono::DateTime<chrono::Utc>,
+        requested_at: jiff::Timestamp,
     ) -> Result<(), sqlx::Error> {
         self.flush().await?;
         for (name, count) in warnings {
@@ -341,8 +341,8 @@ impl StoreWriter {
                 .await?;
         }
         sqlx::query("INSERT INTO build (requested_at, updated_at) VALUES (?, ?)")
-            .bind(requested_at.to_rfc3339())
-            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(crate::rfc3339::format(requested_at))
+            .bind(crate::rfc3339::format(jiff::Timestamp::now()))
             .execute(&mut self.connection)
             .await?;
         for statement in INDEXES {
@@ -380,7 +380,7 @@ pub fn build_store_and_label_meshes(
     let runtime = tokio::runtime::Handle::current();
     let building = asset_dir.join(BUILDING_FILE_NAME);
     remove_file_if_present(&building)?;
-    let requested_at = chrono::Utc::now();
+    let requested_at = jiff::Timestamp::now();
 
     let mut writer = runtime
         .block_on(StoreWriter::create(&building, mesh_hashes))
@@ -437,7 +437,7 @@ pub struct ElementStoreBuilder {
     writer: StoreWriter,
     seen: HashSet<u32>,
     warnings: ExtractionWarnings,
-    requested_at: chrono::DateTime<chrono::Utc>,
+    requested_at: jiff::Timestamp,
 }
 
 impl ElementStoreBuilder {
@@ -453,7 +453,7 @@ impl ElementStoreBuilder {
             writer,
             seen: HashSet::new(),
             warnings: ExtractionWarnings::new(),
-            requested_at: chrono::Utc::now(),
+            requested_at: jiff::Timestamp::now(),
         })
     }
 

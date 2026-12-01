@@ -88,7 +88,7 @@ async fn seed_asset(
             name: format!("named-by-{}", owner.unwrap_or("nobody")),
             asset_type,
             status: AssetStatus::Ready,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             tile_count: 0,
             size_bytes: 0,
             description: String::new(),

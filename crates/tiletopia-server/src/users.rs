@@ -10,8 +10,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -31,8 +31,10 @@ pub struct User {
     pub name: String,
     pub role: UserRole,
     pub org_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub last_login: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
+    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub last_login: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -89,7 +91,8 @@ impl UserRole {
 pub struct Organization {
     pub id: Uuid,
     pub name: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub created_at: Timestamp,
     pub max_storage_bytes: u64,
     pub max_assets: u32,
 }
@@ -134,7 +137,7 @@ pub const TRUSTED_PROXY_HOPS_ENV: &str = "TILETOPIA_TRUSTED_PROXY_HOPS";
 
 const DEFAULT_LOGIN_LOCKOUT_FAILURES: u32 = 10;
 const DEFAULT_LOGIN_LOCKOUT_MINUTES: u32 = 15;
-const SIGNUP_RATE_WINDOW: chrono::Duration = chrono::Duration::hours(1);
+const SIGNUP_RATE_WINDOW: SignedDuration = SignedDuration::from_hours(1);
 // a stranger has to fail from this many addresses before the owner's own address is refused
 const ADDRESSES_TO_LOCK_AN_ACCOUNT: u32 = 20;
 pub const PASSWORD_HASHES_AT_ONCE: usize = 2;
@@ -151,7 +154,7 @@ pub struct AccountLimits {
     pub signups_per_address_per_hour: Option<u64>,
     pub login_lockout_failures: Option<u32>,
     pub account_lockout_failures: Option<u32>,
-    pub login_lockout: chrono::Duration,
+    pub login_lockout: SignedDuration,
     pub trusted_proxy_hops: usize,
 }
 
@@ -165,7 +168,7 @@ impl Default for AccountLimits {
             account_lockout_failures: Some(
                 DEFAULT_LOGIN_LOCKOUT_FAILURES * ADDRESSES_TO_LOCK_AN_ACCOUNT,
             ),
-            login_lockout: chrono::Duration::minutes(DEFAULT_LOGIN_LOCKOUT_MINUTES.into()),
+            login_lockout: SignedDuration::from_mins(DEFAULT_LOGIN_LOCKOUT_MINUTES.into()),
             trusted_proxy_hops: 0,
         }
     }
@@ -205,7 +208,7 @@ impl AccountLimits {
                 None => Self::default().login_lockout,
                 Some(minutes) => i64::try_from(minutes)
                     .ok()
-                    .and_then(chrono::Duration::try_minutes)
+                    .and_then(SignedDuration::try_from_mins)
                     .ok_or_else(|| format!("{LOGIN_LOCKOUT_MINUTES_ENV}={minutes} is too large"))?,
             },
             trusted_proxy_hops: usize::try_from(trusted_proxy_hops).map_err(|_| {
@@ -342,7 +345,7 @@ fn create_jwt(user: &User) -> Result<String, StatusCode> {
         .to_string();
     let claims = Claims {
         sub: user.id.to_string(),
-        exp: (Utc::now() + chrono::Duration::hours(24)).timestamp() as usize,
+        exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second() as usize,
         role,
     };
     jsonwebtoken::encode(
@@ -441,8 +444,8 @@ pub async fn signup(
         name: req.name,
         role: UserRole::Viewer,
         org_id: None,
-        created_at: Utc::now(),
-        last_login: Some(Utc::now()),
+        created_at: Timestamp::now(),
+        last_login: Some(Timestamp::now()),
     };
 
     let limits = state.account_limits;
@@ -460,7 +463,7 @@ pub async fn signup(
             limits
                 .signups_per_address_per_hour
                 .map(|limit| (address.as_str(), limit)),
-            Utc::now() - SIGNUP_RATE_WINDOW,
+            Timestamp::now() - SIGNUP_RATE_WINDOW,
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -546,7 +549,7 @@ pub async fn login(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| peer.ip());
     let address = client_address(&headers, peer, limits.trusted_proxy_hops);
-    let minutes = limits.login_lockout.num_minutes();
+    let minutes = limits.login_lockout.as_mins();
     // counted before the password is checked, so a burst of guesses cannot all pass
     if let Some(failures) = limits.login_lockout_failures {
         let claimed = state
@@ -554,7 +557,7 @@ pub async fn login(
             .claim_address_login_attempt(
                 user.id,
                 &address,
-                Utc::now(),
+                Timestamp::now(),
                 failures,
                 limits.login_lockout,
             )
@@ -567,7 +570,7 @@ pub async fn login(
     if let Some(failures) = limits.account_lockout_failures {
         let claimed = state
             .db
-            .claim_login_attempt(user.id, Utc::now(), failures, limits.login_lockout)
+            .claim_login_attempt(user.id, Timestamp::now(), failures, limits.login_lockout)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if !claimed {
@@ -609,7 +612,7 @@ pub async fn login(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
-    user.last_login = Some(Utc::now());
+    user.last_login = Some(Timestamp::now());
     let _ = state.db.update_user(&user).await;
 
     let token = create_jwt(&user)?;
@@ -680,7 +683,7 @@ pub async fn create_org(
     let org = Organization {
         id: Uuid::new_v4(),
         name: req.name,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         max_storage_bytes: req.max_storage_bytes.unwrap_or(10_737_418_240),
         max_assets: req.max_assets.unwrap_or(100),
     };
@@ -791,7 +794,7 @@ mod tests {
         assert_eq!(demo.max_users, Some(500));
         assert_eq!(demo.signups_per_hour, Some(30));
         assert_eq!(demo.login_lockout_failures, Some(5));
-        assert_eq!(demo.login_lockout, chrono::Duration::minutes(20));
+        assert_eq!(demo.login_lockout, SignedDuration::from_mins(20));
 
         let off = AccountLimits::resolve(|name| {
             (name == LOGIN_LOCKOUT_FAILURES_ENV).then(|| "0".to_string())

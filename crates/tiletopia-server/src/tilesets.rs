@@ -442,7 +442,7 @@ impl TilesetBuilder {
         self.current_build.release();
         let _ = tokio::fs::remove_dir_all(&scratch).await;
 
-        tileset.built_at = Some(chrono::Utc::now());
+        tileset.built_at = Some(jiff::Timestamp::now());
         match outcome {
             Ok(size_bytes) => {
                 tileset.status = TilesetStatus::Ready;
@@ -629,7 +629,7 @@ pub async fn upload_tileset(
         argv: tippecanoe_argv(&input, &archive, &layer_name, &temporary_dir(&scratch)),
         layer_name,
         size_bytes: 0,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         started_at: None,
         built_at: None,
         error: None,
