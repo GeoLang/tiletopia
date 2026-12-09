@@ -123,6 +123,8 @@ async fn upload_as_imagery(state: &Arc<AppState>, file: Vec<u8>) -> (StatusCode,
 async fn a_tiled_tiff_far_past_the_old_decode_limit_decodes_in_a_fraction_of_its_size() {
     let state = test_state().await;
     let file = tiled_gray_tiff();
+    // projicio-core parses its EPSG registry once per process, on the first crs lookup
+    geoplumb::Crs::from_epsg(3857).unwrap();
     let baseline = LIVE_BYTES.load(Ordering::Relaxed);
     PEAK_BYTES.store(baseline, Ordering::Relaxed);
     let (status, body) = upload_as_imagery(&state, file).await;

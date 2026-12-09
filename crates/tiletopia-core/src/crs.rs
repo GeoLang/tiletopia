@@ -69,7 +69,7 @@ impl CrsDef {
         }
         .map_err(|error| ReprojError::Projicio(error.to_string()))?;
         if let Some(vertical) = crs.extract_vertical_crs() {
-            return Ok(vertical.coordinate_system.axes[0].unit.conversion_to_si);
+            return Ok(vertical.coordinate_system().axes[0].unit.conversion_to_si);
         }
         let height_axis = match &crs {
             Crs::Geographic(geographic) => geographic.coordinate_system.axes.get(2),
@@ -291,7 +291,7 @@ mod tests {
             y: 0.0,
             z: 0.0,
         };
-        let error = Transformer::new(CrsDef::Wkt("A[".repeat(100_000)), CrsDef::Epsg(4326))
+        let error = Transformer::new(CrsDef::Wkt("GEOGCRS[".repeat(100_000)), CrsDef::Epsg(4326))
             .transform(origin)
             .unwrap_err()
             .to_string();

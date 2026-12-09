@@ -1153,9 +1153,8 @@ dependencies = [
 
 [[package]]
 name = "copc-core"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202b8bbfe2e572eb4db38b5ba78b0c5ae7ecfdf89e3d694c3ddf15cb77ffa8c9"
+version = "0.10.0"
+source = "git+https://github.com/GeoLang/copc-rust.git?branch=wkt-crs#d3157279d8c2673c545d28b5125f8e7ec2ae4d88"
 dependencies = [
  "las 0.10.0",
  "thiserror 2.0.20",
@@ -1163,9 +1162,8 @@ dependencies = [
 
 [[package]]
 name = "copc-reader"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e99790fb79c73248d91e3b12932ad8e5af34e4893042fa7a2ec1fb7001b5ac0f"
+version = "0.10.0"
+source = "git+https://github.com/GeoLang/copc-rust.git?branch=wkt-crs#d3157279d8c2673c545d28b5125f8e7ec2ae4d88"
 dependencies = [
  "byteorder",
  "copc-core",
@@ -2274,6 +2272,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "geolang-geotiff-reader"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d05c3ce4cff4b88e2257cd9dca004271a7b91eff977bb5b0da622999c7c3f20"
+dependencies = [
+ "flate2",
+ "image-webp",
+ "ruzstd",
+ "thiserror 2.0.20",
+ "turbojpeg",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "geometry-predicates"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2282,7 +2295,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3a37db9062285b5fcfc8439ad42d6fd35138636d"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3a2fc25bc95b4a56be345e91e3daaa0701ed62f7"
 dependencies = [
  "base64 0.22.1",
  "copc-core",
@@ -2295,6 +2308,7 @@ dependencies = [
  "nubis-core",
  "png 0.17.16",
  "projicio-core",
+ "rayon",
  "reqwest 0.12.28",
  "rusqlite",
  "ruzstd",
@@ -2307,20 +2321,6 @@ dependencies = [
  "tokio",
  "topoi-core",
  "zarrs",
-]
-
-[[package]]
-name = "geotiff-reader"
-version = "0.1.0"
-source = "git+https://github.com/GeoLang/geotiff-reader?rev=34b82a5b7ca6157de261cb46dcb6389613ab0a09#34b82a5b7ca6157de261cb46dcb6389613ab0a09"
-dependencies = [
- "flate2",
- "image-webp",
- "ruzstd",
- "thiserror 2.0.20",
- "turbojpeg",
- "weezl",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -3386,9 +3386,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -3402,18 +3402,18 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -3531,7 +3531,7 @@ dependencies = [
 [[package]]
 name = "jung-core"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#1c35546e390a7b7ec22e90ff6cfcad0223460882"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2406bd563523686455a5c6f481c58aa8aa336d3"
 dependencies = [
  "jung-mvt",
  "jung-style",
@@ -3544,7 +3544,7 @@ dependencies = [
 [[package]]
 name = "jung-mvt"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#1c35546e390a7b7ec22e90ff6cfcad0223460882"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2406bd563523686455a5c6f481c58aa8aa336d3"
 dependencies = [
  "thiserror 2.0.20",
 ]
@@ -3552,7 +3552,7 @@ dependencies = [
 [[package]]
 name = "jung-style"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#1c35546e390a7b7ec22e90ff6cfcad0223460882"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2406bd563523686455a5c6f481c58aa8aa336d3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5129,10 +5129,12 @@ dependencies = [
 
 [[package]]
 name = "projicio-core"
-version = "0.1.0"
-source = "git+https://github.com/GeoLang/projicio.git?branch=master#91621bb0e8944af000f96b8287f36d3b05188960"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d83cdd0c689d5763821935d8ff7b4773faedadd27b48611cd40872138ec9f2d4"
 dependencies = [
- "geotiff-reader",
+ "geolang-geotiff-reader",
+ "jiff",
  "projicio-epsg-format",
  "serde_json",
  "thiserror 2.0.20",
@@ -5140,8 +5142,9 @@ dependencies = [
 
 [[package]]
 name = "projicio-epsg-format"
-version = "0.1.0"
-source = "git+https://github.com/GeoLang/projicio.git?branch=master#91621bb0e8944af000f96b8287f36d3b05188960"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fb0342dbaa832793e292383f2143ccc1c4f80a641549aee00e6a383c2e3b0f6"
 
 [[package]]
 name = "pulldown-cmark"
@@ -6803,7 +6806,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -6822,10 +6825,10 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#c814f8e3d5f69304e0dbdc832b846a476d46a18b"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#3f50cd27aad0fc5fab789b51bd6e0aaa1e5d502b"
 dependencies = [
  "flate2",
- "geotiff-reader",
+ "geolang-geotiff-reader",
  "thiserror 2.0.20",
 ]
 
@@ -7336,7 +7339,7 @@ dependencies = [
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#c4fc58f0d911483398977e0268ee4acce2ad71c6"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#65a86421abe73ee0b7008ea209c111b887069de2"
 dependencies = [
  "i_overlay 9.2.1",
  "serde",

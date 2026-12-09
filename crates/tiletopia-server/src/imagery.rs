@@ -1757,8 +1757,13 @@ impl Transform for FootprintReproject {
         )
     }
 
-    fn configure(&mut self, input: &Caps, output: &Caps) -> geoplumb::Result<()> {
-        self.reproject.configure(input, output)
+    fn configure(
+        &mut self,
+        input: &Caps,
+        input_extent: Option<Bbox>,
+        output: &Caps,
+    ) -> geoplumb::Result<()> {
+        self.reproject.configure(input, input_extent, output)
     }
 
     fn output_grid(
@@ -2351,6 +2356,7 @@ mod tests {
         footprint_reproject
             .configure(
                 &caps(Crs::from_epsg(32632).unwrap()),
+                None,
                 &caps(Crs::web_mercator()),
             )
             .unwrap();

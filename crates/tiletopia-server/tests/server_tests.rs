@@ -4761,7 +4761,12 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
         let token = bootstrap_editor(&state, "no-field-editor@example.com").await;
         let no_boundary = vec![b'x'; tiletopia_server::upload::MAX_BYTES_AWAITING_FIELD + 1];
 
-        for uri in ["/api/v1/assets", "/api/v1/tilesets"] {
+        let upload_routes: &[&str] = if cfg!(feature = "martin") {
+            &["/api/v1/assets", "/api/v1/tilesets"]
+        } else {
+            &["/api/v1/assets"]
+        };
+        for &uri in upload_routes {
             let req = Request::builder()
                 .method("POST")
                 .uri(uri)
