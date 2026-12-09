@@ -7,7 +7,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{test_state, token};
 use terrano_core::{
-    BandedRaster, CogParams, GeoKeyDirectory, Raster, SampleFormat, write_cog_bands,
+    BandedRaster, CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat,
+    write_cog_bands,
 };
 use tiff::encoder::colortype::{ColorType, Gray8, Gray16, RGB8, RGBA8};
 use tiff::encoder::compression::Lzw;
@@ -942,7 +943,9 @@ async fn a_float_cog_with_nan_nodata_is_served_as_is() {
         origin_y: 47.0,
         pixel_width: 0.001,
         pixel_height: 0.001,
-        deflate: true,
+        compression: Compression::Deflate,
+        predictor: Predictor::None,
+        striped: false,
         nodata: Some(f64::NAN),
         format: SampleFormat::F32,
         palette: None,

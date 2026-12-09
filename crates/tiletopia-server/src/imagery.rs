@@ -25,7 +25,9 @@ use geoplumb::{Engine, Graph, NodeId, RasterBands};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use terrano_core::{CogParams, CogReader, Raster, SampleFormat, TypedBand, write_cog_tiles};
+use terrano_core::{
+    CogParams, CogReader, Compression, Predictor, Raster, SampleFormat, TypedBand, write_cog_tiles,
+};
 use tiff::ColorType;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
@@ -1276,7 +1278,9 @@ fn write_source_cog(
         origin_y: grid.origin_y,
         pixel_width: grid.pixel_width,
         pixel_height: grid.pixel_height,
-        deflate: true,
+        compression: Compression::Deflate,
+        predictor: Predictor::None,
+        striped: false,
         nodata,
         format,
         palette: None,

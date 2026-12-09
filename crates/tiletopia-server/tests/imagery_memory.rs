@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{test_state, token};
-use terrano_core::{CogParams, CogReader, GeoKeyDirectory, SampleFormat, write_cog_tiles};
+use terrano_core::{
+    CogParams, CogReader, Compression, GeoKeyDirectory, Predictor, SampleFormat, write_cog_tiles,
+};
 use tiletopia_server::{AppState, router};
 use tower::ServiceExt;
 
@@ -54,7 +56,9 @@ fn tiled_gray_tiff() -> Vec<u8> {
         origin_y: 47.0,
         pixel_width: 0.0001,
         pixel_height: 0.0001,
-        deflate: true,
+        compression: Compression::Deflate,
+        predictor: Predictor::None,
+        striped: false,
         nodata: None,
         format: SampleFormat::U8,
         palette: None,

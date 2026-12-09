@@ -24,7 +24,7 @@
 //!
 //! `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>`
 //! writes the same engines over a bbox as a deflate web mercator COG through
-//! `geoplumb::export::write_cog`, one 512 px tile at a time. Unlike the tile
+//! `geoplumb::export::write_geotiff`, one 512 px tile at a time. Unlike the tile
 //! route it is auth-gated: one request can cost millions of pixels, so it is
 //! not part of the anonymous read surface.
 //!
@@ -54,7 +54,7 @@ use geoplumb::element::{Source, Transform};
 use geoplumb::elements::{
     BandMath, Composite, Hillshade, ItemMask, Reproject, Slope, StacSearch, StacSrc,
 };
-use geoplumb::export::{COG_TILE_PX, ExportGrid, write_cog};
+use geoplumb::export::{COG_TILE_PX, ExportGrid, TiffOptions, write_geotiff};
 use geoplumb::tile::{XyzTile, render_tile};
 use geoplumb::window::{Bbox, GridSpec, WindowReq};
 use geoplumb::{Engine, Graph, NodeId, RasterBands};
@@ -607,9 +607,9 @@ async fn analysis_export(
         tracing::warn!("analysis export has no temp file: {e}");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })?;
-    // write_cog stops pulling tiles when a client disconnect drops this future
+    // write_geotiff stops pulling tiles when a client disconnect drops this future
     // DEM sources carry no time dimension
-    let mut file = write_cog(engine, node, grid, None, file)
+    let mut file = write_geotiff(engine, node, grid, None, TiffOptions::DEFLATE_COG, file)
         .await
         .map_err(|e| {
             tracing::warn!("analysis export failed: {e}");

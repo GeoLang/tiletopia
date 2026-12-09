@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, Uri, header};
 use common::decode_tile;
-use terrano_core::{CogParams, GeoKeyDirectory, Raster, SampleFormat, write_cog};
+use terrano_core::{
+    CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat, write_cog,
+};
 use tiletopia_core::spatial::geodetic_to_ecef;
 use tiletopia_server::global_terrain::{GlobalTerrain, GlobalTerrainSettings};
 use tiletopia_server::osm_buildings::{OsmBuildings, OsmBuildingsSettings};
@@ -54,7 +56,9 @@ fn float_cog(
         origin_y: origin.1,
         pixel_width: pixel,
         pixel_height: pixel,
-        deflate: true,
+        compression: Compression::Deflate,
+        predictor: Predictor::None,
+        striped: false,
         nodata: None,
         format: SampleFormat::F32,
         palette: None,

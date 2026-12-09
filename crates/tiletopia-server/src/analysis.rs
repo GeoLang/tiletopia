@@ -520,6 +520,7 @@ async fn terrain_engine(
         grid.envelope.min_x,
         grid.envelope.max_y,
         grid.cell_size_m,
+        None,
     );
     tokio::task::spawn_blocking(move || -> geoplumb::Result<TerrainEngine> {
         let mut graph = Graph::new();
@@ -553,6 +554,7 @@ fn onto_lonlat(
             window.bbox.min_x,
             window.bbox.max_y,
             window.resolution,
+            None,
         )),
     )
 }
