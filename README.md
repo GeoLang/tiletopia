@@ -3,9 +3,10 @@
 [![CI](https://github.com/GeoLang/tiletopia/actions/workflows/ci.yml/badge.svg)](https://github.com/GeoLang/tiletopia/actions)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 
-TileTopia is a self-hosted 3D Tiles server. It tiles point clouds, meshes,
-IFC and vector files, serves terrain and imagery, and exposes assets to
-CesiumJS through its REST and Ion-compatible APIs.
+TileTopia is a self-hosted 3D Tiles server. It tiles point clouds, meshes and
+vector files, serves terrain, and exposes assets to CesiumJS through its REST
+and Ion-compatible APIs. The current source adds imagery endpoints and IFC
+coordination tools that postdate the `v0.4.4` image.
 
 ## Quick Start
 

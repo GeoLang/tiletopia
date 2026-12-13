@@ -323,7 +323,10 @@ Tagged releases publish `ghcr.io/geolang/tiletopia`, built with the `martin` fea
 docker run -p 3000:3000 -e TILETOPIA_ION_BASE_URL=http://localhost:3000 -e TILETOPIA_JWT_SECRET=$(openssl rand -hex 32) -v /path/to/data:/data ghcr.io/geolang/tiletopia
 ```
 
-The same releases publish the IDS check sidecar as `ghcr.io/geolang/tiletopia-ids-check`, under the same tag.
+The current release workflow builds the IDS check sidecar as
+`ghcr.io/geolang/tiletopia-ids-check` with the same tag as the server. The
+sidecar and the imagery API postdate `v0.4.4`. Check for both images under
+your chosen tag, or use the source build for those features.
 
 ### Try a point-cloud upload
 
