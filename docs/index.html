@@ -1,81 +1,67 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TileTopia: self-hosted 3D Tiles server</title>
+<meta name="description" content="Self-hosted 3D Tiles server for point clouds, meshes, IFC, and vector data, with quantized-mesh terrain.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--heading:#f0f6fc;--accent:#58a6ff;--accent2:#3fb950;--muted:#8b949e;--red:#f85149}
-body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.container{max-width:1100px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--border);padding:64px 0 40px;text-align:center}
-header h1{font-size:3.5rem;color:var(--heading);margin-bottom:12px}
-header .tagline{font-size:1.3rem;color:var(--muted);max-width:750px;margin:0 auto}
-.badges{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-.badges img{height:24px}
-.hero{display:flex;gap:16px;justify-content:center;margin-top:28px;flex-wrap:wrap}
-.hero a{background:var(--accent);color:#fff;padding:12px 28px;border-radius:6px;font-weight:600;font-size:1rem;transition:opacity .2s}
-.hero a:hover{text-decoration:none;opacity:.85}
-.hero a.secondary{background:var(--card);border:1px solid var(--border)}
-section{padding:56px 0}
-section h2{font-size:1.9rem;color:var(--heading);margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h3{color:var(--heading);margin-bottom:8px;font-size:1.1rem}
-.card ul{list-style:none;padding:0;margin:0}
-.card ul li{padding:3px 0;color:var(--text);font-size:.9rem}
-.card ul li::before{content:"✓ ";color:var(--accent2);font-weight:bold}
-code{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:.85em;color:#f0f6fc}
-pre{background:#1c2128;border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:.85rem;color:#f0f6fc;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin:12px 0}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:.9rem}
-th{color:var(--heading);background:var(--card);position:sticky;top:0}
-td:nth-child(2){color:var(--accent2);font-weight:600}
-td:nth-child(3){color:var(--muted)}
-.exclusive{background:#1a2332;border-left:3px solid var(--accent)}
-footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color:var(--muted);font-size:.85rem}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:24px}
-.stat{text-align:center;padding:20px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.stat .num{font-size:2rem;color:var(--heading);font-weight:bold}
-.stat .label{color:var(--muted);font-size:.85rem;margin-top:4px}
-@media(max-width:600px){header h1{font-size:2.2rem}.grid{grid-template-columns:1fr}}
-/* Lightbox */
-.showcase-img{cursor:pointer;transition:transform .15s,box-shadow .15s}
-.showcase-img:hover{transform:scale(1.02);box-shadow:0 4px 20px rgba(88,166,255,.3)}
-#lightbox{display:none;position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:9999;justify-content:center;align-items:center;cursor:zoom-out}
-#lightbox.active{display:flex}
-#lightbox img{max-width:92vw;max-height:90vh;border-radius:8px;box-shadow:0 0 40px rgba(0,0,0,.8)}
-#lightbox .close-btn{position:absolute;top:16px;right:24px;color:#fff;font-size:2rem;cursor:pointer;opacity:.7;transition:opacity .2s}
-#lightbox .close-btn:hover{opacity:1}
+.screenshot-button { display: block; width: 100%; padding: 0; border: 0; border-radius: .5rem; background: transparent; cursor: zoom-in; }
+.screenshot-button img { display: block; width: 100%; border: 1px solid var(--border); border-radius: inherit; }
+.screenshot-caption { margin-top: .5rem; color: var(--muted); text-align: center; font-size: .85rem; }
+#lightbox { max-width: calc(100vw - 2rem); max-height: calc(100dvh - 2rem); padding: 1rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--surface); }
+#lightbox::backdrop { background: rgb(0 0 0 / 85%); }
+#lightbox .lightbox-image { display: block; max-height: calc(100dvh - 8rem); margin-top: .75rem; }
+#lightbox form { text-align: end; }
 </style>
 </head>
 <body>
-<header>
-<div class="container">
-<h1>TileTopia</h1>
-<p class="tagline">Self-hosted 3D Tiles server, an open-source alternative to Cesium Ion. It tiles point clouds, meshes, IFC and vector files, and serves quantized-mesh terrain.</p>
-<div class="badges">
-<img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License">
-<img src="https://img.shields.io/badge/3D_Tiles-1.1-green" alt="3D Tiles">
-<img src="https://img.shields.io/badge/Rust-2024-orange" alt="Rust">
-<img src="https://github.com/GeoLang/tiletopia/actions/workflows/ci.yml/badge.svg" alt="CI">
-</div>
-<div class="hero">
-<a href="https://github.com/GeoLang/tiletopia">GitHub</a>
-<a href="https://github.com/GeoLang/tiletopia#quick-start" class="secondary">Quick Start</a>
-<a href="#comparison" class="secondary">vs Competitors</a>
-<a href="./api/" class="secondary">API docs</a>
-</div>
-<div class="stats">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">TileTopia</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#input-formats">Input formats</a>
+            <a href="#quickstart">Quick start</a>
+            <a class="nav-source" href="https://github.com/GeoLang/tiletopia">GitHub</a>
+        </div>
+    </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>TileTopia</span></h1>
+        <p class="hero-sub">Self-hosted 3D Tiles server for point clouds, meshes, IFC, and vector data, with quantized-mesh terrain.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#quickstart">Quick start</a>
+            <a class="btn" href="#bim">BIM coordination</a>
+            <a class="btn" href="#comparison">Cesium Ion comparison</a>
+            <a class="btn" href="./api/">API docs</a>
+        </div>
+        <div class="stats">
 <div class="stat"><div class="num">6</div><div class="label">Rust crates</div></div>
 <div class="stat"><div class="num">1.1</div><div class="label">OGC 3D Tiles</div></div>
 </div>
-</div>
-</header>
+    </div>
+</section>
 
-<section>
+<section id="bim">
+<div class="container">
+<h2>BIM coordination</h2>
+<ul>
+<li>Convert IFC and IFCZIP models to georeferenced 3D Tiles.</li>
+<li>Inspect element properties, compare revisions, and exchange BCF 3.0 issues.</li>
+<li>Cut sections, export to DXF, and validate against IDS with the optional sidecar.</li>
+</ul>
+<p>Check your container image tag for IFC coordination support.</p>
+<p><a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#model-coordination">Model coordination reference</a></p>
+</div>
+</section>
+
+<section id="features">
 <div class="container">
 <h2>Features</h2>
 <div class="grid">
@@ -164,8 +150,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <div class="container">
 <h2>Compared with Cesium Ion</h2>
 <p style="color:var(--muted);margin-bottom:20px">What this server does today. Also working and not in the table: STAC search, COG windows, webhook delivery, scheduled jobs, kriging, geoprocessing, elevation, terrain analysis, static maps and API keys.</p>
-<div style="overflow-x:auto">
-<table>
+<div aria-label="Compared with Cesium Ion" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Capability</th><th>TileTopia</th><th>Cesium Ion</th></tr>
 </thead>
@@ -180,10 +165,8 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td>Self-hosting</td><td>AGPL-3.0 binary or Docker image</td><td>Cesium ion Self-Hosted, for commercial buyers, on Kubernetes</td></tr>
 <tr><td>Presence, cursors, chat</td><td>WebSocket relay</td><td>Not found in Ion's docs</td></tr>
 </tbody>
-</table>
-</div>
+</table></div>
 <p style="margin-top:16px;color:var(--muted);font-size:.85rem">TileTopia is one AGPL binary you run. What answers fixed example data is listed under "What does not work". The Cesium Ion column was read on 2026-11-04 from <a href="https://cesium.com/learn/3d-tiling/tiler-data-formats/">tiler data formats</a>, <a href="https://cesium.com/platform/cesium-ion/pricing/">pricing</a> and the <a href="https://cesium.com/blog/">Cesium blog</a>.</p>
-
 <div class="grid" style="margin-top:28px">
 <div class="card">
 <h3>vs Cesium Ion</h3>
@@ -209,14 +192,14 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <section>
 <div class="container">
 <h2>Feature Showcase</h2>
-<div class="grid" style="grid-template-columns:1fr 1fr;gap:24px;margin-bottom:24px">
+<div class="grid">
 <div>
-<img class="showcase-img" src="screenshots/3d-viewer.png" alt="3D Globe Viewer with CesiumJS" style="width:100%;border-radius:8px;border:1px solid var(--border)">
-<p style="color:var(--muted);font-size:.85rem;margin-top:8px;text-align:center">CesiumJS dashboard streaming 3D Tiles from this server</p>
+<button type="button" class="screenshot-button" aria-label="Enlarge 3D Globe Viewer with CesiumJS"><img alt="3D Globe Viewer with CesiumJS" src="screenshots/3d-viewer.png"></button>
+<p class="screenshot-caption">CesiumJS dashboard streaming 3D Tiles from this server</p>
 </div>
 <div>
-<img class="showcase-img" src="screenshots/catalog-overview.png" alt="Asset catalog" style="width:100%;border-radius:8px;border:1px solid var(--border)">
-<p style="color:var(--muted);font-size:.85rem;margin-top:8px;text-align:center">Asset catalog in the dashboard</p>
+<button type="button" class="screenshot-button" aria-label="Enlarge Asset catalog"><img alt="Asset catalog" src="screenshots/catalog-overview.png"></button>
+<p class="screenshot-caption">Asset catalog in the dashboard</p>
 </div>
 </div>
 </div>
@@ -241,7 +224,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <section>
 <div class="container">
 <h2>REST API</h2>
-<table>
+<div aria-label="REST API" class="table-scroll" role="region" tabindex="0"><table>
 <tr><th>Method</th><th>Endpoint</th><th>Description</th></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/health</code></td><td>Health check</td></tr>
 <tr><td><code>POST</code></td><td><code>/api/v1/auth/signup</code></td><td>New viewer account, answers a JWT</td></tr>
@@ -259,24 +242,31 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/bundles</code></td><td>Prebuilt terrain bundles</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png</code></td><td>Hillshade, slope or ndvi tiles</td></tr>
 <tr><td><code>GET</code></td><td><code>/metrics</code></td><td>Prometheus metrics</td></tr>
-</table>
-<p style="margin-top:12px;color:var(--muted);font-size:.85rem">Other <code>/api/v1/*</code> routes that work on request input: STAC search proxies an upstream catalog, COG windows read range requests, static maps render the DEM, geostatistics interpolates posted samples, geoprocessing runs buffers, simplification and overlays, webhooks deliver HMAC-signed events, the scheduler runs the jobs it stores, and API keys authenticate read routes. Routes that answer fixed example data are listed under "What does not work" above and in the README.</p>
+</table></div>
+<h3>Additional API services</h3>
+<ul>
+<li>STAC search, COG range reads, and static DEM maps.</li>
+<li>Sample interpolation, buffers, simplification, and overlays.</li>
+<li>HMAC-signed webhooks, scheduled jobs, and API keys for read routes.</li>
+</ul>
+<p>See the <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md">API reference</a> for route limits and sample responses.</p>
 </div>
 </section>
 
 <section>
 <div class="container">
 <h2>Chat Agent</h2>
-<p style="color:var(--muted)">The chat agent is not part of this server. <a href="https://github.com/GeoLang/sibyl">sibyl</a> runs the agent loop against an OpenAI-compatible LLM endpoint and keeps sessions in SQLite, the <a href="https://github.com/GeoLang/geolang">GeoLang API</a> runs the geospatial tools, and <a href="https://github.com/GeoLang/viewtopia">ViewTopia</a> is the viewer it drives. This repository's dashboard has no agent chat. Its only chat is the message box in the collaboration panel, sent over the realtime websocket.</p>
+<p><a href="/sibyl/">Sibyl</a> runs the agent loop with an OpenAI-compatible model and stores sessions in SQLite. The <a href="/geolang/">GeoLang API</a> executes tools, and <a href="/viewtopia/">ViewTopia</a> displays results.</p>
+<p>TileTopia's collaboration panel provides room chat over WebSocket. Open ViewTopia for agent chat.</p>
 </div>
 </section>
 
-<section>
+<section id="quickstart">
 <div class="container">
 <h2>Quick Start</h2>
 <pre># Build from source
 git clone https://github.com/GeoLang/tiletopia.git
-cd tiletopia && cargo build --release
+cd tiletopia &amp;&amp; cargo build --release
 
 # Tile a point cloud
 tiletopia tile --input scan.las --output ./tileset
@@ -289,7 +279,7 @@ docker run -p 3000:3000 -e TILETOPIA_ION_BASE_URL=http://localhost:3000 -e TILET
 </div>
 </section>
 
-<section style="background:#111827">
+<section>
 <div class="container">
 <h2>ViewTopia Web Viewer</h2>
 <p style="color:var(--muted);margin-bottom:20px">The GeoLang web viewer, in its own repository. Cesium and MapLibre renderers with a deck.gl overlay and a Leaflet map tab, a chat agent, and GIS tool panels.</p>
@@ -338,34 +328,49 @@ docker run -p 3000:3000 -e TILETOPIA_ION_BASE_URL=http://localhost:3000 -e TILET
 </ul>
 </div>
 </div>
-<div class="hero" style="margin-top:24px">
-<a href="https://github.com/GeoLang/viewtopia">ViewTopia on GitHub</a>
+<div class="cta" style="margin-top:24px">
+<a class="btn" href="https://github.com/GeoLang/viewtopia">ViewTopia on GitHub</a>
 </div>
 </div>
 </section>
+</main>
 
-<footer>
-<div class="container">
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
 <p>TileTopia is free software under the <a href="https://github.com/GeoLang/tiletopia/blob/master/LICENSE">AGPL-3.0-or-later license</a>.</p>
-<p>&copy; 2026 Grok Image Compression Inc.</p>
-</div>
+<p>© 2026 Grok Image Compression Inc.</p>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/tiletopia/actions/workflows/ci.yml">CI status</a>
+        </div>
+    </div>
 </footer>
-
-<div id="lightbox"><span class="close-btn">&times;</span><img src="" alt=""></div>
+<dialog id="lightbox" aria-label="TileTopia screenshot">
+    <form method="dialog">
+        <button class="btn" autofocus>Close</button>
+    </form>
+    <img class="lightbox-image" alt="">
+</dialog>
 <script>
-(function(){
-  const lb=document.getElementById('lightbox');
-  const lbImg=lb.querySelector('img');
-  document.querySelectorAll('.showcase-img').forEach(img=>{
-    img.addEventListener('click',()=>{
-      lbImg.src=img.src;
-      lbImg.alt=img.alt;
-      lb.classList.add('active');
+    const lightbox = document.querySelector('#lightbox');
+    const enlarged = lightbox.querySelector('.lightbox-image');
+
+    for (const button of document.querySelectorAll('.screenshot-button')) {
+        button.addEventListener('click', () => {
+            const image = button.querySelector('img');
+            enlarged.src = image.src;
+            enlarged.alt = image.alt;
+            lightbox.showModal();
+        });
+    }
+
+    lightbox.addEventListener('click', (event) => {
+        if (event.target === lightbox) {
+            lightbox.close();
+        }
     });
-  });
-  lb.addEventListener('click',()=>lb.classList.remove('active'));
-  document.addEventListener('keydown',e=>{if(e.key==='Escape')lb.classList.remove('active');});
-})();
 </script>
 </body>
 </html>
