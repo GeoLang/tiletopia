@@ -167,6 +167,7 @@ type Ring = Vec<[f64; 3]>;
 
 fn rings_of(polygon: &Value) -> Vec<Ring> {
     assert_eq!(polygon["elementId"], WALL);
+    assert_eq!(polygon["ifcClass"], "IfcWall");
     serde_json::from_value(polygon["rings"].clone()).unwrap()
 }
 

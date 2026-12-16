@@ -1512,6 +1512,15 @@ pub(crate) async fn known_global_ids(
     Ok(known)
 }
 
+pub(crate) async fn classes_by_global_id(
+    connection: &mut SqliteConnection,
+) -> Result<HashMap<String, String>, sqlx::Error> {
+    sqlx::query_as("SELECT global_id, class FROM elements")
+        .fetch_all(connection)
+        .await
+        .map(|rows: Vec<(String, String)>| rows.into_iter().collect())
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct ComparableValue {
     text: Option<String>,

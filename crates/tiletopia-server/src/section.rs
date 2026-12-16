@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tiletopia_ingest::MeshData;
 
 use crate::dxf_export::{mesh_source, read_meshes_in_tileset_frame};
+use crate::element_store::{classes_by_global_id, open_store};
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
 use crate::ion_compat::IonError;
 use crate::{AppState, may_view_asset};
@@ -850,11 +851,25 @@ async fn get_section(
         return Err(not_ifc_section(&id, &source.extension));
     }
 
+    let store = open_store(&state.data_dir.join(asset.id.to_string()))
+        .await
+        .map_err(|error| server_failure("the element store could not be opened", error))?;
+    let classes = match store {
+        Some(mut connection) => classes_by_global_id(&mut connection)
+            .await
+            .map_err(|error| server_failure("the element classes could not be read", error))?,
+        None => HashMap::new(),
+    };
+
     // the mesh readers hold the whole model in memory, the same load an upload's preparation budgets for
     let build_slot = state.elevation_store.build_slot().await;
     let section = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        let meshes = read_meshes_in_tileset_frame(&source.job, &source.extension)?;
+        let mut meshes = read_meshes_in_tileset_frame(&source.job, &source.extension)?;
+        for mesh in &mut meshes {
+            let class = mesh.asset_id.as_deref().and_then(|id| classes.get(id));
+            mesh.class = class.cloned();
+        }
         Ok::<_, String>(match (plane, axis_cut) {
             (Some((normal, offset)), _) => section_on_plane(&meshes, normal, offset),
             (None, Some((axis, position))) => section_of(&meshes, axis, position),

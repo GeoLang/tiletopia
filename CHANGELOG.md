@@ -438,6 +438,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-15: `GET /v1/assets/{id}/section` answers each polygon's `ifcClass`
+  from the element store, where it was always null.
 - 2026-12-01: a stored timestamp that is not RFC 3339 panics naming the value,
   where a required one read as 1970-01-01 and an optional one as absent.
 - 2026-11-05: an IFC placed by a map conversion to a projected CRS, too wide for
