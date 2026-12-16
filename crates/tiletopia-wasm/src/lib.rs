@@ -17,7 +17,7 @@ use tiletopia_ingest::ifc_elements::{
 use tiletopia_ingest::ifc_property_write::{
     PropertyLiteral, SetProperty, rewrite_property, set_property_of_elements,
 };
-use tiletopia_ingest::ifc_reader::{IfcElements, read_elements_with_progress};
+use tiletopia_ingest::ifc_reader::{IfcElements, Rooms, read_elements_with_progress};
 use wasm_bindgen::prelude::*;
 
 #[cfg(target_family = "wasm")]
@@ -258,7 +258,7 @@ fn model_of(
         mut meshes,
         dropped,
         scan,
-    } = read_elements_with_progress(&source, MOST_MESH_BYTES, |fraction_meshed| {
+    } = read_elements_with_progress(&source, MOST_MESH_BYTES, Rooms::Meshed, |fraction_meshed| {
         on_progress(Step::Shapes, Some(fraction_meshed));
     })
     .map_err(|error| error.to_string())?;
@@ -444,6 +444,24 @@ END-ISO-10303-21;
         });
         assert!((world[0] - 6_378_148.25).abs() < 0.01, "{world:?}");
         assert!(world[1].abs() < 0.01 && world[2].abs() < 0.01, "{world:?}");
+    }
+
+    #[test]
+    fn a_room_has_a_shape_and_a_location() {
+        let room = "#120=IFCSPACE('0Space0000000000000000',$,'Kitchen',$,$,#20,#51,$,.ELEMENT.,.SPACE.,$);\n\
+                    #121=IFCRELAGGREGATES('0Rel6',$,$,$,#4,(#120));\nENDSEC;\nEND-ISO";
+        let source = WALL_FAR_FROM_ZERO_IFC.replace("ENDSEC;\nEND-ISO", room);
+
+        let model = model_of(source.into_bytes(), None, |_, _| {}).unwrap();
+
+        let elements: Vec<Value> = serde_json::from_str(&model.elements).unwrap();
+        let kitchen = elements
+            .iter()
+            .find(|element| element["id"] == "0Space0000000000000000")
+            .expect("the room is listed");
+        let volume = kitchen["shape"]["volume"].as_f64().unwrap();
+        assert!((volume - 4.0 * 0.3 * 2.5).abs() < 1e-3, "{volume}");
+        assert!(kitchen["location"].is_object(), "{kitchen:?}");
     }
 
     #[test]

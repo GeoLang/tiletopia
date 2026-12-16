@@ -11,6 +11,7 @@ pub mod gltf_reader;
 pub mod hgt_reader;
 pub mod ifc_edit;
 pub mod ifc_elements;
+mod ifc_openings;
 pub mod ifc_property_write;
 pub mod ifc_reader;
 pub mod ifc_split;

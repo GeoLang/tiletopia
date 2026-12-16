@@ -73,8 +73,8 @@ dae-parser = "0.11"
 percent-encoding = "2"
 
 # IFC geometry
-ifc-lite-core = "28.2"
-ifc-lite-geometry = "28.2"
+ifc-lite-core = "35.0"
+ifc-lite-geometry = "35.0"
 
 # XML parsing (CityGML, KML)
 quick-xml = "0.41"
@@ -87,7 +87,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 
 # IFC property and quantity decoding, its version has to match ifc-lite-core
-ifc-lite-processing = "28.2"
+ifc-lite-processing = "35.0"
 
 # KHR_texture_basisu tile textures
 basisu_c_sys = { version = "0.9", features = ["encoder", "extra"] }

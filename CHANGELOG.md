@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-16: IFC geometry is read with ifc-lite 35.0, up from 28.2, and each opening is cut out of its element with ifc-lite's exact subtraction. An opening with a step in it leaves the step, a recess leaves the wall behind it, and no sheet with no thickness stays over a doorway. An opening that only touches its wall no longer counts as lost geometry, and a failed cut is reported with its reason.
+- 2026-12-16: `read_elements_with_progress` takes `Rooms`. tiletopia-wasm passes `Rooms::Meshed`, so an IfcSpace has a mesh, a shape and a location in the browser. The server and the CLI still leave rooms out.
 - 2026-12-15: serde_json is locked to 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - 2026-12-15: an IFC is meshed in chunks of up to 256 elements, where a chunk was at most one element per CPU core. ifc-lite searches the file for `IFCPROJECT` once per decoder, and each chunk starts new decoders.
 - 2026-12-15: tiletopia-core's Basis encoder is behind its `ktx2` feature, on by default and in the server and the CLI. The `image` crate is built without AVIF, which it could only encode.

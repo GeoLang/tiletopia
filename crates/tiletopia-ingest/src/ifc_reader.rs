@@ -3,6 +3,7 @@
 use crate::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code};
 use crate::dxf_reader::cross;
 use crate::ifc_elements::{IfcScan, RelationRecord, ScannedRelation, ScannedSpan};
+use crate::ifc_openings::cut_openings;
 use crate::{BYTES_HELD_PER_MESH, BYTES_HELD_PER_VERTEX, IngestError, MeshData};
 use ifc_lite_core::{
     AttributeValue, EXPORTER_STRATUM_ALIASES, EntityDecoder, EntityIndex, EntityScanner,
@@ -11,7 +12,8 @@ use ifc_lite_core::{
 };
 use ifc_lite_geometry::representation::{Select, product_shape};
 use ifc_lite_geometry::{
-    GeometryRouter, Mesh, SubMeshCollection, format_unsupported_breakdown, resolve_void_index,
+    BoolFailureReason, GeometryRouter, Mesh, SubMeshCollection, format_unsupported_breakdown,
+    resolve_void_index,
 };
 use ifc_lite_processing::prepass::{PrepassSpans, ResolveOptions, resolve_prepass};
 use ifc_lite_processing::style::{
@@ -96,6 +98,7 @@ pub fn for_each_mesh_batch(
     stream_ifc_meshes(
         source,
         max_bytes_held,
+        Rooms::LeftOut,
         true,
         |_fraction_meshed| {},
         on_batch,
@@ -252,6 +255,7 @@ pub(crate) struct ScannedIfc {
     pub scan: IfcScan,
     style_spans: PrepassSpans,
     geometry_jobs: Vec<GeometryJob>,
+    room_jobs: Vec<GeometryJob>,
     void_spans: Vec<(u32, usize, usize)>,
     aggregate_spans: Vec<(u32, usize, usize)>,
 }
@@ -272,6 +276,7 @@ pub(crate) fn scan_ifc(source: &[u8]) -> ScannedIfc {
     let mut products = Vec::new();
     let mut relations = Vec::new();
     let mut geometry_jobs = Vec::new();
+    let mut room_jobs = Vec::new();
     let mut void_spans = Vec::new();
     let mut aggregate_spans = Vec::new();
     let mut georef_types = Vec::new();
@@ -330,8 +335,11 @@ pub(crate) fn scan_ifc(source: &[u8]) -> ScannedIfc {
             continue;
         }
         // ifc-lite meshes these volumes as solids that fill the rooms and holes they describe
+        if ifc_type.is_subtype_of(IfcType::IfcSpace) {
+            room_jobs.push(GeometryJob { id, ifc_type });
+            continue;
+        }
         if ifc_type.is_subtype_of(IfcType::IfcOpeningElement)
-            || ifc_type.is_subtype_of(IfcType::IfcSpace)
             || ifc_type.is_subtype_of(IfcType::IfcSpatialZone)
         {
             continue;
@@ -348,12 +356,22 @@ pub(crate) fn scan_ifc(source: &[u8]) -> ScannedIfc {
         },
         style_spans,
         geometry_jobs,
+        room_jobs,
         void_spans,
         aggregate_spans,
     }
 }
 
 const WORKER_DECODED_ENTITIES: usize = 1 << 14;
+
+fn left_the_right_shape(reason: &BoolFailureReason) -> bool {
+    match reason {
+        BoolFailureReason::NoBoundsOverlap => true,
+        // ifc-lite has no reason of its own for a cut it kept with an open edge
+        BoolFailureReason::KernelError(message) => message.starts_with("open topology"),
+        _ => false,
+    }
+}
 
 fn mesh_geometry(
     decoder: &mut EntityDecoder<'_>,
@@ -378,15 +396,23 @@ fn mesh_geometry(
         .get(&job.id)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let outcome = if openings.is_empty() {
-        router.process_element_with_submeshes(&entity, decoder)
-    } else {
-        router.process_element_with_submeshes_and_voids(&entity, decoder, void_index)
-    };
+    let outcome = router
+        .process_element_with_submeshes(&entity, decoder)
+        .map(|mut parts| {
+            // process_element_with_submeshes_and_voids cuts the bounding box of an opening with a step in it
+            let opening_cuts = cut_openings(&mut parts, openings, router, decoder);
+            (parts, opening_cuts)
+        });
     let unsupported_items = router.take_unsupported_items();
-    let failed_cuts: usize = router.take_csg_failures().values().map(Vec::len).sum();
-    let parts = match outcome {
-        Ok(parts) => parts,
+    let failed_clips: Vec<String> = router
+        .take_csg_failures()
+        .into_values()
+        .flatten()
+        .filter(|failure| !left_the_right_shape(&failure.reason))
+        .map(|failure| failure.reason.to_string())
+        .collect();
+    let (parts, opening_cuts) = match outcome {
+        Ok(cut) => cut,
         Err(error) => {
             return MeshOutcome {
                 id: job.id,
@@ -395,8 +421,9 @@ fn mesh_geometry(
             };
         }
     };
+    let failed_cuts = [opening_cuts.failures, failed_clips].concat();
     let meshed_nothing = parts.sub_meshes.iter().all(|part| part.mesh.is_empty())
-        && !router.host_consumed_by_void(job.id)
+        && !opening_cuts.removed_everything
         && product_shape(&entity, decoder)
             .ok()
             .flatten()
@@ -408,11 +435,12 @@ fn mesh_geometry(
             job.ifc_type.name(),
             job.id
         ))
-    } else if failed_cuts > 0 {
+    } else if !failed_cuts.is_empty() {
         Some(format!(
-            "{} #{}: {failed_cuts} opening cuts failed",
+            "{} #{}: cuts failed: {}",
             job.ifc_type.name(),
-            job.id
+            job.id,
+            failed_cuts.join(", ")
         ))
     } else if meshed_nothing {
         Some(format!("{} #{}: no triangles", job.ifc_type.name(), job.id))
@@ -466,18 +494,31 @@ fn mesh_geometry(
 }
 
 pub fn read_elements(source: &[u8], max_bytes_held: u64) -> Result<IfcElements, IngestError> {
-    read_elements_with_progress(source, max_bytes_held, |_fraction_meshed| {})
+    read_elements_with_progress(
+        source,
+        max_bytes_held,
+        Rooms::LeftOut,
+        |_fraction_meshed| {},
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rooms {
+    LeftOut,
+    Meshed,
 }
 
 pub fn read_elements_with_progress(
     source: &[u8],
     max_bytes_held: u64,
+    rooms: Rooms,
     on_progress: impl FnMut(f64),
 ) -> Result<IfcElements, IngestError> {
     let mut meshes = Vec::new();
     let read = stream_ifc_meshes(
         source,
         max_bytes_held,
+        rooms,
         false,
         on_progress,
         |_scan, batch| {
@@ -504,6 +545,7 @@ const MOST_JOBS_PER_CHUNK: u64 = 256;
 fn stream_ifc_meshes(
     source: &[u8],
     max_bytes_held: u64,
+    rooms: Rooms,
     hand_off_full_batches: bool,
     mut on_progress: impl FnMut(f64),
     mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
@@ -547,7 +589,10 @@ fn stream_ifc_meshes(
 
     let dedup = GeometryRouter::new_dedup_cache();
     let mapped = GeometryRouter::new_mapped_item_cache();
-    let jobs = scanned.geometry_jobs;
+    let mut jobs = scanned.geometry_jobs;
+    if rooms == Rooms::Meshed {
+        jobs.extend(scanned.room_jobs);
+    }
     let scan = scanned.scan;
     let element_material_colors = &styles.element_material_colors;
     let mesh_chunk = |chunk: &[GeometryJob]| -> Vec<MeshOutcome> {
@@ -1439,6 +1484,214 @@ END-ISO-10303-21;
         assert_ne!(cut[0].indices.len(), uncut[0].indices.len());
         assert!((volume(&uncut[0]) - 3.0).abs() < 0.01);
         assert!((volume(&uncut[0]) - volume(&cut[0]) - 0.54).abs() < 0.04);
+    }
+
+    fn surface_area(mesh: &MeshData) -> f64 {
+        let triangles = mesh.indices.as_chunks::<3>().0.iter();
+        triangles
+            .map(|triangle| {
+                let [first, second, third] = triangle.map(|index| mesh.positions[index as usize]);
+                let along = |end: [f64; 3]| std::array::from_fn(|axis| end[axis] - first[axis]);
+                let normal = cross(along(second), along(third));
+                normal.iter().map(|part| part * part).sum::<f64>().sqrt() / 2.0
+            })
+            .sum()
+    }
+
+    struct Cuboid {
+        low: [f64; 3],
+        high: [f64; 3],
+    }
+
+    fn ifc_of_wall_with(opening: &[Cuboid]) -> Vec<u8> {
+        let mut data = format!("{PROJECT_IN_METRES}{WALL}{OPENING_VOIDS_WALL}");
+        let mut solid_ids = Vec::new();
+        for (index, Cuboid { low, high }) in opening.iter().enumerate() {
+            let id = 1000 + index * 10;
+            let [width, depth, height] = std::array::from_fn(|axis| high[axis] - low[axis]);
+            let [x, y] = [low[0] + width / 2.0, low[1] + depth / 2.0];
+            data.push_str(&format!(
+                "#{id}=IFCEXTRUDEDAREASOLID(#{},#{},#42,{height:?});\n\
+                 #{}=IFCRECTANGLEPROFILEDEF(.AREA.,$,#31,{width:?},{depth:?});\n\
+                 #{}=IFCAXIS2PLACEMENT3D(#{},$,$);\n\
+                 #{}=IFCCARTESIANPOINT(({x:?},{y:?},{:?}));\n",
+                id + 1,
+                id + 2,
+                id + 1,
+                id + 2,
+                id + 3,
+                id + 3,
+                low[2],
+            ));
+            solid_ids.push(format!("#{id}"));
+        }
+        data.push_str(&format!(
+            "#900=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',({}));\n\
+             #901=IFCPRODUCTDEFINITIONSHAPE($,$,(#900));\n\
+             #200=IFCOPENINGELEMENT('0Opening00000000000000',$,'Window',$,$,#20,#901,$,.OPENING.);\n",
+            solid_ids.join(",")
+        ));
+        ifc_file(&data)
+    }
+
+    fn wall_cut_by(opening: &[Cuboid]) -> IfcElements {
+        read_elements(&ifc_of_wall_with(opening), u64::MAX).unwrap()
+    }
+
+    const UNCUT_WALL_AREA: f64 = 2.0 * (4.0 * 2.5 + 4.0 * 0.3 + 2.5 * 0.3);
+
+    #[track_caller]
+    fn assert_one_wall_of(elements: &IfcElements, expected_volume: f64, expected_area: f64) {
+        assert_eq!(elements.dropped.first_reasons, Vec::<String>::new());
+        assert_eq!(elements.meshes.len(), 1);
+        let wall = &elements.meshes[0];
+        assert!(
+            (volume(wall) - expected_volume).abs() < 0.005,
+            "volume {}",
+            volume(wall)
+        );
+        assert!(
+            (surface_area(wall) - expected_area).abs() < 0.03,
+            "area {}",
+            surface_area(wall)
+        );
+    }
+
+    #[test]
+    fn a_stepped_opening_leaves_its_step_in_the_wall() {
+        let narrow_front = Cuboid {
+            low: [-0.5, -0.4, 0.5],
+            high: [0.5, -0.05, 1.5],
+        };
+        let wide_back = Cuboid {
+            low: [-0.8, -0.05, 0.5],
+            high: [0.8, 0.4, 1.5],
+        };
+
+        let elements = wall_cut_by(&[narrow_front, wide_back]);
+
+        let sides_of_the_hole = 2.0 * (1.0 + 1.0) * 0.1 + 2.0 * (1.6 + 1.0) * 0.2;
+        let step = 1.6 - 1.0;
+        let expected_area = UNCUT_WALL_AREA - 1.0 - 1.6 + sides_of_the_hole + step;
+        assert_one_wall_of(&elements, 3.0 - 0.1 - 0.32, expected_area);
+    }
+
+    #[test]
+    fn an_opening_through_part_of_the_wall_leaves_the_rest() {
+        let recess = Cuboid {
+            low: [-0.5, 0.0, 0.5],
+            high: [0.5, 0.15, 1.5],
+        };
+
+        let elements = wall_cut_by(&[recess]);
+
+        assert_one_wall_of(&elements, 3.0 - 0.15, UNCUT_WALL_AREA + 4.0 * 0.15);
+    }
+
+    #[test]
+    fn an_opening_of_two_touching_solids_leaves_no_sheet_between_them() {
+        let front = Cuboid {
+            low: [-0.5, -0.4, 0.5],
+            high: [0.5, 0.05, 1.5],
+        };
+        let back = Cuboid {
+            low: [-0.5, 0.05, 0.5],
+            high: [0.5, 0.4, 1.5],
+        };
+
+        let elements = wall_cut_by(&[front, back]);
+
+        assert_one_wall_of(&elements, 3.0 - 0.3, UNCUT_WALL_AREA - 2.0 + 4.0 * 0.3);
+    }
+
+    #[test]
+    fn an_opening_a_hair_short_of_the_walls_faces_leaves_no_sheet_over_it() {
+        let opening = Cuboid {
+            low: [-0.5, -0.149_99, 0.5],
+            high: [0.5, 0.149_99, 1.5],
+        };
+
+        let elements = wall_cut_by(&[opening]);
+
+        assert_one_wall_of(&elements, 3.0 - 0.3, UNCUT_WALL_AREA - 2.0 + 4.0 * 0.3);
+    }
+
+    #[test]
+    fn an_opening_that_only_touches_the_wall_is_no_lost_geometry() {
+        let beside = Cuboid {
+            low: [-0.5, 0.15, 0.5],
+            high: [0.5, 0.4, 1.5],
+        };
+
+        let elements = wall_cut_by(&[beside]);
+
+        assert_one_wall_of(&elements, 3.0, UNCUT_WALL_AREA);
+    }
+
+    #[test]
+    fn an_opening_larger_than_its_wall_leaves_no_wall_and_no_lost_geometry() {
+        let everything = Cuboid {
+            low: [-3.0, -1.0, -1.0],
+            high: [3.0, 1.0, 4.0],
+        };
+
+        let elements = wall_cut_by(&[everything]);
+
+        assert_eq!(elements.meshes.len(), 0);
+        assert_eq!(elements.dropped.count, 0);
+    }
+
+    #[test]
+    fn a_wall_stored_around_its_own_origin_is_cut_where_the_opening_is() {
+        let off_centre = Cuboid {
+            low: [0.6, -0.4, 1.0],
+            high: [1.6, 0.4, 2.0],
+        };
+        let source = ifc_of_wall_with(&[off_centre]);
+        let mut decoder = EntityDecoder::new(&source);
+        // ifc-lite stores every mesh around its own origin in a browser, and native builds have it off
+        let router = GeometryRouter::with_scale_and_local_frame(1.0, true);
+        let wall = decoder.decode_by_id(100).unwrap();
+        let mut parts = router
+            .process_element_with_submeshes(&wall, &mut decoder)
+            .unwrap();
+        assert_ne!(parts.sub_meshes[0].mesh.origin, [0.0; 3]);
+
+        let cuts = cut_openings(&mut parts, &[200], &router, &mut decoder);
+
+        assert_eq!(cuts.failures, Vec::<String>::new());
+        let cut =
+            meshes_of_styled_parts(&parts, |_| None, None, [1.0; 4], String::new(), None).remove(0);
+        assert!((volume(&cut) - (3.0 - 0.3)).abs() < 0.005);
+        let on_the_hole = |position: &[f64; 3]| {
+            let [x, _, z] = *position;
+            (0.59..1.61).contains(&x) && (0.99..2.01).contains(&z)
+        };
+        assert!(cut.positions.iter().filter(|p| on_the_hole(p)).count() >= 8);
+        let lowest = cut.positions.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
+        assert!(lowest.abs() < 1e-3, "{lowest}");
+    }
+
+    #[test]
+    fn rooms_are_meshed_only_when_asked_for() {
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}{WALL}\
+             #401=IFCSPACE('0Space0000000000000000',$,'Room',$,$,#20,#51,$,.ELEMENT.,.SPACE.,$);\n"
+        ));
+        let ids_with = |rooms: Rooms| -> Vec<Option<String>> {
+            let elements = read_elements_with_progress(&source, u64::MAX, rooms, |_| {}).unwrap();
+            elements
+                .meshes
+                .into_iter()
+                .map(|mesh| mesh.asset_id)
+                .collect()
+        };
+
+        assert_eq!(ids_with(Rooms::LeftOut), [Some(WALL_GLOBAL_ID.to_string())]);
+        assert_eq!(
+            ids_with(Rooms::Meshed),
+            [WALL_GLOBAL_ID, "0Space0000000000000000"].map(|id| Some(id.to_string()))
+        );
     }
 
     #[test]

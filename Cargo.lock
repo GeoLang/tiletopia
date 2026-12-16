@@ -2905,15 +2905,6 @@ dependencies = [
 
 [[package]]
 name = "i_float"
-version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c614c2cfc06cfe8809ccc48cd445864502478e673721ca2a05931fc057ec33a0"
-dependencies = [
- "libm",
-]
-
-[[package]]
-name = "i_float"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ecaff1ce29bcacd72cdf581ba6fce636ef4c4e0b2da7e7846dd0137d98141e2"
@@ -2932,12 +2923,6 @@ dependencies = [
 
 [[package]]
 name = "i_key_sort"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c6c58d0c60705e66264ce0f788a69a2f21472aeb8188559e7c8c619dbdc10fa"
-
-[[package]]
-name = "i_key_sort"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
@@ -2953,18 +2938,6 @@ dependencies = [
  "i_shape 1.18.0",
  "i_tree 0.18.0",
  "rayon",
-]
-
-[[package]]
-name = "i_overlay"
-version = "8.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "997dfc291f5192f34b4f3ddc67e60086a27ee9f3b880154933582490c6e218d3"
-dependencies = [
- "i_float 4.1.0",
- "i_key_sort 0.11.0",
- "i_shape 4.0.0",
- "i_tree 0.19.0",
 ]
 
 [[package]]
@@ -2990,15 +2963,6 @@ dependencies = [
 
 [[package]]
 name = "i_shape"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67ec1fc3ad980a24e4761b763bf5bfbf58c1d88be1bffb14654d369d7f420258"
-dependencies = [
- "i_float 4.1.0",
-]
-
-[[package]]
-name = "i_shape"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa1878f91ef7921feaf1b2346253ebc5e661878b22d5715195c1d5dcf0f20ae5"
@@ -3011,12 +2975,6 @@ name = "i_tree"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
-
-[[package]]
-name = "i_tree"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e9d4a992a9fe83130f41ceacceac3bb116a4355dfc9c8d6ecea4f1e4b4c6caf"
 
 [[package]]
 name = "i_tree"
@@ -3205,9 +3163,9 @@ dependencies = [
 
 [[package]]
 name = "ifc-lite-core"
-version = "28.2.0"
+version = "35.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc36b16f6867f7252f64780a92771efe25310b8334e113a286ace817f7327ade"
+checksum = "d0ab9b66b13bb6618f447ecca76bc4ecef05db7e7f560de26f5ab6e463ff1f48"
 dependencies = [
  "bytemuck",
  "fast-float2",
@@ -3222,14 +3180,14 @@ dependencies = [
 
 [[package]]
 name = "ifc-lite-geometry"
-version = "28.2.0"
+version = "35.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d28cecb1f42658edf88031bd226a43f55b2de050fbb0e391de8ec8d0ed392875"
+checksum = "8dba9bc2c6a1bef2ea71e1b07a8e4e5f6600680bae5050c451447d5dfed43e00"
 dependencies = [
  "bnum",
  "earcutr",
  "geometry-predicates",
- "i_overlay 8.1.2",
+ "i_overlay 9.2.1",
  "ifc-lite-core",
  "jpeg-decoder",
  "nalgebra",
@@ -3245,20 +3203,22 @@ dependencies = [
 
 [[package]]
 name = "ifc-lite-processing"
-version = "28.2.0"
+version = "35.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a787fea27c0335cb4e016aeb318cc65a0465e0044aff15ab239388433ae7bf5"
+checksum = "16eeaadd99b98908ebc6add34c0b83b1bb73163e230f39ad037902453af63181"
 dependencies = [
  "ifc-lite-core",
  "ifc-lite-geometry",
+ "libc",
  "nalgebra",
  "png 0.18.1",
  "rayon",
  "rustc-hash",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -8713,6 +8673,7 @@ dependencies = [
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
+ "zopfli",
 ]
 
 [[package]]
@@ -8726,6 +8687,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zstd"
