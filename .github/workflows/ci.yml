@@ -11,7 +11,8 @@ env:
   RUSTFLAGS: -D warnings
   MAGO_VERSION: 1.16.2
   MAGO_SHA256: d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
-  TIPPECANOE_VERSION: 2.79.0
+  MANBY_VERSION: 0.2.20
+  MANBY_SHA256: 9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
   # matches the grokj2k-sys tag in Cargo.toml
   GROK_TAG: v21.1.0
 
@@ -56,24 +57,16 @@ jobs:
           echo "TILETOPIA_MAGO_JAR=$jar" >> "$GITHUB_ENV"
       # the tileset tests skip themselves without this binary, so only the row
       # that installs it builds a real archive
-      - uses: actions/cache@v4
-        if: runner.os == 'Linux'
-        with:
-          path: ${{ runner.temp }}/tippecanoe/bin
-          key: tippecanoe-${{ env.TIPPECANOE_VERSION }}-${{ runner.os }}
-      - name: Install tippecanoe
+      - name: Install manby
         if: runner.os == 'Linux'
         run: |
-          prefix="$RUNNER_TEMP/tippecanoe"
-          if [ ! -x "$prefix/bin/tippecanoe" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libsqlite3-dev zlib1g-dev
-            git clone --depth 1 -b "$TIPPECANOE_VERSION" \
-              https://github.com/felt/tippecanoe.git "$RUNNER_TEMP/tippecanoe-src"
-            make -C "$RUNNER_TEMP/tippecanoe-src" -j"$(nproc)"
-            make -C "$RUNNER_TEMP/tippecanoe-src" install PREFIX="$prefix"
-          fi
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+          archive="$RUNNER_TEMP/manby.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/birkskyum/manby/releases/download/v$MANBY_VERSION/manby-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$MANBY_SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/manby"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/manby" --strip-components=1
+          echo "$RUNNER_TEMP/manby" >> "$GITHUB_PATH"
       - name: Test
         run: cargo test --all --no-fail-fast --no-default-features --features plugin-dylib,ml,martin
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-16: vector tilesets are built with manby 0.2.20 in place of tippecanoe 2.79.0. The tiles are the same, and four million points take 10 s where tippecanoe took 117 s on 8 cores. A FlatGeobuf in a projected CRS builds too. `TILETOPIA_TILESET_MEMORY_MB` is 8192 by default, up from 4096. A server outside the Docker image needs `manby` on `PATH`, and a build still queued from before the update fails and has to be uploaded again.
 - 2026-12-16: IFC geometry is read with ifc-lite 35.0, up from 28.2, and each opening is cut out of its element with ifc-lite's exact subtraction. An opening with a step in it leaves the step, a recess leaves the wall behind it, and no sheet with no thickness stays over a doorway. An opening that only touches its wall no longer counts as lost geometry, and a failed cut is reported with its reason.
 - 2026-12-16: `read_elements_with_progress` takes `Rooms`. tiletopia-wasm passes `Rooms::Meshed`, so an IfcSpace has a mesh, a shape and a location in the browser. The server and the CLI still leave rooms out.
 - 2026-12-15: serde_json is locked to 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.

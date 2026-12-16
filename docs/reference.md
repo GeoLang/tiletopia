@@ -317,7 +317,7 @@ The signup and lockout limits are counted from the users table, so a restart res
 
 ### Docker
 
-Tagged releases publish `ghcr.io/geolang/tiletopia`, built with the `martin` feature and carrying tippecanoe, mago-3d-tiler and CesiumJS:
+Tagged releases publish `ghcr.io/geolang/tiletopia`, built with the `martin` feature and carrying manby, mago-3d-tiler and CesiumJS:
 
 ```bash
 docker run -p 3000:3000 -e TILETOPIA_ION_BASE_URL=http://localhost:3000 -e TILETOPIA_JWT_SECRET=$(openssl rand -hex 32) -v /path/to/data:/data ghcr.io/geolang/tiletopia
@@ -379,22 +379,19 @@ curl -fsS "$api/assets/$asset_id/imagery/tilejson.json"
 
 ### Vector tilesets
 
-`POST /api/v1/tilesets` takes a `.geojson`, `.geojson.gz`, `.fgb` or `.csv` file, answers 202, and builds it into one PMTiles archive with tippecanoe. The archive is served as a martin source named after the tileset id, so a ready tileset answers at `/martin/{id}/{z}/{x}/{y}` with its TileJSON at `/martin/{id}`. The `job_id` in the 202 is the tileset id, and a client polls `GET /api/v1/tilesets/{id}` until `status` leaves `building`. A failed build puts the tail of tippecanoe's stderr in `error`. Nothing rebuilds on its own, so re-uploading makes a new archive. These routes and `/martin` need the `martin` feature.
+`POST /api/v1/tilesets` takes a `.geojson`, `.geojson.gz`, `.fgb` or `.csv` file, answers 202, and builds it into one PMTiles archive with [manby](https://github.com/birkskyum/manby), which takes tippecanoe's options and makes the same tiles. The archive is served as a martin source named after the tileset id, so a ready tileset answers at `/martin/{id}/{z}/{x}/{y}` with its TileJSON at `/martin/{id}`. The `job_id` in the 202 is the tileset id, and a client polls `GET /api/v1/tilesets/{id}` until `status` leaves `building`. A failed build puts the tail of manby's stderr in `error`. Nothing rebuilds on its own, so re-uploading makes a new archive. These routes and `/martin` need the `martin` feature.
 
-The build runs `tippecanoe -o {id}.pmtiles -l {stem} -zg --drop-densest-as-needed`, with the layer name taken from the uploaded filename, and the row records the argv it ran. The upload streams to disk and takes a body up to 4 GiB, so a reverse proxy in front needs its own limit raised to match.
+The build runs `manby -o {id}.pmtiles -l {stem} -zg --drop-densest-as-needed --threads=8 --memory-budget=1G`, with the layer name taken from the uploaded filename, and the row records the argv it ran. The upload streams to disk and takes a body up to 4 GiB, so a reverse proxy in front needs its own limit raised to match.
 
-Outside the Docker image, build tippecanoe from the pinned tag, since Debian bookworm and Fedora have no package:
+Outside the Docker image, put [manby](https://github.com/birkskyum/manby) on `PATH`:
 
 ```bash
-sudo apt-get install gcc g++ make libsqlite3-dev zlib1g-dev  # Fedora: gcc-c++ make sqlite-devel zlib-ng-compat-devel
-git clone --depth 1 -b 2.79.0 https://github.com/felt/tippecanoe.git
-make -C tippecanoe -j"$(nproc)"
-make -C tippecanoe install PREFIX=/usr/local
+cargo install --locked manby@0.2.20
 ```
 
 - `TILETOPIA_TILESET_DIR`: where the built archives go, `<data-dir>/tilesets` when unset. Kept apart from `TILETOPIA_PMTILES_DIR` because these archives re-register from the database at startup, not from a directory scan.
 - `TILETOPIA_TILESET_TIMEOUT_SECS`: how long one build may run before it is killed, 3600 by default.
-- `TILETOPIA_TILESET_MEMORY_MB`: address space the build may map, 4096 by default. tippecanoe runs out of memory easily on a large input.
+- `TILETOPIA_TILESET_MEMORY_MB`: address space the build may map, 8192 by default. A 2 GB GeoJSON of 15 million points takes 4750.
 - `TILETOPIA_TILESET_DISK_MB`: largest single file the build may write, the archive included, 20480 by default.
 
 ### Imagery tiles

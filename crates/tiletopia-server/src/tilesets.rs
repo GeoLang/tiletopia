@@ -1,4 +1,4 @@
-//! Vector tilesets: an uploaded vector file, a tippecanoe build of it into one
+//! Vector tilesets: an uploaded vector file, a manby build of it into one
 //! PMTiles archive, and the martin source that serves the archive.
 //!
 //! A build runs for minutes, so the upload answers 202 and a worker picks the
@@ -28,7 +28,7 @@ use crate::{AppState, auth, users};
 /// scanned wholesale at startup: these archives re-register from the registry.
 pub const TILESET_DIR_ENV: &str = "TILETOPIA_TILESET_DIR";
 
-/// How long one tippecanoe run may take before it is killed.
+/// How long one manby run may take before it is killed.
 pub const BUILD_TIMEOUT_ENV: &str = "TILETOPIA_TILESET_TIMEOUT_SECS";
 
 /// Address space the build may map.
@@ -38,7 +38,7 @@ pub const MEMORY_LIMIT_ENV: &str = "TILETOPIA_TILESET_MEMORY_MB";
 pub const DISK_LIMIT_ENV: &str = "TILETOPIA_TILESET_DISK_MB";
 
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
-const DEFAULT_MEMORY_MB: u64 = 4096;
+const DEFAULT_MEMORY_MB: u64 = 8192;
 const DEFAULT_DISK_MB: u64 = 20_480;
 
 const BYTES_PER_MEGABYTE: u64 = 1024 * 1024;
@@ -47,13 +47,13 @@ const BYTES_PER_MEGABYTE: u64 = 1024 * 1024;
 /// registry hands it back on every read.
 pub const MAX_NAME_CHARS: usize = 200;
 
-/// tippecanoe reports progress and refusals on stderr and nowhere else, so a
+/// manby reports progress and refusals on stderr and nowhere else, so a
 /// failed build keeps this much of it.
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 
-const TIPPECANOE: &str = "tippecanoe";
+const MANBY: &str = "manby";
 
-/// Extensions tippecanoe reads, longest first so `.geojson.gz` is not read as
+/// Extensions manby reads, longest first so `.geojson.gz` is not read as
 /// `.geojson`.
 const ACCEPTED_EXTENSIONS: [&str; 4] = [".geojson.gz", ".geojson", ".fgb", ".csv"];
 
@@ -89,31 +89,16 @@ pub fn tileset_dir(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| data_dir.join("tilesets"))
 }
 
-/// The uploaded file and tippecanoe's scratch space for one build, removed once
+/// The uploaded file and manby's scratch space for one build, removed once
 /// the build reaches a terminal state.
 fn build_dir(data_dir: &Path, id: Uuid) -> PathBuf {
     data_dir.join("tileset_builds").join(id.to_string())
 }
 
-/// What tippecanoe is told to spill into, which is where the file-size limit
+/// What manby is told to spill into, which is where the file-size limit
 /// bites rather than the volume filling up.
 fn temporary_dir(build_dir: &Path) -> PathBuf {
     build_dir.join("tmp")
-}
-
-/// The journal tippecanoe keeps beside the archive while it writes, which a
-/// killed build leaves behind.
-fn journal_path(archive: &Path) -> PathBuf {
-    let mut name = archive.as_os_str().to_os_string();
-    name.push("-journal");
-    PathBuf::from(name)
-}
-
-/// Drop an archive and its journal together, so neither half is left to be
-/// found by a later build or a directory listing.
-async fn remove_archive(archive: &Path) {
-    let _ = tokio::fs::remove_file(archive).await;
-    let _ = tokio::fs::remove_file(journal_path(archive)).await;
 }
 
 /// Which of the accepted extensions this filename ends in.
@@ -125,7 +110,7 @@ fn accepted_extension(filename: &str) -> Option<&'static str> {
 }
 
 /// The layer name inside the archive: the filename with its extension taken
-/// off, cut down to what a layer name may hold. tippecanoe would derive its own
+/// off, cut down to what a layer name may hold. manby would derive its own
 /// from the input path, which is this server's scratch filename rather than
 /// anything the uploader would recognise.
 fn layer_name(filename: &str, extension: &str) -> String {
@@ -143,12 +128,17 @@ fn layer_name(filename: &str, extension: &str) -> String {
     }
 }
 
-/// The exact tippecanoe run for this build, recorded in the registry as it is.
+// manby reserves address space for every thread, over 4 GB with 48 threads on a file of two points
+const BUILD_THREADS: &str = "--threads=8";
+// manby's default is half of the machine's memory, which can be more than MEMORY_LIMIT_ENV
+const BUILD_MEMORY_BUDGET: &str = "--memory-budget=1G";
+
+/// The exact manby run for this build, recorded in the registry as it is.
 /// `-zg` picks a maxzoom from the spacing of the features and
 /// `--drop-densest-as-needed` thins a tile that comes out too large, which
 /// together keep an unseen upload from producing tiles no client can load.
-fn tippecanoe_argv(input: &Path, output: &Path, layer: &str, temporary_dir: &Path) -> Vec<String> {
-    // tippecanoe refuses a work directory that does not start with a slash, and
+fn manby_argv(input: &Path, output: &Path, layer: &str, temporary_dir: &Path) -> Vec<String> {
+    // manby warns about a work directory that does not start with a slash, and
     // the data directory the server was started with may well be relative
     let path = |p: &Path| {
         std::path::absolute(p)
@@ -157,34 +147,30 @@ fn tippecanoe_argv(input: &Path, output: &Path, layer: &str, temporary_dir: &Pat
             .into_owned()
     };
     vec![
-        TIPPECANOE.to_string(),
+        MANBY.to_string(),
         "-o".to_string(),
         path(output),
         "-l".to_string(),
         layer.to_string(),
         "-zg".to_string(),
         "--drop-densest-as-needed".to_string(),
+        BUILD_THREADS.to_string(),
+        BUILD_MEMORY_BUDGET.to_string(),
         "--temporary-directory".to_string(),
         path(temporary_dir),
         path(input),
     ]
 }
 
-/// The tippecanoe version string, or `None` when the binary is not on `PATH`.
+/// The manby version string, or `None` when the binary is not on `PATH`.
 /// Tests that need a real build skip on `None`.
-pub fn tippecanoe_version() -> Option<String> {
-    // tippecanoe prints its version on stderr and exits non-zero for -v
-    let output = std::process::Command::new(TIPPECANOE)
-        .arg("-v")
+pub fn manby_version() -> Option<String> {
+    let output = std::process::Command::new(MANBY)
+        .arg("--version")
         .output()
         .ok()?;
-    let version = String::from_utf8_lossy(&output.stdout);
-    let version = if version.trim().is_empty() {
-        String::from_utf8_lossy(&output.stderr).trim().to_string()
-    } else {
-        version.trim().to_string()
-    };
-    Some(version)
+    // manby prints its version on stderr
+    Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
 }
 
 /// What one build may spend.
@@ -230,7 +216,7 @@ impl BuildLimits {
 }
 
 /// The command for one build. The limits are set between fork and exec, so
-/// tippecanoe inherits them and this process keeps its own.
+/// manby inherits them and this process keeps its own.
 fn build_command(argv: &[String], limits: &BuildLimits) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&argv[0]);
     command
@@ -255,7 +241,7 @@ fn build_command(argv: &[String], limits: &BuildLimits) -> tokio::process::Comma
     command
 }
 
-/// tippecanoe is OOM-prone on a large input, so the address space is capped.
+/// The address space is capped, so a large input cannot take all of the memory.
 /// `RLIMIT_FSIZE` is the quota a work directory on a shared volume can be
 /// given: it caps any single file the build writes, the archive included.
 /// `Err` fails the spawn, rather than running the build with no limits at all.
@@ -283,7 +269,7 @@ fn set_limits(limits: &BuildLimits) -> std::io::Result<()> {
     apply(libc::RLIMIT_CORE, 0)
 }
 
-/// Everything tippecanoe wrote on stderr, cut to its last [`STDERR_TAIL_BYTES`].
+/// Everything manby wrote on stderr, cut to its last [`STDERR_TAIL_BYTES`].
 async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> String {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -339,19 +325,19 @@ impl CurrentBuild {
     }
 }
 
-/// Run one tippecanoe build. `Ok` means the archive is written.
-async fn run_tippecanoe(
+/// Run one manby build. `Ok` means the archive is written.
+async fn run_manby(
     argv: &[String],
     limits: &BuildLimits,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     let mut child = build_command(argv, limits)
         .spawn()
-        .map_err(|e| format!("could not run {TIPPECANOE}: {e}"))?;
+        .map_err(|e| format!("could not run {MANBY}: {e}"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| format!("{TIPPECANOE} gave no stderr to read"))?;
+        .ok_or_else(|| format!("{MANBY} gave no stderr to read"))?;
     let collect = tokio::spawn(stderr_tail(stderr));
 
     // the kill goes before the stderr read is awaited: a live child holds the
@@ -367,19 +353,19 @@ async fn run_tippecanoe(
 
     let Some(waited) = waited else {
         return Err(format!(
-            "{TIPPECANOE} was killed because the tileset was deleted: {tail}"
+            "{MANBY} was killed because the tileset was deleted: {tail}"
         ));
     };
     let Ok(status) = waited else {
         let seconds = limits.timeout.as_secs();
         return Err(format!(
-            "{TIPPECANOE} was killed after {seconds} seconds: {tail}"
+            "{MANBY} was killed after {seconds} seconds: {tail}"
         ));
     };
-    let status = status.map_err(|e| format!("{TIPPECANOE} could not be waited on: {e}"))?;
+    let status = status.map_err(|e| format!("{MANBY} could not be waited on: {e}"))?;
 
     if !status.success() {
-        return Err(format!("{TIPPECANOE} {status}: {tail}"));
+        return Err(format!("{MANBY} {status}: {tail}"));
     }
     Ok(())
 }
@@ -454,7 +440,7 @@ impl TilesetBuilder {
                 );
             }
             Err(error) => {
-                remove_archive(&archive).await;
+                let _ = tokio::fs::remove_file(&archive).await;
                 tileset.status = TilesetStatus::Failed;
                 tracing::error!("tileset {} failed: {error}", tileset.id);
                 tileset.error = Some(error);
@@ -465,7 +451,7 @@ impl TilesetBuilder {
             // run just wrote and registered has nothing naming it
             Ok(0) => {
                 self.backend.remove_source(&tileset.source_id).await;
-                remove_archive(&archive).await;
+                let _ = tokio::fs::remove_file(&archive).await;
                 tracing::info!("tileset {} was deleted while it was building", tileset.id);
             }
             Ok(_) => {}
@@ -488,15 +474,15 @@ impl TilesetBuilder {
             .await
             .map_err(|e| format!("could not make the tileset directory: {e}"))?;
 
-        // tippecanoe exits rather than write over an archive, so a build the
+        // manby exits rather than write over an archive, so a build the
         // last run was killed in the middle of would never get past this
-        remove_archive(archive).await;
+        let _ = tokio::fs::remove_file(archive).await;
 
-        run_tippecanoe(&tileset.argv, &self.limits, cancellation).await?;
+        run_manby(&tileset.argv, &self.limits, cancellation).await?;
 
         let size_bytes = tokio::fs::metadata(archive)
             .await
-            .map_err(|e| format!("{TIPPECANOE} wrote no archive: {e}"))?
+            .map_err(|e| format!("{MANBY} wrote no archive: {e}"))?
             .len();
 
         self.backend
@@ -599,7 +585,7 @@ pub async fn upload_tileset(
                 })?;
 
                 // the uploader's filename never becomes a path here, only the
-                // extension tippecanoe reads the format from
+                // extension manby reads the format from
                 let input = scratch.join(format!("source{extension}"));
                 if let Err(error) = crate::upload::write_field(&mut field, &input).await {
                     let _ = tokio::fs::remove_dir_all(&scratch).await;
@@ -626,7 +612,7 @@ pub async fn upload_tileset(
         source_id: id.to_string(),
         object_key,
         original_filename,
-        argv: tippecanoe_argv(&input, &archive, &layer_name, &temporary_dir(&scratch)),
+        argv: manby_argv(&input, &archive, &layer_name, &temporary_dir(&scratch)),
         layer_name,
         size_bytes: 0,
         created_at: jiff::Timestamp::now(),
@@ -704,7 +690,7 @@ pub async fn delete_tileset(
     }
 
     state.martin_backend.remove_source(&tileset.source_id).await;
-    remove_archive(&state.tileset_dir.join(&tileset.object_key)).await;
+    let _ = tokio::fs::remove_file(state.tileset_dir.join(&tileset.object_key)).await;
     let _ = tokio::fs::remove_dir_all(build_dir(&state.data_dir, id)).await;
     state
         .db
@@ -749,11 +735,11 @@ mod tests {
         assert_eq!(layer_name("...csv", ".csv"), "layer");
     }
 
-    // windows absolute() adds a drive prefix, and tippecanoe never runs there
+    // windows absolute() adds a drive prefix, and manby never runs there
     #[cfg(unix)]
     #[test]
     fn the_argv_names_the_output_the_layer_the_work_directory_and_the_input() {
-        let argv = tippecanoe_argv(
+        let argv = manby_argv(
             Path::new("/data/tileset_builds/abc/source.geojson"),
             Path::new("/data/tilesets/abc.pmtiles"),
             "roads",
@@ -762,13 +748,15 @@ mod tests {
         assert_eq!(
             argv,
             [
-                "tippecanoe",
+                "manby",
                 "-o",
                 "/data/tilesets/abc.pmtiles",
                 "-l",
                 "roads",
                 "-zg",
                 "--drop-densest-as-needed",
+                "--threads=8",
+                "--memory-budget=1G",
                 "--temporary-directory",
                 "/data/tileset_builds/abc/tmp",
                 "/data/tileset_builds/abc/source.geojson",
@@ -803,14 +791,6 @@ mod tests {
         assert!(megabytes_to_bytes(DISK_LIMIT_ENV, u64::MAX).is_err());
     }
 
-    #[test]
-    fn the_journal_sits_beside_the_archive() {
-        assert_eq!(
-            journal_path(Path::new("/data/tilesets/abc.pmtiles")),
-            PathBuf::from("/data/tilesets/abc.pmtiles-journal")
-        );
-    }
-
     #[tokio::test]
     async fn a_build_that_outlives_its_timeout_is_killed_and_says_so() {
         let limits = BuildLimits {
@@ -820,7 +800,7 @@ mod tests {
         };
         let argv = vec!["sleep".to_string(), "30".to_string()];
 
-        let error = run_tippecanoe(&argv, &limits, &CancellationToken::new())
+        let error = run_manby(&argv, &limits, &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(error.contains("killed after"), "{error}");
@@ -839,7 +819,7 @@ mod tests {
             "echo refused on stderr >&2; exit 3".to_string(),
         ];
 
-        let error = run_tippecanoe(&argv, &limits, &CancellationToken::new())
+        let error = run_manby(&argv, &limits, &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(error.contains("refused on stderr"), "{error}");

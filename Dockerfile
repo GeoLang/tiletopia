@@ -1,7 +1,8 @@
 # Multi-stage build for TileTopia server
 ARG MAGO_VERSION=1.16.2
 ARG MAGO_SHA256=d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
-ARG TIPPECANOE_VERSION=2.79.0
+ARG MANBY_VERSION=0.2.20
+ARG MANBY_SHA256=9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
 ARG CESIUM_VERSION=1.119
 ARG CESIUM_SHA256=b171f3397eb8ee58dd1f07f99d4dfd75aecb7a8aaeec18e7baf2f4c18e301705
 # matches the grokj2k-sys tag in Cargo.toml
@@ -23,17 +24,18 @@ RUN curl -fsSL -o /tmp/cesium.zip \
     mv /tmp/cesium/LICENSE.md /opt/cesium/LICENSE.md && \
     rm -rf /tmp/cesium.zip /tmp/cesium
 
-# tippecanoe builds vector tilesets. bookworm carries no package for it, and the
-# backport is far behind, so it is built from the pinned tag
-FROM debian:bookworm-slim AS tippecanoe
-ARG TIPPECANOE_VERSION
+# manby builds vector tilesets
+FROM debian:bookworm-slim AS manby
+ARG MANBY_VERSION
+ARG MANBY_SHA256
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git g++ make libsqlite3-dev zlib1g-dev \
+    ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth 1 -b "${TIPPECANOE_VERSION}" \
-      https://github.com/felt/tippecanoe.git /usr/src/tippecanoe && \
-    make -C /usr/src/tippecanoe -j"$(nproc)" && \
-    make -C /usr/src/tippecanoe install PREFIX=/opt/tippecanoe
+RUN curl -fsSL -o /tmp/manby.tar.gz \
+      "https://github.com/birkskyum/manby/releases/download/v${MANBY_VERSION}/manby-x86_64-unknown-linux-gnu.tar.gz" && \
+    echo "${MANBY_SHA256}  /tmp/manby.tar.gz" | sha256sum -c - && \
+    mkdir /opt/manby && \
+    tar -xzf /tmp/manby.tar.gz -C /opt/manby --strip-components=1
 
 # Grok decodes JPEG 2000 uploads. bookworm's libgrokj2k is older than the API the
 # jp2 feature binds, so it is built from the pinned tag
@@ -80,10 +82,11 @@ RUN cargo build --release --bin tiletopia --features martin,jp2
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl libsqlite3-0 \
+    ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=tippecanoe /opt/tippecanoe/bin/tippecanoe /usr/local/bin/tippecanoe
+COPY --from=manby /opt/manby/manby /usr/local/bin/manby
+COPY --from=manby /opt/manby/LICENSE.md /opt/manby/NOTICE.md /usr/share/doc/manby/
 COPY --from=grok /opt/grok/lib/ /usr/local/lib/
 RUN ldconfig
 

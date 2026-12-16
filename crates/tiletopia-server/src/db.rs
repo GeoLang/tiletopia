@@ -69,7 +69,7 @@ pub enum JobStatus {
     Failed,
 }
 
-/// Registry row for one vector tileset: the PMTiles archive tippecanoe built,
+/// Registry row for one vector tileset: the PMTiles archive manby built,
 /// the martin source serving it, and the run that produced it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TilesetRecord {
@@ -81,9 +81,9 @@ pub struct TilesetRecord {
     /// The archive's key inside the tileset directory.
     pub object_key: String,
     pub original_filename: String,
-    /// The layer name inside the archive, passed to tippecanoe as `-l`.
+    /// The layer name inside the archive, passed to manby as `-l`.
     pub layer_name: String,
-    /// The tippecanoe argv this archive was built with.
+    /// The manby argv this archive was built with.
     pub argv: Vec<String>,
     /// The built archive's size. 0 until the build succeeds.
     pub size_bytes: u64,
@@ -91,7 +91,7 @@ pub struct TilesetRecord {
     pub created_at: Timestamp,
     #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
     pub built_at: Option<Timestamp>,
-    /// The tail of tippecanoe's stderr when the build failed.
+    /// The tail of manby's stderr when the build failed.
     pub error: Option<String>,
     /// JWT `sub` of the uploader. Never serialized: it is an authz field and
     /// would leak user ids to every reader of the tileset list.

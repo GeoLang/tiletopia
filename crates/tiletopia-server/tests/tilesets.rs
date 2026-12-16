@@ -1,7 +1,7 @@
 #![cfg(feature = "martin")]
 
 //! The whole vector tileset loop: upload, build, serve, delete. Every case that
-//! needs a real build skips itself when tippecanoe is not installed.
+//! needs a real build skips itself when manby is not installed.
 
 mod common;
 
@@ -12,12 +12,12 @@ use axum::http::{Request, StatusCode};
 use tiletopia_server::db::{TilesetRecord, TilesetStatus};
 use tiletopia_server::map_tiles::martin_backend::MartinTileBackend;
 use tiletopia_server::tilesets::{
-    MAX_NAME_CHARS, TilesetBuilder, register_ready_tilesets, tippecanoe_version,
+    MAX_NAME_CHARS, TilesetBuilder, manby_version, register_ready_tilesets,
 };
 use tiletopia_server::{AppState, router};
 use tower::ServiceExt;
 
-/// Two points far enough apart that tippecanoe picks maxzoom 0, so the archive
+/// Two points far enough apart that manby picks maxzoom 0, so the archive
 /// holds tile 0/0/0 and the test does not have to guess a zoom.
 const FIXTURE_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[
 {"type":"Feature","properties":{"name":"west"},"geometry":{"type":"Point","coordinates":[-40,-20]}},
@@ -26,16 +26,16 @@ const FIXTURE_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[
 /// How long a build of the fixture above is given before the test gives up.
 const BUILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `false` when tippecanoe is not installed, with the reason printed. Nothing
+/// `false` when manby is not installed, with the reason printed. Nothing
 /// else in the suite needs the binary.
-fn tippecanoe_installed() -> bool {
-    match tippecanoe_version() {
+fn manby_installed() -> bool {
+    match manby_version() {
         Some(version) => {
             println!("building with {version}");
             true
         }
         None => {
-            println!("skipping: tippecanoe is not on PATH");
+            println!("skipping: manby is not on PATH");
             false
         }
     }
@@ -173,7 +173,7 @@ async fn await_build(state: &Arc<AppState>, id: &str, token: &str) -> serde_json
 
 #[tokio::test]
 async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_deleted() {
-    if !tippecanoe_installed() {
+    if !manby_installed() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
@@ -186,7 +186,7 @@ async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_delete
     assert_eq!(accepted["tileset"]["status"], "building");
     assert_eq!(accepted["tileset"]["layer_name"], "city_roads");
     let argv: Vec<String> = serde_json::from_value(accepted["tileset"]["argv"].clone()).unwrap();
-    assert_eq!(argv[0], "tippecanoe");
+    assert_eq!(argv[0], "manby");
     assert!(
         argv.contains(&"--drop-densest-as-needed".to_string()),
         "{argv:?}"
@@ -229,7 +229,7 @@ async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_delete
         );
     }
 
-    // tippecanoe writes gzipped mvt, so the response must say so or no
+    // manby writes gzipped mvt, so the response must say so or no
     // browser client can decode the body
     let response = router(Arc::clone(&state))
         .oneshot(
@@ -283,8 +283,8 @@ async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_delete
 }
 
 #[tokio::test]
-async fn a_file_tippecanoe_refuses_fails_the_build_and_keeps_its_stderr() {
-    if !tippecanoe_installed() {
+async fn a_file_manby_refuses_fails_the_build_and_keeps_its_stderr() {
+    if !manby_installed() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
@@ -297,7 +297,7 @@ async fn a_file_tippecanoe_refuses_fails_the_build_and_keeps_its_stderr() {
     let record = await_build(&state, &id, &editor).await;
     assert_eq!(record["status"], "failed", "{record}");
     let error = record["error"].as_str().unwrap();
-    assert!(error.contains("tippecanoe"), "{error}");
+    assert!(error.contains("manby"), "{error}");
     assert!(
         error.len() <= 8 * 1024 + 200,
         "the stderr tail is unbounded"
@@ -319,7 +319,7 @@ async fn a_file_tippecanoe_refuses_fails_the_build_and_keeps_its_stderr() {
 
 #[tokio::test]
 async fn a_ready_archive_re_registers_after_a_restart() {
-    if !tippecanoe_installed() {
+    if !manby_installed() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
@@ -346,7 +346,7 @@ async fn a_ready_archive_re_registers_after_a_restart() {
 
 #[tokio::test]
 async fn a_build_whose_row_was_deleted_leaves_no_archive_or_source() {
-    if !tippecanoe_installed() {
+    if !manby_installed() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
@@ -371,7 +371,7 @@ async fn a_build_whose_row_was_deleted_leaves_no_archive_or_source() {
 }
 
 #[tokio::test]
-async fn an_extension_tippecanoe_cannot_read_is_refused_before_any_build() {
+async fn an_extension_manby_cannot_read_is_refused_before_any_build() {
     let editor = common::token("tileset-editor", "editor");
     let state = common::build_state(
         tiletopia_server::analysis_tiles::AnalysisEngines::new(),
@@ -461,7 +461,7 @@ async fn another_editor_cannot_read_or_delete_someone_elses_tileset() {
     .await;
 
     // no builder is started, so the row stays in 'building' and the test is
-    // about who may see it, not about tippecanoe
+    // about who may see it, not about manby
     let (status, accepted) = upload(&state, &owner, "roads.geojson", FIXTURE_GEOJSON).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let id = accepted["tileset"]["id"].as_str().unwrap().to_string();
@@ -514,11 +514,6 @@ async fn the_tileset_routes_refuse_a_tokenless_request() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-/// The journal tippecanoe keeps beside an archive while it writes.
-fn journal_of(archive: &std::path::Path) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("{}-journal", archive.display()))
 }
 
 /// A one-tile PMTiles archive, so a source can be registered without a build.
@@ -585,7 +580,7 @@ fn sorted(ids: &[&str]) -> Vec<String> {
 
 #[tokio::test]
 async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
-    if !tippecanoe_installed() {
+    if !manby_installed() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
@@ -596,8 +591,7 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
     .await;
 
     // no worker runs, so the row is claimed by hand and left the way a restart
-    // finds one: claimed, its input still on disk, a fragment of the archive
-    // and the journal beside it
+    // finds one: claimed, its input still on disk and a fragment of the archive
     let (_, accepted) = upload(&state, &editor, "roads.geojson", FIXTURE_GEOJSON).await;
     let id = accepted["tileset"]["id"].as_str().unwrap().to_string();
     let claimed = state.db.claim_tileset_build().await.unwrap().unwrap();
@@ -605,7 +599,6 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
 
     let archive = state.tileset_dir.join(format!("{id}.pmtiles"));
     std::fs::write(&archive, b"half an archive").unwrap();
-    std::fs::write(journal_of(&archive), b"half a journal").unwrap();
     let input = state
         .data_dir
         .join("tileset_builds")
@@ -618,7 +611,6 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
 
     let record = await_build(&state, &id, &editor).await;
     assert_eq!(record["status"], "ready", "{record}");
-    assert!(!journal_of(&archive).exists());
     assert!(archive.metadata().unwrap().len() > b"half an archive".len() as u64);
 
     let (status, tile) = request(&state, "GET", &format!("/martin/{id}/0/0/0"), &editor).await;
@@ -629,18 +621,15 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
 }
 
 #[tokio::test]
-async fn a_failed_build_takes_the_journal_with_it() {
+async fn a_failed_build_leaves_no_half_written_archive() {
     let state = common::build_state(
         tiletopia_server::analysis_tiles::AnalysisEngines::new(),
         None,
     )
     .await;
 
-    // a run that writes the journal and then fails, which is the state a killed
-    // tippecanoe leaves the tileset directory in
     let id = uuid::Uuid::new_v4();
     let archive = state.tileset_dir.join(format!("{id}.pmtiles"));
-    let journal = journal_of(&archive);
     let record = TilesetRecord {
         id,
         name: "killed".to_string(),
@@ -652,7 +641,7 @@ async fn a_failed_build_takes_the_journal_with_it() {
         argv: vec![
             "sh".to_string(),
             "-c".to_string(),
-            format!("touch '{}'; exit 3", journal.display()),
+            format!("touch '{}'; exit 3", archive.display()),
         ],
         size_bytes: 0,
         created_at: jiff::Timestamp::now(),
@@ -667,33 +656,7 @@ async fn a_failed_build_takes_the_journal_with_it() {
 
     let row = state.db.get_tileset(id).await.unwrap().unwrap();
     assert_eq!(row.status, TilesetStatus::Failed);
-    assert!(!journal.exists(), "the journal outlived the failed build");
-    assert!(!archive.exists());
-}
-
-#[tokio::test]
-async fn deleting_a_tileset_takes_the_journal_with_it() {
-    let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
-
-    let (status, accepted) = upload(&state, &editor, "roads.geojson", FIXTURE_GEOJSON).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let id = accepted["tileset"]["id"].as_str().unwrap().to_string();
-    let archive = state.tileset_dir.join(format!("{id}.pmtiles"));
-    std::fs::write(&archive, b"an archive").unwrap();
-    std::fs::write(journal_of(&archive), b"a journal a killed build left").unwrap();
-
-    let (status, _) = request(&state, "DELETE", &format!("/api/v1/tilesets/{id}"), &editor).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(!archive.exists());
-    assert!(
-        !journal_of(&archive).exists(),
-        "the journal outlived the row"
-    );
+    assert!(!archive.exists(), "the archive outlived the failed build");
 }
 
 #[tokio::test]
@@ -791,7 +754,7 @@ const CANCELLED_BUILD_SLEEP: &str = "30";
 /// wide enough that a loaded machine does not fail the case.
 const CANCEL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A claimed row whose build is this command rather than tippecanoe, so a case
+/// A claimed row whose build is this command rather than manby, so a case
 /// can hold a build open or finish one without the binary. The command is built
 /// from the archive path the builder will look for.
 async fn queue_build(
@@ -927,7 +890,7 @@ async fn a_finished_build_leaves_the_slot_empty_so_a_later_delete_cancels_nothin
     .await;
 
     // a build that writes a real archive, which is a whole successful run
-    // without needing tippecanoe
+    // without needing manby
     let prebuilt = state.data_dir.join("prebuilt.pmtiles");
     write_archive(&prebuilt);
     let record = queue_build(&state, "tileset-editor", |archive| {

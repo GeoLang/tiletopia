@@ -290,7 +290,7 @@ pub mod martin_backend {
         format!("/martin/{source_id}/{{z}}/{{x}}/{{y}}")
     }
 
-    /// Fields tippecanoe fills with the absolute paths of the build, which say
+    /// Fields manby fills with the absolute paths of the build, which say
     /// nothing a client needs and everything about the server's filesystem.
     const PATH_BEARING_TILEJSON_FIELDS: [&str; 2] = ["description", "generator_options"];
 
@@ -422,7 +422,7 @@ pub mod martin_backend {
                         data,
                     )
                         .into_response();
-                    // tippecanoe archives store gzipped mvt, the browser needs told
+                    // manby archives store gzipped mvt, the browser needs told
                     if let Some(value) = info
                         .and_then(|i| i.encoding.compression())
                         .and_then(|compression| axum::http::HeaderValue::from_str(compression).ok())
@@ -602,7 +602,7 @@ pub mod martin_backend {
                 "tiles": [],
                 "name": "/data/tilesets/abc.pmtiles",
                 "description": "/data/tilesets/abc.pmtiles",
-                "generator_options": "tippecanoe -o /data/tilesets/abc.pmtiles /scratch/source.geojson",
+                "generator_options": "manby -o /data/tilesets/abc.pmtiles /scratch/source.geojson",
                 "vector_layers": [{"id": "roads"}],
             });
 

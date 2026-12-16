@@ -64,7 +64,7 @@ tilejson = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 grokj2k-sys = { workspace = true, optional = true }
 
-# the tileset builder caps what tippecanoe may map and write, between fork
+# the tileset builder caps what manby may map and write, between fork
 # and exec
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -135,7 +135,7 @@ pub struct AppState {
     #[cfg(feature = "martin")]
     pub tileset_dir: std::path::PathBuf,
     /// The build the tileset worker is running, so deleting that tileset kills
-    /// its tippecanoe instead of leaving it to finish an archive nobody wants.
+    /// its manby instead of leaving it to finish an archive nobody wants.
     #[cfg(feature = "martin")]
     pub current_tileset_build: tilesets::CurrentBuild,
 }
