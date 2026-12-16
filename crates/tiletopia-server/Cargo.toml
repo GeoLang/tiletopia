@@ -10,6 +10,7 @@ tiletopia-core = { path = "../tiletopia-core", default-features = false }
 tiletopia-terrain = { path = "../tiletopia-terrain" }
 tiletopia-store = { path = "../tiletopia-store" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
+ifc-lite-geometry = { workspace = true }
 ifc-lite-processing = { workspace = true }
 geo = { workspace = true }
 earcutr = { workspace = true }

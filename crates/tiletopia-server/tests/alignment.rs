@@ -44,17 +44,31 @@ DATA;
 #51=IFCPRODUCTDEFINITIONSHAPE($,$,(#50));
 #100=IFCWALL('0Wall00000000000000000',$,'Wall',$,$,#20,#51,$,$);
 #101=IFCRELCONTAINEDINSPATIALSTRUCTURE('0Rel2',$,$,$,(#100),#2);
-#200=IFCALIGNMENT('0Alignment000000000000',$,'Road',$,$,$,$,$);
-#201=IFCALIGNMENTHORIZONTAL('0Horizontal00000000000',$,$,$,$,$,$);
-#202=IFCRELNESTS('0Rel3',$,$,$,#200,(#201));
-#210=IFCALIGNMENTSEGMENT('0Segment1000000000000',$,$,$,$,$,$,#211);
-#211=IFCALIGNMENTHORIZONTALSEGMENT($,$,#212,1.5707963267948966,0.,0.,10000.,$,.LINE.);
-#212=IFCCARTESIANPOINT((0.,0.));
-#220=IFCALIGNMENTSEGMENT('0Segment2000000000000',$,$,$,$,$,$,#221);
-#221=IFCALIGNMENTHORIZONTALSEGMENT($,$,#222,1.5707963267948966,0.,0.,10000.,$,.LINE.);
-#222=IFCCARTESIANPOINT((0.,10000.));
-#230=IFCRELNESTS('0Rel4',$,$,$,#201,(#210,#220));
-#240=IFCRELAGGREGATES('0Rel5',$,$,$,#1,(#200));
+#200=IFCALIGNMENT('0Alignment000000000000',$,'Road',$,$,#203,#206,$);
+#201=IFCCARTESIANPOINT((3000.,0.,0.));
+#202=IFCAXIS2PLACEMENT3D(#201,$,$);
+#203=IFCLOCALPLACEMENT($,#202);
+#204=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Axis','Model',*,*,*,*,#10,$,.MODEL_VIEW.,$);
+#205=IFCSHAPEREPRESENTATION(#204,'Axis','Curve3D',(#240));
+#206=IFCPRODUCTDEFINITIONSHAPE($,$,(#205));
+#210=IFCCARTESIANPOINT((0.,0.));
+#211=IFCDIRECTION((1.,0.));
+#212=IFCVECTOR(#211,1.);
+#213=IFCLINE(#210,#212);
+#214=IFCDIRECTION((0.,1.));
+#215=IFCAXIS2PLACEMENT2D(#210,#214);
+#216=IFCCURVESEGMENT(.CONTINUOUS.,#215,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20000.),#213);
+#217=IFCCOMPOSITECURVE((#216),.F.);
+#220=IFCCARTESIANPOINT((0.,5000.));
+#221=IFCAXIS2PLACEMENT2D(#220,#211);
+#222=IFCCURVESEGMENT(.CONTINUOUS.,#221,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10000.),#213);
+#230=IFCCARTESIANPOINT((10000.,5000.));
+#231=IFCDIRECTION((1.,0.1));
+#232=IFCAXIS2PLACEMENT2D(#230,#231);
+#233=IFCCURVESEGMENT(.CONTINUOUS.,#232,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10050.),#213);
+#240=IFCGRADIENTCURVE((#222,#233),.F.,#217,$);
+#250=IFCALIGNMENT('0Alignment000000000001',$,'Curveless',$,$,$,$,$);
+#260=IFCRELAGGREGATES('0Rel5',$,$,$,#1,(#200,#250));
 ENDSEC;
 END-ISO-10303-21;
 ";
@@ -131,29 +145,48 @@ fn close(actual: &Value, expected: f64) -> bool {
 }
 
 #[tokio::test]
-async fn a_road_in_millimetres_answers_its_stations_in_metres() {
+async fn a_road_in_millimetres_answers_its_placed_stations_at_the_height_of_its_profile() {
     let state = test_state().await;
     let ion_id = upload_and_tile(&state, "road.ifc", ROAD_IN_MILLIMETRES_IFC).await;
 
     let (status, body) = alignments_as(&state, ion_id, OWNER).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    let alignments = body.as_array().unwrap();
+    let alignments = body["alignments"].as_array().unwrap();
     assert_eq!(alignments.len(), 1, "{body}");
     let road = &alignments[0];
-    assert_eq!(road["id"], "0Alignment000000000000");
+    assert_eq!(road["expressId"], 200);
     assert_eq!(road["name"], "Road");
-    assert_eq!(road["approximate"], false);
     assert!(close(&road["length"], 20.0), "{road}");
     let stations = road["stations"].as_array().unwrap();
-    assert_eq!(stations.len(), 3, "{road}");
-    for (station, metres) in stations.iter().zip([0.0, 10.0, 20.0]) {
-        assert!(close(&station["distance"], metres), "{station}");
-        assert!(close(&station["position"][0], 0.0), "{station}");
+    for (metres, height) in [(0.0, 5.0), (5.0, 5.0), (15.0, 5.5), (20.0, 6.0)] {
+        let station = stations
+            .iter()
+            .find(|station| close(&station["distance"], metres))
+            .unwrap_or_else(|| panic!("no station at {metres} m: {road}"));
+        assert!(close(&station["position"][0], 3.0), "{station}");
         assert!(close(&station["position"][1], metres), "{station}");
-        assert!(close(&station["tangent"][0], 0.0), "{station}");
-        assert!(close(&station["tangent"][1], 1.0), "{station}");
+        assert!(close(&station["position"][2], height), "{station}");
     }
+    let level = &stations[0]["tangent"];
+    assert!(close(&level[1], 1.0) && close(&level[2], 0.0), "{level}");
+    let climbing = &stations.last().unwrap()["tangent"];
+    let slope = climbing[2].as_f64().unwrap() / climbing[1].as_f64().unwrap();
+    assert!((slope - 0.1).abs() < 1.0e-6, "{climbing}");
+}
+
+#[tokio::test]
+async fn an_alignment_with_no_curve_is_listed_with_the_reason() {
+    let state = test_state().await;
+    let ion_id = upload_and_tile(&state, "road.ifc", ROAD_IN_MILLIMETRES_IFC).await;
+
+    let (status, body) = alignments_as(&state, ion_id, OWNER).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let unreadable = body["unreadable"].as_array().unwrap();
+    assert_eq!(unreadable.len(), 1, "{body}");
+    assert_eq!(unreadable[0]["expressId"], 250);
+    assert!(!unreadable[0]["reason"].as_str().unwrap().is_empty());
 }
 
 #[tokio::test]

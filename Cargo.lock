@@ -7147,6 +7147,7 @@ dependencies = [
  "gltf",
  "grokj2k-sys",
  "hmac 0.12.1",
+ "ifc-lite-geometry",
  "ifc-lite-processing",
  "image",
  "jiff",
