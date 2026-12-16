@@ -29,6 +29,8 @@ memmap2 = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = "2"
 uuid = { workspace = true }
+# std::time::Instant::now panics in a browser
+web-time = "1.1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -13,8 +13,9 @@ use ifc_lite_processing::data_model::render::flat::{flat_property, new_property_
 use ifc_lite_processing::data_model::rows::{PropValue, ValueKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tiletopia_core::spatial::{WGS84_A, WGS84_F, enu_to_ecef_matrix};
+use web_time::Instant;
 
 pub const WARNING_MISSING_GLOBAL_ID: &str = "missing_global_id";
 pub const WARNING_DUPLICATE_GLOBAL_ID: &str = "duplicate_global_id";

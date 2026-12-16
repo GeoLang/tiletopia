@@ -6,6 +6,8 @@ license.workspace = true
 description = "Core tiling engine — spatial indexing, LOD generation, 3D Tiles output"
 
 [features]
+default = ["ktx2"]
+ktx2 = ["dep:basisu_c_sys"]
 plugin-dylib = ["dep:libloading"]
 ml = ["dep:reqwest"]
 
@@ -15,7 +17,6 @@ serde_json = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
 bytes = { workspace = true }
 projicio-core = { workspace = true }
 meshopt = { workspace = true }
@@ -23,7 +24,7 @@ bytemuck = { workspace = true }
 draco-gltf = { workspace = true }
 libloading = { version = "0.8", optional = true }
 image = { workspace = true }
-basisu_c_sys = { workspace = true }
+basisu_c_sys = { workspace = true, optional = true }
 flate2 = "1"
 reqwest = { version = "0.12", features = ["json"], optional = true }
 
@@ -32,3 +33,4 @@ criterion.workspace = true
 draco-gltf = { workspace = true }
 gltf = { workspace = true }
 ktx2 = { workspace = true }
+uuid = { workspace = true }

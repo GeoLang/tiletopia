@@ -3279,7 +3279,6 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
- "rgb",
  "tiff 0.11.3",
  "zune-core",
  "zune-jpeg",
@@ -7127,6 +7126,7 @@ dependencies = [
  "tobj",
  "tracing",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -7223,6 +7223,20 @@ dependencies = [
  "tiletopia-ingest",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tiletopia-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "tiletopia-core",
+ "tiletopia-ingest",
+ "uuid",
+ "wasm-bindgen",
 ]
 
 [[package]]

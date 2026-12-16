@@ -93,7 +93,13 @@ pub fn for_each_mesh_batch(
     max_bytes_held: u64,
     on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
-    stream_ifc_meshes(source, max_bytes_held, true, on_batch)
+    stream_ifc_meshes(
+        source,
+        max_bytes_held,
+        true,
+        |_fraction_meshed| {},
+        on_batch,
+    )
 }
 
 // UTM's central scale of 0.9996 is below this, and it moves a vertex 40 cm per km
@@ -454,11 +460,25 @@ fn mesh_geometry(
 }
 
 pub fn read_elements(source: &[u8], max_bytes_held: u64) -> Result<IfcElements, IngestError> {
+    read_elements_with_progress(source, max_bytes_held, |_fraction_meshed| {})
+}
+
+pub fn read_elements_with_progress(
+    source: &[u8],
+    max_bytes_held: u64,
+    on_progress: impl FnMut(f64),
+) -> Result<IfcElements, IngestError> {
     let mut meshes = Vec::new();
-    let read = stream_ifc_meshes(source, max_bytes_held, false, |_scan, batch| {
-        meshes = batch.meshes;
-        Ok(())
-    })?;
+    let read = stream_ifc_meshes(
+        source,
+        max_bytes_held,
+        false,
+        on_progress,
+        |_scan, batch| {
+            meshes = batch.meshes;
+            Ok(())
+        },
+    )?;
     Ok(IfcElements {
         meshes,
         dropped: read.dropped,
@@ -472,10 +492,14 @@ fn mesh_byte_limit(bytes_held: u64, express_id: u32, max_bytes_held: u64) -> Ing
     ))
 }
 
+// ifc-lite finds IFCPROJECT by a text search once per decoder, and each chunk starts new decoders
+const MOST_JOBS_PER_CHUNK: u64 = 256;
+
 fn stream_ifc_meshes(
     source: &[u8],
     max_bytes_held: u64,
     hand_off_full_batches: bool,
+    mut on_progress: impl FnMut(f64),
     mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
     let scanned = scan_ifc(source);
@@ -549,9 +573,6 @@ fn stream_ifc_meshes(
             .collect::<Vec<_>>()
     };
 
-    let parallelism = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
     let mut jobs_per_chunk = 1usize;
     let mut largest_element_bytes = 1u64;
     let mut cursor = 0usize;
@@ -565,7 +586,7 @@ fn stream_ifc_meshes(
     while cursor < jobs.len() {
         let end = (cursor + jobs_per_chunk).min(jobs.len());
         let chunk = &jobs[cursor..end];
-        let outcomes = if rayon::current_thread_index().is_some() {
+        let outcomes = if cfg!(target_family = "wasm") || rayon::current_thread_index().is_some() {
             mesh_chunk(chunk)
         } else {
             // process_element recurses on rayon's default 2 MiB worker stack
@@ -574,6 +595,7 @@ fn stream_ifc_meshes(
             })?
         };
         cursor = end;
+        on_progress(cursor as f64 / jobs.len() as f64);
 
         for mut outcome in outcomes {
             if let Some(reason) = outcome.dropped.take() {
@@ -636,7 +658,7 @@ fn stream_ifc_meshes(
         }
 
         let room = max_bytes_held.saturating_sub(accumulator_bytes).max(1);
-        let fit = (room / largest_element_bytes).clamp(1, parallelism as u64) as usize;
+        let fit = (room / largest_element_bytes).clamp(1, MOST_JOBS_PER_CHUNK) as usize;
         jobs_per_chunk = jobs_per_chunk.saturating_mul(2).min(fit).max(1);
     }
 

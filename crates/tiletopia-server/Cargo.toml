@@ -6,7 +6,7 @@ license.workspace = true
 description = "REST API server — tile streaming, asset management, WebSocket real-time layer"
 
 [dependencies]
-tiletopia-core = { path = "../tiletopia-core", default-features = false }
+tiletopia-core = { path = "../tiletopia-core", default-features = false, features = ["ktx2"] }
 tiletopia-terrain = { path = "../tiletopia-terrain" }
 tiletopia-store = { path = "../tiletopia-store" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }

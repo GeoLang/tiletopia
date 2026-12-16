@@ -7,6 +7,7 @@ members = [
     "crates/tiletopia-terrain",
     "crates/tiletopia-store",
     "crates/tiletopia-cli",
+    "crates/tiletopia-wasm",
 ]
 
 [workspace.package]
@@ -82,7 +83,8 @@ quick-xml = "0.41"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Image generation (static maps)
-image = "0.25"
+# image's avif feature only encodes, and it adds rav1e
+image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 
 # IFC property and quantity decoding, its version has to match ifc-lite-core
 ifc-lite-processing = "28.2"

@@ -9,15 +9,10 @@ use crate::glb_writer::{
     MetadataValues, TextureData, TileMetadata,
 };
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
-use basisu_c_sys::BasisTextureFormat;
-use basisu_c_sys::common::BU_COMP_FLAGS_GEN_MIPS_CLAMP;
-use basisu_c_sys::extra::{
-    BasisuEncoder, BasisuEncoderParams, SourceImage, SourceImageFormat, basisu_encoder_init,
-    types::Extent3d,
-};
 use image::GenericImageView;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
@@ -228,7 +223,14 @@ pub fn tile_meshes(
 ) -> io::Result<MeshTilingStats> {
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
-    let root = write_mesh_tiles(meshes, &tiles_dir, config)?;
+    let write_tile = |filename: &str, mesh: &GlbMesh| {
+        glb_writer::write_compressed_glb_file(
+            mesh,
+            config.mesh_compression,
+            &tiles_dir.join(filename),
+        )
+    };
+    let root = write_mesh_tiles(meshes, &write_tile, config)?;
 
     let tileset = generate_mesh_tileset(&root, config);
     let mut tileset_file =
@@ -243,6 +245,29 @@ pub fn tile_meshes(
     };
     collect_stats(&root, 0, &mut stats);
     Ok(stats)
+}
+
+pub struct MeshTilesInMemory {
+    pub tileset: Tileset,
+    pub glb_by_uri: BTreeMap<String, Vec<u8>>,
+}
+
+pub fn tile_meshes_in_memory(
+    meshes: &[MeshData],
+    config: &MeshTilingConfig,
+) -> io::Result<MeshTilesInMemory> {
+    let glb_by_uri = RefCell::new(BTreeMap::new());
+    let write_tile = |filename: &str, mesh: &GlbMesh| {
+        let mut glb = Vec::new();
+        glb_writer::write_compressed_glb(mesh, config.mesh_compression, &mut glb)?;
+        glb_by_uri.borrow_mut().insert(tile_uri(filename), glb);
+        Ok(())
+    };
+    let root = write_mesh_tiles(meshes, &write_tile, config)?;
+    Ok(MeshTilesInMemory {
+        tileset: generate_mesh_tileset(&root, config),
+        glb_by_uri: glb_by_uri.into_inner(),
+    })
 }
 
 pub const MESH_BATCH_DIRECTORY: &str = "mesh-batches";
@@ -419,9 +444,15 @@ fn material_groups(meshes: &[MeshData], config: &MeshTilingConfig) -> Vec<Materi
     groups
 }
 
+type WriteTile<'a> = dyn Fn(&str, &GlbMesh) -> io::Result<()> + 'a;
+
+fn tile_uri(filename: &str) -> String {
+    format!("tiles/{filename}")
+}
+
 fn write_mesh_tiles(
     meshes: &[MeshData],
-    tiles_dir: &Path,
+    write_tile: &WriteTile<'_>,
     config: &MeshTilingConfig,
 ) -> io::Result<WrittenMeshTile> {
     let groups = material_groups(meshes, config);
@@ -442,7 +473,7 @@ fn write_mesh_tiles(
                     .iter()
                     .map(|&position| offset_from(position, group_center))
                     .collect(),
-                tiles_dir,
+                write_tile,
                 config,
             }
         })
@@ -945,7 +976,7 @@ struct GroupTiler<'a> {
     group_bounds: Aabb,
     // meshopt::simplify takes f32 positions, spaced 6 cm apart at 1000 km from zero
     simplification_positions: Vec<[f32; 3]>,
-    tiles_dir: &'a Path,
+    write_tile: &'a WriteTile<'a>,
     config: &'a MeshTilingConfig,
 }
 
@@ -1425,12 +1456,8 @@ impl<'a> GroupTiler<'a> {
             mesh.texture = mesh.texture.as_ref().map(ktx2_texture).transpose()?;
         }
         let filename = path.to_filename();
-        glb_writer::write_compressed_glb_file(
-            &mesh,
-            self.config.mesh_compression,
-            &self.tiles_dir.join(&filename),
-        )?;
-        Ok(Some(format!("tiles/{filename}")))
+        (self.write_tile)(&filename, &mesh)?;
+        Ok(Some(tile_uri(&filename)))
     }
 }
 
@@ -1969,7 +1996,22 @@ fn lossless_texture(texture: &TextureData) -> TextureData {
     }
 }
 
+#[cfg(not(feature = "ktx2"))]
+fn ktx2_texture(_texture: &TextureData) -> io::Result<TextureData> {
+    Err(io::Error::other(
+        "this build has no KTX2 encoder, the ktx2 feature adds it",
+    ))
+}
+
+#[cfg(feature = "ktx2")]
 fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
+    use basisu_c_sys::BasisTextureFormat;
+    use basisu_c_sys::common::BU_COMP_FLAGS_GEN_MIPS_CLAMP;
+    use basisu_c_sys::extra::{
+        BasisuEncoder, BasisuEncoderParams, SourceImage, SourceImageFormat, basisu_encoder_init,
+        types::Extent3d,
+    };
+
     let image = image::load_from_memory(&texture.image_data).map_err(io::Error::other)?;
     // KHR_texture_basisu images must have a width and height that are multiples of 4
     let width = image.width().next_multiple_of(4);
@@ -2380,6 +2422,29 @@ mod tests {
                 .unwrap();
         assert!(json["geometricError"].as_f64().unwrap() > 0.0);
         assert_eq!(json["root"]["geometricError"].as_f64().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn tiles_in_memory_are_the_tiles_on_disk() {
+        let config = MeshTilingConfig {
+            max_triangles_per_tile: 100,
+            mesh_compression: MeshCompression::Meshopt,
+            ..Default::default()
+        };
+        let meshes = [grid_mesh(32)];
+        let written = write_tileset(&meshes, &config);
+        let in_memory = tile_meshes_in_memory(&meshes, &config).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&in_memory.tileset).unwrap(),
+            serde_json::to_value(&written.tileset).unwrap()
+        );
+        let tiles_on_disk = std::fs::read_dir(written.dir.join("tiles")).unwrap();
+        assert_eq!(in_memory.glb_by_uri.len(), tiles_on_disk.count());
+        for (uri, glb) in &in_memory.glb_by_uri {
+            let on_disk = std::fs::read(written.dir.join(uri)).unwrap();
+            assert!(*glb == on_disk, "{uri}");
+        }
     }
 
     #[test]
