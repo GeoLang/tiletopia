@@ -24,6 +24,7 @@
         <div class="nav-links">
             <a href="/#projects">All projects</a>
             <a href="#input-formats">Input formats</a>
+            <a href="#architecture">Architecture</a>
             <a href="#quickstart">Quick start</a>
             <a class="nav-source" href="https://github.com/GeoLang/tiletopia">GitHub</a>
         </div>
@@ -202,6 +203,38 @@
 <p class="screenshot-caption">Asset catalog in the dashboard</p>
 </div>
 </div>
+</div>
+</section>
+
+<section id="architecture">
+<div class="container">
+<h2>Architecture</h2>
+<p>TileTopia saves the uploaded file before queuing the build. When the asset is ready, the viewer gets its <code>tileset.json</code> and tile content through the asset API.</p>
+<pre class="text-diagram" tabindex="0" role="region" aria-label="TileTopia architecture diagram"><code>+----------------------------------+
+| POST /api/v1/assets              |
+| Uploads a point cloud, mesh, IFC |
+| or vector file                   |
++-----------------+----------------+
+                  | queues
+                  v
++-----------------+----------------+
+| Background tiling job            |
+| Reads the saved upload and       |
+| builds an OGC 3D Tiles tileset   |
++-----------------+----------------+
+                  | writes
+                  v
++-----------------+----------------+
+| Asset directory                  |
+| tileset.json and tile content    |
++-----------------+----------------+
+                  | served to
+                  v
++-----------------+----------------+
+| ViewTopia or a 3D Tiles viewer   |
+| Reads manifest and requests      |
+| tile content as needed over HTTP |
++----------------------------------+</code></pre>
 </div>
 </section>
 
