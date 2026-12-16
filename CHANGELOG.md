@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-15: serde_json is locked to 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - 2026-12-15: an IFC is meshed in chunks of up to 256 elements, where a chunk was at most one element per CPU core. ifc-lite searches the file for `IFCPROJECT` once per decoder, and each chunk starts new decoders.
 - 2026-12-15: tiletopia-core's Basis encoder is behind its `ktx2` feature, on by default and in the server and the CLI. The `image` crate is built without AVIF, which it could only encode.
 - 2026-12-15: `GET /v1/assets/{id}/alignments` answers `{"alignments": [...], "unreadable": [...]}`, where it answered a list. ifc-lite samples each alignment from its curve geometry, at most 1 m apart up to 5 km and 5,001 stations above that. Stations include the height of the vertical profile and the alignment's own placement, transition curves are curves, and `distance` is horizontal. An alignment has its `expressId` in place of `id`, and `approximate` is gone. An alignment with no curve geometry, only segment parameters, is in `unreadable` with the reason, where it was sampled before.
