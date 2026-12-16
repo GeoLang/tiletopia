@@ -1,5 +1,6 @@
 use crate::ifc_edit::{
-    argument_span, entity_span, exact_ref_at, max_id, reference_count, strip_one_ref,
+    append_entities, argument_span, entity_span, exact_ref_at, ifc_guid, max_id, reference_count,
+    strip_one_ref, whole_entity,
 };
 use crate::ifc_elements::{
     ELEMENT_TAG_KEY, MAX_PROPERTIES_PER_ELEMENT, numbered_key, property_key, property_set_rows,
@@ -13,7 +14,7 @@ use ifc_lite_core::{
 use ifc_lite_processing::data_model::property::PropertyDecoder;
 use ifc_lite_processing::data_model::quantity::{QuantityDecodeMode, decode_quantity_records};
 use ifc_lite_processing::data_model::render::flat::new_property_decoder;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -39,6 +40,27 @@ pub enum PropertyWriteError {
     EmptyNominal,
     TextTooLong,
     UnreadableEntity,
+}
+
+impl PropertyWriteError {
+    pub fn reason(&self, key: &str) -> String {
+        match self {
+            Self::MissingElement => "the IFC has no such element".to_string(),
+            Self::MissingProperty => format!(
+                "property {key} is derived from the model and has no IFC property to change"
+            ),
+            Self::DefinedOnType => format!("property {key} is defined on the element's type"),
+            Self::NotASingleValue => {
+                format!("property {key} is not a single value or a quantity")
+            }
+            Self::KindMismatch => format!("property {key} keeps the kind stored in the IFC"),
+            Self::IntegerValue => format!("property {key} holds an integer"),
+            Self::ControlCharacter => "the value contains a control character".to_string(),
+            Self::EmptyNominal => format!("property {key} has no nominal value in the IFC"),
+            Self::TextTooLong => format!("a property value is at most {MAX_TEXT_BYTES} bytes"),
+            Self::UnreadableEntity => format!("an entity around property {key} does not parse"),
+        }
+    }
 }
 
 struct ValueSlot {
@@ -91,25 +113,28 @@ enum LiteralSpan {
     },
 }
 
+fn check_literal(value: &PropertyLiteral) -> Result<(), PropertyWriteError> {
+    match value {
+        PropertyLiteral::Text(text) if text.len() > MAX_TEXT_BYTES => {
+            Err(PropertyWriteError::TextTooLong)
+        }
+        PropertyLiteral::Text(text) if text.chars().any(char::is_control) => {
+            Err(PropertyWriteError::ControlCharacter)
+        }
+        PropertyLiteral::Number(number) if !number.is_finite() => {
+            Err(PropertyWriteError::KindMismatch)
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn rewrite_property(
     source: &[u8],
     express_id: u32,
     key: &str,
     value: &PropertyLiteral,
 ) -> Result<Vec<u8>, PropertyWriteError> {
-    if let PropertyLiteral::Text(text) = value {
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(PropertyWriteError::TextTooLong);
-        }
-        if text.chars().any(char::is_control) {
-            return Err(PropertyWriteError::ControlCharacter);
-        }
-    }
-    if let PropertyLiteral::Number(number) = value
-        && !number.is_finite()
-    {
-        return Err(PropertyWriteError::KindMismatch);
-    }
+    check_literal(value)?;
 
     let mut spans = HashMap::new();
     let mut property_relations = Vec::new();
@@ -274,6 +299,260 @@ pub fn rewrite_property(
         literal_range(&literal),
         &replacement,
     )
+}
+
+pub struct SetProperty<'a> {
+    pub set_name: &'a str,
+    pub name: &'a str,
+    pub value: &'a PropertyLiteral,
+}
+
+struct HeldSet {
+    relation_id: u32,
+    set_id: u32,
+    replaced_member: Option<u32>,
+    elements: Vec<u32>,
+    relation_has_other_objects: bool,
+}
+
+// ifc caps IfcLabel at 255 characters and leaves IfcText open
+const MAX_LABEL_CHARACTERS: usize = 255;
+
+fn typed_value(value: &PropertyLiteral) -> String {
+    match value {
+        PropertyLiteral::Text(text) if text.chars().count() > MAX_LABEL_CHARACTERS => {
+            format!("IFCTEXT({})", step_string(text))
+        }
+        PropertyLiteral::Text(text) => format!("IFCLABEL({})", step_string(text)),
+        PropertyLiteral::Number(number) => format!("IFCREAL({})", real_token(*number)),
+        PropertyLiteral::Boolean(true) => "IFCBOOLEAN(.T.)".to_string(),
+        PropertyLiteral::Boolean(false) => "IFCBOOLEAN(.F.)".to_string(),
+    }
+}
+
+fn reference_counts(source: &[u8], ids: impl Iterator<Item = u32>) -> HashMap<u32, usize> {
+    let mut counts: HashMap<u32, usize> = ids.map(|id| (id, 0)).collect();
+    let mut scanner = EntityScanner::new(source);
+    while let Some((_, _, start, end)) = scanner.next_entity() {
+        let record = &source[start..end];
+        let mut cursor = record
+            .iter()
+            .position(|byte| *byte == b'(')
+            .unwrap_or(record.len());
+        while cursor < record.len() {
+            match record[cursor] {
+                b'\'' => {
+                    cursor = step_string_literal_end(record, cursor).unwrap_or(record.len());
+                }
+                b'#' => {
+                    cursor += 1;
+                    let mut id = 0u32;
+                    while let Some(digit) = record.get(cursor).filter(|byte| byte.is_ascii_digit())
+                    {
+                        id = id.wrapping_mul(10).wrapping_add(u32::from(digit - b'0'));
+                        cursor += 1;
+                    }
+                    if let Some(count) = counts.get_mut(&id) {
+                        *count += 1;
+                    }
+                }
+                _ => cursor += 1,
+            }
+        }
+    }
+    counts
+}
+
+fn with_member(set: &[u8], member_id: u32, replaced: Option<u32>) -> Option<Vec<u8>> {
+    with_argument(
+        set,
+        slot::IfcPropertySet::HAS_PROPERTIES.index(),
+        |members| match replaced {
+            Some(replaced) => swapped_reference(members, replaced, member_id),
+            None => {
+                let listed = members.trim_ascii().strip_suffix(b")")?;
+                let separator = if listed.contains(&b'#') { "," } else { "" };
+                Some([listed, format!("{separator}#{member_id})").as_bytes()].concat())
+            }
+        },
+    )
+}
+
+pub fn set_property_of_elements(
+    source: &[u8],
+    express_ids: &[u32],
+    property: &SetProperty<'_>,
+) -> Result<Vec<u8>, PropertyWriteError> {
+    check_literal(property.value)?;
+    let mut spans = HashMap::new();
+    let mut relations = Vec::new();
+    let mut owner_history = "$".to_string();
+    let mut next_id = 1;
+    let mut scanner = EntityScanner::new(source);
+    while let Some((id, keyword, start, end)) = scanner.next_entity() {
+        spans.insert(id, (start, end));
+        next_id = next_id.max(id + 1);
+        match ifc_type_from_keyword(keyword) {
+            IfcType::IfcRelDefinesByProperties => relations.push((id, start, end)),
+            IfcType::IfcOwnerHistory => owner_history = format!("#{id}"),
+            _ => {}
+        }
+    }
+    let mut without_set: BTreeSet<u32> = express_ids.iter().copied().collect();
+    if without_set.iter().any(|id| !spans.contains_key(id)) {
+        return Err(PropertyWriteError::MissingElement);
+    }
+
+    let mut decoder = EntityDecoder::new(source);
+    let mut held_sets = Vec::new();
+    for (relation_id, start, end) in relations {
+        let Ok(relation) = decoder.decode_at(start, end) else {
+            continue;
+        };
+        let (Some(set_ids), Some(objects)) = (
+            relation.ref_list_at(slot::IfcRelDefinesByProperties::RELATING_PROPERTY_DEFINITION),
+            relation.ref_list_at(slot::IfcRelDefinesByProperties::RELATED_OBJECTS),
+        ) else {
+            continue;
+        };
+        let elements: Vec<u32> = objects
+            .iter()
+            .copied()
+            .filter(|object| without_set.contains(object))
+            .collect();
+        if elements.is_empty() {
+            continue;
+        }
+        for set_id in set_ids {
+            let Some(&(set_start, set_end)) = spans.get(&set_id) else {
+                continue;
+            };
+            let Ok(set) = decoder.decode_at(set_start, set_end) else {
+                continue;
+            };
+            if set.get_string(slot::IfcRoot::NAME.index()) != Some(property.set_name) {
+                continue;
+            }
+            if set.ifc_type != IfcType::IfcPropertySet {
+                return Err(PropertyWriteError::NotASingleValue);
+            }
+            let members = set
+                .ref_list_at(slot::IfcPropertySet::HAS_PROPERTIES)
+                .unwrap_or_default();
+            let replaced_member = members.into_iter().find(|member| {
+                spans.get(member).is_some_and(|&(start, end)| {
+                    decoder
+                        .decode_at(start, end)
+                        .is_ok_and(|member| member.get_string(0) == Some(property.name))
+                })
+            });
+            for element in &elements {
+                without_set.remove(element);
+            }
+            held_sets.push(HeldSet {
+                relation_id,
+                set_id,
+                replaced_member,
+                relation_has_other_objects: elements.len() < objects.len(),
+                elements,
+            });
+            break;
+        }
+    }
+
+    let mut new_id = || {
+        next_id += 1;
+        next_id - 1
+    };
+    let member_id = new_id();
+    let mut block = format!(
+        "#{member_id}=IFCPROPERTYSINGLEVALUE({},$,{},$);\n",
+        step_string(property.name),
+        typed_value(property.value)
+    )
+    .into_bytes();
+    let entity_at = |id: u32| {
+        let (start, end) = spans[&id];
+        whole_entity(source, start, end)
+    };
+    let set_references = reference_counts(source, held_sets.iter().map(|held| held.set_id));
+    let relating = slot::IfcRelDefinesByProperties::RELATING_PROPERTY_DEFINITION.index();
+    let related_objects = slot::IfcRelDefinesByProperties::RELATED_OBJECTS.index();
+    let mut replacements: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+    for held in &held_sets {
+        let set_span = entity_at(held.set_id);
+        let set = &source[set_span.clone()];
+        if !held.relation_has_other_objects && set_references[&held.set_id] == 1 {
+            let changed = with_member(set, member_id, held.replaced_member)
+                .ok_or(PropertyWriteError::UnreadableEntity)?;
+            replacements.push((set_span, changed));
+            continue;
+        }
+        let set_copy_id = new_id();
+        let set_copy = with_new_global_id(set, set_copy_id)?;
+        block.extend(
+            with_member(&set_copy, member_id, held.replaced_member)
+                .ok_or(PropertyWriteError::UnreadableEntity)?,
+        );
+        let relation_span = entity_at(held.relation_id);
+        let relation = &source[relation_span.clone()];
+        let point_at_copy = |sets: &[u8]| swapped_reference(sets, held.set_id, set_copy_id);
+        if !held.relation_has_other_objects {
+            let changed = with_argument(relation, relating, point_at_copy)
+                .ok_or(PropertyWriteError::UnreadableEntity)?;
+            replacements.push((relation_span, changed));
+            continue;
+        }
+        let relation_copy = with_new_global_id(relation, new_id())?;
+        block.extend(
+            with_argument(&relation_copy, related_objects, |_| {
+                Some(reference_list(&held.elements).into_bytes())
+            })
+            .and_then(|copy| with_argument(&copy, relating, point_at_copy))
+            .ok_or(PropertyWriteError::UnreadableEntity)?,
+        );
+        let changed = with_argument(relation, related_objects, |objects| {
+            held.elements
+                .iter()
+                .try_fold(objects.to_vec(), |objects, element| {
+                    strip_one_ref(&objects, *element)
+                })
+        })
+        .ok_or(PropertyWriteError::UnreadableEntity)?;
+        replacements.push((relation_span, changed));
+    }
+    if !without_set.is_empty() {
+        let set_id = new_id();
+        let relation_id = new_id();
+        let elements: Vec<u32> = without_set.into_iter().collect();
+        block.extend(
+            format!(
+                "#{set_id}=IFCPROPERTYSET('{}',{owner_history},{},$,(#{member_id}));\n\
+                 #{relation_id}=IFCRELDEFINESBYPROPERTIES('{}',{owner_history},$,$,{},#{set_id});\n",
+                ifc_guid(),
+                step_string(property.set_name),
+                ifc_guid(),
+                reference_list(&elements)
+            )
+            .into_bytes(),
+        );
+    }
+
+    replacements.sort_by_key(|(span, _)| span.start);
+    let mut changed = Vec::with_capacity(source.len());
+    let mut copied_to = 0;
+    for (span, replacement) in replacements {
+        changed.extend_from_slice(&source[copied_to..span.start]);
+        changed.extend_from_slice(&replacement);
+        copied_to = span.end;
+    }
+    changed.extend_from_slice(&source[copied_to..]);
+    append_entities(&changed, &block).map_err(|_| PropertyWriteError::UnreadableEntity)
+}
+
+fn reference_list(ids: &[u32]) -> String {
+    let references: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    format!("({})", references.join(","))
 }
 
 fn definition_rows(
@@ -724,7 +1003,10 @@ fn enumeration_end(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TEXT_BYTES, PropertyLiteral, PropertyWriteError, rewrite_property};
+    use super::{
+        MAX_TEXT_BYTES, PropertyLiteral, PropertyWriteError, SetProperty, rewrite_property,
+        set_property_of_elements,
+    };
     use crate::ifc_elements::{ModelOrigin, PropertyValue, extract_elements};
     use std::collections::HashMap;
 
@@ -740,6 +1022,7 @@ mod tests {
             latitude: 0.0,
             height: 0.0,
             x_axis_from_east_radians: 0.0,
+            model_point: [0.0; 3],
         };
         let mut properties = HashMap::new();
         extract_elements(source, &HashMap::new(), origin, None, |element| {
@@ -759,6 +1042,102 @@ mod tests {
 
     fn text(value: &str) -> PropertyValue {
         PropertyValue::Text(value.to_string())
+    }
+
+    const FIRE_RATING: &str = "Pset_WallCommon.FireRating";
+
+    fn fire_rated(source: &str, walls: &[u32]) -> Result<Vec<u8>, PropertyWriteError> {
+        set_property_of_elements(
+            source.as_bytes(),
+            walls,
+            &SetProperty {
+                set_name: "Pset_WallCommon",
+                name: "FireRating",
+                value: &PropertyLiteral::Text("REI90".to_string()),
+            },
+        )
+    }
+
+    #[test]
+    fn a_missing_property_reaches_the_chosen_walls_only_and_keeps_one_set_of_each_name() {
+        let source = file(
+            "#30=IFCWALL('0wall00000000000000030',$,'alone in its set',$,$,$,$,$,$);\n\
+             #31=IFCWALL('0wall00000000000000031',$,'shares a relation',$,$,$,$,$,$);\n\
+             #32=IFCWALL('0wall00000000000000032',$,'not chosen',$,$,$,$,$,$);\n\
+             #33=IFCWALL('0wall00000000000000033',$,'shares a set',$,$,$,$,$,$);\n\
+             #34=IFCWALL('0wall00000000000000034',$,'not chosen either',$,$,$,$,$,$);\n\
+             #35=IFCWALL('0wall00000000000000035',$,'has no set #41',$,$,$,$,$,$);\n\
+             #40=IFCPROPERTYSINGLEVALUE('Reference',$,IFCLABEL('W1'),$);\n\
+             #41=IFCPROPERTYSET('0pset00000000000000041',$,'Pset_WallCommon',$,(#40));\n\
+             #42=IFCPROPERTYSET('0pset00000000000000042',$,'Pset_WallCommon',$,(#40));\n\
+             #43=IFCPROPERTYSET('0pset00000000000000043',$,'Pset_WallCommon',$,(#40));\n\
+             #50=IFCRELDEFINESBYPROPERTIES('0rel000000000000000050',$,$,$,(#30),#41);\n\
+             #51=IFCRELDEFINESBYPROPERTIES('0rel000000000000000051',$,$,$,(#31,#32),#42);\n\
+             #52=IFCRELDEFINESBYPROPERTIES('0rel000000000000000052',$,$,$,(#33),#43);\n\
+             #53=IFCRELDEFINESBYPROPERTIES('0rel000000000000000053',$,$,$,(#34),#43);\n",
+        );
+
+        let changed = fire_rated(&source, &[30, 31, 33, 35]).unwrap();
+
+        let properties = read_properties(&changed);
+        for wall in [30, 31, 33, 35] {
+            assert_eq!(properties[&wall][FIRE_RATING], text("REI90"), "#{wall}");
+        }
+        for wall in [32, 34] {
+            assert!(!properties[&wall].contains_key(FIRE_RATING), "#{wall}");
+        }
+        for wall in [30, 31, 32, 33, 34] {
+            assert_eq!(
+                properties[&wall]["Pset_WallCommon.Reference"],
+                text("W1"),
+                "#{wall}"
+            );
+        }
+        let changed = String::from_utf8(changed).unwrap();
+        let sets_related_to = |wall: u32| {
+            changed
+                .lines()
+                .filter(|line| line.contains("IFCRELDEFINESBYPROPERTIES"))
+                .filter(|line| {
+                    line.contains(&format!("#{wall},")) || line.contains(&format!("#{wall})"))
+                })
+                .count()
+        };
+        for wall in 30..=35 {
+            assert_eq!(sets_related_to(wall), 1, "#{wall} in {changed}");
+        }
+    }
+
+    #[test]
+    fn a_property_with_no_value_is_replaced() {
+        let source = file(
+            "#30=IFCWALL('0wall00000000000000030',$,'A',$,$,$,$,$,$);\n\
+             #40=IFCPROPERTYSINGLEVALUE('FireRating',$,$,$);\n\
+             #41=IFCPROPERTYSET('0pset00000000000000041',$,'Pset_WallCommon',$,(#40));\n\
+             #50=IFCRELDEFINESBYPROPERTIES('0rel000000000000000050',$,$,$,(#30),#41);\n",
+        );
+        let changed = fire_rated(&source, &[30]).unwrap();
+        assert_eq!(read_properties(&changed)[&30][FIRE_RATING], text("REI90"));
+        let changed = String::from_utf8(changed).unwrap();
+        assert!(changed.contains("'Pset_WallCommon',$,(#51));"), "{changed}");
+    }
+
+    #[test]
+    fn a_property_is_not_added_to_a_quantity_set_or_an_unknown_wall() {
+        let source = file(
+            "#30=IFCWALL('0wall00000000000000030',$,'A',$,$,$,$,$,$);\n\
+             #40=IFCQUANTITYLENGTH('Length',$,$,4.,$);\n\
+             #41=IFCELEMENTQUANTITY('0qset00000000000000041',$,'Pset_WallCommon',$,$,(#40));\n\
+             #50=IFCRELDEFINESBYPROPERTIES('0rel000000000000000050',$,$,$,(#30),#41);\n",
+        );
+        assert_eq!(
+            fire_rated(&source, &[30]),
+            Err(PropertyWriteError::NotASingleValue)
+        );
+        assert_eq!(
+            fire_rated(&source, &[99]),
+            Err(PropertyWriteError::MissingElement)
+        );
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub struct ModelOrigin {
     pub latitude: f64,
     pub height: f64,
     pub x_axis_from_east_radians: f64,
+    pub model_point: [f64; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -174,7 +175,7 @@ fn ecef_to_geodetic(ecef: [f64; 3]) -> (f64, f64, f64) {
 }
 
 fn geodetic_of_model_point(point: [f64; 3], origin: ModelOrigin) -> (f64, f64, f64) {
-    let [model_x, model_y, up] = point;
+    let [model_x, model_y, up] = std::array::from_fn(|axis| point[axis] - origin.model_point[axis]);
     let (sine, cosine) = origin.x_axis_from_east_radians.sin_cos();
     let east = cosine * model_x - sine * model_y;
     let north = sine * model_x + cosine * model_y;
@@ -1505,6 +1506,7 @@ END-ISO-10303-21;
         latitude: 20.0,
         height: 100.0,
         x_axis_from_east_radians: 0.5,
+        model_point: [0.0; 3],
     };
 
     fn extracted(ifc: &str) -> (Vec<ExtractedElement>, ExtractionWarnings) {
@@ -2166,6 +2168,7 @@ END-ISO-10303-21;
             latitude: 20.0,
             height: 100.0,
             x_axis_from_east_radians: 0.0,
+            model_point: [0.0; 3],
         };
         let first: &[[f64; 3]] = &[[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
         let second: &[[f64; 3]] = &[[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]];
@@ -2199,6 +2202,7 @@ END-ISO-10303-21;
             latitude: 20.0,
             height: 0.0,
             x_axis_from_east_radians: std::f64::consts::FRAC_PI_2,
+            model_point: [0.0; 3],
         };
         let on_model_x: &[[f64; 3]] = &[[100.0, 0.0, 0.0]];
         let location = element_locations([("wall", on_model_x)].into_iter(), origin)["wall"];

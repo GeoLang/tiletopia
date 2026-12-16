@@ -619,7 +619,7 @@ pub(crate) fn entity_span(source: &[u8], id: u32) -> Option<std::ops::Range<usiz
     None
 }
 
-fn whole_entity(source: &[u8], start: usize, mut end: usize) -> std::ops::Range<usize> {
+pub(crate) fn whole_entity(source: &[u8], start: usize, mut end: usize) -> std::ops::Range<usize> {
     if (end == 0 || source.get(end - 1) != Some(&b';'))
         && let Some(semi) = source[end..].iter().position(|byte| *byte == b';')
     {
@@ -711,7 +711,7 @@ fn step_number(value: f64) -> String {
     }
 }
 
-fn append_entities(source: &[u8], block: &[u8]) -> Result<Vec<u8>, EditError> {
+pub(crate) fn append_entities(source: &[u8], block: &[u8]) -> Result<Vec<u8>, EditError> {
     let marker = b"ENDSEC;";
     let end = source
         .windows(marker.len())
@@ -990,7 +990,7 @@ pub(crate) fn strip_one_ref(list: &[u8], id: u32) -> Option<Vec<u8>> {
 
 const IFC_BASE64: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
 
-fn ifc_guid() -> String {
+pub(crate) fn ifc_guid() -> String {
     let value = uuid::Uuid::new_v4().as_u128();
     // IFC GlobalIds have two bits in the first character and six in each of the other 21
     (0..22)

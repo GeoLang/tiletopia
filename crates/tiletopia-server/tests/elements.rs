@@ -82,6 +82,7 @@ const ORIGIN: ModelOrigin = ModelOrigin {
     latitude: 20.0,
     height: 0.0,
     x_axis_from_east_radians: 0.0,
+    model_point: [0.0; 3],
 };
 
 fn wall_mesh() -> MeshData {

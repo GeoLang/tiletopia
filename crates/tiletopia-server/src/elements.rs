@@ -685,49 +685,25 @@ fn ifc_element_gone(element_id: &str) -> IonError {
 }
 
 fn refused_property(key: &str, element_id: &str, error: PropertyWriteError) -> IonError {
-    match error {
-        PropertyWriteError::MissingElement => ifc_element_gone(element_id),
-        PropertyWriteError::MissingProperty => element_error(
-            StatusCode::BAD_REQUEST,
-            "DERIVED_PROPERTY",
-            format!("property {key} is derived from the model and has no IFC property to change"),
-        ),
-        PropertyWriteError::DefinedOnType => element_error(
-            StatusCode::BAD_REQUEST,
-            "DEFINED_ON_TYPE",
-            format!("property {key} is defined on the element's type"),
-        ),
-        PropertyWriteError::NotASingleValue => element_error(
-            StatusCode::BAD_REQUEST,
-            "NOT_A_SINGLE_VALUE",
-            format!("property {key} is not a single value or a quantity"),
-        ),
-        PropertyWriteError::KindMismatch => element_error(
-            StatusCode::BAD_REQUEST,
-            "KIND_MISMATCH",
-            format!("property {key} keeps the kind stored in the IFC"),
-        ),
-        PropertyWriteError::IntegerValue => element_error(
-            StatusCode::BAD_REQUEST,
-            "INTEGER_VALUE",
-            format!("property {key} holds an integer"),
-        ),
-        PropertyWriteError::ControlCharacter => {
-            invalid_parameter("the value contains a control character")
+    let code = match error {
+        PropertyWriteError::MissingElement => return ifc_element_gone(element_id),
+        PropertyWriteError::ControlCharacter | PropertyWriteError::TextTooLong => {
+            return invalid_parameter(error.reason(key));
         }
-        PropertyWriteError::EmptyNominal => element_error(
-            StatusCode::BAD_REQUEST,
-            "EMPTY_NOMINAL",
-            format!("property {key} has no nominal value in the IFC"),
-        ),
-        PropertyWriteError::TextTooLong => invalid_parameter(format!(
-            "a property value is at most {MAX_TEXT_BYTES} bytes"
-        )),
-        PropertyWriteError::UnreadableEntity => server_failure(
-            "the property could not be written",
-            format!("an entity around property {key} on element {element_id} does not parse"),
-        ),
-    }
+        PropertyWriteError::UnreadableEntity => {
+            return server_failure(
+                "the property could not be written",
+                format!("{} on element {element_id}", error.reason(key)),
+            );
+        }
+        PropertyWriteError::MissingProperty => "DERIVED_PROPERTY",
+        PropertyWriteError::DefinedOnType => "DEFINED_ON_TYPE",
+        PropertyWriteError::NotASingleValue => "NOT_A_SINGLE_VALUE",
+        PropertyWriteError::KindMismatch => "KIND_MISMATCH",
+        PropertyWriteError::IntegerValue => "INTEGER_VALUE",
+        PropertyWriteError::EmptyNominal => "EMPTY_NOMINAL",
+    };
+    element_error(StatusCode::BAD_REQUEST, code, error.reason(key))
 }
 
 fn stored_property_failure(

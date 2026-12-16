@@ -1,11 +1,15 @@
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{self, MeshTilingConfig, tile_meshes_in_memory};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_ingest::ifc_elements::{
-    ExtractedElement, ModelOrigin, PropertyValue, extract_elements_from_scan,
+    ExtractedElement, ModelOrigin, PropertyValue, element_locations, extract_elements_from_scan,
+};
+use tiletopia_ingest::ifc_property_write::{
+    PropertyLiteral, SetProperty, rewrite_property, set_property_of_elements,
 };
 use tiletopia_ingest::ifc_reader::{IfcElements, read_elements_with_progress};
 use wasm_bindgen::prelude::*;
@@ -19,16 +23,30 @@ const MOST_MESH_BYTES: u64 = 2_500_000_000;
 #[serde(rename_all = "camelCase")]
 struct Element {
     id: String,
+    express_id: u32,
+    parent_express_id: Option<u32>,
+    tree_kind: &'static str,
     class: String,
     name: Option<String>,
     storey: Option<String>,
+    base_height: Option<f64>,
+    location: Option<Location>,
     properties: Vec<Property>,
+}
+
+#[derive(Serialize)]
+struct Location {
+    longitude: f64,
+    latitude: f64,
+    height: f64,
+    radius: f64,
 }
 
 #[derive(Serialize)]
 struct Property {
     key: String,
-    value: String,
+    value: Value,
+    units: Option<String>,
 }
 
 impl From<ExtractedElement> for Element {
@@ -36,26 +54,31 @@ impl From<ExtractedElement> for Element {
         let properties = element
             .properties
             .into_iter()
-            .map(|property| {
-                let value = match property.value {
-                    PropertyValue::Text(text) => text,
-                    PropertyValue::Number(number) => number.to_string(),
-                    PropertyValue::Boolean(boolean) => boolean.to_string(),
-                };
-                Property {
-                    key: property.key,
-                    value: match property.units {
-                        Some(units) => format!("{value} {units}"),
-                        None => value,
-                    },
-                }
+            .map(|property| Property {
+                key: property.key,
+                value: match property.value {
+                    PropertyValue::Text(text) => text.into(),
+                    PropertyValue::Number(number) => number.into(),
+                    PropertyValue::Boolean(boolean) => boolean.into(),
+                },
+                units: property.units,
             })
             .collect();
         Self {
             id: element.global_id,
+            express_id: element.express_id,
+            parent_express_id: element.parent_express_id,
+            tree_kind: element.tree_kind.as_str(),
             class: element.class,
             name: element.name,
             storey: element.storey,
+            base_height: element.base_height,
+            location: element.location.map(|location| Location {
+                longitude: location.longitude,
+                latitude: location.latitude,
+                height: location.height,
+                radius: location.radius,
+            }),
             properties,
         }
     }
@@ -124,12 +147,55 @@ impl Step {
     }
 }
 
+fn literal_of(value: &JsValue) -> Result<PropertyLiteral, JsError> {
+    if let Some(text) = value.as_string() {
+        return Ok(PropertyLiteral::Text(text));
+    }
+    if let Some(number) = value.as_f64() {
+        return Ok(PropertyLiteral::Number(number));
+    }
+    if let Some(boolean) = value.as_bool() {
+        return Ok(PropertyLiteral::Boolean(boolean));
+    }
+    Err(JsError::new(
+        "a property value is a text, a number or a boolean",
+    ))
+}
+
+#[wasm_bindgen(js_name = changeProperty)]
+pub fn change_property(
+    source: &[u8],
+    express_id: u32,
+    key: &str,
+    value: &JsValue,
+) -> Result<Vec<u8>, JsError> {
+    rewrite_property(source, express_id, key, &literal_of(value)?)
+        .map_err(|error| JsError::new(&error.reason(key)))
+}
+
+#[wasm_bindgen(js_name = addProperty)]
+pub fn add_property(
+    source: &[u8],
+    express_ids: &[u32],
+    set_name: &str,
+    name: &str,
+    value: &JsValue,
+) -> Result<Vec<u8>, JsError> {
+    let property = SetProperty {
+        set_name,
+        name,
+        value: &literal_of(value)?,
+    };
+    set_property_of_elements(source, express_ids, &property)
+        .map_err(|error| JsError::new(&error.reason(&format!("{set_name}.{name}"))))
+}
+
 fn model_of(
     source: Vec<u8>,
     mut on_progress: impl FnMut(Step, Option<f64>),
 ) -> Result<IfcModel, String> {
     let IfcElements {
-        meshes,
+        mut meshes,
         dropped,
         scan,
     } = read_elements_with_progress(&source, MOST_MESH_BYTES, |fraction_meshed| {
@@ -143,31 +209,51 @@ fn model_of(
     }
 
     on_progress(Step::Properties, None);
-    let mut elements = Vec::new();
-    let unplaced = ModelOrigin {
+    let mut bounds = Aabb::empty();
+    for position in meshes.iter().flat_map(|mesh| &mesh.positions) {
+        bounds.expand_point(*position);
+    }
+    let [center_x, center_y, _] = bounds.center();
+    let center_at_null_island = ModelOrigin {
         longitude: 0.0,
         latitude: 0.0,
         height: 0.0,
         x_axis_from_east_radians: 0.0,
+        model_point: [center_x, center_y, 0.0],
     };
-    extract_elements_from_scan(&source, &scan, &HashMap::new(), unplaced, None, |element| {
-        elements.push(Element::from(element));
-        Ok(())
-    })
+    let locations = element_locations(
+        meshes
+            .iter()
+            .filter_map(|mesh| Some((mesh.asset_id.as_deref()?, mesh.positions.as_slice()))),
+        center_at_null_island,
+    );
+    let mut elements = Vec::new();
+    extract_elements_from_scan(
+        &source,
+        &scan,
+        &locations,
+        center_at_null_island,
+        None,
+        |element| {
+            elements.push(Element::from(element));
+            Ok(())
+        },
+    )
     .map_err(|error| error.to_string())?;
     drop(scan);
     drop(source);
 
     on_progress(Step::Tiles, None);
-    let mut bounds = Aabb::empty();
-    for position in meshes.iter().flat_map(|mesh| &mesh.positions) {
-        bounds.expand_point(*position);
+    for position in meshes.iter_mut().flat_map(|mesh| &mut mesh.positions) {
+        position[0] -= center_x;
+        position[1] -= center_y;
     }
     let meshes: Vec<mesh_tiler::MeshData> = meshes.into_iter().map(Into::into).collect();
     let tiles = tile_meshes_in_memory(
         &meshes,
         &MeshTilingConfig {
-            root_transform: Some(transform_to_null_island(bounds.center())),
+            root_transform: Some(enu_to_ecef_matrix(0.0, 0.0, 0.0)),
+            cad_edges: true,
             content_y_up: true,
             mesh_compression: MeshCompression::Meshopt,
             ..Default::default()
@@ -180,17 +266,6 @@ fn model_of(
         glb_by_uri: tiles.glb_by_uri,
         missing_geometry: dropped.summary(),
     })
-}
-
-fn transform_to_null_island(center: [f64; 3]) -> [f64; 16] {
-    let mut transform = enu_to_ecef_matrix(0.0, 0.0, 0.0);
-    for axis in 0..3 {
-        let moved: f64 = (0..3)
-            .map(|column| transform[4 * column + axis] * center[column])
-            .sum();
-        transform[12 + axis] -= moved;
-    }
-    transform
 }
 
 #[cfg(test)]
@@ -209,7 +284,7 @@ DATA;
 #1=IFCPROJECT('0Project00000000000000',$,'Test',$,$,$,$,(#10),#7);
 #2=IFCSITE('0Site00000000000000000',$,'Plot',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
 #3=IFCBUILDING('0Building0000000000000',$,'House',$,$,$,$,$,.ELEMENT.,$,$,$);
-#4=IFCBUILDINGSTOREY('0Storey000000000000000',$,'Ground floor',$,$,$,$,$,.ELEMENT.,0.);
+#4=IFCBUILDINGSTOREY('0Storey000000000000000',$,'Ground floor',$,$,#23,$,$,.ELEMENT.,0.);
 #5=IFCRELAGGREGATES('0Rel1',$,$,$,#1,(#2));
 #6=IFCRELAGGREGATES('0Rel2',$,$,$,#2,(#3));
 #7=IFCUNITASSIGNMENT((#8));
@@ -222,6 +297,9 @@ DATA;
 #20=IFCLOCALPLACEMENT($,#21);
 #21=IFCAXIS2PLACEMENT3D(#22,$,$);
 #22=IFCCARTESIANPOINT((155000.,463000.,10.));
+#23=IFCLOCALPLACEMENT($,#24);
+#24=IFCAXIS2PLACEMENT3D(#25,$,$);
+#25=IFCCARTESIANPOINT((155000.,463000.,9.));
 #30=IFCRECTANGLEPROFILEDEF(.AREA.,'WallProfile',#31,4.,0.3);
 #31=IFCAXIS2PLACEMENT2D(#32,$);
 #32=IFCCARTESIANPOINT((0.,0.));
@@ -250,6 +328,16 @@ END-ISO-10303-21;
         assert_eq!(wall["class"], "IfcWall");
         assert_eq!(wall["name"], "Front wall");
         assert_eq!(wall["storey"], "Ground floor");
+        assert_eq!(wall["treeKind"], "element");
+        let wall_height = wall["location"]["height"].as_f64().unwrap();
+        assert!((wall_height - 11.25).abs() < 0.01, "{wall:?}");
+        let storey = elements
+            .iter()
+            .find(|element| element["expressId"] == wall["parentExpressId"])
+            .expect("the storey is listed");
+        assert_eq!(storey["treeKind"], "model");
+        let base_height = storey["baseHeight"].as_f64().unwrap();
+        assert!((base_height - 9.0).abs() < 0.01, "{storey:?}");
         let properties = wall["properties"].as_array().unwrap();
         assert!(
             properties.iter().any(|property| {
@@ -265,14 +353,14 @@ END-ISO-10303-21;
         let number = |value: &Value| value.as_f64().unwrap();
         let center: [f64; 3] =
             std::array::from_fn(|axis| number(&root["boundingVolume"]["box"][axis]));
-        assert!((center[0] - 155_000.0).abs() < 0.01, "{center:?}");
+        assert!(center[0].abs() < 0.01, "{center:?}");
         let world: [f64; 3] = std::array::from_fn(|axis| {
             let rotated: f64 = (0..3)
                 .map(|column| number(&root["transform"][4 * column + axis]) * center[column])
                 .sum();
             rotated + number(&root["transform"][12 + axis])
         });
-        assert!((world[0] - 6_378_137.0).abs() < 0.01, "{world:?}");
+        assert!((world[0] - 6_378_148.25).abs() < 0.01, "{world:?}");
         assert!(world[1].abs() < 0.01 && world[2].abs() < 0.01, "{world:?}");
     }
 
