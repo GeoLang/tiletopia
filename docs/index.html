@@ -207,22 +207,6 @@
 
 <section>
 <div class="container">
-<h2>Architecture</h2>
-<pre>tiletopia/
-├── crates/
-│   ├── tiletopia-core/       # Octree tiling engine, LOD, .pnts and .glb writers
-│   ├── tiletopia-server/     # Axum REST API, WebSocket, JWT auth
-│   ├── tiletopia-ingest/     # Point cloud, DEM and mesh readers
-│   ├── tiletopia-terrain/    # Quantized mesh terrain generation
-│   ├── tiletopia-store/      # Storage: local filesystem
-│   └── tiletopia-cli/        # CLI binary (tile / serve / info / validate / set-role / edge)
-├── gui/                      # Web dashboard (Vite + CesiumJS)
-└── docs/                     # This page</pre>
-</div>
-</section>
-
-<section>
-<div class="container">
 <h2>REST API</h2>
 <div aria-label="REST API" class="table-scroll" role="region" tabindex="0"><table>
 <tr><th>Method</th><th>Endpoint</th><th>Description</th></tr>
