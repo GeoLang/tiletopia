@@ -1,10 +1,16 @@
+mod shape;
+mod solids;
+
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use shape::{Shape, shape_by_element_id};
+use solids::PackedSolids;
+use std::collections::{BTreeMap, HashMap};
 use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{self, MeshTilingConfig, tile_meshes_in_memory};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_ingest::ifc_edit::{delete_product, translate_placement};
 use tiletopia_ingest::ifc_elements::{
     ExtractedElement, ModelOrigin, PropertyValue, element_locations, extract_elements_from_scan,
 };
@@ -31,6 +37,7 @@ struct Element {
     storey: Option<String>,
     base_height: Option<f64>,
     location: Option<Location>,
+    shape: Option<Shape>,
     properties: Vec<Property>,
 }
 
@@ -49,8 +56,8 @@ struct Property {
     units: Option<String>,
 }
 
-impl From<ExtractedElement> for Element {
-    fn from(element: ExtractedElement) -> Self {
+impl Element {
+    fn new(element: ExtractedElement, shape: Option<Shape>) -> Self {
         let properties = element
             .properties
             .into_iter()
@@ -79,6 +86,7 @@ impl From<ExtractedElement> for Element {
                 height: location.height,
                 radius: location.radius,
             }),
+            shape,
             properties,
         }
     }
@@ -90,6 +98,8 @@ pub struct IfcModel {
     elements: String,
     glb_by_uri: BTreeMap<String, Vec<u8>>,
     missing_geometry: Option<String>,
+    center: [f64; 2],
+    solids: PackedSolids,
 }
 
 #[wasm_bindgen]
@@ -109,6 +119,26 @@ impl IfcModel {
         self.missing_geometry.clone()
     }
 
+    #[wasm_bindgen(getter)]
+    pub fn center(&self) -> Vec<f64> {
+        self.center.to_vec()
+    }
+
+    #[wasm_bindgen(getter, js_name = solidSizes)]
+    pub fn solid_sizes(&self) -> Result<String, JsError> {
+        Ok(self.solids.sizes_json()?)
+    }
+
+    #[wasm_bindgen(js_name = takeSolidPositions)]
+    pub fn take_solid_positions(&mut self) -> Vec<f32> {
+        self.solids.take_positions()
+    }
+
+    #[wasm_bindgen(js_name = takeSolidIndices)]
+    pub fn take_solid_indices(&mut self) -> Vec<u32> {
+        self.solids.take_indices()
+    }
+
     #[wasm_bindgen(js_name = tileUris)]
     pub fn tile_uris(&self) -> Vec<String> {
         self.glb_by_uri.keys().cloned().collect()
@@ -121,8 +151,17 @@ impl IfcModel {
 }
 
 #[wasm_bindgen(js_name = openIfc)]
-pub fn open_ifc(source: Vec<u8>, on_progress: &js_sys::Function) -> Result<IfcModel, JsError> {
-    model_of(source, |step, fraction_done| {
+pub fn open_ifc(
+    source: Vec<u8>,
+    on_progress: &js_sys::Function,
+    center_of_other_model: Option<Vec<f64>>,
+) -> Result<IfcModel, JsError> {
+    let center = center_of_other_model
+        .map(|center| {
+            <[f64; 2]>::try_from(center).map_err(|_| JsError::new("a center is an x and a y"))
+        })
+        .transpose()?;
+    model_of(source, center, |step, fraction_done| {
         on_progress
             .call2(&JsValue::NULL, &step.name().into(), &fraction_done.into())
             .expect("the progress callback does not throw");
@@ -190,8 +229,29 @@ pub fn add_property(
         .map_err(|error| JsError::new(&error.reason(&format!("{set_name}.{name}"))))
 }
 
+#[wasm_bindgen(js_name = moveElement)]
+pub fn move_element(
+    source: &[u8],
+    express_id: u32,
+    x_metres: f64,
+    y_metres: f64,
+    z_metres: f64,
+) -> Result<Vec<u8>, JsError> {
+    Ok(translate_placement(
+        source,
+        express_id,
+        [x_metres, y_metres, z_metres],
+    )?)
+}
+
+#[wasm_bindgen(js_name = deleteElement)]
+pub fn delete_element(source: &[u8], express_id: u32) -> Result<Vec<u8>, JsError> {
+    Ok(delete_product(source, express_id)?)
+}
+
 fn model_of(
     source: Vec<u8>,
+    center_of_other_model: Option<[f64; 2]>,
     mut on_progress: impl FnMut(Step, Option<f64>),
 ) -> Result<IfcModel, String> {
     let IfcElements {
@@ -213,7 +273,8 @@ fn model_of(
     for position in meshes.iter().flat_map(|mesh| &mesh.positions) {
         bounds.expand_point(*position);
     }
-    let [center_x, center_y, _] = bounds.center();
+    let [bounds_x, bounds_y, _] = bounds.center();
+    let [center_x, center_y] = center_of_other_model.unwrap_or([bounds_x, bounds_y]);
     let center_at_null_island = ModelOrigin {
         longitude: 0.0,
         latitude: 0.0,
@@ -227,6 +288,7 @@ fn model_of(
             .filter_map(|mesh| Some((mesh.asset_id.as_deref()?, mesh.positions.as_slice()))),
         center_at_null_island,
     );
+    let mut shapes = shape_by_element_id(&meshes);
     let mut elements = Vec::new();
     extract_elements_from_scan(
         &source,
@@ -235,7 +297,8 @@ fn model_of(
         center_at_null_island,
         None,
         |element| {
-            elements.push(Element::from(element));
+            let shape = shapes.remove(&element.global_id);
+            elements.push(Element::new(element, shape));
             Ok(())
         },
     )
@@ -260,7 +323,13 @@ fn model_of(
         },
     )
     .map_err(|error| error.to_string())?;
+    let class_by_element_id: HashMap<&str, &str> = elements
+        .iter()
+        .map(|element| (element.id.as_str(), element.class.as_str()))
+        .collect();
     Ok(IfcModel {
+        center: [center_x, center_y],
+        solids: PackedSolids::pack(&meshes, &class_by_element_id),
         tileset: serde_json::to_string(&tiles.tileset).map_err(|error| error.to_string())?,
         elements: serde_json::to_string(&elements).map_err(|error| error.to_string())?,
         glb_by_uri: tiles.glb_by_uri,
@@ -270,7 +339,7 @@ fn model_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{Step, model_of};
+    use super::{IfcModel, Step, model_of};
     use serde_json::Value;
 
     const WALL_FAR_FROM_ZERO_IFC: &str = "\
@@ -316,9 +385,13 @@ ENDSEC;
 END-ISO-10303-21;
 ";
 
+    pub fn opened_wall() -> IfcModel {
+        model_of(WALL_FAR_FROM_ZERO_IFC.as_bytes().to_vec(), None, |_, _| {}).unwrap()
+    }
+
     #[test]
     fn a_wall_has_its_properties_and_a_tile_centred_on_the_placement() {
-        let model = model_of(WALL_FAR_FROM_ZERO_IFC.as_bytes().to_vec(), |_, _| {}).unwrap();
+        let model = opened_wall();
 
         let elements: Vec<Value> = serde_json::from_str(&model.elements).unwrap();
         let wall = elements
@@ -329,6 +402,15 @@ END-ISO-10303-21;
         assert_eq!(wall["name"], "Front wall");
         assert_eq!(wall["storey"], "Ground floor");
         assert_eq!(wall["treeKind"], "element");
+        let volume = wall["shape"]["volume"].as_f64().unwrap();
+        let area = wall["shape"]["area"].as_f64().unwrap();
+        let least_x = wall["shape"]["minimum"][0].as_f64().unwrap();
+        assert!((volume - 4.0 * 0.3 * 2.5).abs() < 1e-3, "{volume}");
+        assert!(
+            (area - 2.0 * (4.0 * 0.3 + 4.0 * 2.5 + 0.3 * 2.5)).abs() < 1e-3,
+            "{area}"
+        );
+        assert!((least_x - 154_998.0).abs() < 0.01, "{least_x}");
         let wall_height = wall["location"]["height"].as_f64().unwrap();
         assert!((wall_height - 11.25).abs() < 0.01, "{wall:?}");
         let storey = elements
@@ -365,8 +447,26 @@ END-ISO-10303-21;
     }
 
     #[test]
+    fn a_model_is_placed_around_the_centre_of_another_model() {
+        let center = Some([154_990.0, 463_000.0]);
+        let model = model_of(
+            WALL_FAR_FROM_ZERO_IFC.as_bytes().to_vec(),
+            center,
+            |_, _| {},
+        )
+        .unwrap();
+        let tileset: Value = serde_json::from_str(&model.tileset).unwrap();
+        let x = tileset["root"]["boundingVolume"]["box"][0]
+            .as_f64()
+            .unwrap();
+        assert!((x - 10.0).abs() < 0.01, "{x}");
+    }
+
+    #[test]
     fn a_file_that_is_not_an_ifc_is_refused() {
-        let reason = model_of(b"%PDF-1.7".to_vec(), |_, _| {}).err().unwrap();
+        let reason = model_of(b"%PDF-1.7".to_vec(), None, |_, _| {})
+            .err()
+            .unwrap();
         assert!(!reason.is_empty());
     }
 
@@ -376,6 +476,7 @@ END-ISO-10303-21;
         let mut later_steps = Vec::new();
         model_of(
             WALL_FAR_FROM_ZERO_IFC.as_bytes().to_vec(),
+            None,
             |step, fraction_done| match fraction_done {
                 Some(fraction) => {
                     assert_eq!(step, Step::Shapes);

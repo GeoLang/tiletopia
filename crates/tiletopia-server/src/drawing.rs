@@ -10,10 +10,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tiletopia_ingest::MeshData;
+use tiletopia_ingest::mesh_section::{Axis, section_of};
 
 use crate::dxf_export::{mesh_source, read_meshes_in_tileset_frame};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
-use crate::section::{Axis, not_ifc_section, parsed_axis, parsed_position, section_of};
+use crate::section::{not_ifc_section, parsed_axis, parsed_position};
 use crate::{AppState, may_view_asset};
 
 const SHARP_DOT: f64 = 0.93969262078; // cos(20 degrees)

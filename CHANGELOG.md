@@ -194,6 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-16: `tiletopia-wasm` exports `ModelSolids`, which cuts the model's solids across an axis or on a plane with the server's section code, and `moveElement` and `deleteElement`. Elements have their bounds, surface area and volume. `openIfc` takes the centre of another model, so two versions of one model line up.
 - 2026-12-16: `tiletopia-wasm` exports `changeProperty` and `addProperty`, which return the changed IFC. `addProperty` puts one property on several elements, in their existing set of that name when they have one, and copies a set that other elements share. Elements have their express ids, parent, base height and location, and a property's value and units are separate. The model's x and y centre is at longitude 0, latitude 0, and heights are the model's. The tiles include CAD edges.
 - 2026-12-15: the `tiletopia-wasm` crate reads and tiles an IFC in a browser, with the server's reader and tiler. `openIfc` takes the file's bytes and a progress callback, and returns the tileset, its GLB tiles and the elements with their properties. `scripts/build-wasm.sh` builds it with clang and wasm-pack. tiletopia-core's `tile_meshes_in_memory` returns the tiles `tile_meshes` writes to disk.
 - 2026-11-12: `PUT /v1/assets/{id}/elements/{elementId}/properties` writes one existing property or quantity value into the IFC and the element store. An editor or admin who may modify the asset can change any property on it. A viewer cannot. Derived values and values defined on the element's type are refused. Geometry is unchanged and the asset is not re-tiled.
@@ -444,6 +445,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-16: an IFC with map coordinates keeps its dimensions. ifc-lite rounded coordinates to f32 before an offset was subtracted, so a 0.3 m wall at (155000, 463000) was 0.3125 m thick.
 - 2026-12-15: `GET /v1/assets/{id}/section` answers each polygon's `ifcClass`
   from the element store, where it was always null.
 - 2026-12-01: a stored timestamp that is not RFC 3339 panics naming the value,

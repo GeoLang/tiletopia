@@ -6,8 +6,8 @@ use crate::ifc_elements::{IfcScan, RelationRecord, ScannedRelation, ScannedSpan}
 use crate::{BYTES_HELD_PER_MESH, BYTES_HELD_PER_VERTEX, IngestError, MeshData};
 use ifc_lite_core::{
     AttributeValue, EXPORTER_STRATUM_ALIASES, EntityDecoder, EntityIndex, EntityScanner,
-    GeoRefExtractor, GeoRefSource, GeoReference, GeoReferenceDetails, IfcType, build_entity_index,
-    ifc_type_from_keyword, is_geometry_job, keyword_eq, slot,
+    GeoRefExtractor, GeoRefSource, GeoReference, GeoReferenceDetails, IfcType, RtcVerdict,
+    build_entity_index, ifc_type_from_keyword, is_geometry_job, keyword_eq, slot,
 };
 use ifc_lite_geometry::representation::{Select, product_shape};
 use ifc_lite_geometry::{
@@ -436,7 +436,7 @@ fn mesh_geometry(
         .to_string();
     let asset_id = entity.get_string(GLOBAL_ID_INDEX).map(str::to_string);
     let ids_are_materials = parts.ids_are_materials;
-    let meshes = meshes_of_styled_parts(
+    let mut meshes = meshes_of_styled_parts(
         &parts,
         |geometry_id| {
             if ids_are_materials {
@@ -452,6 +452,12 @@ fn mesh_geometry(
         name,
         asset_id,
     );
+    let (offset_x, offset_y, offset_z) = router.rtc_offset();
+    for position in meshes.iter_mut().flat_map(|mesh| &mut mesh.positions) {
+        position[0] += offset_x;
+        position[1] += offset_y;
+        position[2] += offset_z;
+    }
     MeshOutcome {
         id: job.id,
         meshes,
@@ -511,6 +517,10 @@ fn stream_ifc_meshes(
             "the IFC's length unit has no usable conversion factor".to_string(),
         ));
     }
+    // ifc-lite stores positions as f32, which steps by 3 cm at 463 km, unless it is given an offset to subtract
+    let offset = router
+        .detect_rtc_offset_for_file(source, &mut decoder)
+        .map_or((0.0, 0.0, 0.0), RtcVerdict::offset);
     let axis_factors = axis_factors_of_scan(source, &scanned.scan)?;
     let void_index =
         resolve_void_index(&scanned.void_spans, &scanned.aggregate_spans, &mut decoder);
@@ -549,6 +559,7 @@ fn stream_ifc_meshes(
                         EntityDecoder::with_arc_index(source, Arc::clone(&index))
                             .with_strict_reals();
                     let mut worker_router = GeometryRouter::with_units(source, &mut worker_decoder);
+                    worker_router.set_rtc_offset(offset);
                     worker_router.enable_content_dedup_shared(Arc::clone(&dedup));
                     worker_router.enable_shared_mapped_item_cache(Arc::clone(&mapped));
                     (worker_decoder, worker_router)

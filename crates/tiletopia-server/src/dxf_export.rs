@@ -11,6 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use tiletopia_ingest::MeshData;
+use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
 
 use crate::db::JobRecord;
 use crate::drawing::paper;
@@ -18,7 +19,7 @@ use crate::elements::{element_error, invalid_parameter, permitted_asset, server_
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
 use crate::job_queue::{Tiler, job_with_input_in_asset_dir, move_into_tileset_frame, tiler_for};
-use crate::section::{Axis, Section, not_ifc_section, parsed_axis, parsed_position, section_of};
+use crate::section::{not_ifc_section, parsed_axis, parsed_position};
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, may_view_asset, scratch_files};
 

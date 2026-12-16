@@ -9,18 +9,33 @@ const MAX_MESH_VERTICES: usize = 30_000;
 const MAX_MESH_TRIANGLES: usize = 60_000;
 const MAX_COORDINATE: f64 = 1.0e7;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum EditError {
+    #[error("the IFC has no such element")]
     MissingElement,
+    #[error("the element has no cartesian placement to move")]
     NotAPlacement,
+    #[error("that express id is not a containment, aggregate, or nest relation")]
     NotARelation,
+    #[error("the replacement mesh is too large")]
     TooLarge,
+    #[error("the mesh indices do not form triangles")]
     InvalidMesh,
+    #[error("the numbers have to be finite")]
     InvalidValue,
+    #[error("the IFC has no building or site to contain the element")]
     NoStructure,
+    #[error(
+        "an entity that is not a relation refers to the element, so deleting it breaks that entity"
+    )]
     StillReferenced,
+    #[error(
+        "adding or reshaping an element writes tessellated geometry, which needs an IFC4 or later file"
+    )]
     UnsupportedSchema,
+    #[error("the element is already in a relation of that kind, and IFC allows it only one")]
     AlreadyRelated,
+    #[error("the IFC's length unit has no usable conversion factor")]
     UnusableLengthUnit,
 }
 

@@ -2152,10 +2152,13 @@ mod tests {
         let job = unplaced_job_reading(dir.path(), &two_boxes_ifc(far_box_x_metres));
 
         let meshes = crate::dxf_export::read_meshes_in_tileset_frame(&job, "ifc").unwrap();
-        let section =
-            crate::section::section_of(&meshes, crate::section::Axis::Z, tiled_far_box[2]);
+        let section = tiletopia_ingest::mesh_section::section_of(
+            &meshes,
+            tiletopia_ingest::mesh_section::Axis::Z,
+            tiled_far_box[2],
+        );
 
-        let far_box_rings: Vec<&crate::section::Ring> = section
+        let far_box_rings: Vec<&tiletopia_ingest::mesh_section::Ring> = section
             .polygons
             .iter()
             .filter(|polygon| polygon.element_id == FAR_BOX_GLOBAL_ID)

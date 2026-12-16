@@ -541,53 +541,22 @@ impl From<EditError> for EditFailure {
 fn refused(asset_id: &str, error: &EditFailure) -> crate::ion_compat::IonError {
     match error {
         EditFailure::Io(error) => server_failure("the edit could not be written", error),
-        EditFailure::Refused(EditError::MissingElement) => {
-            missing_element(asset_id, "that element")
+        EditFailure::Refused(error) => {
+            let (status, code) = match error {
+                EditError::MissingElement => return missing_element(asset_id, "that element"),
+                EditError::TooLarge | EditError::InvalidMesh | EditError::InvalidValue => {
+                    return invalid_parameter(error.to_string());
+                }
+                EditError::NotAPlacement => (StatusCode::BAD_REQUEST, "NOT_A_PLACEMENT"),
+                EditError::NotARelation => (StatusCode::BAD_REQUEST, "NOT_A_RELATION"),
+                EditError::NoStructure => (StatusCode::BAD_REQUEST, "NO_STRUCTURE"),
+                EditError::StillReferenced => (StatusCode::CONFLICT, "STILL_REFERENCED"),
+                EditError::UnsupportedSchema => (StatusCode::CONFLICT, "UNSUPPORTED_SCHEMA"),
+                EditError::AlreadyRelated => (StatusCode::CONFLICT, "ALREADY_RELATED"),
+                EditError::UnusableLengthUnit => (StatusCode::CONFLICT, "UNUSABLE_LENGTH_UNIT"),
+            };
+            element_error(status, code, error.to_string())
         }
-        EditFailure::Refused(EditError::NotAPlacement) => element_error(
-            StatusCode::BAD_REQUEST,
-            "NOT_A_PLACEMENT",
-            "the element has no cartesian placement to move",
-        ),
-        EditFailure::Refused(EditError::NotARelation) => element_error(
-            StatusCode::BAD_REQUEST,
-            "NOT_A_RELATION",
-            "that express id is not a containment, aggregate, or nest relation",
-        ),
-        EditFailure::Refused(EditError::TooLarge) => {
-            invalid_parameter("the replacement mesh is too large")
-        }
-        EditFailure::Refused(EditError::InvalidMesh) => {
-            invalid_parameter("the mesh indices do not form triangles")
-        }
-        EditFailure::Refused(EditError::InvalidValue) => {
-            invalid_parameter("the numbers have to be finite")
-        }
-        EditFailure::Refused(EditError::NoStructure) => element_error(
-            StatusCode::BAD_REQUEST,
-            "NO_STRUCTURE",
-            "the IFC has no building or site to contain the element",
-        ),
-        EditFailure::Refused(EditError::StillReferenced) => element_error(
-            StatusCode::CONFLICT,
-            "STILL_REFERENCED",
-            "an entity that is not a relation refers to the element, so deleting it breaks that entity",
-        ),
-        EditFailure::Refused(EditError::UnsupportedSchema) => element_error(
-            StatusCode::CONFLICT,
-            "UNSUPPORTED_SCHEMA",
-            "adding or reshaping an element writes tessellated geometry, which needs an IFC4 or later file",
-        ),
-        EditFailure::Refused(EditError::AlreadyRelated) => element_error(
-            StatusCode::CONFLICT,
-            "ALREADY_RELATED",
-            "the element is already in a relation of that kind, and IFC allows it only one",
-        ),
-        EditFailure::Refused(EditError::UnusableLengthUnit) => element_error(
-            StatusCode::CONFLICT,
-            "UNUSABLE_LENGTH_UNIT",
-            "the IFC's length unit has no usable conversion factor",
-        ),
     }
 }
 
