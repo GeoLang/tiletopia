@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-17: the hillshade under a static map is lit from the north west, where the light came from the wrong side and relief looked inverted. terrano is locked to 9890168, which has the fix.
 - 2026-12-17: a LAS file or DEM with both a geographic and a projected CRS key is placed by the projected one. Its metres were read as degrees, so the job failed or the data landed in the wrong place. Tile such a file again.
 - 2026-12-17: the solar analysis puts the noon sun in the north where it is, so north slopes are the sunny ones in Sydney, where south slopes were. Slopes are measured in metres in the UTM zone of the bbox centre, where they were too steep or too shallow away from the equator. A bbox too large for that grid, or near a pole, answers 400, as `/analysis/terrain` does.
 - 2026-12-17: a mesh with more than 256 materials keeps all its geometry, where every tile past the 256th overwrote an earlier one. Re-tile a model that lost parts.
