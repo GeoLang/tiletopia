@@ -47,7 +47,7 @@ Each item below says whether it is done or still open.
 *Goal: "match Ion's input format support and output quality"*
 
 ### 2.1 Automatic CRS reprojection
-- **Done for point clouds**: the tiling job calls `read_point_cloud_ecef`, which takes the CRS from `crs_detect` (a LAS GeoKey VLR, GeoTIFF tags or a `.prj` sidecar) or else from the upload's `crs` field, and reprojects to ECEF through projicio. A point cloud with no CRS from either is tiled in its own coordinates, with a warning naming the file
+- **Done for point clouds**: the tiling job calls `read_located_point_cloud`, which takes the CRS from `crs_detect` (a LAS GeoKey VLR, GeoTIFF tags or a `.prj` sidecar) or else from the upload's `crs` field, and reprojects to ECEF through projicio. A point cloud with no CRS from either is tiled in its own coordinates, with a warning naming the file
 - **Done for meshes other than IFC**: an upload `crs` that is an EPSG code reprojects vertex easting, northing and ellipsoidal height through `photogrammetry::placement::place_in_east_north_up` (`crs_detect::reproject_to_ecef` and projicio) into a z-up east-north-up frame. Ingest mesh positions are `[f64; 3]`. Longitude and latitude together with `crs` answer 400
 - **Left**: an IFC upload that names `crs` answers 400. Its placement stays the map conversion or longitude and latitude
 

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-16: point cloud tiles have each point's LAS class and intensity as `Classification` and `Intensity` in their batch table, so a CesiumJS style can colour or filter by them. A file whose points are all black, or that has no colour, gets tiles without `RGB`. Each point is in one tile, where a coarse tile's points were repeated in its children. The geometric error of a tile is an eighth of its box's diagonal, down from half, so a viewer loads fewer points from far away. A 10.6 million point LAZ tiles in 6 s and 270 MB of memory, where it took 110 s and 1.1 GB.
+- 2026-12-16: a LAS or LAZ file with a damaged point record fails its job, where the points that could not be read were left out. A point cloud with no points fails too.
+- 2026-12-16: `tiletopia tile` no longer takes `--max-error`, which changed nothing. In tiletopia-core, `point_cloud_tiler` is in place of `octree`, `lod`, `tile` and `tileset`, and `diff`, which nothing used, is gone.
 - 2026-12-16: new assets get Ion ids from 5 up. CesiumJS asks for world terrain as 1 and world imagery as 2, 3 and 4. Existing assets keep their ids.
 - 2026-12-16: vector tilesets are built with manby 0.2.20 in place of tippecanoe 2.79.0. The tiles are the same, and four million points take 10 s where tippecanoe took 117 s on 8 cores. A FlatGeobuf in a projected CRS builds too. `TILETOPIA_TILESET_MEMORY_MB` is 8192 by default, up from 4096. A server outside the Docker image needs `manby` on `PATH`, and a build still queued from before the update fails and has to be uploaded again.
 - 2026-12-16: IFC geometry is read with ifc-lite 35.0, up from 28.2, and each opening is cut out of its element with ifc-lite's exact subtraction. An opening with a step in it leaves the step, a recess leaves the wall behind it, and no sheet with no thickness stays over a doorway. An opening that only touches its wall no longer counts as lost geometry, and a failed cut is reported with its reason.
@@ -198,6 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-16: new crate `tiletopia-scan-wasm` reads LAS and LAZ files in a browser, places them on the earth or on an empty background, and tiles them. It lists the projections that put a scan with no coordinate system near a map click, reads out the point nearest a pick in the file's own coordinates, and returns the points of a vertical slice. `scripts/build-wasm.sh` builds it beside `tiletopia-wasm`.
 - 2026-12-16: `TILETOPIA_WORLD_IMAGERY_URL`, `TILETOPIA_WORLD_IMAGERY_ATTRIBUTION` and `TILETOPIA_WORLD_IMAGERY_MAX_ZOOM` resolve Ion ids 2, 3 and 4 to an imagery tile URL, so a default `Cesium.Viewer` has a base map.
 - 2026-12-16: API keys have an `assets` permission and an optional `asset_ids` list of Ion ids. Ion's asset, endpoint, element and tree reads take such a key as `?access_token=`, so a CesiumJS app built for Ion needs only `Ion.defaultServer` and `Ion.defaultAccessToken` changed. A login JWT in the query string is still refused. Without `asset_ids` a key reads the assets its creator owns.
 - 2026-12-16: `tiletopia-wasm` exports `ModelSolids`, which cuts the model's solids across an axis or on a plane with the server's section code, and `moveElement` and `deleteElement`. Elements have their bounds, surface area and volume. `openIfc` takes the centre of another model, so two versions of one model line up.

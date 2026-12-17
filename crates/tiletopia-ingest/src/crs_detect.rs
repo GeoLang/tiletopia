@@ -4,14 +4,14 @@
 //! and .prj sidecar files, then reprojects to WGS84 when needed.
 
 use std::path::Path;
-use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Transformer};
+use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Route, Transformer};
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
 pub const WGS84_GEOGRAPHIC_3D_EPSG: u32 = 4979;
 const EARTH_CENTERED_EARTH_FIXED_EPSG: u32 = 4978;
 
 /// Detected coordinate reference system.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DetectedCrs {
     /// EPSG:4326 (lon/lat/height)
     Wgs84,
@@ -82,13 +82,10 @@ fn classify_epsg(code: u32) -> DetectedCrs {
     }
 }
 
-pub(crate) fn check_ecef_transform(source: &CrsDef) -> Result<(), ReprojError> {
-    Transformer::new(
-        source.clone(),
-        CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
-    )
-    .route()
-    .map(|_| ())
+pub fn route_to_ecef(source: CrsDef) -> Result<Route, ReprojError> {
+    // projicio takes the z of a 2D source CRS as the ellipsoidal height
+    // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
+    Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)).route()
 }
 
 const LOCAL_WKT_KEYWORDS: [&str; 3] = ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"];
@@ -112,18 +109,20 @@ fn las_well_known_text(header: &las::Header) -> Option<DetectedCrs> {
 /// Reads the WKT record when the header says the CRS is WKT, otherwise the
 /// GeoKeyDirectoryTag VLR (user_id "LASF_Projection", record_id 34735).
 pub fn detect_crs_from_las(path: &Path) -> DetectedCrs {
-    let reader = match las::Reader::from_path(path) {
-        Ok(r) => r,
-        Err(_) => return DetectedCrs::Unknown,
-    };
+    match las::Reader::from_path(path) {
+        Ok(reader) => detect_crs_from_las_header(reader.header()),
+        Err(_) => DetectedCrs::Unknown,
+    }
+}
 
-    if reader.header().has_wkt_crs()
-        && let Some(crs) = las_well_known_text(reader.header())
+pub fn detect_crs_from_las_header(header: &las::Header) -> DetectedCrs {
+    if header.has_wkt_crs()
+        && let Some(crs) = las_well_known_text(header)
     {
         return crs;
     }
 
-    for vlr in reader.header().vlrs() {
+    for vlr in header.vlrs() {
         if vlr.user_id == "LASF_Projection" && vlr.record_id == 34735 {
             return parse_geo_key_directory(&vlr.data);
         }
@@ -330,23 +329,11 @@ pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result
 }
 
 pub fn reproject_to_ecef(points: &mut [[f64; 3]], source: CrsDef) -> Result<(), ReprojError> {
-    let coords: Vec<Coord3D> = points
-        .iter()
-        .map(|pt| Coord3D {
-            x: pt[0],
-            y: pt[1],
-            z: pt[2],
-        })
-        .collect();
-    // projicio takes the z of a 2D source CRS as the ellipsoidal height
-    // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
-    let ecef = Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG))
-        .transform_batch(&coords)?;
-
-    for (pt, out) in points.iter_mut().zip(ecef) {
-        pt[0] = out.x;
-        pt[1] = out.y;
-        pt[2] = out.z;
+    let route = route_to_ecef(source)?;
+    for point in points {
+        let [x, y, z] = *point;
+        let Coord3D { x, y, z } = route.apply(Coord3D { x, y, z })?;
+        *point = [x, y, z];
     }
     Ok(())
 }
@@ -539,11 +526,11 @@ mod tests {
             .unwrap();
         writer.close().unwrap();
 
-        let points = crate::read_point_cloud_ecef(&path, None).unwrap();
+        let scan = crate::read_located_point_cloud(&path, None).unwrap();
 
         // echo 51.05 3.72 45.5 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:4979 EPSG:4978
         assert_ecef_near(
-            [points[0].x, points[0].y, points[0].z],
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
             [
                 4_009_269.671_293_989,
                 260_673.222_825_159,
@@ -592,11 +579,11 @@ mod tests {
         let path = dir.path().join("scan.las");
         write_las_with_well_known_text(&path, OREGON_FEET_WKT, [640_000.0, 850_000.0, 1000.0]);
 
-        let points = crate::read_point_cloud_ecef(&path, Some(32632)).unwrap();
+        let scan = crate::read_located_point_cloud(&path, Some(32632)).unwrap();
 
         // echo 640000 850000 1000 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:2992+6360 EPSG:4978
         assert_ecef_near(
-            [points[0].x, points[0].y, points[0].z],
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
             [
                 -2_504_676.445_215_874,
                 -3_848_284.612_854_59,
@@ -615,9 +602,12 @@ mod tests {
             [1.0, 2.0, 3.0],
         );
 
-        let points = crate::read_point_cloud_ecef(&path, None).unwrap();
+        let scan = crate::read_located_point_cloud(&path, None).unwrap();
 
-        assert_eq!([points[0].x, points[0].y, points[0].z], [1.0, 2.0, 3.0]);
+        assert_eq!(
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
+            [1.0, 2.0, 3.0]
+        );
     }
 
     #[test]
@@ -626,11 +616,11 @@ mod tests {
         let path = dir.path().join("scan.las");
         write_las_with_well_known_text(&path, r#"PROJCS["cut off"#, [155_000.0, 463_000.0, 10.0]);
 
-        assert!(crate::read_point_cloud_ecef(&path, None).is_err());
+        assert!(crate::read_located_point_cloud(&path, None).is_err());
 
-        let points = crate::read_point_cloud_ecef(&path, Some(7415)).unwrap();
+        let scan = crate::read_located_point_cloud(&path, Some(7415)).unwrap();
         assert_ecef_near(
-            [points[0].x, points[0].y, points[0].z],
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
             [
                 3_904_025.804_142_007,
                 368_159.390_888_434,

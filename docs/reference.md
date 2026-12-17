@@ -291,7 +291,7 @@ The `jp2` feature links [Grok](https://github.com/GrokImageCompression/grok) thr
 ### Tile a point cloud
 
 ```bash
-tiletopia tile --input scan.las --output ./tileset --max-error 1.0
+tiletopia tile --input scan.las --output ./tileset
 ```
 
 `tile` reads point clouds only. Meshes, IFC and vector files tile through the server's job queue.

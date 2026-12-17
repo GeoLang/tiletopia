@@ -5,6 +5,7 @@
 
 use projicio_core::iso19111::Crs;
 use projicio_core::iso19111::authority_factory::create_coordinate_reference_system;
+use projicio_core::registry::{self, CrsKind};
 use projicio_core::{Coord3d, Transform, epsg};
 
 /// Supported CRS definitions.
@@ -51,7 +52,26 @@ fn metres_per_projected_axis_unit(crs: &Crs) -> Option<f64> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AxisUnits {
+    pub metres_per_projected_unit: Option<f64>,
+    pub metres_per_height_unit: Option<f64>,
+}
+
 impl CrsDef {
+    fn parsed(&self) -> Result<Crs, ReprojError> {
+        match self {
+            Self::Epsg(code) => create_coordinate_reference_system(*code),
+            Self::Proj(definition) => Crs::from_proj_string(definition),
+            Self::Wkt(definition) => Crs::from_wkt(definition),
+        }
+        .map_err(|error| ReprojError::Projicio(error.to_string()))
+    }
+
+    pub fn name(&self) -> Result<String, ReprojError> {
+        Ok(self.parsed()?.name().to_string())
+    }
+
     pub fn metres_per_axis_unit(&self) -> Option<f64> {
         let code = match self {
             Self::Epsg(code) => *code,
@@ -61,23 +81,23 @@ impl CrsDef {
         metres_per_projected_axis_unit(&create_coordinate_reference_system(code).ok()?)
     }
 
-    pub fn metres_per_height_unit(&self) -> Result<f64, ReprojError> {
-        let crs = match self {
-            Self::Epsg(code) => create_coordinate_reference_system(*code),
-            Self::Proj(definition) => Crs::from_proj_string(definition),
-            Self::Wkt(definition) => Crs::from_wkt(definition),
-        }
-        .map_err(|error| ReprojError::Projicio(error.to_string()))?;
-        if let Some(vertical) = crs.extract_vertical_crs() {
-            return Ok(vertical.coordinate_system().axes[0].unit.conversion_to_si);
-        }
-        let height_axis = match &crs {
-            Crs::Geographic(geographic) => geographic.coordinate_system.axes.get(2),
-            Crs::Projected(projected) => projected.coordinate_system.axes.get(2),
+    pub fn axis_units(&self) -> Result<AxisUnits, ReprojError> {
+        let crs = self.parsed()?;
+        let height_axis = match (&crs, crs.extract_vertical_crs()) {
+            (_, Some(vertical)) => vertical.coordinate_system().axes.first(),
+            (Crs::Geographic(geographic), None) => geographic.coordinate_system.axes.get(2),
+            (Crs::Projected(projected), None) => projected.coordinate_system.axes.get(2),
             _ => None,
         };
+        Ok(AxisUnits {
+            metres_per_projected_unit: metres_per_projected_axis_unit(&crs),
+            metres_per_height_unit: height_axis.map(|axis| axis.unit.conversion_to_si),
+        })
+    }
+
+    pub fn metres_per_height_unit(&self) -> Result<f64, ReprojError> {
         // proj passes the z of a 2D CRS through unchanged
-        Ok(height_axis.map_or(1.0, |axis| axis.unit.conversion_to_si))
+        Ok(self.axis_units()?.metres_per_height_unit.unwrap_or(1.0))
     }
 
     fn definition(&self) -> String {
@@ -153,6 +173,49 @@ fn build_transform(source: &CrsDef, target: &CrsDef) -> Result<Transform, Reproj
         .map_err(|error| ReprojError::Projicio(error.to_string()))
 }
 
+#[derive(Debug, Clone)]
+pub struct CrsAtPlace {
+    pub code: u32,
+    pub name: &'static str,
+    pub longitude: f64,
+    pub latitude: f64,
+    pub kilometres_away: f64,
+}
+
+pub fn projected_systems_near(
+    longitude: f64,
+    latitude: f64,
+    position: [f64; 2],
+) -> Vec<CrsAtPlace> {
+    const EPSG_CRS_CODES: std::ops::RangeInclusive<u32> = 1024..=32_767;
+    const KILOMETRES_PER_DEGREE: f64 = 111.195;
+    let [x, y] = position;
+    let mut systems: Vec<CrsAtPlace> = EPSG_CRS_CODES
+        .filter_map(registry::metadata)
+        .filter(|crs| crs.kind == CrsKind::Projected && !crs.deprecated)
+        .filter(|crs| {
+            crs.extent
+                .and_then(|extent| extent.bounds)
+                .is_some_and(|bounds| bounds.contains(longitude, latitude))
+        })
+        .filter_map(|crs| {
+            let route = Transformer::new(CrsDef::Epsg(crs.code), CrsDef::Epsg(4326)).route();
+            let placed = route.ok()?.apply(Coord3D { x, y, z: 0.0 }).ok()?;
+            let east = (placed.x - longitude) * latitude.to_radians().cos();
+            let kilometres_away = east.hypot(placed.y - latitude) * KILOMETRES_PER_DEGREE;
+            kilometres_away.is_finite().then_some(CrsAtPlace {
+                code: crs.code,
+                name: crs.name,
+                longitude: placed.x,
+                latitude: placed.y,
+                kilometres_away,
+            })
+        })
+        .collect();
+    systems.sort_by(|a, b| a.kilometres_away.total_cmp(&b.kilometres_away));
+    systems
+}
+
 /// Reprojection errors.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ReprojError {
@@ -164,6 +227,19 @@ pub enum ReprojError {
 mod tests {
     use super::*;
     use projicio_core::Ellipsoid;
+
+    #[test]
+    fn a_click_kilometres_from_an_oregon_scan_finds_its_system_in_feet_first() {
+        let systems = projected_systems_near(-123.3, 44.4, [637_290.76, 851_209.905]);
+
+        let same_place: Vec<u32> = systems
+            .iter()
+            .take_while(|crs| crs.kilometres_away < 100.0)
+            .map(|crs| crs.code)
+            .collect();
+        assert!(same_place.contains(&2992), "{systems:?}");
+        assert_eq!(same_place.len(), 5, "{systems:?}");
+    }
 
     // the content of a typical ESRI .prj: NAD83 UTM zone 18N
     const UTM_18N_WKT: &str = r#"PROJCS["NAD_1983_UTM_Zone_18N",GEOGCS["GCS_North_American_1983",DATUM["D_North_American_1983",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-75.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;

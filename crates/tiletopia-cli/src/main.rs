@@ -25,10 +25,6 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
 
-        /// Maximum geometric error for LOD
-        #[arg(long, default_value = "1.0")]
-        max_error: f64,
-
         /// Source CRS as an EPSG code, used when the file carries none
         #[arg(long)]
         crs: Option<String>,
@@ -116,14 +112,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Tile {
-            input,
-            output,
-            max_error,
-            crs,
-        } => {
+        Commands::Tile { input, output, crs } => {
             tracing::info!("Tiling {} → {}", input.display(), output.display());
-            tracing::info!("Max geometric error: {}", max_error);
 
             // Read source data
             let fallback_source_epsg = crs
@@ -132,38 +122,10 @@ async fn main() -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("--crs {crs}: not an EPSG code"))
                 })
                 .transpose()?;
-            let points = tiletopia_ingest::read_point_cloud_ecef(&input, fallback_source_epsg)?;
-            tracing::info!("Read {} points", points.len());
-
-            // Convert ingest points to octree points
-            let octree_points: Vec<tiletopia_core::octree::OctreePoint> = points
-                .into_iter()
-                .map(|p| tiletopia_core::octree::OctreePoint {
-                    position: [p.x, p.y, p.z],
-                    color: [p.r, p.g, p.b],
-                    intensity: p.intensity,
-                    classification: p.classification,
-                })
-                .collect();
-
-            // Run tiling pipeline
-            let config = tiletopia_core::tileset::TilingConfig {
-                octree: tiletopia_core::octree::OctreeConfig {
-                    max_points_per_node: 20_000,
-                    ..Default::default()
-                },
-                max_geometric_error: max_error,
-            };
-
-            let stats = tiletopia_core::tileset::tile_point_cloud(octree_points, &output, &config)?;
-
-            tracing::info!(
-                "Done! {} nodes ({} leaf, {} internal), max depth {}",
-                stats.total_nodes,
-                stats.leaf_nodes,
-                stats.internal_nodes,
-                stats.max_depth,
-            );
+            let scan = tiletopia_ingest::read_located_point_cloud(&input, fallback_source_epsg)?;
+            tracing::info!("Read {} points", scan.cloud.points().len());
+            let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, &output)?;
+            tracing::info!("Done! {tiles} tiles");
         }
 
         Commands::Serve {

@@ -7,20 +7,16 @@ pub mod classify;
 pub mod colorize;
 pub mod compression;
 pub mod crs;
-pub mod diff;
 pub mod diff_viz;
 pub mod glb_writer;
 pub mod implicit_tiling;
-pub mod lod;
 pub mod mesh_tiler;
 pub mod metadata;
-pub mod octree;
 pub mod plugin;
+pub mod point_cloud_tiler;
 pub mod spatial;
 pub mod spatial_query;
 pub mod splat_tiler;
-pub mod tile;
-pub mod tileset;
 
 use serde::{Deserialize, Serialize};
 

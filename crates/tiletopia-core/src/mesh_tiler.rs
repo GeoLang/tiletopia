@@ -1,6 +1,6 @@
 //! Mesh tiling pipeline — spatial subdivision, LOD generation, and 3D Tiles output for meshes.
 
-use crate::bounding_volume::Aabb;
+use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::compression::{
     SIMPLIFICATION_ERROR_FRACTION, reorder_vertices_for_meshopt, simplify_mesh,
 };
@@ -1912,11 +1912,6 @@ fn tileset_depth(tile: &Tile, depth: u32) -> u32 {
     tile.children.iter().fold(depth, |deepest, child| {
         deepest.max(tileset_depth(child, depth + 1))
     })
-}
-
-fn geometric_error_for(bounds: &Aabb) -> f64 {
-    let h = bounds.half_extents();
-    (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt()
 }
 
 fn y_up_bounds_to_z_up_box(bounds: &Aabb) -> [f64; 12] {

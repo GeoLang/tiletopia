@@ -25,7 +25,8 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
-use tiletopia_core::crs::CrsDef;
+use tiletopia_core::crs::{CrsDef, Route};
+use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 
 // MeshData and the tiler's material group each have 24 + 12 + 8 bytes of position, normal and texcoord a vertex, and the tiler holds 12 more for simplification and 4 for colour
 // TODO: measure peak bytes per vertex on a large public model before changing this or JOB_BUDGET_BYTES
@@ -66,6 +67,15 @@ pub struct Point3D {
 }
 
 impl Point3D {
+    pub fn push_to(self, cloud: &mut PointCloud) {
+        cloud.push(
+            [self.x, self.y, self.z],
+            [self.r, self.g, self.b],
+            self.classification,
+            self.intensity,
+        );
+    }
+
     /// Convert to nubis Point3 (drops RGB, preserves position/intensity/class).
     pub fn to_nubis(&self) -> nubis_core::Point3 {
         let mut p = nubis_core::Point3::new(self.x, self.y, self.z);
@@ -252,23 +262,47 @@ pub fn read_point_cloud_wgs84(path: &std::path::Path) -> Result<Vec<Point3D>, In
         crs,
         crs_detect::DetectedCrs::Wgs84 | crs_detect::DetectedCrs::Unknown
     ) {
-        reproject_positions(&mut points, |coords| {
-            crs_detect::reproject_to_wgs84(coords, &crs)
-        })?;
+        let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        crs_detect::reproject_to_wgs84(&mut coords, &crs)?;
+        for (point, coord) in points.iter_mut().zip(coords) {
+            [point.x, point.y, point.z] = coord;
+        }
     }
     Ok(points)
 }
 
-pub fn read_point_cloud_ecef(
+pub fn read_located_point_cloud(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
-) -> Result<Vec<Point3D>, IngestError> {
-    let mut points = read_point_cloud(path)?;
+) -> Result<LocatedPointCloud, IngestError> {
+    let to_earth = route_to_ecef(path, fallback_source_epsg)?;
+    let mut cloud = PointCloud::default();
+    if let Some("las" | "laz") = path.extension().and_then(|e| e.to_str()) {
+        let mut reader = las_reader::open(path)?;
+        let point_count = reader.header().number_of_points();
+        cloud
+            .try_reserve_exact(point_count as usize)
+            .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
+        for point in las_reader::points(&mut reader)? {
+            point?.push_to(&mut cloud);
+        }
+    } else {
+        for point in read_point_cloud(path)? {
+            point.push_to(&mut cloud);
+        }
+    }
+    Ok(LocatedPointCloud { cloud, to_earth })
+}
+
+fn route_to_ecef(
+    path: &std::path::Path,
+    fallback_source_epsg: Option<u32>,
+) -> Result<Route, IngestError> {
     let fallback = fallback_source_epsg.map(CrsDef::Epsg);
     let in_file = crs_detect::detect_crs(path).definition();
     let source = match (&in_file, &fallback) {
         (Some(unreadable), Some(_))
-            if let Err(error) = crs_detect::check_ecef_transform(unreadable) =>
+            if let Err(error) = crs_detect::route_to_ecef(unreadable.clone()) =>
         {
             tracing::warn!(
                 "{}: the upload's CRS is used, the file's failed: {error}",
@@ -283,26 +317,9 @@ pub fn read_point_cloud_ecef(
             "{}: no coordinate reference system found, tiling its coordinates unchanged",
             path.display()
         );
-        return Ok(points);
+        return Ok(Route::Identity);
     };
-    reproject_positions(&mut points, |coords| {
-        crs_detect::reproject_to_ecef(coords, source)
-    })?;
-    Ok(points)
-}
-
-fn reproject_positions<T>(
-    points: &mut [Point3D],
-    reproject: impl FnOnce(&mut [[f64; 3]]) -> T,
-) -> T {
-    let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-    let result = reproject(&mut coords);
-    for (p, c) in points.iter_mut().zip(coords.iter()) {
-        p.x = c[0];
-        p.y = c[1];
-        p.z = c[2];
-    }
-    result
+    Ok(crs_detect::route_to_ecef(source)?)
 }
 
 /// Read a heightmap from a GeoTIFF, DTED, or HGT file.

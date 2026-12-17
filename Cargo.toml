@@ -7,6 +7,7 @@ members = [
     "crates/tiletopia-terrain",
     "crates/tiletopia-store",
     "crates/tiletopia-cli",
+    "crates/tiletopia-scan-wasm",
     "crates/tiletopia-wasm",
 ]
 

@@ -668,22 +668,11 @@ fn tile_point_cloud(
             })
         })
         .transpose()?;
-    let points = tiletopia_ingest::read_point_cloud_ecef(input_path, fallback_source_epsg)
+    let scan = tiletopia_ingest::read_located_point_cloud(input_path, fallback_source_epsg)
         .map_err(|e| e.to_string())?;
-    let octree_points: Vec<tiletopia_core::octree::OctreePoint> = points
-        .into_iter()
-        .map(|p| tiletopia_core::octree::OctreePoint {
-            position: [p.x, p.y, p.z],
-            color: [p.r, p.g, p.b],
-            intensity: p.intensity,
-            classification: p.classification,
-        })
-        .collect();
-
-    let config = tiletopia_core::tileset::TilingConfig::default();
-    let stats = tiletopia_core::tileset::tile_point_cloud(octree_points, asset_dir, &config)
+    let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, asset_dir)
         .map_err(|e| e.to_string())?;
-    Ok(stats.total_nodes as u64)
+    Ok(tiles as u64)
 }
 
 #[derive(Debug, PartialEq)]
@@ -2471,9 +2460,15 @@ mod tests {
             + feature_table["POSITION"]["byteOffset"].as_u64().unwrap() as usize;
         let positions = &tile[positions_start..positions_start + point_count * PNTS_POSITION_BYTES];
 
-        let earth_positions =
-            tiletopia_ingest::read_point_cloud_ecef(&dir.path().join(FIXTURE_FILE_NAME), None)
+        let scan =
+            tiletopia_ingest::read_located_point_cloud(&dir.path().join(FIXTURE_FILE_NAME), None)
                 .unwrap();
+        let earth_positions: Vec<[f64; 3]> = scan
+            .cloud
+            .points()
+            .iter()
+            .map(|point| scan.earth_position(point).unwrap())
+            .collect();
         assert_eq!(point_count, earth_positions.len());
         let offsets: Vec<f64> = positions
             .as_chunks::<4>()
@@ -2489,10 +2484,10 @@ mod tests {
             ];
             let nearest = earth_positions
                 .iter()
-                .map(|p| {
-                    ((p.x - absolute[0]).powi(2)
-                        + (p.y - absolute[1]).powi(2)
-                        + (p.z - absolute[2]).powi(2))
+                .map(|[x, y, z]| {
+                    ((x - absolute[0]).powi(2)
+                        + (y - absolute[1]).powi(2)
+                        + (z - absolute[2]).powi(2))
                     .sqrt()
                 })
                 .fold(f64::INFINITY, f64::min);

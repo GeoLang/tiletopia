@@ -1,0 +1,29 @@
+[package]
+name = "tiletopia-scan-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm-bindgen surface that reads, places and tiles a lidar scan in the browser"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tiletopia-core = { path = "../tiletopia-core", default-features = false }
+tiletopia-ingest = { path = "../tiletopia-ingest" }
+las = { workspace = true, features = ["laz"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# tiletopia-ingest's uuid, tobj and dae-parser need a source of random bytes in a browser
+uuid = { workspace = true, features = ["js"] }
+getrandom-03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

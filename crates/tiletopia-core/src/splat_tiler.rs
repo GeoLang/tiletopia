@@ -1,6 +1,5 @@
-use crate::bounding_volume::Aabb;
+use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::glb_writer::{self, COMPONENT_FLOAT, COMPONENT_UNSIGNED_BYTE};
-use crate::lod::geometric_error_for;
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use flate2::Compression;
 use flate2::write::GzEncoder;
