@@ -2320,7 +2320,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#95fb3ade1b4841dc611f9066efff6f93c3898b92"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#e5ed84e58d6b10bc21defd81f2a45f530561cba7"
 dependencies = [
  "base64 0.22.1",
  "copc-core",
@@ -2335,7 +2335,6 @@ dependencies = [
  "nubis-core",
  "png 0.17.16",
  "projicio-core",
- "rayon",
  "reqwest 0.12.28",
  "rusqlite",
  "ruzstd",
@@ -6883,7 +6882,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

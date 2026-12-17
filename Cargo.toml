@@ -119,7 +119,7 @@ grokj2k-sys = { git = "https://github.com/GrokImageCompression/grok.git", tag = 
 # GeoLang ecosystem crates
 nubis-core = { git = "https://github.com/GeoLang/nubis.git", branch = "master" }
 terrano-core = { git = "https://github.com/GeoLang/terrano.git", branch = "master", features = ["turbojpeg"] }
-geoplumb = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master" }
+geoplumb = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master", default-features = false }
 topoi-core = { git = "https://github.com/GeoLang/topoi.git", branch = "master" }
 platform-auth = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }
 platform-webhook = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }
