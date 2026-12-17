@@ -2374,7 +2374,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#978ae4eaf0f16916ecfdda933e5dfd2ce16e3d8a"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#40ce8bb56142e6f12fad0959091a18e49a97c0ae"
 dependencies = [
  "base64 0.22.1",
  "blusc",
@@ -3696,7 +3696,7 @@ dependencies = [
 [[package]]
 name = "jung-core"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#54d3704e7ff0e9decb3f226f5557d67c6343f687"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#2808affc667160d9093d484eb0cb5f71d92d1885"
 dependencies = [
  "jung-mvt",
  "jung-style",
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "jung-mvt"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#54d3704e7ff0e9decb3f226f5557d67c6343f687"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#2808affc667160d9093d484eb0cb5f71d92d1885"
 dependencies = [
  "thiserror 2.0.20",
 ]
@@ -3717,7 +3717,7 @@ dependencies = [
 [[package]]
 name = "jung-style"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#54d3704e7ff0e9decb3f226f5557d67c6343f687"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#2808affc667160d9093d484eb0cb5f71d92d1885"
 dependencies = [
  "serde",
  "serde_json",
@@ -4627,7 +4627,7 @@ dependencies = [
 [[package]]
 name = "nubis-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/nubis.git?branch=master#af1172c466dc049036b484552601ba8fd62677de"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#7489595e3f1b9172e358b338818b917ecb6db985"
 dependencies = [
  "thiserror 2.0.20",
 ]
@@ -7139,7 +7139,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
@@ -7713,7 +7713,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#32c293aace331a185386173db002b9b343ec35d7"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#3384f5483d6482cc39df3b1e445ed7bb7cdd4a92"
 dependencies = [
  "i_overlay 9.2.1",
  "serde",

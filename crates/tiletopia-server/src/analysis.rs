@@ -10,8 +10,8 @@ use axum::{
 use geoplumb::chunk::{Chunk, RasterChunk};
 use geoplumb::element::Transform;
 use geoplumb::elements::{
-    Aspect, Contours, FlowAccumulation, FlowDirection, Hillshade, Reproject, Slope, StreamOrder,
-    Viewshed, Watershed,
+    Aspect, Contours, FlowAccumulation, FlowDirection, Hillshade, Observer, Reproject, Slope,
+    StreamOrder, Viewshed, Watershed,
 };
 use geoplumb::resample::resample_to_grid;
 use geoplumb::window::{Bbox, DirtyArea, WindowReq};
@@ -126,12 +126,12 @@ async fn viewshed_handler(
         let utm = Utm::at_centre_of(bbox)?;
         (utm.grid(bbox, side)?, utm.project(lon, lat)?)
     };
-    let viewshed = Viewshed {
-        observer_x,
-        observer_y,
-        observer_height: req.height_m,
-        radius: req.radius_m,
+    let observer = Observer {
+        x: observer_x,
+        y: observer_y,
+        height: req.height_m,
     };
+    let viewshed = Viewshed::new(observer, req.radius_m);
     let built = terrain_engine(&state, &grid, move |graph, utm_dem| {
         onto_lonlat(graph, utm_dem, Box::new(viewshed), bbox, side)
     })
@@ -215,18 +215,18 @@ fn raster_op(op: &str, params: &TerrainParams, grid: &UtmGrid) -> Result<RasterO
             color: Box::new(hillshade_color),
         },
         "flow_direction" => RasterOp {
-            element: Box::new(FlowDirection { crs, region }),
+            element: Box::new(FlowDirection::new(crs, region)),
             color: Box::new(flow_direction_color),
         },
         "flow_accumulation" => {
             let cell_area_m2 = grid.cell_size_m * grid.cell_size_m;
             RasterOp {
-                element: Box::new(FlowAccumulation { crs, region }),
+                element: Box::new(FlowAccumulation::new(crs, region)),
                 color: Box::new(move |area_m2: f64| accumulation_color(area_m2 / cell_area_m2)),
             }
         }
         "watershed" => RasterOp {
-            element: Box::new(Watershed { crs, region }),
+            element: Box::new(Watershed::new(crs, region)),
             color: Box::new(category_color),
         },
         "stream_order" => {
@@ -240,11 +240,7 @@ fn raster_op(op: &str, params: &TerrainParams, grid: &UtmGrid) -> Result<RasterO
                 }
             };
             RasterOp {
-                element: Box::new(StreamOrder {
-                    crs,
-                    region,
-                    threshold,
-                }),
+                element: Box::new(StreamOrder::new(crs, region, threshold)),
                 color: Box::new(category_color),
             }
         }
