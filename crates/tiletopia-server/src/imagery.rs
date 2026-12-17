@@ -32,7 +32,7 @@ use tiff::ColorType;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
-use tiletopia_ingest::crs_detect::parse_epsg_code;
+use tiletopia_ingest::crs_detect::{geo_key, geo_keys_epsg, parse_epsg_code};
 use uuid::Uuid;
 
 use crate::analysis_tiles::{
@@ -60,9 +60,6 @@ const MAX_OPEN_LAYERS: usize = 8;
 
 // TIFF ExtraSamples values 1 and 2 are associated and unassociated alpha
 const ALPHA_EXTRA_SAMPLES: [u16; 2] = [1, 2];
-
-// GeoTIFF key 32767 means the CRS is defined in the file and has no EPSG code
-const USER_DEFINED_GEO_KEY: u16 = 32767;
 
 const TIFF_JPEG_COMPRESSION: u16 = 7;
 
@@ -491,24 +488,6 @@ fn tag_pixel_grid<R: std::io::Read + std::io::Seek>(
         origin_y: grid.origin_y + grid.pixel_height / 2.0,
         ..grid
     })
-}
-
-fn geo_key(keys: &[u16], id: u16) -> Option<u16> {
-    let (entries, _) = keys.get(4..)?.as_chunks::<4>();
-    entries
-        .iter()
-        .find(|entry| entry[0] == id && entry[1] == 0)
-        .map(|entry| entry[3])
-}
-
-fn geo_keys_epsg(keys: &[u16]) -> Option<u32> {
-    let projected = geo_key(keys, 3072);
-    let geographic = geo_key(keys, 2048);
-    let code = match geo_key(keys, 1024) {
-        Some(2) => geographic,
-        _ => projected.or(geographic),
-    }?;
-    (code != 0 && code != USER_DEFINED_GEO_KEY).then_some(u32::from(code))
 }
 
 fn color_band_count(samples: usize) -> usize {
@@ -2179,16 +2158,6 @@ mod tests {
         };
         let error = form_georeference(&form, 4, 4).unwrap_err();
         assert!(error.contains("crs"), "{error}");
-    }
-
-    #[test]
-    fn user_defined_geo_keys_have_no_epsg_code() {
-        let projected_user_defined = [1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, USER_DEFINED_GEO_KEY];
-        assert_eq!(geo_keys_epsg(&projected_user_defined), None);
-        let utm = [1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, 32632];
-        assert_eq!(geo_keys_epsg(&utm), Some(32632));
-        let geographic = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
-        assert_eq!(geo_keys_epsg(&geographic), Some(4326));
     }
 
     #[test]

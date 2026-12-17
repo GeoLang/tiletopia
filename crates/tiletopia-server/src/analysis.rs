@@ -7,15 +7,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use geoplumb::chunk::Chunk;
+use geoplumb::chunk::{Chunk, RasterChunk};
 use geoplumb::element::Transform;
 use geoplumb::elements::{
     Aspect, Contours, FlowAccumulation, FlowDirection, Hillshade, Reproject, Slope, StreamOrder,
     Viewshed, Watershed,
 };
 use geoplumb::resample::resample_to_grid;
-use geoplumb::window::{Bbox, WindowReq};
-use geoplumb::{Crs, Engine, Graph, NodeId};
+use geoplumb::window::{Bbox, DirtyArea, WindowReq};
+use geoplumb::{Constraint, Crs, Engine, Graph, NodeId, RasterBands};
 use image::{Rgba, RgbaImage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -342,12 +342,19 @@ async fn solar(
     let side = resolution(req.resolution, DEFAULT_RESOLUTION);
     let day = day_of_year(&req.date)
         .ok_or_else(|| bad_request(format!("date {:?} is not YYYY-MM-DD", req.date)))?;
-    let field = state.elevation_sources().field(bbox).await?;
-    let dem = dem_over_bbox(&field, bbox, side, side)?;
-
     let [_, south, _, north] = bbox;
-    let irradiance = solar_irradiance(&dem, (south + north) / 2.0, day);
-    Ok(png_response(solar_png(&irradiance)))
+    let irradiance = NoonIrradiance {
+        latitude_deg: (south + north) / 2.0,
+        day_of_year: day,
+    };
+    let grid = Utm::at_centre_of(bbox)?.grid(bbox, side)?;
+    let built = terrain_engine(&state, &grid, move |graph, utm_dem| {
+        onto_lonlat(graph, utm_dem, Box::new(irradiance), bbox, side)
+    })
+    .await?;
+    covered_utm_dem(&built, &grid, bbox).await?;
+    let band = pulled_onto_lonlat(&built, bbox, side).await?;
+    Ok(png_response(solar_png(&band)))
 }
 
 // ── request checking ────────────────────────────────────────────────────────
@@ -701,7 +708,8 @@ fn day_of_year(date: &str) -> Option<u32> {
 /// Clear-sky beam irradiance on each cell at solar noon (W/m2).
 ///
 /// Sun position: declination from day-of-year, altitude = 90 - |lat - decl|,
-/// azimuth due south. Surface incidence uses slope + aspect from terrano.
+/// azimuth due south, or due north where the declination is above the latitude.
+/// Surface incidence uses slope + aspect from terrano.
 /// terrano's aspect is compass degrees (0=North, clockwise), so due south
 /// is 180.
 /// This is a clear-sky approximation: no atmospheric attenuation beyond a fixed
@@ -713,8 +721,13 @@ fn solar_irradiance(dem: &Raster, latitude_deg: f64, day_of_year: u32) -> Raster
         * (360.0 / 365.0 * (284.0 + day_of_year as f64))
             .to_radians()
             .sin();
-    let alt = (std::f64::consts::FRAC_PI_2 - (latitude_deg.to_radians() - decl).abs()).max(0.0);
-    let sun_az = 180.0_f64.to_radians(); // due south at noon, compass degrees
+    let latitude = latitude_deg.to_radians();
+    let alt = (std::f64::consts::FRAC_PI_2 - (latitude - decl).abs()).max(0.0);
+    let sun_az = if latitude < decl {
+        0.0
+    } else {
+        std::f64::consts::PI
+    };
     let beam = 1000.0;
     let mut out = Raster::new(dem.width(), dem.height(), dem.cell_size, dem.nodata);
     for row in 0..dem.height() {
@@ -730,6 +743,49 @@ fn solar_irradiance(dem: &Raster, latitude_deg: f64, day_of_year: u32) -> Raster
         }
     }
     out
+}
+
+struct NoonIrradiance {
+    latitude_deg: f64,
+    day_of_year: u32,
+}
+
+impl Transform for NoonIrradiance {
+    fn constraint(&self) -> Constraint {
+        Slope::default().constraint()
+    }
+
+    fn identity(&self) -> String {
+        format!(
+            "NoonIrradiance latitude={:?} day={}",
+            self.latitude_deg, self.day_of_year
+        )
+    }
+
+    fn plan(&self, out: &WindowReq) -> geoplumb::Result<WindowReq> {
+        Slope::default().plan(out)
+    }
+
+    fn spread(&self, dirty: &Bbox, resolution: f64) -> DirtyArea {
+        Slope::default().spread(dirty, resolution)
+    }
+
+    fn compute(&self, out: &WindowReq, input: &Chunk) -> geoplumb::Result<Chunk> {
+        let input = input.raster()?;
+        let dem = input
+            .bands
+            .band(0)
+            .ok_or(geoplumb::Error::Kind("raster with a band"))?
+            .to_raster();
+        let irradiance = solar_irradiance(&dem, self.latitude_deg, self.day_of_year);
+        let with_halo = RasterChunk {
+            bands: RasterBands::from_rasters(vec![irradiance])?,
+            bbox: input.bbox,
+            resolution: input.resolution,
+            crs: input.crs.clone(),
+        };
+        Ok(Chunk::Raster(with_halo.crop_to(&out.bbox)))
+    }
 }
 
 // ── PNG rendering ───────────────────────────────────────────────────────────
@@ -1042,6 +1098,21 @@ mod tests {
             mean_irr(&south),
             mean_irr(&north)
         );
+    }
+
+    #[test]
+    fn the_noon_sun_is_north_of_sydney() {
+        let sydney_latitude = -33.87;
+        let june_solstice = day_of_year("2026-06-21").unwrap();
+        let north = solar_irradiance(&facing_dem(false), sydney_latitude, june_solstice);
+        let south = solar_irradiance(&facing_dem(true), sydney_latitude, june_solstice);
+        // the slope is atan(2) and the sun is 57.3198 degrees off the zenith, so the incidence angle is 6.1151 degrees
+        assert!(
+            (mean_irr(&north) - 994.31).abs() < 0.01,
+            "{}",
+            mean_irr(&north)
+        );
+        assert_eq!(mean_irr(&south), 0.0, "a south slope is in shadow");
     }
 
     #[test]

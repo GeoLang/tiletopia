@@ -130,60 +130,31 @@ pub fn detect_crs_from_las_header(header: &las::Header) -> DetectedCrs {
     DetectedCrs::Unknown
 }
 
-/// Parse a GeoKeyDirectoryTag VLR payload to extract EPSG codes.
-///
-/// The directory is an array of u16 values:
-///   [key_directory_version, key_revision, minor_revision, num_keys,
-///    key_id_0, tiff_tag_location_0, count_0, value_offset_0,
-///    key_id_1, ...]
-///
-/// We look for ProjectedCSTypeGeoKey (3072) and GeographicTypeGeoKey (2048).
-fn parse_geo_key_directory(data: &[u8]) -> DetectedCrs {
-    if data.len() < 8 {
-        return DetectedCrs::Unknown;
-    }
+// GeoTIFF key 32767 means the CRS is defined in the file and has no EPSG code
+const USER_DEFINED_GEO_KEY: u16 = 32767;
 
-    let u16s: Vec<u16> = data
-        .as_chunks::<2>()
-        .0
+pub fn geo_key(keys: &[u16], id: u16) -> Option<u16> {
+    let (entries, _) = keys.get(4..)?.as_chunks::<4>();
+    entries
         .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
+        .find(|entry| entry[0] == id && entry[1] == 0)
+        .map(|entry| entry[3])
+}
 
-    if u16s.len() < 4 {
-        return DetectedCrs::Unknown;
-    }
+pub fn geo_keys_epsg(keys: &[u16]) -> Option<u32> {
+    let projected = geo_key(keys, 3072);
+    let geographic = geo_key(keys, 2048);
+    let code = match geo_key(keys, 1024) {
+        Some(2) => geographic,
+        _ => projected.or(geographic),
+    }?;
+    (code != 0 && code != USER_DEFINED_GEO_KEY).then_some(u32::from(code))
+}
 
-    let num_keys = u16s[3] as usize;
-
-    for i in 0..num_keys {
-        let base = 4 + i * 4;
-        if base + 3 >= u16s.len() {
-            break;
-        }
-        let key_id = u16s[base];
-        let tiff_tag_location = u16s[base + 1];
-        let value_offset = u16s[base + 3];
-
-        // Only handle inline values (tiff_tag_location == 0)
-        if tiff_tag_location != 0 {
-            continue;
-        }
-
-        match key_id {
-            // ProjectedCSTypeGeoKey — preferred for projected CRS
-            3072 if value_offset != 0 && value_offset != 32767 => {
-                return classify_epsg(value_offset as u32);
-            }
-            // GeographicTypeGeoKey — geographic CRS
-            2048 if value_offset != 0 && value_offset != 32767 => {
-                return classify_epsg(value_offset as u32);
-            }
-            _ => {}
-        }
-    }
-
-    DetectedCrs::Unknown
+fn parse_geo_key_directory(data: &[u8]) -> DetectedCrs {
+    let (pairs, _) = data.as_chunks::<2>();
+    let keys: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    geo_keys_epsg(&keys).map_or(DetectedCrs::Unknown, classify_epsg)
 }
 
 /// Detect CRS from a GeoTIFF's tags.
@@ -203,12 +174,10 @@ pub fn detect_crs_from_geotiff(path: &Path) -> DetectedCrs {
     };
 
     // Try GeoKeyDirectoryTag (34735)
-    if let Ok(values) = decoder.get_tag_u16_vec(tiff::tags::Tag::GeoKeyDirectoryTag) {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let crs = parse_geo_key_directory(&bytes);
-        if !matches!(crs, DetectedCrs::Unknown) {
-            return crs;
-        }
+    if let Ok(keys) = decoder.get_tag_u16_vec(tiff::tags::Tag::GeoKeyDirectoryTag)
+        && let Some(code) = geo_keys_epsg(&keys)
+    {
+        return classify_epsg(code);
     }
 
     // Try GeoAsciiParamsTag (34737) for WKT strings
@@ -413,6 +382,62 @@ mod tests {
         push_u16(&mut data, 4326);
 
         assert!(matches!(parse_geo_key_directory(&data), DetectedCrs::Wgs84));
+    }
+
+    #[test]
+    fn user_defined_geo_keys_have_no_epsg_code() {
+        let projected_user_defined = [1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, USER_DEFINED_GEO_KEY];
+        assert_eq!(geo_keys_epsg(&projected_user_defined), None);
+        let utm = [1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, 32632];
+        assert_eq!(geo_keys_epsg(&utm), Some(32632));
+        let geographic = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
+        assert_eq!(geo_keys_epsg(&geographic), Some(4326));
+    }
+
+    // NAD83 and NAD83 / UTM zone 18N, in the id order GeoTIFF requires
+    const GEOGRAPHIC_AND_PROJECTED_KEYS: [u16; 16] = [
+        1, 1, 0, 3, 1024, 0, 1, 1, 2048, 0, 1, 4269, 3072, 0, 1, 26918,
+    ];
+
+    #[test]
+    fn a_las_file_with_geographic_and_projected_keys_is_projected() {
+        let mut builder = las::Builder::new(Default::default()).unwrap();
+        builder.vlrs.push(las::Vlr {
+            user_id: "LASF_Projection".to_string(),
+            record_id: 34735,
+            description: String::new(),
+            data: GEOGRAPHIC_AND_PROJECTED_KEYS
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        });
+        let header = builder.into_header().unwrap();
+
+        assert_eq!(
+            detect_crs_from_las_header(&header),
+            DetectedCrs::Epsg(26918)
+        );
+    }
+
+    #[test]
+    fn a_geotiff_with_geographic_and_projected_keys_is_projected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = tiff::encoder::TiffEncoder::new(file).unwrap();
+        let mut image = encoder
+            .new_image::<tiff::encoder::colortype::Gray32Float>(1, 1)
+            .unwrap();
+        image
+            .encoder()
+            .write_tag(
+                tiff::tags::Tag::GeoKeyDirectoryTag,
+                &GEOGRAPHIC_AND_PROJECTED_KEYS[..],
+            )
+            .unwrap();
+        image.write_data(&[1.0f32]).unwrap();
+
+        assert_eq!(detect_crs_from_geotiff(&path), DetectedCrs::Epsg(26918));
     }
 
     #[test]

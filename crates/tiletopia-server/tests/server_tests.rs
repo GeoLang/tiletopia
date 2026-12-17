@@ -1341,6 +1341,38 @@ mod tests {
         image::load_from_memory(&bytes).expect("valid png");
     }
 
+    #[tokio::test]
+    async fn analysis_solar_takes_slopes_from_ground_distances_at_60_north() {
+        let state = test_state().await;
+        // a degree of latitude at 60.5 north is 111,421 m, so this plane faces south at 29.873 degrees
+        stage_dem_tile(&state, (60, 9), 121, |lat, _| {
+            64_000.0 * (lat - 60.0) as f32
+        });
+        let (status, _, bytes) = post_json_with(
+            &state,
+            "/api/v1/analysis/solar",
+            serde_json::json!({
+                "bbox": [9.0, 60.43, 9.2, 60.57],
+                "date": "2026-12-21",
+                "resolution": PLANE_SIDE,
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let img = image::load_from_memory(&bytes)
+            .expect("valid png")
+            .to_rgba8();
+        let [red, _, _, alpha] = img.get_pixel(PLANE_SIDE / 2, PLANE_SIDE / 2).0;
+        assert_eq!(alpha, 255);
+        // the sun is 83.95 degrees off the zenith, so 586.7 W/m2, which the ramp paints with red 88
+        assert!(red.abs_diff(88) <= 3, "red {red}");
+    }
+
     // -- analysis xyz tiles --
 
     /// A tile over the shared state, so repeat calls hit the same engine.
