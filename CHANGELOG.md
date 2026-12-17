@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-16: new assets get Ion ids from 5 up. CesiumJS asks for world terrain as 1 and world imagery as 2, 3 and 4. Existing assets keep their ids.
 - 2026-12-16: vector tilesets are built with manby 0.2.20 in place of tippecanoe 2.79.0. The tiles are the same, and four million points take 10 s where tippecanoe took 117 s on 8 cores. A FlatGeobuf in a projected CRS builds too. `TILETOPIA_TILESET_MEMORY_MB` is 8192 by default, up from 4096. A server outside the Docker image needs `manby` on `PATH`, and a build still queued from before the update fails and has to be uploaded again.
 - 2026-12-16: IFC geometry is read with ifc-lite 35.0, up from 28.2, and each opening is cut out of its element with ifc-lite's exact subtraction. An opening with a step in it leaves the step, a recess leaves the wall behind it, and no sheet with no thickness stays over a doorway. An opening that only touches its wall no longer counts as lost geometry, and a failed cut is reported with its reason.
 - 2026-12-16: `read_elements_with_progress` takes `Rooms`. tiletopia-wasm passes `Rooms::Meshed`, so an IfcSpace has a mesh, a shape and a location in the browser. The server and the CLI still leave rooms out.
@@ -197,6 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-16: `TILETOPIA_WORLD_IMAGERY_URL`, `TILETOPIA_WORLD_IMAGERY_ATTRIBUTION` and `TILETOPIA_WORLD_IMAGERY_MAX_ZOOM` resolve Ion ids 2, 3 and 4 to an imagery tile URL, so a default `Cesium.Viewer` has a base map.
 - 2026-12-16: API keys have an `assets` permission and an optional `asset_ids` list of Ion ids. Ion's asset, endpoint, element and tree reads take such a key as `?access_token=`, so a CesiumJS app built for Ion needs only `Ion.defaultServer` and `Ion.defaultAccessToken` changed. A login JWT in the query string is still refused. Without `asset_ids` a key reads the assets its creator owns.
 - 2026-12-16: `tiletopia-wasm` exports `ModelSolids`, which cuts the model's solids across an axis or on a plane with the server's section code, and `moveElement` and `deleteElement`. Elements have their bounds, surface area and volume. `openIfc` takes the centre of another model, so two versions of one model line up.
 - 2026-12-16: `tiletopia-wasm` exports `changeProperty` and `addProperty`, which return the changed IFC. `addProperty` puts one property on several elements, in their existing set of that name when they have one, and copies a set that other elements share. Elements have their express ids, parent, base height and location, and a property's value and units are separate. The model's x and y centre is at longitude 0, latitude 0, and heights are the model's. The tiles include CAD edges.

@@ -485,12 +485,16 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
         return false;
     }
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    // createWorldTerrainAsync and createOsmBuildingsAsync take no token option and ask for one fixed asset id each
+    // createWorldTerrainAsync, createOsmBuildingsAsync and createWorldImageryAsync take no token option and ask for fixed asset ids
     matches!(
         segments.as_slice(),
         ["v1", "assets", id, "endpoint"]
             if state.global_terrain.is_named_by_ion_id(id)
                 || state.osm_buildings.is_named_by_ion_id(id)
+                || state
+                    .world_imagery
+                    .as_ref()
+                    .is_some_and(|imagery| imagery.is_named_by_ion_id(id))
     )
 }
 

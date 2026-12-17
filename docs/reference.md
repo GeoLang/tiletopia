@@ -153,6 +153,8 @@ Storage is the local filesystem.
 
 - `GET /v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` resolve asset ids and endpoints the way Ion does. Ion's token API is not implemented: `/api/v1/api-keys` mints this server's credentials
 - The three asset reads take an API key with the `assets` permission as `?access_token=`, which is how CesiumJS sends `Ion.defaultAccessToken`. An app built for Ion sets two values, `Cesium.Ion.defaultServer = 'https://tiles.example.com/'` and `Cesium.Ion.defaultAccessToken = 'ttk_...'`. See [Keys for web pages](#keys-for-web-pages)
+- `Cesium.Viewer` asks for Ion's world imagery, asset 2, and draws no globe without it. Set [World imagery](#world-imagery), or give the viewer `baseLayer: false` and `baseLayerPicker: false`
+- New assets get ids from 5 up, because CesiumJS asks for world terrain as 1 and world imagery as 2, 3 and 4. Assets a server already has keep their ids
 - They also take `Authorization: Bearer <jwt>`, and answer only for assets the caller may view, see [Access](#access). With an `Authorization` header on the request, `access_token` is not read
 - A terrain asset resolves to a bundle named after the asset id, which a DEM upload builds itself
 - An imagery asset resolves to `externalType: URL_TEMPLATE`. CesiumJS 1.147 drew one through `IonImageryProvider.fromAssetId` on 2026-12-16
@@ -493,7 +495,7 @@ A DEM upload writes that bundle itself. `POST /api/v1/assets` with a tif, tiff, 
 - `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL`: optional. One COG of orthometric heights covering the globe, the same layout as the geoid grid. Levels 0 to 6 sample it instead of the geoid alone, from the coarsest overview still as fine as the tile, and add the geoid. A sample with no height is sea level. Unset, those levels stay the geoid surface. A tile that needs more than 2,000,000 samples from the chosen level answers 503 naming the file, which happens with a fine grid that has no overviews, such as a level 0 tile of a 15 arc-second grid. A file that does not cover the globe, or that answers 404, makes those tiles answer 503 naming the file.
 - `TILETOPIA_GLOBAL_TERRAIN_CACHE_DIR`: where generated tiles are written, as `{source}/{z}/{x}/{y}.terrain`. `{source}` is 16 hex digits of a SHA-256 of the tile version and the DEM, geoid and coarse URLs, so tiles built from other URLs or by an older version are never served. Their directories are not deleted and do not count toward the cap.
 - `TILETOPIA_GLOBAL_TERRAIN_CACHE_MB`: size cap of the current `{source}` directory, 1024 by default. Past it the oldest tiles are deleted. A value that is not a whole number above 0 refuses startup.
-- `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`: an Ion asset id that resolves to this layer. New assets never take it, and startup is refused, naming the variable and the asset, when an asset already holds it. `Cesium.createWorldTerrainAsync()` asks for id 1 in the CesiumJS 1.147 source, so with `1` this layer answers that request once `Cesium.Ion.defaultServer` points at this server. `GET /v1/assets/{that id}/endpoint` is the one Ion asset read that takes no token. A headed CesiumJS 1.147 run over Bern on 2026-11-13 loaded it through `Cesium.Terrain.fromWorldTerrain()`.
+- `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`: an Ion asset id that resolves to this layer. New assets never take it, and startup is refused, naming the variable and the asset, when an asset already holds it. `Cesium.createWorldTerrainAsync()` asks for id 1 in the CesiumJS 1.147 source, so with `1` this layer answers that request once `Cesium.Ion.defaultServer` points at this server. `GET /v1/assets/{that id}/endpoint` takes no token. A headed CesiumJS 1.147 run over Bern on 2026-11-13 loaded it through `Cesium.Terrain.fromWorldTerrain()`.
 
 With the DEM URL, the geoid URL or the cache directory unset, both routes answer 503 naming what is missing. A failed read answers 503 naming the file.
 
@@ -510,6 +512,20 @@ const terrain = await Cesium.CesiumTerrainProvider.fromUrl(
 - Tiles carry no vertex normals, water mask or metadata extension.
 
 GLO-30 is published under the [Copernicus DEM GLO-30 licence](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM), free, full and open, which allows reproduction, distribution and adaptation. Article 6(b) requires this notice on adapted data, and layer.json `attribution` and the Ion endpoint carry it: "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved". Article 6(c) asks a deployment that serves the data to state in its terms: "The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30". The PROJ EGM96 grid is marked "Derived from work by NGA. Public Domain".
+
+### World imagery
+
+`Cesium.createWorldImageryAsync` asks for Ion asset 2, 3 or 4, for its aerial, labelled and road styles, and a `Cesium.Viewer` with no options asks for 2. With these three set, all three ids resolve to one imagery tile URL. Set all of them or none, otherwise startup is refused.
+
+- `TILETOPIA_WORLD_IMAGERY_URL`: web mercator tiles with `{z}`, `{x}` and `{y}`, or `{reverseY}` for rows counted from the south, such as `https://tile.openstreetmap.org/{z}/{x}/{y}.png`. The browser loads the tiles from that server, not through this one, so a key in the URL is public. Check that the provider's terms allow your use.
+- `TILETOPIA_WORLD_IMAGERY_ATTRIBUTION`: the credit CesiumJS shows on the map, as HTML, such as `© OpenStreetMap contributors`.
+- `TILETOPIA_WORLD_IMAGERY_MAX_ZOOM`: the deepest level the tiles have, 19 for OpenStreetMap.
+
+`GET /v1/assets/{2, 3 or 4}/endpoint` takes no token then. Startup is refused when an asset already has one of these ids, which happens on a server first used before ids started at 5. Give that asset a new id with the server stopped, here for id 2, and change the id in the apps and API keys that use it:
+
+```bash
+sqlite3 <data-dir>/tiletopia.db "UPDATE ion_id_counter SET last_ion_id = last_ion_id + 1; UPDATE assets SET ion_id = (SELECT last_ion_id FROM ion_id_counter) WHERE ion_id = 2;"
+```
 
 ### Global buildings
 
@@ -648,7 +664,7 @@ Also anonymous, which matters before this goes on the internet:
 
 - `/api/v1/auth/signup` and `/api/v1/auth/login`
 - `/api/v1/stories/share/{token}`, a story shared by its token
-- `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, and no other id
+- `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, for 2, 3 and 4 when [World imagery](#world-imagery) is set, and no other id
 - `/metrics`
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.

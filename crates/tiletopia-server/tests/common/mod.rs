@@ -329,16 +329,7 @@ async fn build_state_with_account_limits(
     db.migrate().await.unwrap();
     tiletopia_server::ion_compat::reserve_ion_ids(
         &db,
-        &[
-            (
-                tiletopia_server::global_terrain::ION_ASSET_ID_VAR,
-                global_terrain.ion_asset_id(),
-            ),
-            (
-                tiletopia_server::osm_buildings::ION_ASSET_ID_VAR,
-                osm_buildings.ion_asset_id(),
-            ),
-        ],
+        &tiletopia_server::ion_compat::fixed_ion_ids(&global_terrain, &osm_buildings, None),
     )
     .await
     .unwrap();
@@ -413,6 +404,7 @@ async fn build_state_with_account_limits(
         imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),
         global_terrain,
         osm_buildings,
+        world_imagery: None,
         entity_link_store: tiletopia_server::entity_linking::EntityLinkStore::new(),
         ids_check,
         #[cfg(feature = "martin")]

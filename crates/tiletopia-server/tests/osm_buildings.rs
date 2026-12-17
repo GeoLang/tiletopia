@@ -280,17 +280,17 @@ async fn the_buildings_ion_id_resolves_without_a_token_and_new_assets_skip_both_
         coarse_url: None,
         cache_dir: None,
         cache_bytes: 1 << 30,
-        ion_asset_id: Some(1),
+        ion_asset_id: Some(5),
     });
     let served = serve(
         Vec::new(),
         common::overpass_buildings(&[]),
         global_terrain,
-        Some(2),
+        Some(6),
     )
     .await;
 
-    let (status, _, body) = get(&served.state, "/v1/assets/2/endpoint").await;
+    let (status, _, body) = get(&served.state, "/v1/assets/6/endpoint").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let endpoint: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(endpoint["type"], "3DTILES");
@@ -302,9 +302,9 @@ async fn the_buildings_ion_id_resolves_without_a_token_and_new_assets_skip_both_
             .contains("OpenStreetMap")
     );
 
-    assert_eq!(common::uploaded_ion_id(&served.state).await, 3);
+    assert_eq!(common::uploaded_ion_id(&served.state).await, 7);
     assert_eq!(
-        get(&served.state, "/v1/assets/3/endpoint").await.0,
+        get(&served.state, "/v1/assets/7/endpoint").await.0,
         StatusCode::UNAUTHORIZED
     );
 }
@@ -312,14 +312,11 @@ async fn the_buildings_ion_id_resolves_without_a_token_and_new_assets_skip_both_
 #[tokio::test(flavor = "multi_thread")]
 async fn the_id_counter_steps_over_a_run_of_reserved_ids() {
     let state = common::test_state().await;
-    tiletopia_server::ion_compat::reserve_ion_ids(
-        &state.db,
-        &[("FIRST", Some(2)), ("SECOND", Some(3))],
-    )
-    .await
-    .unwrap();
-    assert_eq!(common::uploaded_ion_id(&state).await, 1);
-    assert_eq!(common::uploaded_ion_id(&state).await, 4);
+    tiletopia_server::ion_compat::reserve_ion_ids(&state.db, &[("FIRST", 6), ("SECOND", 7)])
+        .await
+        .unwrap();
+    assert_eq!(common::uploaded_ion_id(&state).await, 5);
+    assert_eq!(common::uploaded_ion_id(&state).await, 8);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -328,8 +325,8 @@ async fn startup_refuses_one_ion_id_for_both_layers() {
     let refusal = tiletopia_server::ion_compat::reserve_ion_ids(
         &state.db,
         &[
-            (tiletopia_server::global_terrain::ION_ASSET_ID_VAR, Some(7)),
-            (tiletopia_server::osm_buildings::ION_ASSET_ID_VAR, Some(7)),
+            (tiletopia_server::global_terrain::ION_ASSET_ID_VAR, 7),
+            (tiletopia_server::osm_buildings::ION_ASSET_ID_VAR, 7),
         ],
     )
     .await

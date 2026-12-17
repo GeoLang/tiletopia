@@ -19,9 +19,12 @@ use uuid::Uuid;
 use crate::api_keys::ApiKey;
 use crate::auth::Claims;
 use crate::db::Database;
+use crate::global_terrain::GlobalTerrain;
+use crate::osm_buildings::OsmBuildings;
+use crate::world_imagery::WorldImagery;
 use crate::{
     AppState, AssetType, czml, global_terrain, imagery, ion_upload, may_view_asset, osm_buildings,
-    terrain_bundle, users,
+    terrain_bundle, users, world_imagery,
 };
 
 // ─── Ion-format response types ───────────────────────────────────────────────
@@ -298,6 +301,11 @@ async fn get_endpoint(
     if state.osm_buildings.is_named_by_ion_id(&id) {
         return osm_buildings_endpoint(&state);
     }
+    if let Some(imagery) = &state.world_imagery
+        && imagery.is_named_by_ion_id(&id)
+    {
+        return Ok(Json(world_imagery_endpoint(imagery)));
+    }
     let reader = reader.map_err(|status| {
         ion_error(
             status,
@@ -384,15 +392,35 @@ pub(crate) fn ion_asset_id_setting(variable: &str) -> Result<Option<i64>, String
         .transpose()
 }
 
-pub async fn reserve_ion_ids(
-    db: &Database,
-    reservations: &[(&str, Option<i64>)],
-) -> Result<(), String> {
+pub fn fixed_ion_ids(
+    global_terrain: &GlobalTerrain,
+    osm_buildings: &OsmBuildings,
+    world_imagery: Option<&WorldImagery>,
+) -> Vec<(&'static str, i64)> {
+    let layer_ids = [
+        (
+            global_terrain::ION_ASSET_ID_VAR,
+            global_terrain.ion_asset_id(),
+        ),
+        (
+            osm_buildings::ION_ASSET_ID_VAR,
+            osm_buildings.ion_asset_id(),
+        ),
+    ];
+    let imagery_ids = world_imagery
+        .into_iter()
+        .flat_map(|_| world_imagery::ION_ASSET_IDS)
+        .map(|ion_id| (world_imagery::URL_VAR, ion_id));
+    layer_ids
+        .into_iter()
+        .filter_map(|(variable, ion_id)| Some((variable, ion_id?)))
+        .chain(imagery_ids)
+        .collect()
+}
+
+pub async fn reserve_ion_ids(db: &Database, reservations: &[(&str, i64)]) -> Result<(), String> {
     let mut reserved: Vec<(&str, i64)> = Vec::new();
     for &(variable, ion_id) in reservations {
-        let Some(ion_id) = ion_id else {
-            continue;
-        };
         if let Some((other, _)) = reserved.iter().find(|(_, taken)| *taken == ion_id) {
             return Err(format!(
                 "{variable} and {other} are both {ion_id}: give each layer its own ion id"
@@ -404,7 +432,7 @@ pub async fn reserve_ion_ids(
             .map_err(|error| format!("reading the asset with ion id {ion_id} failed: {error}"))?;
         if let Some((asset, _)) = holder {
             return Err(format!(
-                "{variable} is {ion_id}, and asset {} ({:?}) already holds that ion id: set the variable to an id no asset holds, or unset it and delete that asset first",
+                "{variable} needs ion id {ion_id}, and asset {} ({:?}) already holds it: give that asset another ion id or delete it, or change the variable",
                 asset.id, asset.name
             ));
         }
@@ -432,6 +460,20 @@ fn global_terrain_endpoint(state: &AppState) -> Result<Json<IonEndpoint>, IonErr
         external_type: None,
         options: None,
     }))
+}
+
+fn world_imagery_endpoint(imagery: &WorldImagery) -> IonEndpoint {
+    IonEndpoint {
+        endpoint_type: map_asset_type(&AssetType::Imagery),
+        url: imagery.url_template.clone(),
+        access_token: String::new(),
+        attributions: vec![json!({ "html": imagery.attribution, "collapsible": false })],
+        external_type: Some("URL_TEMPLATE"),
+        options: Some(json!({
+            "url": imagery.url_template,
+            "maximumLevel": imagery.max_zoom,
+        })),
+    }
 }
 
 fn osm_buildings_endpoint(state: &AppState) -> Result<Json<IonEndpoint>, IonError> {

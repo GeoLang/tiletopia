@@ -68,6 +68,7 @@ pub mod topojson;
 pub mod upload;
 pub mod users;
 pub mod webhooks;
+pub mod world_imagery;
 pub(crate) mod zip_unpack;
 
 use audit::AuditedResource;
@@ -125,6 +126,7 @@ pub struct AppState {
     pub imagery_layers: imagery::ImageryLayers,
     pub global_terrain: global_terrain::GlobalTerrain,
     pub osm_buildings: osm_buildings::OsmBuildings,
+    pub world_imagery: Option<world_imagery::WorldImagery>,
     pub entity_link_store: entity_linking::EntityLinkStore,
     pub ids_check: Option<ids_check::IdsCheckSidecar>,
     /// Sources served under `/martin`. Filled in before [`router`] is called,

@@ -335,18 +335,15 @@ async fn main() -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?,
                 &global_terrain,
             );
+            let world_imagery = tiletopia_server::world_imagery::WorldImagery::from_env()
+                .map_err(anyhow::Error::msg)?;
             tiletopia_server::ion_compat::reserve_ion_ids(
                 &db,
-                &[
-                    (
-                        tiletopia_server::global_terrain::ION_ASSET_ID_VAR,
-                        global_terrain.ion_asset_id(),
-                    ),
-                    (
-                        tiletopia_server::osm_buildings::ION_ASSET_ID_VAR,
-                        osm_buildings.ion_asset_id(),
-                    ),
-                ],
+                &tiletopia_server::ion_compat::fixed_ion_ids(
+                    &global_terrain,
+                    &osm_buildings,
+                    world_imagery.as_ref(),
+                ),
             )
             .await
             .map_err(anyhow::Error::msg)?;
@@ -375,6 +372,7 @@ async fn main() -> anyhow::Result<()> {
                 imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),
                 global_terrain,
                 osm_buildings,
+                world_imagery,
                 entity_link_store: tiletopia_server::entity_linking::EntityLinkStore::new(),
                 ids_check,
                 #[cfg(feature = "martin")]

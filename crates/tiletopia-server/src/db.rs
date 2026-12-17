@@ -145,6 +145,9 @@ const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_fo
 
 const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original_filename, layer_name, argv, size_bytes, created_at, started_at, built_at, error, owner_id";
 
+// cesiumjs asks for world terrain as asset 1 and for world imagery as 2, 3 and 4
+const LAST_CESIUM_DEFAULT_LAYER_ION_ID: i64 = 4;
+
 const API_KEY_COLUMNS: &str = "id, name, key_hash, permissions, asset_ids, tier, created_by, created_at, expires_at, last_used_at, revoked";
 
 const WEBHOOK_COLUMNS: &str = "id, url, events, secret, created_by, active, created_at";
@@ -259,9 +262,10 @@ impl Database {
         // number back in circulation for a client holding a stale link
         sqlx::query(
             "INSERT INTO ion_id_counter (id, last_ion_id)
-             VALUES (1, (SELECT COALESCE(MAX(ion_id), 0) FROM assets))
+             VALUES (1, (SELECT MAX(COALESCE(MAX(ion_id), 0), ?) FROM assets))
              ON CONFLICT(id) DO UPDATE SET last_ion_id = MAX(last_ion_id, excluded.last_ion_id)",
         )
+        .bind(LAST_CESIUM_DEFAULT_LAYER_ION_ID)
         .execute(&self.pool)
         .await?;
 
@@ -651,9 +655,11 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await?;
 
-        let mut next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(ion_id), 0) FROM assets")
-            .fetch_one(&self.pool)
-            .await?;
+        let mut next: i64 =
+            sqlx::query_scalar("SELECT MAX(COALESCE(MAX(ion_id), 0), ?) FROM assets")
+                .bind(LAST_CESIUM_DEFAULT_LAYER_ION_ID)
+                .fetch_one(&self.pool)
+                .await?;
 
         for id in unnumbered {
             next += 1;

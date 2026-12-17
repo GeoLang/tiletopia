@@ -714,8 +714,8 @@ async fn the_configured_ion_id_resolves_to_the_global_layer() {
 async fn ion_id_one_stays_the_global_layer_after_the_first_upload() {
     let harness = Harness::new(1 << 30, Some(1)).await;
 
-    assert_eq!(common::uploaded_ion_id(&harness.state).await, 2);
-    assert_eq!(common::uploaded_ion_id(&harness.state).await, 3);
+    assert_eq!(common::uploaded_ion_id(&harness.state).await, 5);
+    assert_eq!(common::uploaded_ion_id(&harness.state).await, 6);
 
     let (status, body) = harness.get("/v1/assets/1/endpoint").await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -731,17 +731,17 @@ async fn ion_id_one_stays_the_global_layer_after_the_first_upload() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_id_counter_steps_over_a_reserved_id_it_reaches_later() {
-    let harness = Harness::new(1 << 30, Some(2)).await;
+    let harness = Harness::new(1 << 30, Some(6)).await;
 
-    assert_eq!(common::uploaded_ion_id(&harness.state).await, 1);
-    assert_eq!(common::uploaded_ion_id(&harness.state).await, 3);
+    assert_eq!(common::uploaded_ion_id(&harness.state).await, 5);
+    assert_eq!(common::uploaded_ion_id(&harness.state).await, 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_refuses_an_ion_id_an_asset_already_holds() {
     let state = common::test_state().await;
-    assert_eq!(common::uploaded_ion_id(&state).await, 1);
-    let holder = state.db.get_asset_by_ion_id(1).await.unwrap().unwrap().0;
+    assert_eq!(common::uploaded_ion_id(&state).await, 5);
+    let holder = state.db.get_asset_by_ion_id(5).await.unwrap().unwrap().0;
 
     let global_terrain = GlobalTerrain::new(GlobalTerrainSettings {
         dem_url: None,
@@ -749,14 +749,15 @@ async fn startup_refuses_an_ion_id_an_asset_already_holds() {
         coarse_url: None,
         cache_dir: None,
         cache_bytes: 1 << 30,
-        ion_asset_id: Some(1),
+        ion_asset_id: Some(5),
     });
     let refusal = tiletopia_server::ion_compat::reserve_ion_ids(
         &state.db,
-        &[(
-            tiletopia_server::global_terrain::ION_ASSET_ID_VAR,
-            global_terrain.ion_asset_id(),
-        )],
+        &tiletopia_server::ion_compat::fixed_ion_ids(
+            &global_terrain,
+            &common::unconfigured_osm_buildings(),
+            None,
+        ),
     )
     .await
     .unwrap_err();

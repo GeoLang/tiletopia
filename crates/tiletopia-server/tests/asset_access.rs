@@ -7,6 +7,8 @@ use axum::http::{Request, StatusCode, header};
 use common::{test_state, test_state_with_global_terrain, token};
 use serde_json::{Value, json};
 use tiletopia_server::global_terrain::{GlobalTerrain, GlobalTerrainSettings};
+use tiletopia_server::ion_compat::{fixed_ion_ids, reserve_ion_ids};
+use tiletopia_server::world_imagery::WorldImagery;
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -659,6 +661,70 @@ async fn the_configured_global_terrain_endpoint_alone_stays_anonymous() {
             "{uri}"
         );
     }
+}
+
+fn world_imagery() -> WorldImagery {
+    WorldImagery {
+        url_template: "https://tile.example.com/{z}/{x}/{y}.png".to_string(),
+        attribution: "© Example".to_string(),
+        max_zoom: 19,
+    }
+}
+
+#[tokio::test]
+async fn cesiums_world_imagery_ids_resolve_to_the_configured_tiles_without_a_token() {
+    let mut state = test_state().await;
+    Arc::get_mut(&mut state).unwrap().world_imagery = Some(world_imagery());
+
+    for ion_id in [2, 3, 4] {
+        let endpoint = get(&state, &format!("/v1/assets/{ion_id}/endpoint"), None).await;
+        assert_eq!(endpoint.status, StatusCode::OK);
+        let endpoint = endpoint.json();
+        assert_eq!(endpoint["type"], "IMAGERY");
+        assert_eq!(endpoint["externalType"], "URL_TEMPLATE");
+        assert_eq!(
+            endpoint["options"],
+            json!({ "url": "https://tile.example.com/{z}/{x}/{y}.png", "maximumLevel": 19 })
+        );
+        assert_eq!(endpoint["attributions"][0]["html"], "© Example");
+    }
+    let (_, first_upload) = seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
+    assert_eq!(
+        get(&state, &format!("/v1/assets/{first_upload}/endpoint"), None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn startup_refuses_a_terrain_id_that_world_imagery_needs() {
+    let state = test_state().await;
+    let global_terrain = GlobalTerrain::new(GlobalTerrainSettings {
+        dem_url: None,
+        geoid_url: None,
+        coarse_url: None,
+        cache_dir: None,
+        cache_bytes: 1 << 20,
+        ion_asset_id: Some(3),
+    });
+
+    let refusal = reserve_ion_ids(
+        &state.db,
+        &fixed_ion_ids(
+            &global_terrain,
+            &common::unconfigured_osm_buildings(),
+            Some(&world_imagery()),
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(refusal.contains("TILETOPIA_WORLD_IMAGERY_URL"), "{refusal}");
+    assert!(
+        refusal.contains("TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID"),
+        "{refusal}"
+    );
 }
 
 #[tokio::test]
