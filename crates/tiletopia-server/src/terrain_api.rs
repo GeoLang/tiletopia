@@ -56,14 +56,16 @@ pub fn terrain_routes() -> Router<Arc<AppState>> {
         .route("/api/v1/terrain/{z}/{x}/{y}", get(serve_terrain_tile))
 }
 
+// browsers and the global terrain cache reuse old tiles until this changes
+pub(crate) const TERRAIN_TILE_VERSION: &str = "1.0.2";
+
 /// Terrain layer metadata endpoint.
 async fn terrain_layer_info() -> impl IntoResponse {
     let info = TerrainLayerInfo {
         tilejson: "2.1.0",
         name: "TileTopia Open Terrain",
         description: "Global terrain from Copernicus DEM GLO-30 + SRTM, served as quantized mesh",
-        // bumped past 1.0.0: tiles are cached 24h and pre-1.0.1 meshes were latitude-mirrored
-        version: "1.0.1",
+        version: TERRAIN_TILE_VERSION,
         format: "quantized-mesh-1.0",
         projection: "EPSG:4326",
         scheme: "tms",

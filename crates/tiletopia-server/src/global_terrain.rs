@@ -17,7 +17,9 @@ use tiletopia_terrain::global_dem::{DemSource, TerrainTileCoord, sampled_terrain
 use crate::AppState;
 use crate::http_cache::CachePolicy;
 use crate::ion_compat::ion_asset_id_setting;
-use crate::terrain_api::{encode_quantized_mesh, full_availability, terrain_grid_size};
+use crate::terrain_api::{
+    TERRAIN_TILE_VERSION, encode_quantized_mesh, full_availability, terrain_grid_size,
+};
 use crate::terrain_bundle::cache_headers;
 use crate::tile_cache::{TileAddress, TileCache, cache_bytes_setting, setting_text};
 
@@ -94,9 +96,11 @@ impl GlobalTerrain {
         let source = match (settings.dem_url, settings.geoid_url, settings.cache_dir) {
             (Some(dem_url), Some(geoid_url), Some(cache_dir)) => {
                 let dem_url = dem_url.trim_end_matches('/').to_string();
-                let source_urls_digest =
-                    Sha256::digest(format!("{dem_url}\n{geoid_url}\n{:?}", settings.coarse_url));
-                let cache_dir = cache_dir.join(crate::users::to_hex(&source_urls_digest[..8]));
+                let source_digest = Sha256::digest(format!(
+                    "{TERRAIN_TILE_VERSION}\n{dem_url}\n{geoid_url}\n{:?}",
+                    settings.coarse_url
+                ));
+                let cache_dir = cache_dir.join(crate::users::to_hex(&source_digest[..8]));
                 Ok(Arc::new(TerrainSource {
                     dem_url,
                     geoid_url,
@@ -179,7 +183,7 @@ async fn global_layer_json(
         "tilejson": "2.1.0",
         "name": "TileTopia Global Terrain",
         "description": format!("Copernicus DEM GLO-30 as heights above the WGS84 ellipsoid through the configured geoid. {relief}"),
-        "version": "1.0.0",
+        "version": TERRAIN_TILE_VERSION,
         "format": "quantized-mesh-1.0",
         "attribution": COPERNICUS_NOTICE,
         "scheme": "tms",

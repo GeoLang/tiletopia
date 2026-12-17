@@ -273,12 +273,13 @@ pub fn sampled_terrain_tile(
     // Generate triangle indices
     for row in 0..(grid_size - 1) {
         for col in 0..(grid_size - 1) {
-            let tl = row * grid_size + col;
-            let tr = tl + 1;
-            let bl = tl + grid_size;
-            let br = bl + 1;
-            indices.push([tl, bl, tr]);
-            indices.push([tr, bl, br]);
+            let south_west = row * grid_size + col;
+            let south_east = south_west + 1;
+            let north_west = south_west + grid_size;
+            let north_east = north_west + 1;
+            // cesiumjs does not draw ground whose triangles run clockwise seen from above
+            indices.push([south_west, south_east, north_west]);
+            indices.push([south_east, north_east, north_west]);
         }
     }
 
@@ -477,6 +478,21 @@ mod tests {
         assert_eq!(mesh.vertices.len(), 16); // 4x4 grid
         assert_eq!(mesh.indices.len(), 18); // 3x3 quads × 2 triangles
         assert_eq!(mesh.bounds, bounds);
+    }
+
+    #[test]
+    fn terrain_triangles_run_counter_clockwise_seen_from_above() {
+        let coord = TerrainTileCoord {
+            zoom: 5,
+            x: 17,
+            y: 11,
+        };
+        let mesh = generate_terrain_tile(&coord, &[], 4);
+        for triangle in &mesh.indices {
+            let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize]);
+            let doubled_area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            assert!(doubled_area > 0.0, "{triangle:?}");
+        }
     }
 
     #[test]

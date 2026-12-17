@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::terrain_api::{
-    AvailableRange, TerrainLayerInfo, encode_quantized_mesh, terrain_grid_size,
+    AvailableRange, TERRAIN_TILE_VERSION, TerrainLayerInfo, encode_quantized_mesh,
+    terrain_grid_size,
 };
 use crate::{AppState, http_cache::CachePolicy, may_view_asset, users};
 
@@ -413,7 +414,7 @@ fn write_tile_tree(
         tilejson: "2.1.0",
         name: "TileTopia uploaded DEM",
         description: "Quantized mesh tiled from a DEM upload",
-        version: "1.0.0",
+        version: TERRAIN_TILE_VERSION,
         format: "quantized-mesh-1.0",
         projection: "EPSG:4326",
         scheme: "tms",
