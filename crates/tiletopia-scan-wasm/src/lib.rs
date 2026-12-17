@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use tiletopia_core::Tileset;
 use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::crs::{
-    AxisUnits, Coord3D, CrsDef, ReprojError, Route, Transformer, projected_systems_near,
+    AxisUnits, Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer, projected_systems_near,
 };
 use tiletopia_core::point_cloud_tiler::{CloudPoint, PlacedTile, PointCloud, TiledPointCloud};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
-use tiletopia_ingest::crs_detect::{DetectedCrs, detect_crs_from_las_header, route_to_ecef};
+use tiletopia_ingest::crs_detect::{
+    DetectedCrs, detect_crs_from_las_header, point_cloud_route_to_ecef,
+};
 use tiletopia_ingest::{IngestError, las_reader};
 use wasm_bindgen::prelude::*;
 
@@ -45,24 +47,17 @@ struct Placement {
 }
 
 struct EarthPlacement {
-    to_earth: Route,
-    route_heights_per_file_height: f64,
+    to_earth: PointCloudRoute,
     frame_at_ground: [f64; 16],
 }
 
 impl EarthPlacement {
-    fn earth_position(&self, [x, y, z]: Position) -> Result<Position, ReprojError> {
-        let z = z * self.route_heights_per_file_height;
-        let Coord3D { x, y, z } = self.to_earth.apply(Coord3D { x, y, z })?;
-        Ok([x, y, z])
-    }
-
     fn metres_per_unit_along(&self, axis: usize, position: Position) -> Result<f64, ReprojError> {
         const STEP: f64 = 1e-4;
         let mut beside = position;
         beside[axis] += STEP;
         let step_in_metres =
-            distance_between(self.earth_position(position)?, self.earth_position(beside)?);
+            distance_between(self.to_earth.apply(position)?, self.to_earth.apply(beside)?);
         Ok(step_in_metres / STEP)
     }
 }
@@ -92,15 +87,10 @@ impl Placement {
         } = source.axis_units()?;
         let metres_per_height_unit = vertical.or(horizontal).unwrap_or(1.0);
         let mut earth = EarthPlacement {
-            to_earth: route_to_ecef(source)?,
-            // projicio takes the z of a 2D CRS as metres, and a scan in feet has its heights in feet
-            route_heights_per_file_height: match vertical {
-                Some(_) => 1.0,
-                None => horizontal.unwrap_or(1.0),
-            },
+            to_earth: point_cloud_route_to_ecef(source)?,
             frame_at_ground: [0.0; 16],
         };
-        let [x, y, z] = earth.earth_position(ground)?;
+        let [x, y, z] = earth.to_earth.apply(ground)?;
         let geodetic = Transformer::new(CrsDef::Epsg(4978), CrsDef::Epsg(4979))
             .transform(Coord3D { x, y, z })?;
         let frame_at_height = |height: f64| {
@@ -142,7 +132,7 @@ impl Placement {
         match &self.earth {
             Some(earth) => Ok(into_frame(
                 &earth.frame_at_ground,
-                earth.earth_position(position)?,
+                earth.to_earth.apply(position)?,
             )),
             None => Ok(self.metres_from_ground(position)),
         }
@@ -298,7 +288,7 @@ impl Scan {
         }
 
         let named = source.as_ref().map(|source| {
-            route_to_ecef(source.clone())
+            point_cloud_route_to_ecef(source.clone())
                 .and_then(|_| source.name())
                 .map_err(|error| error.to_string())
         });

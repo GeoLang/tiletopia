@@ -168,6 +168,38 @@ impl Route {
     }
 }
 
+pub struct PointCloudRoute {
+    route: Route,
+    route_heights_per_file_height: f64,
+}
+
+impl PointCloudRoute {
+    pub fn new(source: CrsDef, target: CrsDef) -> Result<Self, ReprojError> {
+        let units = source.axis_units()?;
+        Ok(Self {
+            // projicio takes the z of a 2D CRS as metres, and a scan in feet has its heights in feet
+            route_heights_per_file_height: match units.metres_per_height_unit {
+                Some(_) => 1.0,
+                None => units.metres_per_projected_unit.unwrap_or(1.0),
+            },
+            route: Transformer::new(source, target).route()?,
+        })
+    }
+
+    pub fn unchanged() -> Self {
+        Self {
+            route: Route::Identity,
+            route_heights_per_file_height: 1.0,
+        }
+    }
+
+    pub fn apply(&self, [x, y, z]: [f64; 3]) -> Result<[f64; 3], ReprojError> {
+        let z = z * self.route_heights_per_file_height;
+        let Coord3D { x, y, z } = self.route.apply(Coord3D { x, y, z })?;
+        Ok([x, y, z])
+    }
+}
+
 fn build_transform(source: &CrsDef, target: &CrsDef) -> Result<Transform, ReprojError> {
     Transform::new(&source.definition(), &target.definition())
         .map_err(|error| ReprojError::Projicio(error.to_string()))

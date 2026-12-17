@@ -25,7 +25,7 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
-use tiletopia_core::crs::{CrsDef, Route};
+use tiletopia_core::crs::{CrsDef, PointCloudRoute};
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 
 // MeshData and the tiler's material group each have 24 + 12 + 8 bytes of position, normal and texcoord a vertex, and the tiler holds 12 more for simplification and 4 for colour
@@ -297,12 +297,12 @@ pub fn read_located_point_cloud(
 fn route_to_ecef(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
-) -> Result<Route, IngestError> {
+) -> Result<PointCloudRoute, IngestError> {
     let fallback = fallback_source_epsg.map(CrsDef::Epsg);
     let in_file = crs_detect::detect_crs(path).definition();
     let source = match (&in_file, &fallback) {
         (Some(unreadable), Some(_))
-            if let Err(error) = crs_detect::route_to_ecef(unreadable.clone()) =>
+            if let Err(error) = crs_detect::point_cloud_route_to_ecef(unreadable.clone()) =>
         {
             tracing::warn!(
                 "{}: the upload's CRS is used, the file's failed: {error}",
@@ -317,9 +317,9 @@ fn route_to_ecef(
             "{}: no coordinate reference system found, tiling its coordinates unchanged",
             path.display()
         );
-        return Ok(Route::Identity);
+        return Ok(PointCloudRoute::unchanged());
     };
-    Ok(crs_detect::route_to_ecef(source)?)
+    Ok(crs_detect::point_cloud_route_to_ecef(source)?)
 }
 
 /// Read a heightmap from a GeoTIFF, DTED, or HGT file.

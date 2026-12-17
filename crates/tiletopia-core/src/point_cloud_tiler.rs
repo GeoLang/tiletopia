@@ -1,5 +1,5 @@
 use crate::bounding_volume::{Aabb, geometric_error_for};
-use crate::crs::{Coord3D, ReprojError, Route};
+use crate::crs::{PointCloudRoute, ReprojError};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use rayon::prelude::*;
 use std::collections::TryReserveError;
@@ -49,18 +49,13 @@ impl PointCloud {
 
 pub struct LocatedPointCloud {
     pub cloud: PointCloud,
-    pub to_earth: Route,
+    pub to_earth: PointCloudRoute,
 }
 
 impl LocatedPointCloud {
     pub fn earth_position(&self, point: &CloudPoint) -> Result<[f64; 3], ReprojError> {
-        earth_position(&self.to_earth, self.cloud.position(point))
+        self.to_earth.apply(self.cloud.position(point))
     }
-}
-
-fn earth_position(to_earth: &Route, [x, y, z]: [f64; 3]) -> Result<[f64; 3], ReprojError> {
-    let Coord3D { x, y, z } = to_earth.apply(Coord3D { x, y, z })?;
-    Ok([x, y, z])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -398,11 +393,7 @@ pub fn tile_point_cloud(located: LocatedPointCloud, output_dir: &Path) -> io::Re
         .par_iter()
         .map(|tile| {
             let PlacedTile { bounds, content } = tiled
-                .placed(
-                    tile,
-                    |position| earth_position(&to_earth, position),
-                    Aabb::center,
-                )
+                .placed(tile, |position| to_earth.apply(position), Aabb::center)
                 .map_err(io::Error::other)?;
             std::fs::write(tiles_dir.join(tile.file_name()), content)?;
             Ok(bounds)

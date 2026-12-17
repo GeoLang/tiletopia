@@ -4,7 +4,7 @@
 //! and .prj sidecar files, then reprojects to WGS84 when needed.
 
 use std::path::Path;
-use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Route, Transformer};
+use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer};
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
 pub const WGS84_GEOGRAPHIC_3D_EPSG: u32 = 4979;
@@ -82,10 +82,9 @@ fn classify_epsg(code: u32) -> DetectedCrs {
     }
 }
 
-pub fn route_to_ecef(source: CrsDef) -> Result<Route, ReprojError> {
-    // projicio takes the z of a 2D source CRS as the ellipsoidal height
+pub fn point_cloud_route_to_ecef(source: CrsDef) -> Result<PointCloudRoute, ReprojError> {
     // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
-    Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)).route()
+    PointCloudRoute::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG))
 }
 
 const LOCAL_WKT_KEYWORDS: [&str; 3] = ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"];
@@ -302,34 +301,22 @@ pub fn detect_crs(path: &Path) -> DetectedCrs {
     }
 }
 
-/// Reproject a slice of 3D points from source CRS to WGS84 (lon, lat, height).
+/// Reproject the points of a point cloud from source CRS to WGS84 (lon, lat, height).
 pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result<(), ReprojError> {
     let Some(source) = from.definition() else {
         return Ok(());
     };
 
-    let transformer = Transformer::new(source, CrsDef::Epsg(4326));
-    let coords: Vec<Coord3D> = points
-        .iter()
-        .map(|pt| Coord3D {
-            x: pt[0],
-            y: pt[1],
-            z: pt[2],
-        })
-        .collect();
-
-    let transformed = transformer.transform_batch(&coords)?;
-
-    for (pt, out) in points.iter_mut().zip(transformed) {
-        pt[0] = out.x;
-        pt[1] = out.y;
-        pt[2] = out.z;
+    let route = PointCloudRoute::new(source, CrsDef::Epsg(WGS84_GEODETIC_EPSG))?;
+    for point in points {
+        *point = route.apply(*point)?;
     }
     Ok(())
 }
 
 pub fn reproject_to_ecef(points: &mut [[f64; 3]], source: CrsDef) -> Result<(), ReprojError> {
-    let route = route_to_ecef(source)?;
+    // projicio takes the z of a 2D source CRS as the ellipsoidal height
+    let route = Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)).route()?;
     for point in points {
         let [x, y, z] = *point;
         let Coord3D { x, y, z } = route.apply(Coord3D { x, y, z })?;
@@ -590,6 +577,33 @@ mod tests {
                 4_412_550.903_115_74,
             ],
         );
+    }
+
+    #[test]
+    fn heights_of_a_las_file_in_a_2d_crs_are_in_the_unit_of_its_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        let (_, projected) = OREGON_FEET_WKT.split_once(",PROJCS").unwrap();
+        let (projected, _) = projected.split_once(",VERT_CS").unwrap();
+        write_las_with_well_known_text(
+            &path,
+            &format!("PROJCS{projected}"),
+            [640_000.0, 850_000.0, 1000.0],
+        );
+
+        let scan = crate::read_located_point_cloud(&path, None).unwrap();
+        // echo 640000 850000 304.8 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:2992 EPSG:4978
+        assert_ecef_near(
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
+            [
+                -2_504_676.444_976_884,
+                -3_848_284.612_487_396,
+                4_412_550.902_691_868,
+            ],
+        );
+
+        let exported = crate::read_point_cloud_wgs84(&path).unwrap();
+        assert!((exported[0].z - 304.8).abs() < 1e-6, "{}", exported[0].z);
     }
 
     #[test]
