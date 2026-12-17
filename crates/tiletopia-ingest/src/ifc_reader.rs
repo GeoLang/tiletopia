@@ -943,16 +943,21 @@ fn map_position(
 ) -> Result<MapPosition, IngestError> {
     let is_geographic = georef.map_unit.as_deref() == Some("DEGREE");
     let map_unit_metres = georef.map_unit_scale.unwrap_or(length_unit_metres);
+    let refusal = |reason: String| {
+        IngestError::ParseError(format!(
+            "the IFC's map CRS {} {reason}, so its map coordinates cannot be converted, \
+             upload it with longitude and latitude",
+            georef.crs_name.as_deref().unwrap_or("with no name")
+        ))
+    };
     let projected_crs_unit_metres = if is_geographic {
         None
     } else {
-        Some(crs.metres_per_axis_unit().ok_or_else(|| {
-            IngestError::ParseError(format!(
-                "the unit of the IFC's map CRS {} is unknown, so its map coordinates \
-                 cannot be converted, upload it with longitude and latitude",
-                georef.crs_name.as_deref().unwrap_or("with no name")
-            ))
-        })?)
+        let units = crs
+            .axis_units()
+            .map_err(|error| refusal(format!("cannot be read ({error})")))?;
+        let unit_metres = units.metres_per_projected_unit;
+        Some(unit_metres.ok_or_else(|| refusal("is not projected".to_string()))?)
     };
     let crs_units_per_map_unit =
         projected_crs_unit_metres.map_or(1.0, |crs_unit_metres| map_unit_metres / crs_unit_metres);
@@ -2101,6 +2106,31 @@ END-ISO-10303-21;
         );
         assert!(placement.latitude.abs() < DEGREE_TOLERANCE, "{placement:?}");
         assert!((placement.elevation - 100.0).abs() < 1e-3, "{placement:?}");
+    }
+
+    // echo 500000 5000000 | cs2cs -f %.9f EPSG:32632 EPSG:4326
+    const UTM_32N_5000_KM_NORTH_LATITUDE: f64 = 45.153_477_183;
+    const UTM_32N_IN_FEET_WKT: &str = r#"PROJCS["site grid",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",1640419.9475],PARAMETER["false_northing",0],UNIT["foot",0.3048]]"#;
+
+    #[test]
+    fn a_map_crs_given_only_as_well_known_text_places_the_model_in_its_unit() {
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}\
+             #60=IFCPROJECTEDCRS('site grid',$,$,$,$,$,$);\n\
+             #61=IFCMAPCONVERSION(#10,#60,500000.,5000000.,0.,1.,0.,1.);\n\
+             #63=IFCWELLKNOWNTEXT('{UTM_32N_IN_FEET_WKT}',#60);\n"
+        ));
+
+        let placement = site_placement(&source).unwrap().expect("a placement");
+
+        assert!(
+            (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
+            "{placement:?}"
+        );
+        assert!(
+            (placement.latitude - UTM_32N_5000_KM_NORTH_LATITUDE).abs() < DEGREE_TOLERANCE,
+            "{placement:?}"
+        );
     }
 
     #[test]

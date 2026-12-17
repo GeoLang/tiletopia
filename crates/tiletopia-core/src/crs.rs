@@ -6,7 +6,7 @@
 use projicio_core::iso19111::Crs;
 use projicio_core::iso19111::authority_factory::create_coordinate_reference_system;
 use projicio_core::registry::{self, CrsKind};
-use projicio_core::{Coord3d, Transform, epsg};
+use projicio_core::{Coord3d, Transform};
 
 /// Supported CRS definitions.
 #[derive(Debug, Clone)]
@@ -17,29 +17,6 @@ pub enum CrsDef {
     Proj(String),
     /// WKT definition
     Wkt(String),
-}
-
-const US_SURVEY_FOOT_METRES: f64 = 1200.0 / 3937.0;
-
-fn metres_per_proj4_axis_unit(definition: &str) -> Option<f64> {
-    let parameter = |name: &str| {
-        definition
-            .split_whitespace()
-            .find_map(|token| token.strip_prefix(name))
-    };
-    if parameter("+proj=").is_none_or(|method| matches!(method, "longlat" | "latlong")) {
-        return None;
-    }
-    if let Some(to_meter) = parameter("+to_meter=") {
-        return to_meter.parse().ok().filter(|metres: &f64| *metres > 0.0);
-    }
-    match parameter("+units=") {
-        // proj takes a projected definition with no unit as metres
-        None | Some("m") => Some(1.0),
-        Some("ft") => Some(0.3048),
-        Some("us-ft") => Some(US_SURVEY_FOOT_METRES),
-        Some(_) => None,
-    }
 }
 
 fn metres_per_projected_axis_unit(crs: &Crs) -> Option<f64> {
@@ -70,15 +47,6 @@ impl CrsDef {
 
     pub fn name(&self) -> Result<String, ReprojError> {
         Ok(self.parsed()?.name().to_string())
-    }
-
-    pub fn metres_per_axis_unit(&self) -> Option<f64> {
-        let code = match self {
-            Self::Epsg(code) => *code,
-            Self::Proj(definition) => return metres_per_proj4_axis_unit(definition),
-            Self::Wkt(definition) => epsg::parse_wkt_epsg(definition)?,
-        };
-        metres_per_projected_axis_unit(&create_coordinate_reference_system(code).ok()?)
     }
 
     pub fn axis_units(&self) -> Result<AxisUnits, ReprojError> {
@@ -281,14 +249,14 @@ mod tests {
 
     #[test]
     fn axis_units_come_from_the_crs_definition() {
-        let metres = |crs: CrsDef| crs.metres_per_axis_unit();
+        let metres = |crs: CrsDef| crs.axis_units().unwrap().metres_per_projected_unit;
         assert_eq!(metres(CrsDef::Epsg(32632)), Some(1.0));
         assert_eq!(
             metres(CrsDef::Epsg(2248)),
             Some(PROJ_DB_US_SURVEY_FOOT_METRES)
         );
         assert_eq!(metres(CrsDef::Epsg(4326)), None);
-        assert_eq!(metres(CrsDef::Epsg(99999)), None);
+        assert!(CrsDef::Epsg(99999).axis_units().is_err());
         assert_eq!(metres(CrsDef::Epsg(7415)), Some(1.0));
         assert_eq!(
             metres(CrsDef::Epsg(8747)),
@@ -304,9 +272,11 @@ mod tests {
         );
         assert_eq!(
             metres(CrsDef::Proj("+proj=tmerc +units=link".to_string())),
-            None
+            Some(0.201168)
         );
-        assert_eq!(metres(CrsDef::Wkt(UTM_18N_WKT.to_string())), None);
+        assert_eq!(metres(CrsDef::Wkt(UTM_18N_WKT.to_string())), Some(1.0));
+        let utm_18n_in_feet = UTM_18N_WKT.replace(r#"UNIT["Meter",1.0]"#, r#"UNIT["Foot",0.3048]"#);
+        assert_eq!(metres(CrsDef::Wkt(utm_18n_in_feet)), Some(0.3048));
     }
 
     #[test]

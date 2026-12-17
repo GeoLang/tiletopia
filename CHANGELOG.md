@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-17: an IFC whose map CRS is given only as WKT, with no EPSG code, is placed with the unit in its WKT. Its job failed naming an unknown unit. `CrsDef::metres_per_axis_unit` is gone, `axis_units` gives the same number.
 - 2026-12-16: point cloud tiles have each point's LAS class and intensity as `Classification` and `Intensity` in their batch table, so a CesiumJS style can colour or filter by them. A file whose points are all black, or that has no colour, gets tiles without `RGB`. Each point is in one tile, where a coarse tile's points were repeated in its children. The geometric error of a tile is an eighth of its box's diagonal, down from half, so a viewer loads fewer points from far away. A 10.6 million point LAZ tiles in 6 s and 270 MB of memory, where it took 110 s and 1.1 GB.
 - 2026-12-16: a LAS or LAZ file with a damaged point record fails its job, where the points that could not be read were left out. A point cloud with no points fails too.
 - 2026-12-16: `tiletopia tile` no longer takes `--max-error`, which changed nothing. In tiletopia-core, `point_cloud_tiler` is in place of `octree`, `lod`, `tile` and `tileset`, and `diff`, which nothing used, is gone.
