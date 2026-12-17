@@ -507,17 +507,12 @@ async fn delete_asset(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    model_versions::forget_asset(&state.db, &state.data_dir, id)
+    model_versions::delete_asset(&state.db, &state.data_dir, id)
         .await
-        .map_err(|reason| {
-            tracing::error!("{reason}");
+        .map_err(|error| {
+            tracing::error!("deleting asset {id} failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    state
-        .db
-        .delete_asset(id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     state.imagery_layers.forget(id);
     state.job_queue.cancel_reconstruction(id);

@@ -136,7 +136,7 @@ Storage is the local filesystem.
 ### Scheduled jobs
 
 - `POST /api/v1/scheduler/jobs` stores a job: a name, an action, a schedule, and whether it is enabled. Editor or admin, and a job belongs to whoever created it
-- Three actions: `retile_asset` puts an asset back on the tiling queue with the placement its last job carried, `prune_export_files` removes expired and aged export directories, `prune_finished_jobs` removes settled rows from the `jobs` table past an age
+- Three actions: `retile_asset` puts an asset back on the tiling queue with the placement its last job carried, `prune_export_files` removes expired and aged export directories, `prune_finished_jobs` removes settled rows from the `jobs` table past an age and keeps each asset's newest. Only an admin can schedule the two prune actions
 - Three schedules: `interval` in seconds, `cron` as five standard fields (minute hour day-of-month month day-of-week, at second 0, UTC), and `one_shot` at a future time
 - A worker wakes every second, runs what is due, and writes `last_run`, `last_outcome` and `run_count` (finished runs only) to the row. A one-shot disables itself after it runs
 - A failed run keeps its error on the row and is retried on the next tick. Three failures in a row disable the job
@@ -654,7 +654,7 @@ tiletopia/
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `GET` | `/metrics` | Prometheus metrics |
 
-Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples, `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and API keys (`X-Api-Key`, admin-minted, hashed at rest) authenticate read routes. What answers fixed data instead is in [Not implemented](#not-implemented).
+Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and API keys (`X-Api-Key`, admin-minted, hashed at rest) authenticate read routes. What answers fixed data instead is in [Not implemented](#not-implemented).
 
 ### Access
 

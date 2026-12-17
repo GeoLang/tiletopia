@@ -497,7 +497,7 @@ fn write_mesh_tiles(
             for (index, tiler) in tilers.iter().enumerate() {
                 bounds.expand_point(tiler.group_bounds.min);
                 bounds.expand_point(tiler.group_bounds.max);
-                path.push(index as u8);
+                path.push(index);
                 children.push(tiler.tile_group(1, &mut path)?);
                 path.pop();
             }
@@ -1249,7 +1249,7 @@ impl<'a> GroupTiler<'a> {
             if half.is_empty() {
                 continue;
             }
-            path.push(index as u8);
+            path.push(index);
             children.push(self.tile_additive(half, depth + 1, path)?);
             path.pop();
         }
@@ -1293,7 +1293,7 @@ impl<'a> GroupTiler<'a> {
         let mut children = Vec::with_capacity(2);
         for (index, half) in [near, far].into_iter().enumerate() {
             let half_bounds = parts_bounds(&half);
-            path.push(index as u8);
+            path.push(index);
             children.push(self.tile(half, half_bounds, depth + 1, path)?);
             path.pop();
         }
@@ -1877,7 +1877,7 @@ fn make_glb_mesh(
 // ── tree traversal helpers ──────────────────────────────────────────────────
 
 struct NodePath {
-    segments: Vec<u8>,
+    segments: Vec<usize>,
 }
 
 impl NodePath {
@@ -1887,8 +1887,8 @@ impl NodePath {
         }
     }
 
-    fn push(&mut self, idx: u8) {
-        self.segments.push(idx);
+    fn push(&mut self, index: usize) {
+        self.segments.push(index);
     }
 
     fn pop(&mut self) {
@@ -1899,7 +1899,7 @@ impl NodePath {
         if self.segments.is_empty() {
             return "root.glb".to_string();
         }
-        let path: Vec<String> = self.segments.iter().map(u8::to_string).collect();
+        let path: Vec<String> = self.segments.iter().map(usize::to_string).collect();
         format!("{}.glb", path.join("-"))
     }
 }
@@ -2948,6 +2948,27 @@ mod tests {
             sizes.contains(&(8, 8)) && sizes.contains(&(4, 4)),
             "{sizes:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_one_of_300_materials_gets_its_own_tile() {
+        let meshes: Vec<MeshData> = (0..300)
+            .map(|index| {
+                let mut mesh = textured_grid_mesh(2, make_test_texture(4, 4));
+                mesh.texture = None;
+                mesh.base_color_factor = Some([index as f32 / 300.0, 0.5, 0.5, 1.0]);
+                mesh
+            })
+            .collect();
+        let dir = std::env::temp_dir().join("tiletopia_mesh_300_materials_test");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        tile_meshes(&meshes, &dir, &MeshTilingConfig::default()).expect("tile_meshes failed");
+
+        let tiles = std::fs::read_dir(dir.join("tiles")).unwrap().count();
+        assert_eq!(tiles, 300);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

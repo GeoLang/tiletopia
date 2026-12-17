@@ -190,14 +190,15 @@ fn restarted_scheduler(state: &Arc<AppState>) -> Scheduler {
 #[tokio::test]
 async fn an_interval_job_runs_its_action_and_the_row_records_the_outcome() {
     let state = common::test_state().await;
-    let editor = common::token("editor-one", "editor");
+    let admin = common::token("admin-one", "admin");
 
-    let asset_id = staged_asset(&state, "editor-one").await;
+    let asset_id = staged_asset(&state, "admin-one").await;
     let stale_job = settled_job_row(&state, asset_id, 3).await;
+    let newest_job = settled_job_row(&state, asset_id, 2).await;
 
     let created = schedule(
         &state,
-        &editor,
+        &admin,
         "prune settled jobs",
         serde_json::json!({ "kind": "prune_finished_jobs", "older_than_days": 1 }),
         interval(SHORT_INTERVAL_SECONDS),
@@ -211,10 +212,10 @@ async fn an_interval_job_runs_its_action_and_the_row_records_the_outcome() {
     // the worker the serve path starts, not a hand-driven run
     let worker = Arc::clone(&state.scheduler).start();
     let deadline = std::time::Instant::now() + WAIT_LIMIT;
-    let mut job = stored_job(&state, &editor, &id).await;
+    let mut job = stored_job(&state, &admin, &id).await;
     while std::time::Instant::now() < deadline && job["run_count"] == 0 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        job = stored_job(&state, &editor, &id).await;
+        job = stored_job(&state, &admin, &id).await;
     }
     worker.abort();
 
@@ -238,16 +239,20 @@ async fn an_interval_job_runs_its_action_and_the_row_records_the_outcome() {
         jobs.iter().all(|job| job.id != stale_job),
         "the settled job row is still there"
     );
+    assert!(
+        jobs.iter().any(|job| job.id == newest_job),
+        "the asset's newest job row, which has its placement, is gone"
+    );
 }
 
 #[tokio::test]
 async fn a_one_shot_runs_once_and_disables_itself() {
     let state = common::test_state().await;
-    let editor = common::token("editor-two", "editor");
+    let admin = common::token("admin-two", "admin");
 
     let created = schedule(
         &state,
-        &editor,
+        &admin,
         "one prune",
         serde_json::json!({ "kind": "prune_export_files", "older_than_days": 7 }),
         one_shot_in(1),
@@ -258,7 +263,7 @@ async fn a_one_shot_runs_once_and_disables_itself() {
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(state.scheduler.run_due().await, 1);
 
-    let job = stored_job(&state, &editor, &id).await;
+    let job = stored_job(&state, &admin, &id).await;
     assert_eq!(job["run_count"], 1, "{job}");
     assert_eq!(job["enabled"], false, "{job}");
     assert!(job["next_run"].is_null(), "{job}");
@@ -268,20 +273,20 @@ async fn a_one_shot_runs_once_and_disables_itself() {
     assert_eq!(state.scheduler.run_due().await, 0);
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(state.scheduler.run_due().await, 0);
-    assert_eq!(stored_job(&state, &editor, &id).await["run_count"], 1);
+    assert_eq!(stored_job(&state, &admin, &id).await["run_count"], 1);
 }
 
 #[tokio::test]
 async fn a_disabled_job_never_runs_until_it_is_enabled() {
     let state = common::test_state().await;
-    let editor = common::token("editor-three", "editor");
+    let admin = common::token("admin-three", "admin");
 
     let created = send(
         &state,
         json_request(
             "POST",
             "/api/v1/scheduler/jobs",
-            &editor,
+            &admin,
             serde_json::json!({
                 "name": "paused prune",
                 "action": { "kind": "prune_export_files", "older_than_days": 7 },
@@ -296,7 +301,7 @@ async fn a_disabled_job_never_runs_until_it_is_enabled() {
 
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(state.scheduler.run_due().await, 0);
-    let job = stored_job(&state, &editor, &id).await;
+    let job = stored_job(&state, &admin, &id).await;
     assert_eq!(job["run_count"], 0, "{job}");
     assert!(job["last_run"].is_null(), "{job}");
 
@@ -305,7 +310,7 @@ async fn a_disabled_job_never_runs_until_it_is_enabled() {
         json_request(
             "PUT",
             &format!("/api/v1/scheduler/jobs/{id}"),
-            &editor,
+            &admin,
             serde_json::json!({ "enabled": true }),
         ),
     )
@@ -316,14 +321,14 @@ async fn a_disabled_job_never_runs_until_it_is_enabled() {
 
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(state.scheduler.run_due().await, 1);
-    assert_eq!(stored_job(&state, &editor, &id).await["run_count"], 1);
+    assert_eq!(stored_job(&state, &admin, &id).await["run_count"], 1);
 
     let paused = send(
         &state,
         json_request(
             "PUT",
             &format!("/api/v1/scheduler/jobs/{id}"),
-            &editor,
+            &admin,
             serde_json::json!({ "enabled": false }),
         ),
     )
@@ -331,7 +336,7 @@ async fn a_disabled_job_never_runs_until_it_is_enabled() {
     assert_eq!(paused.status, StatusCode::OK, "{}", paused.text);
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(state.scheduler.run_due().await, 0);
-    assert_eq!(stored_job(&state, &editor, &id).await["run_count"], 1);
+    assert_eq!(stored_job(&state, &admin, &id).await["run_count"], 1);
 }
 
 /// The next run is on the row, not in the worker: a scheduler built fresh over
@@ -339,11 +344,11 @@ async fn a_disabled_job_never_runs_until_it_is_enabled() {
 #[tokio::test]
 async fn the_next_run_survives_a_restart() {
     let state = common::test_state().await;
-    let editor = common::token("editor-four", "editor");
+    let admin = common::token("admin-four", "admin");
 
     let due_soon = schedule(
         &state,
-        &editor,
+        &admin,
         "due soon",
         serde_json::json!({ "kind": "prune_export_files", "older_than_days": 7 }),
         interval(SHORT_INTERVAL_SECONDS),
@@ -353,7 +358,7 @@ async fn the_next_run_survives_a_restart() {
 
     let due_later = schedule(
         &state,
-        &editor,
+        &admin,
         "due in an hour",
         serde_json::json!({ "kind": "prune_export_files", "older_than_days": 7 }),
         interval(3600),
@@ -363,16 +368,16 @@ async fn the_next_run_survives_a_restart() {
 
     // the row answers what the create response said, with no scheduler running
     assert_eq!(
-        stored_job(&state, &editor, &due_soon_id).await["next_run"],
+        stored_job(&state, &admin, &due_soon_id).await["next_run"],
         due_soon.body["job"]["next_run"]
     );
 
     tokio::time::sleep(PAST_DUE).await;
     assert_eq!(restarted_scheduler(&state).run_due().await, 1);
 
-    let ran = stored_job(&state, &editor, &due_soon_id).await;
+    let ran = stored_job(&state, &admin, &due_soon_id).await;
     assert_eq!(ran["run_count"], 1, "{ran}");
-    let waiting = stored_job(&state, &editor, &due_later_id).await;
+    let waiting = stored_job(&state, &admin, &due_later_id).await;
     assert_eq!(waiting["run_count"], 0, "{waiting}");
     assert_eq!(
         waiting["next_run"], due_later.body["job"]["next_run"],
@@ -433,12 +438,12 @@ async fn a_failing_job_records_its_error_and_is_disabled_at_the_attempt_bound() 
 #[tokio::test]
 async fn the_write_routes_refuse_a_viewer_token() {
     let state = common::test_state().await;
-    let editor = common::token("editor-six", "editor");
+    let admin = common::token("admin-six", "admin");
     let viewer = common::token("viewer", "viewer");
 
     let created = schedule(
         &state,
-        &editor,
+        &admin,
         "prune exports",
         serde_json::json!({ "kind": "prune_export_files", "older_than_days": 7 }),
         interval(3600),
@@ -474,7 +479,7 @@ async fn the_write_routes_refuse_a_viewer_token() {
     // nothing was created, removed or paused along the way
     let listing = send(
         &state,
-        empty_request("GET", "/api/v1/scheduler/jobs", &editor),
+        empty_request("GET", "/api/v1/scheduler/jobs", &admin),
     )
     .await;
     let jobs = listing.body["jobs"].as_array().unwrap();
@@ -484,10 +489,34 @@ async fn the_write_routes_refuse_a_viewer_token() {
 }
 
 #[tokio::test]
+async fn only_an_admin_can_schedule_a_prune() {
+    let state = common::test_state().await;
+    let editor = common::token("editor-prune", "editor");
+
+    for kind in ["prune_export_files", "prune_finished_jobs"] {
+        let answer = send(
+            &state,
+            json_request(
+                "POST",
+                "/api/v1/scheduler/jobs",
+                &editor,
+                serde_json::json!({
+                    "name": "prune",
+                    "action": { "kind": kind, "older_than_days": 1 },
+                    "schedule": interval(3600),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn another_callers_job_is_not_there_to_read_or_change() {
     let state = common::test_state().await;
     let mine = common::token("editor-seven", "editor");
-    let theirs = common::token("editor-eight", "editor");
+    let theirs = common::token("admin-eight", "admin");
 
     let created = schedule(
         &state,
@@ -561,12 +590,12 @@ async fn another_callers_job_is_not_there_to_read_or_change() {
 #[tokio::test]
 async fn the_advertised_action_kinds_are_exactly_the_ones_the_worker_runs() {
     let state = common::test_state().await;
-    let editor = common::token("editor-nine", "editor");
-    let asset_id = staged_asset(&state, "editor-nine").await;
+    let admin = common::token("admin-nine", "admin");
+    let asset_id = staged_asset(&state, "admin-nine").await;
 
     let advertised = send(
         &state,
-        empty_request("GET", "/api/v1/scheduler/actions", &editor),
+        empty_request("GET", "/api/v1/scheduler/actions", &admin),
     )
     .await;
     assert_eq!(advertised.status, StatusCode::OK, "{}", advertised.text);
@@ -588,7 +617,7 @@ async fn the_advertised_action_kinds_are_exactly_the_ones_the_worker_runs() {
             }
             other => panic!("{other} is advertised and this case does not schedule it"),
         };
-        let created = schedule(&state, &editor, kind, action, one_shot_in(1)).await;
+        let created = schedule(&state, &admin, kind, action, one_shot_in(1)).await;
         scheduled.push((kind.clone(), job_id(&created)));
     }
 
@@ -596,7 +625,7 @@ async fn the_advertised_action_kinds_are_exactly_the_ones_the_worker_runs() {
     assert_eq!(state.scheduler.run_due().await, kinds.len());
 
     for (kind, id) in &scheduled {
-        let job = stored_job(&state, &editor, id).await;
+        let job = stored_job(&state, &admin, id).await;
         assert_eq!(job["run_count"], 1, "{kind}: {job}");
         assert_eq!(job["last_outcome"]["outcome"], "success", "{kind}: {job}");
     }
@@ -780,7 +809,7 @@ async fn a_scheduled_retile_by_a_stored_admin_fires_on_another_owners_asset() {
 #[tokio::test]
 async fn scheduling_refuses_an_action_and_a_schedule_the_server_does_not_run() {
     let state = common::test_state().await;
-    let editor = common::token("editor-ten", "editor");
+    let admin = common::token("admin-ten", "admin");
 
     for (body, expected) in [
         (
@@ -842,7 +871,7 @@ async fn scheduling_refuses_an_action_and_a_schedule_the_server_does_not_run() {
     ] {
         let answer = send(
             &state,
-            json_request("POST", "/api/v1/scheduler/jobs", &editor, body),
+            json_request("POST", "/api/v1/scheduler/jobs", &admin, body),
         )
         .await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.text);
@@ -859,7 +888,7 @@ async fn scheduling_refuses_an_action_and_a_schedule_the_server_does_not_run() {
     // a cron job the server can read is accepted, and lands on the minute
     let accepted = schedule(
         &state,
-        &editor,
+        &admin,
         "nightly",
         serde_json::json!({ "kind": "prune_finished_jobs", "older_than_days": 30 }),
         serde_json::json!({ "kind": "cron", "expression": "0 2 * * *" }),

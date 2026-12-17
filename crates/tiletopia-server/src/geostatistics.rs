@@ -15,6 +15,8 @@ pub const MAX_SAMPLES: usize = 500;
 /// Largest grid an interpolation may fill.
 pub const MAX_GRID_CELLS: usize = 1_000_000;
 
+pub const MAX_KRIGING_MULTIPLICATIONS: usize = 10_000_000_000;
+
 /// Two samples this close in coordinate units are one location, and a repeated
 /// location gives the kriging matrix two identical rows.
 const DUPLICATE_DISTANCE: f64 = 1e-9;
@@ -43,6 +45,10 @@ pub enum GeostatisticsError {
     InvalidResolution,
     #[error("a {cells} cell grid is past the {MAX_GRID_CELLS} allowed")]
     GridTooLarge { cells: usize },
+    #[error(
+        "kriging {samples} samples onto {cells} cells is past the {MAX_KRIGING_MULTIPLICATIONS} allowed for samples squared times cells, use a coarser resolution or fewer samples"
+    )]
+    KrigingTooLarge { samples: usize, cells: usize },
     #[error("IDW power must be a finite number above zero")]
     InvalidPower,
     #[error(
@@ -635,6 +641,13 @@ pub fn interpolate_grid(
     if cells > MAX_GRID_CELLS {
         return Err(GeostatisticsError::GridTooLarge { cells });
     }
+    let kriged = !matches!(method, InterpolationMethod::Idw { .. });
+    if kriged && samples.len().pow(2).saturating_mul(cells) > MAX_KRIGING_MULTIPLICATIONS {
+        return Err(GeostatisticsError::KrigingTooLarge {
+            samples: samples.len(),
+            cells,
+        });
+    }
 
     let evaluator =
         match method {
@@ -654,8 +667,6 @@ pub fn interpolate_grid(
                 KrigingSolver::universal(samples, fit_sample_variogram(samples))?,
             ),
         };
-    let kriged = matches!(evaluator, CellEvaluator::Kriging(_));
-
     let mut values = Vec::with_capacity(cells);
     let mut variances = Vec::with_capacity(if kriged { cells } else { 0 });
     for r in 0..rows {
@@ -1085,6 +1096,33 @@ mod tests {
         assert!(matches!(
             refusal,
             GeostatisticsError::GridTooLarge { cells: 4_000_000 }
+        ));
+    }
+
+    #[test]
+    fn kriging_many_samples_onto_a_large_grid_is_refused() {
+        let samples: Vec<SamplePoint> = (0..MAX_SAMPLES)
+            .map(|i| SamplePoint {
+                x: i as f64,
+                y: (i * i % 97) as f64,
+                value: i as f64,
+            })
+            .collect();
+
+        let refusal = interpolate_grid(
+            &samples,
+            [0.0, 0.0, 1000.0, 1000.0],
+            1.0,
+            &InterpolationMethod::OrdinaryKriging,
+        )
+        .expect_err("past the cap");
+
+        assert!(matches!(
+            refusal,
+            GeostatisticsError::KrigingTooLarge {
+                samples: MAX_SAMPLES,
+                cells: 1_000_000
+            }
         ));
     }
 

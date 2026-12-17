@@ -174,7 +174,7 @@ async fn set_report_status(
     Ok(())
 }
 
-async fn remove_report_file(data_dir: &Path, report_id: Uuid) -> Result<(), String> {
+pub(crate) async fn remove_report_file(data_dir: &Path, report_id: Uuid) -> Result<(), String> {
     let path = report_path(data_dir, report_id);
     match tokio::fs::remove_file(&path).await {
         Ok(()) => Ok(()),
@@ -190,27 +190,6 @@ async fn delete_report(db: &Database, data_dir: &Path, report_id: Uuid) -> Resul
         .await
         .map_err(|error| format!("deleting change report {report_id} failed: {error}"))?;
     remove_report_file(data_dir, report_id).await
-}
-
-pub async fn delete_reports_of_asset(
-    db: &Database,
-    data_dir: &Path,
-    asset_id: Uuid,
-) -> Result<(), String> {
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM change_reports WHERE from_asset_id = ? OR to_asset_id = ?",
-    )
-    .bind(asset_id.to_string())
-    .bind(asset_id.to_string())
-    .fetch_all(&db.pool)
-    .await
-    .map_err(|error| format!("reading the change reports of {asset_id} failed: {error}"))?;
-    for id in ids {
-        let report_id = Uuid::parse_str(&id)
-            .map_err(|error| format!("change report id {id:?} is not a uuid: {error}"))?;
-        delete_report(db, data_dir, report_id).await?;
-    }
-    Ok(())
 }
 
 pub async fn fail_interrupted_reports(db: &Database) -> Result<u64, String> {

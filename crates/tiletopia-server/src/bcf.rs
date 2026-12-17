@@ -115,22 +115,7 @@ pub(crate) async fn remove_dir_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-pub async fn delete_topics_of_base(
-    db: &Database,
-    data_dir: &Path,
-    base_asset_id: Uuid,
-) -> Result<(), String> {
-    let describe = |error: sqlx::Error| format!("deleting BCF topics failed: {error}");
-    sqlx::query("DELETE FROM bcf_topics WHERE base_asset_id = ?")
-        .bind(base_asset_id.to_string())
-        .execute(&db.pool)
-        .await
-        .map_err(describe)?;
-    sqlx::query("DELETE FROM bcf_projects WHERE base_asset_id = ?")
-        .bind(base_asset_id.to_string())
-        .execute(&db.pool)
-        .await
-        .map_err(describe)?;
+pub async fn remove_snapshots_of_base(data_dir: &Path, base_asset_id: Uuid) -> Result<(), String> {
     remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR).join(base_asset_id.to_string())).await
 }
 

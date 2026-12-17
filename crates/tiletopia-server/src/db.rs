@@ -126,6 +126,11 @@ pub struct AnnotationRecord {
     pub created_by: Option<String>,
 }
 
+pub struct DeletedAsset {
+    pub change_report_ids: Vec<Uuid>,
+    pub base_asset_id_without_versions: Option<Uuid>,
+}
+
 pub struct Database {
     pub pool: SqlitePool,
 }
@@ -825,25 +830,62 @@ impl Database {
         Ok(())
     }
 
-    pub async fn delete_asset(&self, id: Uuid) -> Result<(), sqlx::Error> {
-        // jobs reference assets without a cascade; remove them first
-        sqlx::query("DELETE FROM jobs WHERE asset_id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM ion_uploads WHERE asset_id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM asset_versions WHERE asset_id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM assets WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    pub async fn delete_asset(&self, id: Uuid) -> Result<DeletedAsset, sqlx::Error> {
+        // sqlite answers a deferred transaction's first write with SQLITE_BUSY while another connection writes, without waiting
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let change_report_ids: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM change_reports WHERE from_asset_id = ?1 OR to_asset_id = ?1 RETURNING id",
+        )
+        .bind(id.to_string())
+        .fetch_all(&mut *transaction)
+        .await?;
+        // assets with no re-upload have no version row
+        let base_asset_id: String = sqlx::query_scalar(
+            "DELETE FROM asset_versions WHERE asset_id = ? RETURNING base_asset_id",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .unwrap_or_else(|| id.to_string());
+        let remaining_versions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM asset_versions WHERE base_asset_id = ?")
+                .bind(&base_asset_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if remaining_versions == 0 {
+            for statement in [
+                "DELETE FROM bcf_topics WHERE base_asset_id = ?",
+                "DELETE FROM bcf_projects WHERE base_asset_id = ?",
+            ] {
+                sqlx::query(statement)
+                    .bind(&base_asset_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        for statement in [
+            "DELETE FROM ids_checks WHERE asset_id = ?",
+            "DELETE FROM annotations WHERE asset_id = ?",
+            "DELETE FROM jobs WHERE asset_id = ?",
+            "DELETE FROM ion_uploads WHERE asset_id = ?",
+            "DELETE FROM assets WHERE id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(id.to_string())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let deleted = DeletedAsset {
+            change_report_ids: change_report_ids
+                .iter()
+                .map(|report_id| parse_uuid(report_id))
+                .collect::<Result<_, _>>()?,
+            base_asset_id_without_versions: (remaining_versions == 0)
+                .then(|| parse_uuid(&base_asset_id))
+                .transpose()?,
+        };
+        transaction.commit().await?;
+        Ok(deleted)
     }
 
     // -- Job CRUD --
@@ -1353,9 +1395,12 @@ impl Database {
     /// what keeps the table from growing with every re-tile. Returns the rows
     /// removed.
     pub async fn delete_finished_jobs_before(&self, cutoff: Timestamp) -> Result<u64, sqlx::Error> {
+        // an asset's placement is stored only in its newest job
         let result = sqlx::query(
             "DELETE FROM jobs WHERE status IN ('done', 'failed') \
-             AND completed_at IS NOT NULL AND completed_at < ?",
+             AND completed_at IS NOT NULL AND completed_at < ? \
+             AND EXISTS (SELECT 1 FROM jobs AS newer WHERE newer.asset_id = jobs.asset_id \
+                         AND (newer.created_at, newer.rowid) > (jobs.created_at, jobs.rowid))",
         )
         .bind(rfc3339::format(cutoff))
         .execute(&self.pool)

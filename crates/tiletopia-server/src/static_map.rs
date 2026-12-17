@@ -15,7 +15,7 @@ use serde::Deserialize;
 use terrano_core::hillshade;
 
 use crate::analysis::{dem_over_bbox, hillshade_color};
-use crate::elevation::{ElevationField, ElevationGap, ElevationSources, on_the_globe};
+use crate::elevation::{ElevationField, ElevationGap, on_the_globe};
 
 /// Most pixels per side. One request holds the whole image in memory twice, as
 /// an RGB buffer and as encoded bytes.
@@ -40,6 +40,8 @@ const ZOOM_RANGE: (f64, f64) = (0.0, 24.0);
 
 /// Widest stroke an overlay may ask for, in pixels.
 const MAX_STROKE_WIDTH: f32 = 64.0;
+
+const MAX_OVERLAY_PIXEL_TESTS: u64 = 2_000_000_000;
 
 /// Background for a plain base layer, and for cells the DEM does not cover
 /// under a hillshade.
@@ -297,7 +299,7 @@ impl StaticMapRequest {
             overlays.push(overlay.planned()?);
         }
 
-        Ok(StaticMapPlan {
+        let plan = StaticMapPlan {
             width: self.width,
             height: self.height,
             format: self.format,
@@ -305,7 +307,19 @@ impl StaticMapRequest {
             bbox,
             markers,
             overlays,
-        })
+        };
+        let pixel_tests: u64 = plan
+            .overlays
+            .iter()
+            .map(|overlay| overlay_pixel_tests(&plan, overlay))
+            .sum();
+        if pixel_tests > MAX_OVERLAY_PIXEL_TESTS {
+            return Err(
+                "the overlays take too long to draw, use fewer positions, narrower strokes or a smaller image"
+                    .into(),
+            );
+        }
+        Ok(plan)
     }
 
     /// The box to draw: the one given, or the one a center and zoom name.
@@ -409,12 +423,11 @@ fn parse_color(color: &str) -> Result<Rgb<u8>, String> {
 }
 
 /// Draw the plan, over the hillshade of whatever DEM covers it.
-pub async fn render(
+pub fn render(
     plan: &StaticMapPlan,
-    sources: &ElevationSources,
+    field: &ElevationField,
 ) -> Result<StaticMapRender, ElevationGap> {
-    let field = sources.field(plan.bbox).await?;
-    let (base, base_layer) = base_canvas(plan, &field)?;
+    let (base, base_layer) = base_canvas(plan, field)?;
 
     // an SVG keeps its markers and overlays as vector elements, so only the
     // base layer is rasterized into it
@@ -488,26 +501,98 @@ fn pixel_of(longitude: f64, latitude: f64, plan: &StaticMapPlan) -> (i32, i32) {
     (x as i32, y as i32)
 }
 
-fn draw_overlay(canvas: &mut RgbImage, plan: &StaticMapPlan, overlay: &PlannedOverlay) {
-    let points: Vec<(i32, i32)> = overlay
+type PixelSegment = ((i32, i32), (i32, i32));
+
+fn clipped_to_canvas(
+    (from, to): PixelSegment,
+    width: u32,
+    height: u32,
+    margin: i32,
+) -> Option<PixelSegment> {
+    let (from_x, from_y) = (f64::from(from.0), f64::from(from.1));
+    let (across, down) = (f64::from(to.0) - from_x, f64::from(to.1) - from_y);
+    let margin = f64::from(margin);
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (start, change, side) in [(from_x, across, width), (from_y, down, height)] {
+        let (lowest, highest) = (-margin, f64::from(side) + margin);
+        if change == 0.0 {
+            if start < lowest || start > highest {
+                return None;
+            }
+            continue;
+        }
+        let (first, second) = ((lowest - start) / change, (highest - start) / change);
+        enter = enter.max(first.min(second));
+        leave = leave.min(first.max(second));
+    }
+    if enter > leave {
+        return None;
+    }
+    let at = |along: f64| {
+        (
+            (from_x + along * across).round() as i32,
+            (from_y + along * down).round() as i32,
+        )
+    };
+    Some((at(enter), at(leave)))
+}
+
+impl PlannedOverlay {
+    fn stroke_radius(&self) -> i32 {
+        (self.stroke_width as i32 - 1) / 2
+    }
+
+    fn visible_stroke(&self, points: &[(i32, i32)], plan: &StaticMapPlan) -> Vec<PixelSegment> {
+        let closing = (self.overlay_type == OverlayType::Polygon)
+            .then(|| Some((*points.last()?, *points.first()?)))
+            .flatten();
+        points
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .chain(closing)
+            .filter_map(|segment| {
+                clipped_to_canvas(segment, plan.width, plan.height, self.stroke_radius())
+            })
+            .collect()
+    }
+}
+
+fn overlay_pixels(plan: &StaticMapPlan, overlay: &PlannedOverlay) -> Vec<(i32, i32)> {
+    overlay
         .coordinates
         .iter()
         .map(|&[longitude, latitude]| pixel_of(longitude, latitude, plan))
-        .collect();
+        .collect()
+}
+
+fn overlay_pixel_tests(plan: &StaticMapPlan, overlay: &PlannedOverlay) -> u64 {
+    let points = overlay_pixels(plan, overlay);
+    let stamp_side = 2 * overlay.stroke_radius() as u64 + 1;
+    let stroke: u64 = overlay
+        .visible_stroke(&points, plan)
+        .iter()
+        .map(|(from, to)| {
+            let stamps = from.0.abs_diff(to.0).max(from.1.abs_diff(to.1)) as u64 + 1;
+            stamps * stamp_side * stamp_side
+        })
+        .sum();
+    let fill = match overlay.fill {
+        Some(_) => u64::from(plan.height) * (u64::from(plan.width) + points.len() as u64),
+        None => 0,
+    };
+    stroke + fill
+}
+
+fn draw_overlay(canvas: &mut RgbImage, plan: &StaticMapPlan, overlay: &PlannedOverlay) {
+    let points = overlay_pixels(plan, overlay);
 
     if let Some((color, opacity)) = overlay.fill {
         fill_polygon(canvas, &points, color, opacity);
     }
 
     // a stroke wider than one pixel is drawn by stamping a disc along the line
-    let radius = (overlay.stroke_width as i32 - 1) / 2;
-    for pair in points.windows(2) {
-        draw_line(canvas, pair[0], pair[1], radius, overlay.stroke);
-    }
-    if overlay.overlay_type == OverlayType::Polygon
-        && let (Some(first), Some(last)) = (points.first(), points.last())
-    {
-        draw_line(canvas, *last, *first, radius, overlay.stroke);
+    for (from, to) in overlay.visible_stroke(&points, plan) {
+        draw_line(canvas, from, to, overlay.stroke_radius(), overlay.stroke);
     }
 }
 
@@ -515,7 +600,7 @@ fn draw_disc(canvas: &mut RgbImage, cx: i32, cy: i32, radius: i32, color: Rgb<u8
     for dy in -radius..=radius {
         for dx in -radius..=radius {
             if dx * dx + dy * dy <= radius * radius {
-                put_pixel(canvas, cx + dx, cy + dy, color);
+                put_pixel(canvas, cx.saturating_add(dx), cy.saturating_add(dy), color);
             }
         }
     }
@@ -572,7 +657,7 @@ fn fill_polygon(canvas: &mut RgbImage, points: &[(i32, i32)], color: Rgb<u8>, op
                 continue;
             }
             let along = (scan - y0) / (y1 - y0);
-            crossings.push(x0 as f64 + along * (x1 - x0) as f64);
+            crossings.push(x0 as f64 + along * (x1 as f64 - x0 as f64));
         }
         crossings.sort_unstable_by(f64::total_cmp);
         for span in crossings.chunks(2) {
@@ -911,6 +996,50 @@ mod tests {
         assert_eq!(*canvas.get_pixel(10, 10), Rgb([255, 0, 0]));
         assert_eq!(*canvas.get_pixel(1, 1), Rgb([255, 255, 255]));
         assert_eq!(*canvas.get_pixel(18, 10), Rgb([255, 255, 255]));
+    }
+
+    fn overlay(coordinates: &[[f64; 2]], stroke_width: f32) -> MapOverlay {
+        serde_json::from_value(serde_json::json!({
+            "overlay_type": "polyline",
+            "coordinates": coordinates,
+            "stroke_color": "#ff0000",
+            "stroke_width": stroke_width,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_line_around_the_globe_is_drawn_across_a_tiny_box() {
+        let mut request = request(ImageFormat::Png);
+        request.bbox = Some([7.0, 43.0, 7.000_000_1, 43.000_000_1]);
+        request.overlays = vec![overlay(
+            &[[-180.0, 43.000_000_05], [180.0, 43.000_000_05]],
+            5.0,
+        )];
+        let plan = request.plan().unwrap();
+        let mut canvas: RgbImage = ImageBuffer::from_pixel(64, 64, PLAIN_BACKGROUND);
+
+        draw_overlay(&mut canvas, &plan, &plan.overlays[0]);
+
+        for x in [0, 32, 63] {
+            assert_eq!(*canvas.get_pixel(x, 32), Rgb([255, 0, 0]), "x {x}");
+            assert_eq!(*canvas.get_pixel(x, 5), PLAIN_BACKGROUND, "x {x}");
+        }
+    }
+
+    #[test]
+    fn overlays_that_cover_the_canvas_thousands_of_times_are_refused() {
+        let mut request = request(ImageFormat::Png);
+        request.width = MAX_IMAGE_SIDE;
+        request.height = MAX_IMAGE_SIDE;
+        let zigzag: Vec<[f64; 2]> = (0..5000)
+            .map(|index| [if index % 2 == 0 { 7.0 } else { 8.0 }, 43.5])
+            .collect();
+        request.overlays = vec![overlay(&zigzag, MAX_STROKE_WIDTH)];
+
+        let reason = request.plan().unwrap_err();
+
+        assert!(reason.contains("too long to draw"), "{reason}");
     }
 
     #[test]

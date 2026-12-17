@@ -169,15 +169,6 @@ fn report_path(data_dir: &Path, asset_id: Uuid) -> PathBuf {
         .join(REPORT_FILE)
 }
 
-pub async fn delete_check_of_asset(db: &Database, asset_id: Uuid) -> Result<(), String> {
-    sqlx::query("DELETE FROM ids_checks WHERE asset_id = ?")
-        .bind(asset_id.to_string())
-        .execute(&db.pool)
-        .await
-        .map_err(|error| format!("deleting the IDS check of {asset_id} failed: {error}"))?;
-    Ok(())
-}
-
 pub async fn fail_interrupted_checks(db: &Database) -> Result<u64, String> {
     let result = sqlx::query(
         "UPDATE ids_checks SET status = ?, checked_at = ?, \

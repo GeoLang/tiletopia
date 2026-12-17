@@ -4038,6 +4038,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_asset_with_an_annotation_is_deleted_whole_or_not_at_all() {
+        let state = test_state().await;
+        let (token, _) = bootstrap_editor_with_id(&state, "ann-delete@example.com").await;
+        let (_s, asset) = upload_glb(&state, Some(&token)).await;
+        let asset_id = asset["id"].as_str().unwrap();
+        let id = asset_uuid(&asset);
+        assert_eq!(
+            post_annotation(&state, asset_id, Some(&token)).await.0,
+            StatusCode::CREATED
+        );
+        let uri = format!("/api/v1/assets/{asset_id}");
+        let jobs_before = state.db.list_jobs_for_asset(id).await.unwrap().len();
+        assert!(jobs_before > 0);
+
+        sqlx::query(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON assets \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            asset_write(&state, "DELETE", &uri, Some(&token)).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            state.db.list_jobs_for_asset(id).await.unwrap().len(),
+            jobs_before
+        );
+        assert_eq!(state.db.list_annotations(id).await.unwrap().len(), 1);
+
+        sqlx::query("DROP TRIGGER refuse_delete")
+            .execute(&state.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            asset_write(&state, "DELETE", &uri, Some(&token)).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(state.db.get_asset(id).await.unwrap().is_none());
+        assert!(state.db.list_annotations(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn annotation_create_is_editor_and_owner_only() {
         let state = test_state().await;
         let (owner_token, owner_id) =

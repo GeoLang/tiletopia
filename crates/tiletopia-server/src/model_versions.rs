@@ -19,8 +19,8 @@ use crate::elements::{bounded_integer, element_error, permitted_asset, server_fa
 use crate::ion_compat::{IonError, resolve_asset};
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{
-    AppState, Asset, AssetStatus, AssetType, bcf, change_reports, element_store, ids_check,
-    may_modify_asset, may_view_asset, scratch_files, users,
+    AppState, Asset, AssetStatus, AssetType, bcf, change_reports, element_store, may_modify_asset,
+    may_view_asset, scratch_files, users,
 };
 
 const MOST_VERSIONS_KEPT: usize = 5;
@@ -266,21 +266,21 @@ fn directory_bytes(directory: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-pub async fn forget_asset(db: &Database, data_dir: &Path, asset_id: Uuid) -> Result<(), String> {
-    let describe = |error: sqlx::Error| format!("forgetting asset {asset_id} failed: {error}");
-    change_reports::delete_reports_of_asset(db, data_dir, asset_id).await?;
-    ids_check::delete_check_of_asset(db, asset_id).await?;
-    let base_asset_id = base_asset_id_of(db, asset_id).await.map_err(describe)?;
-    let other_versions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM asset_versions WHERE base_asset_id = ? AND asset_id != ?",
-    )
-    .bind(base_asset_id.to_string())
-    .bind(asset_id.to_string())
-    .fetch_one(&db.pool)
-    .await
-    .map_err(describe)?;
-    if other_versions == 0 {
-        bcf::delete_topics_of_base(db, data_dir, base_asset_id).await?;
+pub async fn delete_asset(
+    db: &Database,
+    data_dir: &Path,
+    asset_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let deleted = db.delete_asset(asset_id).await?;
+    for report_id in deleted.change_report_ids {
+        if let Err(reason) = change_reports::remove_report_file(data_dir, report_id).await {
+            tracing::error!("{reason}");
+        }
+    }
+    if let Some(base_asset_id) = deleted.base_asset_id_without_versions
+        && let Err(reason) = bcf::remove_snapshots_of_base(data_dir, base_asset_id).await
+    {
+        tracing::error!("{reason}");
     }
     Ok(())
 }
@@ -291,8 +291,7 @@ async fn remove_version(
     webhooks: &WebhookQueue,
     asset: &Asset,
 ) -> Result<(), String> {
-    forget_asset(db, data_dir, asset.id).await?;
-    db.delete_asset(asset.id)
+    delete_asset(db, data_dir, asset.id)
         .await
         .map_err(|error| format!("removing version {} failed: {error}", asset.id))?;
     let asset_dir = data_dir.join(asset.id.to_string());

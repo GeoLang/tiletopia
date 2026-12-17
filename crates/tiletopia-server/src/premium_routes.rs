@@ -873,20 +873,33 @@ async fn create_scheduled_job(
         .map_err(|status| Refusal::from(status.into_response()))?;
 
     let (name, action, schedule) = parse_scheduled_job_request(&request)?;
-    if let scheduler::ScheduledAction::RetileAsset { asset_id } = &action {
-        state
-            .db
-            .get_asset(*asset_id)
-            .await
-            .map_err(|error| {
-                tracing::error!("reading asset {asset_id} for a scheduled job failed: {error}");
-                refuse_as_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "reading the asset failed".into(),
-                )
-            })?
-            .filter(|asset| crate::may_modify_asset(&claims, asset.owner_id.as_deref()))
-            .ok_or_else(|| refuse_as_json(StatusCode::NOT_FOUND, format!("no asset {asset_id}")))?;
+    match &action {
+        scheduler::ScheduledAction::RetileAsset { asset_id } => {
+            state
+                .db
+                .get_asset(*asset_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!("reading asset {asset_id} for a scheduled job failed: {error}");
+                    refuse_as_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "reading the asset failed".into(),
+                    )
+                })?
+                .filter(|asset| crate::may_modify_asset(&claims, asset.owner_id.as_deref()))
+                .ok_or_else(|| {
+                    refuse_as_json(StatusCode::NOT_FOUND, format!("no asset {asset_id}"))
+                })?;
+        }
+        scheduler::ScheduledAction::PruneExportFiles { .. }
+        | scheduler::ScheduledAction::PruneFinishedJobs { .. } => {
+            if !claims.can_admin() {
+                return Err(refuse_as_json(
+                    StatusCode::FORBIDDEN,
+                    format!("only an admin can schedule {}", action.kind()),
+                ));
+            }
+        }
     }
     let first_run = schedule
         .first_run(jiff::Timestamp::now())
@@ -1378,10 +1391,14 @@ async fn static_map_answer(
     request: static_map::StaticMapRequest,
 ) -> Result<Response, Refusal> {
     let plan = request.plan().map_err(refuse_request)?;
-    let render = static_map::render(&plan, sources).await?;
+    let content_type = plan.format.content_type();
+    let field = sources.field(plan.bbox).await?;
+    let render = tokio::task::spawn_blocking(move || static_map::render(&plan, &field))
+        .await
+        .expect("the static map render panicked")?;
     Ok((
         [
-            (header::CONTENT_TYPE, plan.format.content_type()),
+            (header::CONTENT_TYPE, content_type),
             (
                 axum::http::HeaderName::from_static(BASE_LAYER_HEADER),
                 render.base_layer.name(),
@@ -1432,7 +1449,8 @@ async fn geostat_methods() -> Json<serde_json::Value> {
         "methods": ["IDW", "OrdinaryKriging", "UniversalKriging", "SimpleKriging"],
         "variogram_models": ["Spherical", "Exponential", "Gaussian", "Linear", "Power"],
         "max_samples": geostatistics::MAX_SAMPLES,
-        "max_grid_cells": geostatistics::MAX_GRID_CELLS
+        "max_grid_cells": geostatistics::MAX_GRID_CELLS,
+        "max_kriging_multiplications": geostatistics::MAX_KRIGING_MULTIPLICATIONS
     }))
 }
 
@@ -1447,12 +1465,16 @@ struct InterpolateRequest {
 async fn geostat_interpolate(
     Json(request): Json<InterpolateRequest>,
 ) -> Result<Json<geostatistics::InterpolationResult>, (StatusCode, String)> {
-    geostatistics::interpolate_grid(
-        &request.samples,
-        request.bounds,
-        request.resolution,
-        &request.method,
-    )
+    tokio::task::spawn_blocking(move || {
+        geostatistics::interpolate_grid(
+            &request.samples,
+            request.bounds,
+            request.resolution,
+            &request.method,
+        )
+    })
+    .await
+    .expect("the interpolation panicked")
     .map(Json)
     .map_err(|refusal| (refusal.status(), refusal.to_string()))
 }

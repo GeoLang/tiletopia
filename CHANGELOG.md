@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-17: a mesh with more than 256 materials keeps all its geometry, where every tile past the 256th overwrote an earlier one. Re-tile a model that lost parts.
+- 2026-12-17: an asset with an annotation can be deleted. The delete failed at its last step, after the asset's jobs, reports and BCF topics were gone. All rows are now deleted in one transaction.
+- 2026-12-17: `prune_finished_jobs` keeps the newest job of each asset, which has the asset's placement. Scheduling it or `prune_export_files` takes an admin, where an editor could. Jobs an editor scheduled before keep running.
+- 2026-12-17: kriging is refused with 400 when samples squared times grid cells is over 10 billion, and a static map is refused when its overlays cover too many pixels. Overlay lines are clipped to the image before they are drawn, and both run off the async worker threads.
+
 ### Changed
 
 - 2026-12-16: point cloud tiles have each point's LAS class and intensity as `Classification` and `Intensity` in their batch table, so a CesiumJS style can colour or filter by them. A file whose points are all black, or that has no colour, gets tiles without `RGB`. Each point is in one tile, where a coarse tile's points were repeated in its children. The geometric error of a tile is an eighth of its box's diagonal, down from half, so a viewer loads fewer points from far away. A 10.6 million point LAZ tiles in 6 s and 270 MB of memory, where it took 110 s and 1.1 GB.
