@@ -21,7 +21,7 @@ use crate::{AppState, http_cache::CachePolicy, may_view_asset, users};
 /// Directory under the data dir that holds every bundle.
 const BUNDLE_ROOT: &str = "terrain_bundles";
 
-const LAYER_JSON: &str = "layer.json";
+pub(crate) const LAYER_JSON: &str = "layer.json";
 
 /// Format prefix these routes serve, matching the one CesiumTerrainProvider
 /// accepts. Anything else, `heightmap-1.0` included, is refused rather than

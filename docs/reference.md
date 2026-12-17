@@ -127,7 +127,10 @@ Storage is the local filesystem.
 ### Exports
 
 - `POST /api/v1/exports` takes an `asset_id` and a `format`, answers 202 with a queued job, and encodes in the background. Editor or admin. `GET /api/v1/exports/{id}` polls it, and `GET /api/v1/exports/download/{id}` returns the file while the job reads `Ready`. Another caller's job id answers 404
-- `GET /api/v1/exports/formats` lists the formats: `3dtiles_zip`, `las`, `laz`, `terrain_bundle`, `geojson`, `png`, `citygml`, `obj`, `glb`, `offline_viewer`
+- `GET /api/v1/exports/formats` lists the formats: `3dtiles_zip`, `las`, `laz`, `terrain_bundle`, `png`, `citygml`, `obj`, `offline_viewer`. Any other `format` answers 400 with this list
+- `3dtiles_zip` is the asset's `tileset.json` and the tiles it references. An asset with no tileset, such as terrain or imagery, fails the job
+- `terrain_bundle` is the quantized-mesh bundle tiled from the asset's DEM, in EPSG:4326. An asset with no DEM, or whose DEM could not be tiled, fails the job
+- `las`, `laz`, `obj`, `png` and `citygml` are written from an uploaded point cloud. Any other asset, or a point cloud with no points, fails the job
 - `offline_viewer` zips the asset's tileset with a CesiumJS page and a `serve.py` that serves the directory over HTTP. The original upload is left out
 - The bundle includes CesiumJS when `TILETOPIA_CESIUM_DIR` names a `Build/Cesium` directory to copy in. The Docker image ships CesiumJS 1.119 at `/opt/tiletopia/cesium` and sets the variable, so a bundle from the image opens with no network. With the variable unset, the page loads CesiumJS from cesium.com and says on screen that it needs the network
 - A finished export is downloadable for 7 days. After that the job reads `Expired` and the download answers 410 with the expiry time

@@ -475,27 +475,35 @@ async fn a_wgs84_geotiff_lands_where_its_tags_say() {
     assert!(inside > 0);
 }
 
-#[tokio::test]
-async fn a_projected_geotiff_is_reprojected_through_projicio() {
-    const SIDE: u32 = 51;
-    const METRES_PER_SAMPLE: f64 = 100.0;
-    const WEST_EASTING: f64 = 500_000.0;
-    const NORTH_NORTHING: f64 = 5_300_000.0;
-    const UTM_32_NORTH: u16 = 32632;
-    const REPROJECTION_TOLERANCE_METRES: f64 = 1.0;
-    let elevation_at_easting = |easting: f64| 100.0 + 0.1 * (easting - WEST_EASTING);
+const UTM_SIDE: u32 = 51;
+const UTM_METRES_PER_SAMPLE: f64 = 100.0;
+const UTM_WEST_EASTING: f64 = 500_000.0;
+const UTM_NORTH_NORTHING: f64 = 5_300_000.0;
+const UTM_32_NORTH: u16 = 32632;
 
-    let state = started_state().await;
-    let tiff = geotiff(
-        SIDE,
-        [WEST_EASTING, NORTH_NORTHING],
-        METRES_PER_SAMPLE,
+fn utm_ramp_elevation(easting: f64) -> f64 {
+    100.0 + 0.1 * (easting - UTM_WEST_EASTING)
+}
+
+fn utm_tiff() -> Vec<u8> {
+    geotiff(
+        UTM_SIDE,
+        [UTM_WEST_EASTING, UTM_NORTH_NORTHING],
+        UTM_METRES_PER_SAMPLE,
         Some((PROJECTED_TYPE_GEO_KEY, UTM_32_NORTH)),
         |_, column| {
-            elevation_at_easting(WEST_EASTING + (column as f64 + 0.5) * METRES_PER_SAMPLE) as f32
+            utm_ramp_elevation(UTM_WEST_EASTING + (column as f64 + 0.5) * UTM_METRES_PER_SAMPLE)
+                as f32
         },
-    );
-    let asset_id = uploaded_and_tiled(&state, "utm.tif", &tiff, None).await;
+    )
+}
+
+#[tokio::test]
+async fn a_projected_geotiff_is_reprojected_through_projicio() {
+    const REPROJECTION_TOLERANCE_METRES: f64 = 1.0;
+
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "utm.tif", &utm_tiff(), None).await;
 
     let root = terrain_root(&state, asset_id).await;
     let layer = layer_json(&state, &root).await;
@@ -526,21 +534,156 @@ async fn a_projected_geotiff_is_reprojected_through_projicio() {
             })
             .unwrap();
         // one sample in from the source grid on every side, clear of the fill around it
-        let inset = 1.5 * METRES_PER_SAMPLE;
-        let width = SIDE as f64 * METRES_PER_SAMPLE;
-        let in_grid = (WEST_EASTING + inset..WEST_EASTING + width - inset).contains(&utm.x)
-            && (NORTH_NORTHING - width + inset..NORTH_NORTHING - inset).contains(&utm.y);
+        let inset = 1.5 * UTM_METRES_PER_SAMPLE;
+        let width = UTM_SIDE as f64 * UTM_METRES_PER_SAMPLE;
+        let in_grid = (UTM_WEST_EASTING + inset..UTM_WEST_EASTING + width - inset).contains(&utm.x)
+            && (UTM_NORTH_NORTHING - width + inset..UTM_NORTH_NORTHING - inset).contains(&utm.y);
         if !in_grid {
             continue;
         }
         compared += 1;
-        let expected = elevation_at_easting(utm.x);
+        let expected = utm_ramp_elevation(utm.x);
         assert!(
             (height - expected).abs() < REPROJECTION_TOLERANCE_METRES,
             "height {height} at ({longitude}, {latitude}), expected {expected}"
         );
     }
     assert!(compared > 0, "no vertex of {coord:?} fell inside the grid");
+}
+
+// the export routes read the tenant off the subject, which has to be a uuid
+fn export_admin() -> String {
+    common::token(&Uuid::new_v4().to_string(), "admin")
+}
+
+async fn exporter_get(
+    state: &Arc<AppState>,
+    uri: &str,
+    exporter: &str,
+) -> axum::response::Response {
+    router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {exporter}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn settled_terrain_export(
+    state: &Arc<AppState>,
+    asset_id: Uuid,
+    exporter: &str,
+) -> serde_json::Value {
+    let response = router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/exports")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {exporter}"))
+                .body(Body::from(
+                    serde_json::json!({ "asset_id": asset_id, "format": "terrain_bundle" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let job: serde_json::Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    let uri = format!("/api/v1/exports/{}", job["id"].as_str().unwrap());
+
+    let deadline = std::time::Instant::now() + JOB_DEADLINE;
+    loop {
+        let response = exporter_get(state, &uri, exporter).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let job: serde_json::Value =
+            serde_json::from_slice(&response_bytes(response).await).unwrap();
+        if job["status"] != "Queued" && job["status"] != "Processing" {
+            return job;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the export never settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_terrain_export_of_a_projected_dem_is_in_degrees() {
+    // the outer sample centres of the UTM grid, through the Krueger inverse series on WGS84
+    const EXPECTED_BOUNDS: [f64; 4] =
+        [9.000_667_806, 47.807_884_984, 9.067_506_733, 47.852_892_068];
+    const BOUNDS_TOLERANCE_DEGREES: f64 = 1e-6;
+    const GRID_CENTRE: [f64; 2] = [9.034_072_835, 47.830_393_422];
+    const GRID_CENTRE_EASTING: f64 = 502_550.0;
+    // level 12 vertices are 52 m apart here, so the nearest is within 26 m and 2.6 m of climb
+    const CENTRE_HEIGHT_TOLERANCE_METRES: f64 = 4.0;
+
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "utm.tif", &utm_tiff(), None).await;
+    let exporter = export_admin();
+    let job = settled_terrain_export(&state, asset_id, &exporter).await;
+    assert_eq!(job["status"], "Ready", "{job}");
+
+    let response = exporter_get(&state, job["download_url"].as_str().unwrap(), &exporter).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut archive = zip::ZipArchive::new(Cursor::new(response_bytes(response).await)).unwrap();
+    let mut entry = |name: &str| {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name(name).unwrap(), &mut bytes).unwrap();
+        bytes
+    };
+
+    let layer: serde_json::Value = serde_json::from_slice(&entry("layer.json")).unwrap();
+    for (axis, expected) in EXPECTED_BOUNDS.iter().enumerate() {
+        let bound = layer["bounds"][axis].as_f64().unwrap();
+        assert!(
+            (bound - expected).abs() < BOUNDS_TOLERANCE_DEGREES,
+            "{bound} vs {expected}"
+        );
+    }
+
+    let [longitude, latitude] = GRID_CENTRE;
+    let coord = deepest_tile_at(&layer, longitude, latitude);
+    let tile = decode_tile(&entry(&format!(
+        "{}/{}/{}.terrain",
+        coord.zoom, coord.x, coord.y
+    )));
+    let distance_to_centre =
+        |vertex: &[f64; 3]| (vertex[0] - longitude).hypot(vertex[1] - latitude);
+    let nearest = tile
+        .vertices(&coord)
+        .into_iter()
+        .min_by(|a, b| distance_to_centre(a).total_cmp(&distance_to_centre(b)))
+        .unwrap();
+    let expected = utm_ramp_elevation(GRID_CENTRE_EASTING);
+    assert!(
+        (nearest[2] - expected).abs() < CENTRE_HEIGHT_TOLERANCE_METRES,
+        "height {} at the grid centre, expected {expected}",
+        nearest[2]
+    );
+}
+
+#[tokio::test]
+async fn a_terrain_export_fails_when_the_dem_could_not_be_tiled() {
+    let state = started_state().await;
+    let uploaded = upload_dem(&state, "bare.tif", &geographic_tiff(None), None).await;
+    let tiling = settled_job(&state, job_id_of(&uploaded)).await;
+    assert_eq!(tiling.status, JobStatus::Failed);
+
+    let asset_id = asset_id_of(&uploaded);
+    let job = settled_terrain_export(&state, asset_id, &export_admin()).await;
+    let reason = job["status"]["Failed"].as_str().expect("a failed export");
+    assert!(
+        reason.contains(&format!("/api/v1/assets/{asset_id}/jobs")),
+        "{reason}"
+    );
 }
 
 #[tokio::test]

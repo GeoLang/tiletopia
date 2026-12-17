@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-17: a `3dtiles_zip` export has the asset's tileset and tiles, where it was an empty tileset for every asset. An asset with no tileset fails the job.
+- 2026-12-17: a `terrain_bundle` export is the bundle tiled from the asset's DEM, where it was made-up hills for an asset with no DEM, and a DEM in a projected CRS had its metres written as degrees. An asset with no DEM, or whose DEM could not be tiled, fails the job.
+- 2026-12-17: `obj`, `png` and `citygml` exports of a point cloud with no points fail, where the CityGML had a point at 0, 0 as its extent.
+- 2026-12-17: an `offline_viewer` export has only the tileset, where it also had the element store and the other files kept in the asset's directory.
 - 2026-12-17: a portal item shared with the organization is listed only for accounts in the owner's organization, where every signed-in account saw it. An owner in no organization shares it with nobody. An admin puts an account in an organization.
 - 2026-12-17: the hillshade under a static map is lit from the north west, where the light came from the wrong side and relief looked inverted. terrano is locked to 9890168, which has the fix.
 - 2026-12-17: a LAS file or DEM with both a geographic and a projected CRS key is placed by the projected one. Its metres were read as degrees, so the job failed or the data landed in the wrong place. Tile such a file again.
@@ -629,6 +633,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-17: breaking: the `glb` and `geojson` export formats, which were an empty scene and an empty collection for every asset. A request for one answers 400 with the valid formats. A mesh asset's GLB tiles are in its `3dtiles_zip` export.
+- 2026-12-17: `tiletopia_terrain::generate_terrain`, `generate_quantized_mesh`, `generate_terrain_quadtree` and `Heightmap`, which only the export used.
 - 2026-12-01: the `wasm-plugins` feature and its wasmtime 30 dependency. Nothing called wasmtime, so the feature built the runtime and ran no plugin.
 - 2026-11-05: breaking: `GET /v1/tokens` and `POST /v1/tokens`. The first answered
   a fixed token and the second a random string that authenticated nothing. Ion's

@@ -768,7 +768,7 @@ async fn an_export_needs_a_view_of_the_asset() {
     // the export routes read the tenant off the subject, which has to be a uuid
     let owner_id = Uuid::new_v4().to_string();
     let (asset_id, _) = seed_asset(&state, Some(&owner_id), AssetType::PointCloud).await;
-    let body = json!({ "asset_id": asset_id, "format": "geojson" });
+    let body = json!({ "asset_id": asset_id, "format": "3dtiles_zip" });
 
     let other = token(&Uuid::new_v4().to_string(), "editor");
     assert_eq!(

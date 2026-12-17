@@ -995,14 +995,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tiletopia_prune_{}", Uuid::new_v4()));
         let asset_id = Uuid::new_v4();
         let asset_dir = dir.join(asset_id.to_string());
-        std::fs::create_dir_all(asset_dir.join("input")).unwrap();
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        std::fs::write(asset_dir.join("tileset.json"), r#"{"asset":{}}"#).unwrap();
 
         let engine = crate::export::ExportEngine::new();
         let job = engine
             .create_export(
                 Uuid::new_v4(),
                 asset_id,
-                crate::export::ExportFormat::GeoJson,
+                crate::export::ExportFormat::Tiles3DZip,
                 None,
             )
             .await;

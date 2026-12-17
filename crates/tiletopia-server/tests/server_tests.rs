@@ -6464,8 +6464,8 @@ f 1 2 4\nf 1 3 2\n";
 
     const EXPORT_ASSET: &str = "11111111-1111-1111-1111-111111111111";
 
-    fn geojson_export_body() -> serde_json::Value {
-        serde_json::json!({ "asset_id": EXPORT_ASSET, "format": "geojson" })
+    fn tileset_export_body() -> serde_json::Value {
+        serde_json::json!({ "asset_id": EXPORT_ASSET, "format": "3dtiles_zip" })
     }
 
     async fn bootstrap_export_owner(state: &Arc<AppState>, email: &str) -> String {
@@ -6551,44 +6551,76 @@ f 1 2 4\nf 1 3 2\n";
     #[tokio::test]
     async fn export_create_poll_and_download() {
         let state = test_state().await;
-        let token = bootstrap_export_owner(&state, "export-editor@example.com").await;
+        let token = bootstrap_editor(&state, "export-editor@example.com").await;
+        let (status, asset) = upload_parts(
+            &state,
+            Some(&token),
+            &[(
+                "file",
+                Some("cloud.ply"),
+                crate::common::PLY_FIXTURE.as_bytes().to_vec(),
+            )],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let asset_id = asset["id"].as_str().unwrap();
+        let tiled = settle_only_job(&state, uuid::Uuid::parse_str(asset_id).unwrap()).await;
+        assert_eq!(
+            tiled.status,
+            tiletopia_server::db::JobStatus::Done,
+            "{:?}",
+            tiled.error
+        );
 
-        let (status, job) = post_export(&state, Some(&token), geojson_export_body()).await;
+        let (status, job) = post_export(
+            &state,
+            Some(&token),
+            serde_json::json!({ "asset_id": asset_id, "format": "3dtiles_zip" }),
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(job["status"], "Queued");
-        assert_eq!(job["format"], "GeoJson");
+        assert_eq!(job["format"], "Tiles3DZip");
         let id = job["id"].as_str().expect("job id").to_string();
 
-        let mut settled = None;
-        for _ in 0..200 {
-            let (status, _, bytes) =
-                get_export(&state, &format!("/api/v1/exports/{id}"), &token).await;
-            assert_eq!(status, StatusCode::OK);
-            let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            if current["status"] != "Queued" && current["status"] != "Processing" {
-                settled = Some(current);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let settled = settled.expect("export never settled");
+        let settled = settled_export(&state, &id, &token).await;
         assert_eq!(settled["status"], "Ready", "job: {settled}");
         assert_eq!(
             settled["download_url"],
             format!("/api/v1/exports/download/{id}")
         );
-        assert!(settled["file_size_bytes"].as_u64().unwrap() > 0);
 
         let (status, disposition, bytes) =
             get_export(&state, &format!("/api/v1/exports/download/{id}"), &token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             disposition.as_deref(),
-            Some("attachment; filename=\"export.geojson\"")
+            Some("attachment; filename=\"tileset.zip\"")
         );
-        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(doc["type"], "FeatureCollection");
-        assert_eq!(doc["metadata"]["asset_id"], EXPORT_ASSET);
+        assert_eq!(settled["file_size_bytes"], bytes.len());
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["tiles/root.pnts", "tileset.json"]);
+
+        for name in names {
+            let mut exported = Vec::new();
+            std::io::Read::read_to_end(&mut archive.by_name(&name).unwrap(), &mut exported)
+                .unwrap();
+            let (status, served) =
+                get_with_token(&state, &format!("/api/v1/assets/{asset_id}/{name}"), &token).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(exported, served, "{name}");
+            if name == "tiles/root.pnts" {
+                assert_eq!(&exported[..4], b"pnts");
+            } else {
+                let tileset: serde_json::Value = serde_json::from_slice(&exported).unwrap();
+                assert_eq!(tileset["root"]["content"]["uri"], "tiles/root.pnts");
+            }
+        }
     }
 
     /// Downloading a job that has not encoded anything yet is a 404, never an
@@ -6603,7 +6635,7 @@ f 1 2 4\nf 1 3 2\n";
             .create_export(
                 uuid::Uuid::parse_str(&uid).unwrap(),
                 uuid::Uuid::new_v4(),
-                tiletopia_server::export::ExportFormat::GeoJson,
+                tiletopia_server::export::ExportFormat::Tiles3DZip,
                 None,
             )
             .await;
@@ -6628,13 +6660,14 @@ f 1 2 4\nf 1 3 2\n";
     async fn export_download_after_expiry_is_gone() {
         let state = test_state().await;
         let (token, uid) = bootstrap_editor_with_id(&state, "export-expired@example.com").await;
+        seed_tiled_asset(&state.data_dir, EXPORT_ASSET);
 
         let job = state
             .export_engine
             .create_export(
                 uuid::Uuid::parse_str(&uid).unwrap(),
-                uuid::Uuid::new_v4(),
-                tiletopia_server::export::ExportFormat::GeoJson,
+                uuid::Uuid::parse_str(EXPORT_ASSET).unwrap(),
+                tiletopia_server::export::ExportFormat::Tiles3DZip,
                 None,
             )
             .await;
@@ -6813,7 +6846,7 @@ f 1 2 4\nf 1 3 2\n";
     #[tokio::test]
     async fn export_create_anonymous_rejected() {
         let state = test_state().await;
-        let (status, _) = post_export(&state, None, geojson_export_body()).await;
+        let (status, _) = post_export(&state, None, tileset_export_body()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -6821,21 +6854,31 @@ f 1 2 4\nf 1 3 2\n";
     async fn export_create_viewer_forbidden() {
         let state = test_state().await;
         let (token, _) = signup(&state, "export-viewer@example.com").await;
-        let (status, _) = post_export(&state, Some(&token), geojson_export_body()).await;
+        let (status, _) = post_export(&state, Some(&token), tileset_export_body()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
-    async fn export_rejects_an_unadvertised_format() {
+    async fn a_format_the_server_does_not_export_is_refused_naming_the_ones_it_does() {
         let state = test_state().await;
-        let token = bootstrap_editor(&state, "export-format@example.com").await;
-        let (status, _) = post_export(
-            &state,
-            Some(&token),
-            serde_json::json!({ "asset_id": EXPORT_ASSET, "format": "dwg" }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let token = bootstrap_export_owner(&state, "export-format@example.com").await;
+        for format in ["glb", "geojson", "dwg"] {
+            let (status, refusal) = post_export(
+                &state,
+                Some(&token),
+                serde_json::json!({ "asset_id": EXPORT_ASSET, "format": format }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{format}");
+            let reason = refusal["error"].as_str().expect("a reason");
+            assert!(reason.contains(format), "{reason}");
+            assert!(
+                reason.contains(
+                    "3dtiles_zip, las, laz, terrain_bundle, png, citygml, obj, offline_viewer"
+                ),
+                "{reason}"
+            );
+        }
     }
 
     /// Another tenant's job id answers 404, so ids leak nothing.
@@ -6845,7 +6888,7 @@ f 1 2 4\nf 1 3 2\n";
         let owner = bootstrap_export_owner(&state, "export-owner@example.com").await;
         let other = bootstrap_editor(&state, "export-other@example.com").await;
 
-        let (status, job) = post_export(&state, Some(&owner), geojson_export_body()).await;
+        let (status, job) = post_export(&state, Some(&owner), tileset_export_body()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let id = job["id"].as_str().unwrap().to_string();
 
@@ -6862,7 +6905,7 @@ f 1 2 4\nf 1 3 2\n";
         let owner = bootstrap_export_owner(&state, "list-owner@example.com").await;
         let other = bootstrap_editor(&state, "list-other@example.com").await;
 
-        let (status, job) = post_export(&state, Some(&owner), geojson_export_body()).await;
+        let (status, job) = post_export(&state, Some(&owner), tileset_export_body()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let id = job["id"].as_str().unwrap().to_string();
 

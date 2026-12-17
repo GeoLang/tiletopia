@@ -49,7 +49,6 @@ tiff = { workspace = true }
 png = { workspace = true }
 quick-xml = { workspace = true }
 sqlx = { workspace = true }
-gltf = { workspace = true }
 cron = { workspace = true }
 # cron's schedule iterators take and yield chrono times
 chrono = { version = "0.4", default-features = false }
@@ -81,6 +80,7 @@ tokio-tungstenite = "0.29"
 futures = { workspace = true }
 flate2 = "1"
 brotli = "8"
+gltf = { workspace = true }
 ktx2 = { workspace = true }
 # martin-core builds pmtiles without its write feature, so the writer that
 # builds the test fixtures is not reachable without this

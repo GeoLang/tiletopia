@@ -10,6 +10,9 @@
 //! so on screen.
 
 use std::path::{Path, PathBuf};
+use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
+
+use crate::job_queue::IFC_PIECE_DIRECTORY;
 
 /// The CesiumJS build the viewer page falls back to when the bundle carries no
 /// copy of the library.
@@ -19,9 +22,14 @@ const CESIUM_CDN_BASE: &str = "https://cesium.com/downloads/cesiumjs/releases/1.
 /// looks for one.
 const CESIUM_DIR: &str = "cesium";
 
-/// Names that sit beside the tiles in an asset directory and have no place in a
-/// viewer bundle: the original upload, and the external tiler's scratch space.
-const NOT_PART_OF_THE_TILESET: &[&str] = &["input", "temp"];
+// mago writes its tiles to data/
+const TILESET_ENTRIES: &[&str] = &[
+    "tileset.json",
+    "tiles",
+    "data",
+    IFC_PIECE_DIRECTORY,
+    MESH_BATCH_DIRECTORY,
+];
 
 /// Configuration for offline export.
 #[derive(Debug, Clone)]
@@ -175,25 +183,14 @@ if (typeof Cesium === 'undefined') {{
 }
 
 /// Copy a tileset, leaving behind the things an asset directory keeps beside it.
-fn copy_tileset(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if !src.is_dir() {
-        return Ok(());
-    }
+pub(crate) fn copy_tileset(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if NOT_PART_OF_THE_TILESET
-            .iter()
-            .any(|skipped| name.as_os_str() == *skipped)
-        {
-            continue;
-        }
-        let dest_path = dst.join(&name);
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &dest_path)?;
-        } else {
-            std::fs::copy(entry.path(), dest_path)?;
+    for name in TILESET_ENTRIES {
+        let source = src.join(name);
+        if source.is_dir() {
+            copy_dir_recursive(&source, &dst.join(name))?;
+        } else if source.is_file() {
+            std::fs::copy(&source, dst.join(name))?;
         }
     }
     Ok(())
@@ -230,6 +227,7 @@ mod tests {
         fs::write(dir.join("tileset.json"), r#"{"asset":{}}"#).unwrap();
         fs::write(dir.join("tiles/0.pnts"), b"tile").unwrap();
         fs::write(dir.join("input/cloud.las"), b"the original upload").unwrap();
+        fs::write(dir.join("elements.sqlite"), b"the element store").unwrap();
     }
 
     #[test]
@@ -276,6 +274,7 @@ mod tests {
         assert!(out.join("tiles/tileset.json").exists());
         assert!(out.join("tiles/tiles/0.pnts").exists());
         assert!(!out.join("tiles/input").exists());
+        assert!(!out.join("tiles/elements.sqlite").exists());
         assert!(!out.join(CESIUM_DIR).exists());
     }
 

@@ -651,11 +651,21 @@ async fn create_export(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<CreateExportRequest>,
-) -> Result<(StatusCode, Extension<AuditedResource>, Json<ExportJob>), StatusCode> {
-    let tenant_id = tenant_from_headers(&headers)?;
-    let format = ExportFormat::from_id(&req.format).ok_or(StatusCode::BAD_REQUEST)?;
-    let claims = users::claims_from_headers(&headers)?;
-    crate::viewable_asset(&state, req.asset_id, &claims).await?;
+) -> Result<(StatusCode, Extension<AuditedResource>, Json<ExportJob>), Refusal> {
+    let refused = |status: StatusCode| Refusal::from(status.into_response());
+    let tenant_id = tenant_from_headers(&headers).map_err(refused)?;
+    let format = ExportFormat::from_id(&req.format).ok_or_else(|| {
+        let offered: Vec<&str> = EXPORT_FORMATS.iter().map(|offered| offered.id).collect();
+        bad_json_request(format!(
+            "format {} is not one this server exports (expected {})",
+            req.format,
+            offered.join(", ")
+        ))
+    })?;
+    let claims = users::claims_from_headers(&headers).map_err(refused)?;
+    crate::viewable_asset(&state, req.asset_id, &claims)
+        .await
+        .map_err(refused)?;
     let job = state
         .export_engine
         .create_export(tenant_id, req.asset_id, format, req.bounds)
