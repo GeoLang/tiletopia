@@ -18,9 +18,13 @@ pub enum DetectedCrs {
     /// EPSG:4978 (X/Y/Z)
     Ecef,
     /// EPSG:326XX or 327XX
-    Utm { zone: u32, north: bool },
+    Utm {
+        zone: u32,
+        north: bool,
+    },
     /// Any other EPSG code
     Epsg(u32),
+    WellKnownText(String),
     /// Could not determine CRS
     Unknown,
 }
@@ -38,7 +42,14 @@ impl DetectedCrs {
                 }
             }
             Self::Epsg(code) => Some(*code),
-            Self::Unknown => None,
+            Self::WellKnownText(_) | Self::Unknown => None,
+        }
+    }
+
+    pub fn definition(&self) -> Option<CrsDef> {
+        match self {
+            Self::WellKnownText(text) => Some(CrsDef::Wkt(text.clone())),
+            _ => self.to_epsg().map(CrsDef::Epsg),
         }
     }
 }
@@ -71,15 +82,46 @@ fn classify_epsg(code: u32) -> DetectedCrs {
     }
 }
 
+pub(crate) fn check_ecef_transform(source: &CrsDef) -> Result<(), ReprojError> {
+    Transformer::new(
+        source.clone(),
+        CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
+    )
+    .route()
+    .map(|_| ())
+}
+
+const LOCAL_WKT_KEYWORDS: [&str; 3] = ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"];
+
+fn las_well_known_text(header: &las::Header) -> Option<DetectedCrs> {
+    let text = String::from_utf8_lossy(header.get_wkt_crs_bytes()?);
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let keyword = text.split(['[', '(']).next()?.trim_end();
+    if keyword.is_empty()
+        || LOCAL_WKT_KEYWORDS
+            .iter()
+            .any(|local| keyword.eq_ignore_ascii_case(local))
+    {
+        return None;
+    }
+    Some(DetectedCrs::WellKnownText(text.to_string()))
+}
+
 /// Detect CRS from a LAS file's VLR records.
 ///
-/// Looks for the GeoKeyDirectoryTag VLR (user_id "LASF_Projection",
-/// record_id 34735) and parses GeoKeys to find EPSG codes.
+/// Reads the WKT record when the header says the CRS is WKT, otherwise the
+/// GeoKeyDirectoryTag VLR (user_id "LASF_Projection", record_id 34735).
 pub fn detect_crs_from_las(path: &Path) -> DetectedCrs {
     let reader = match las::Reader::from_path(path) {
         Ok(r) => r,
         Err(_) => return DetectedCrs::Unknown,
     };
+
+    if reader.header().has_wkt_crs()
+        && let Some(crs) = las_well_known_text(reader.header())
+    {
+        return crs;
+    }
 
     for vlr in reader.header().vlrs() {
         if vlr.user_id == "LASF_Projection" && vlr.record_id == 34735 {
@@ -263,16 +305,11 @@ pub fn detect_crs(path: &Path) -> DetectedCrs {
 
 /// Reproject a slice of 3D points from source CRS to WGS84 (lon, lat, height).
 pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result<(), ReprojError> {
-    let src_epsg = match from.to_epsg() {
-        Some(epsg) => epsg,
-        None => return Ok(()),
+    let Some(source) = from.definition() else {
+        return Ok(());
     };
 
-    if src_epsg == 4326 {
-        return Ok(());
-    }
-
-    let transformer = Transformer::new(CrsDef::Epsg(src_epsg), CrsDef::Epsg(4326));
+    let transformer = Transformer::new(source, CrsDef::Epsg(4326));
     let coords: Vec<Coord3D> = points
         .iter()
         .map(|pt| Coord3D {
@@ -292,7 +329,7 @@ pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result
     Ok(())
 }
 
-pub fn reproject_to_ecef(points: &mut [[f64; 3]], source_epsg: u32) -> Result<(), ReprojError> {
+pub fn reproject_to_ecef(points: &mut [[f64; 3]], source: CrsDef) -> Result<(), ReprojError> {
     let coords: Vec<Coord3D> = points
         .iter()
         .map(|pt| Coord3D {
@@ -303,11 +340,8 @@ pub fn reproject_to_ecef(points: &mut [[f64; 3]], source_epsg: u32) -> Result<()
         .collect();
     // projicio takes the z of a 2D source CRS as the ellipsoidal height
     // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
-    let ecef = Transformer::new(
-        CrsDef::Epsg(source_epsg),
-        CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
-    )
-    .transform_batch(&coords)?;
+    let ecef = Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG))
+        .transform_batch(&coords)?;
 
     for (pt, out) in points.iter_mut().zip(ecef) {
         pt[0] = out.x;
@@ -518,11 +552,98 @@ mod tests {
         );
     }
 
+    const OREGON_FEET_WKT: &str = r#"COMPD_CS["NAD83 / Oregon GIC Lambert (ft) + NAVD88 height (ftUS)",PROJCS["NAD83 / Oregon GIC Lambert (ft)",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4269"]],PROJECTION["Lambert_Conformal_Conic_2SP"],PARAMETER["latitude_of_origin",41.75],PARAMETER["central_meridian",-120.5],PARAMETER["standard_parallel_1",43],PARAMETER["standard_parallel_2",45.5],PARAMETER["false_easting",1312335.958],PARAMETER["false_northing",0],UNIT["foot",0.3048,AUTHORITY["EPSG","9002"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],AUTHORITY["EPSG","2992"]],VERT_CS["NAVD88 height (ftUS)",VERT_DATUM["North American Vertical Datum 1988",2005,AUTHORITY["EPSG","5103"]],UNIT["US survey foot",0.304800609601219,AUTHORITY["EPSG","9003"]],AXIS["Gravity-related height",UP],AUTHORITY["EPSG","6360"]]]"#;
+
+    fn write_las_with_well_known_text(path: &Path, text: &str, point: [f64; 3]) {
+        let mut builder = las::Builder::new(Default::default()).unwrap();
+        builder.version = las::Version::new(1, 4);
+        builder.point_format = las::point::Format::new(6).unwrap();
+        let millimetres = las::Transform {
+            scale: 0.001,
+            offset: 0.0,
+        };
+        builder.transforms = las::Vector {
+            x: millimetres,
+            y: millimetres,
+            z: millimetres,
+        };
+        let mut header = builder.into_header().unwrap();
+        // laspy and pdal end the record with a zero byte
+        header
+            .set_wkt_crs(format!("{text}\0").into_bytes())
+            .unwrap();
+        let mut writer = las::Writer::from_path(path, header).unwrap();
+        let [x, y, z] = point;
+        writer
+            .write_point(las::Point {
+                x,
+                y,
+                z,
+                gps_time: Some(0.0),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn a_las_file_with_compound_wkt_in_feet_reaches_ecef_as_cs2cs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        write_las_with_well_known_text(&path, OREGON_FEET_WKT, [640_000.0, 850_000.0, 1000.0]);
+
+        let points = crate::read_point_cloud_ecef(&path, Some(32632)).unwrap();
+
+        // echo 640000 850000 1000 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:2992+6360 EPSG:4978
+        assert_ecef_near(
+            [points[0].x, points[0].y, points[0].z],
+            [
+                -2_504_676.445_215_874,
+                -3_848_284.612_854_59,
+                4_412_550.903_115_74,
+            ],
+        );
+    }
+
+    #[test]
+    fn a_las_file_with_a_local_crs_is_read_as_one_with_no_crs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        write_las_with_well_known_text(
+            &path,
+            r#"LOCAL_CS["scanner",UNIT["metre",1]]"#,
+            [1.0, 2.0, 3.0],
+        );
+
+        let points = crate::read_point_cloud_ecef(&path, None).unwrap();
+
+        assert_eq!([points[0].x, points[0].y, points[0].z], [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn unreadable_wkt_fails_unless_the_upload_names_a_crs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        write_las_with_well_known_text(&path, r#"PROJCS["cut off"#, [155_000.0, 463_000.0, 10.0]);
+
+        assert!(crate::read_point_cloud_ecef(&path, None).is_err());
+
+        let points = crate::read_point_cloud_ecef(&path, Some(7415)).unwrap();
+        assert_ecef_near(
+            [points[0].x, points[0].y, points[0].z],
+            [
+                3_904_025.804_142_007,
+                368_159.390_888_434,
+                5_013_422.717_840_361,
+            ],
+        );
+    }
+
     #[test]
     fn dutch_compound_points_reach_ecef_with_their_heights_as_cs2cs_without_grids() {
         let mut points = [[155_000.0, 463_000.0, 10.0]];
 
-        reproject_to_ecef(&mut points, 7415).unwrap();
+        reproject_to_ecef(&mut points, CrsDef::Epsg(7415)).unwrap();
 
         // echo 155000 463000 10 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:7415 EPSG:4978
         assert_ecef_near(

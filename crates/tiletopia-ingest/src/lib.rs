@@ -25,6 +25,7 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
+use tiletopia_core::crs::CrsDef;
 
 // MeshData and the tiler's material group each have 24 + 12 + 8 bytes of position, normal and texcoord a vertex, and the tiler holds 12 more for simplification and 4 for colour
 // TODO: measure peak bytes per vertex on a large public model before changing this or JOB_BUDGET_BYTES
@@ -263,10 +264,21 @@ pub fn read_point_cloud_ecef(
     fallback_source_epsg: Option<u32>,
 ) -> Result<Vec<Point3D>, IngestError> {
     let mut points = read_point_cloud(path)?;
-    let Some(source_epsg) = crs_detect::detect_crs(path)
-        .to_epsg()
-        .or(fallback_source_epsg)
-    else {
+    let fallback = fallback_source_epsg.map(CrsDef::Epsg);
+    let in_file = crs_detect::detect_crs(path).definition();
+    let source = match (&in_file, &fallback) {
+        (Some(unreadable), Some(_))
+            if let Err(error) = crs_detect::check_ecef_transform(unreadable) =>
+        {
+            tracing::warn!(
+                "{}: the upload's CRS is used, the file's failed: {error}",
+                path.display()
+            );
+            fallback
+        }
+        _ => in_file.or(fallback),
+    };
+    let Some(source) = source else {
         tracing::warn!(
             "{}: no coordinate reference system found, tiling its coordinates unchanged",
             path.display()
@@ -274,7 +286,7 @@ pub fn read_point_cloud_ecef(
         return Ok(points);
     };
     reproject_positions(&mut points, |coords| {
-        crs_detect::reproject_to_ecef(coords, source_epsg)
+        crs_detect::reproject_to_ecef(coords, source)
     })?;
     Ok(points)
 }

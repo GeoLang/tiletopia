@@ -449,6 +449,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-16: a LAS or LAZ file whose CRS is WKT, which LAS 1.4 point formats 6 to 10 require, is placed by it. The WKT was not read, so the points were tiled in their own coordinates unless the upload had a `crs`. The WKT is now used before the upload's `crs`.
 - 2026-12-16: CesiumJS draws the ground of the terrain layers. Triangles ran clockwise seen from above, so CesiumJS drew only the tile skirts and the slopes facing away from the camera. Global terrain tiles are built again, and a DEM uploaded before this has to be tiled again.
 - 2026-12-16: an IFC with map coordinates keeps its dimensions. ifc-lite rounded coordinates to f32 before an offset was subtracted, so a 0.3 m wall at (155000, 463000) was 0.3125 m thick.
 - 2026-12-15: `GET /v1/assets/{id}/section` answers each polygon's `ifcClass`

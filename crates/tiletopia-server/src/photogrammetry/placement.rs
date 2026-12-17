@@ -135,7 +135,8 @@ pub(crate) fn place_in_east_north_up(
         [origin[0] + 1.0, origin[1], origin[2]],
         [origin[0], origin[1] + 1.0, origin[2]],
     ]);
-    reproject_to_ecef(&mut points, epsg).map_err(|e| format!("EPSG:{epsg} to ECEF: {e}"))?;
+    reproject_to_ecef(&mut points, CrsDef::Epsg(epsg))
+        .map_err(|e| format!("EPSG:{epsg} to ECEF: {e}"))?;
     let placed: Vec<[f64; 3]> = points
         .into_iter()
         .map(|ecef| to_east_north_up(&frame, ecef))
