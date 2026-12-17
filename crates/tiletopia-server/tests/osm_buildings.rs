@@ -397,3 +397,30 @@ async fn overpass_busy_twice_answers_503_and_a_server_error_is_not_retried() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(broken.queries.lock().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_overpass_gave_up_on_answers_503_and_is_not_cached() {
+    let leaf = leaf_containing(7.45, 46.95);
+    let uri = format!(
+        "/api/v1/buildings/osm/content/{LEAF_LEVEL}/{}/{}.glb",
+        leaf.x, leaf.y
+    );
+    let mut answer = common::overpass_buildings(&[]);
+    answer["remark"] =
+        json!("runtime error: Query timed out in \"query\" at line 1 after 51 seconds.");
+    let served = serve(
+        Vec::new(),
+        answer,
+        common::unconfigured_global_terrain(),
+        None,
+    )
+    .await;
+
+    for queries_sent in 1..=2 {
+        let (status, _, body) = get(&served.state, &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let message = String::from_utf8(body).unwrap();
+        assert!(message.contains("Query timed out"), "{message}");
+        assert_eq!(served.queries.lock().unwrap().len(), queries_sent);
+    }
+}

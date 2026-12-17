@@ -1947,6 +1947,76 @@ async fn writes_to_one_model_wait_for_each_other_and_both_land() {
     );
 }
 
+async fn disconnect_once_the_ifc_changes(
+    state: &Arc<AppState>,
+    model: &UploadedModel,
+    request: Request<Body>,
+) {
+    let before = std::fs::read(&model.input_path).unwrap();
+    let mut answer = Box::pin(router(Arc::clone(state)).oneshot(request));
+    while std::fs::read(&model.input_path).unwrap() == before {
+        assert!(
+            futures::poll!(&mut answer).is_pending(),
+            "the request was answered with the IFC unchanged"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    drop(answer);
+    drop(tiletopia_server::edits::lock_asset_writes(model.id).await);
+}
+
+#[tokio::test]
+async fn an_edit_whose_client_leaves_reaches_the_previews_and_the_element_store() {
+    let state = test_state().await;
+    let model = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let ion_id = model.ion_id;
+    let write = |method: &str, uri: String, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", bearer(OWNER, "editor"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let translate = write(
+        "POST",
+        format!("/v1/assets/{ion_id}/edits"),
+        json!({ "kind": "translate", "elementId": KEPT_WALL, "delta": [1.0, 0.0, 0.0] }),
+    );
+    disconnect_once_the_ifc_changes(&state, &model, translate).await;
+    let edits = owner_get(&state, &format!("/v1/assets/{ion_id}/element-edits")).await;
+    assert_eq!(edits["edits"][0]["elementId"], KEPT_WALL, "{edits}");
+
+    let delete = write(
+        "POST",
+        format!("/v1/assets/{ion_id}/edits"),
+        json!({ "kind": "delete", "elementId": REMOVED_WALL }),
+    );
+    disconnect_once_the_ifc_changes(&state, &model, delete).await;
+    let removed = get_as(
+        &state,
+        &format!("/v1/assets/{ion_id}/elements/{REMOVED_WALL}"),
+        OWNER,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NOT_FOUND);
+
+    let property = write(
+        "PUT",
+        format!("/v1/assets/{ion_id}/elements/{CHANGED_WALL}/properties"),
+        json!({ "key": "Pset_WallCommon.FireRating", "value": "REI99" }),
+    );
+    disconnect_once_the_ifc_changes(&state, &model, property).await;
+    let changed = owner_get(
+        &state,
+        &format!("/v1/assets/{ion_id}/elements/{CHANGED_WALL}"),
+    )
+    .await;
+    assert!(changed.to_string().contains("REI99"), "{changed}");
+}
+
 #[tokio::test]
 async fn an_edit_waiting_while_a_re_tile_starts_is_refused_and_writes_nothing() {
     let state = test_state().await;

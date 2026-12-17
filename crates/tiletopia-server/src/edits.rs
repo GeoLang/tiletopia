@@ -11,18 +11,18 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tiletopia_ingest::MeshData;
 use tiletopia_ingest::ifc_edit::{
     EditError, add_proxy, change_relation, delete_product, mesh_volume, replace_mesh,
     translate_placement, yaw_placement,
 };
 use tiletopia_ingest::ifc_elements::element_parent;
 use tiletopia_ingest::ifc_reader::map_conversion_placement;
+use tiletopia_ingest::{IngestError, MeshData};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::db::JobRecord;
-use crate::dxf_export::{mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
 use crate::element_store::{
     PropertyStoreError, StoredElementId, delete_stored_element, insert_stored_proxy, open_store,
     store_parent, stored_element_id,
@@ -30,6 +30,7 @@ use crate::element_store::{
 use crate::elements::{
     element_error, invalid_parameter, no_element_store, permitted_asset, server_failure,
 };
+use crate::past_disconnect::run_past_disconnect;
 use crate::{AppState, may_modify_asset, may_view_asset, users};
 
 const MAX_PREVIEW_VERTICES: usize = 200_000;
@@ -217,7 +218,7 @@ async fn get_volume(
     })
     .await
     .map_err(|error| server_failure("the volume could not be read", error))?
-    .map_err(|reason| server_failure("the volume could not be read", reason))?;
+    .map_err(|error| mesh_read_failure(&id, "the volume could not be read", error))?;
     if positions.is_empty() {
         return Err(element_error(
             StatusCode::NOT_FOUND,
@@ -237,7 +238,7 @@ async fn post_edit(
     Json(body): Json<EditBody>,
 ) -> Result<Json<EditResponse>, crate::ion_compat::IonError> {
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
-    let (_writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
+    let (writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
     let source = mesh_source(&state, &asset, &id).await?;
     if source.extension != "ifc" {
         return Err(not_ifc(&id, &source.extension));
@@ -253,7 +254,7 @@ async fn post_edit(
     let path = PathBuf::from(&source.job.input_path);
     let job = source.job.clone();
     let source_path = path.clone();
-    let _build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.elevation_store.build_slot().await;
     let (previous, applied) = tokio::task::spawn_blocking(move || {
         let previous = std::fs::read(&source_path).map_err(EditFailure::Io)?;
         let applied = apply_edit(
@@ -267,34 +268,38 @@ async fn post_edit(
     .map_err(|error| server_failure("the edit could not be written", error))?
     .map_err(|error| refused(&id, &error))?;
 
-    replace_file(&path, &applied.bytes)
-        .await
-        .map_err(|error| server_failure("the edit could not be written", error))?;
-    let preview = match read_preview(&job, &previous, &applied).await {
-        Ok(preview) => preview,
-        Err(error) => {
+    run_past_disconnect(async move {
+        let _held = (writes, build_slot);
+        replace_file(&path, &applied.bytes)
+            .await
+            .map_err(|error| server_failure("the edit could not be written", error))?;
+        let preview = match read_preview(&job, &previous, &applied).await {
+            Ok(preview) => preview,
+            Err(error) => {
+                restore_file(&path, Some(&previous)).await;
+                return Err(mesh_read_failure(&id, "the edit could not be drawn", error));
+            }
+        };
+        let drawn = preview
+            .as_ref()
+            .is_some_and(|item| !item.positions.is_empty());
+        if let Some(record) = stored_record(&applied, preview.as_ref(), drawn)
+            && let Err(error) = write_edit_file(&edits_path, with_edit(edit_file, record)).await
+        {
             restore_file(&path, Some(&previous)).await;
-            return Err(server_failure("the edit could not be drawn", error));
+            return Err(server_failure("the edit preview could not be saved", error));
         }
-    };
-    let drawn = preview
-        .as_ref()
-        .is_some_and(|item| !item.positions.is_empty());
-    if let Some(record) = stored_record(&applied, preview.as_ref(), drawn)
-        && let Err(error) = write_edit_file(&edits_path, with_edit(edit_file, record)).await
-    {
-        restore_file(&path, Some(&previous)).await;
-        return Err(server_failure("the edit preview could not be saved", error));
-    }
-    if let Err(error) = apply_store(&asset_dir, &applied).await {
-        restore_file(&path, Some(&previous)).await;
-        restore_file(&edits_path, previous_edits.as_deref()).await;
-        return Err(error);
-    }
-    Ok(Json(EditResponse {
-        element_id: applied.element_id,
-        drawn,
-    }))
+        if let Err(error) = apply_store(&asset_dir, &applied).await {
+            restore_file(&path, Some(&previous)).await;
+            restore_file(&edits_path, previous_edits.as_deref()).await;
+            return Err(error);
+        }
+        Ok(Json(EditResponse {
+            element_id: applied.element_id,
+            drawn,
+        }))
+    })
+    .await
 }
 
 async fn load_identity(
@@ -321,7 +326,7 @@ async fn read_preview(
     job: &JobRecord,
     previous: &[u8],
     applied: &Applied,
-) -> Result<Option<Preview>, String> {
+) -> Result<Option<Preview>, IngestError> {
     if !applied.read_back {
         return Ok(applied.fallback.clone());
     }
@@ -334,13 +339,11 @@ async fn read_preview(
         if !positions.is_empty() {
             return Ok(capped_preview(positions, indices));
         }
-        let local = map_conversion_placement(&previous)
-            .map_err(|error| error.to_string())?
-            .is_none();
+        let local = map_conversion_placement(&previous)?.is_none();
         Ok(local.then_some(fallback).flatten())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(std::io::Error::other)?
 }
 
 fn stored_record(applied: &Applied, preview: Option<&Preview>, drawn: bool) -> Option<StoredEdit> {
@@ -498,7 +501,10 @@ fn box_preview(positions: &[[f64; 3]], indices: &[u32]) -> Preview {
     }
 }
 
-fn element_triangles(job: &JobRecord, element_id: &str) -> Result<(Vec<f64>, Vec<u32>), String> {
+fn element_triangles(
+    job: &JobRecord,
+    element_id: &str,
+) -> Result<(Vec<f64>, Vec<u32>), IngestError> {
     let meshes = read_meshes_in_tileset_frame(job, "ifc")?;
     Ok(triangles_of(&meshes, element_id))
 }

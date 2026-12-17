@@ -445,6 +445,12 @@ struct Building {
 fn buildings_in_tile(body: &[u8], bounds: [f64; 4]) -> Result<Vec<Building>, TileFailure> {
     let document: Value = serde_json::from_slice(body)
         .map_err(|error| unavailable(format!("{OVERPASS_URL_VAR} did not answer JSON: {error}")))?;
+    // overpass answers 200 with the elements found so far and a remark when a query times out or runs out of memory
+    if let Some(remark) = document.get("remark") {
+        return Err(unavailable(format!(
+            "{OVERPASS_URL_VAR} did not finish the query: {remark}"
+        )));
+    }
     let Some(elements) = document.get("elements").and_then(Value::as_array) else {
         return Err(unavailable(format!(
             "{OVERPASS_URL_VAR} did not answer an Overpass element list"

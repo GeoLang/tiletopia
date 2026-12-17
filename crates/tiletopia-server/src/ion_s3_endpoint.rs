@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::ion_upload::{IonUpload, UPLOAD_BUCKET, parts_dir, staging_dir, upload_prefix};
+use crate::past_disconnect::run_past_disconnect;
 use crate::upload::{MAX_UPLOAD_BYTES, checked_file_name};
 use crate::users::to_hex;
 use crate::zip_unpack::MOST_ZIP_ENTRIES;
@@ -797,15 +798,6 @@ impl Drop for IncomingFile {
             tracing::warn!("removing {} failed: {error}", self.path.display());
         }
     }
-}
-
-async fn run_past_disconnect<T: Send + 'static>(
-    work: impl Future<Output = T> + Send + 'static,
-) -> T {
-    // hyper drops the handler future when the client disconnects, and spawned tasks run on
-    tokio::spawn(work)
-        .await
-        .expect("the upload's storing task panicked")
 }
 
 struct StoredFile {

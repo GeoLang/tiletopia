@@ -8,6 +8,11 @@ image:
 # required: the http or https origin clients reach this server at, with no path or trailing slash
 ionBaseUrl: ""
 
+# required: a Secret with TILETOPIA_JWT_SECRET, 32+ bytes shared with the other platform services
+auth:
+  existingSecret: ""
+  existingSecretKey: jwt-secret
+
 service:
   type: ClusterIP
   port: 3000

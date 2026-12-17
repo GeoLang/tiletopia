@@ -612,7 +612,7 @@ async fn pulled_onto_lonlat(
 // ── DEM sampling ────────────────────────────────────────────────────────────
 
 /// meters per cell in x (lon) and y (lat) for a bbox sampled on a width x height grid.
-fn cell_meters(bbox: [f64; 4], width: usize, height: usize) -> (f64, f64) {
+pub(crate) fn cell_meters(bbox: [f64; 4], width: usize, height: usize) -> (f64, f64) {
     let [w, s, e, n] = bbox;
     let mid_lat = (s + n) / 2.0;
     let dx =
@@ -740,11 +740,17 @@ fn solar_irradiance(dem: &Raster, latitude_deg: f64, day_of_year: u32) -> Raster
         for col in 0..dem.width() {
             let s = slope_r.get(row, col).unwrap();
             let a = aspect_r.get(row, col).unwrap();
-            if slope_r.is_nodata(s) || aspect_r.is_nodata(a) {
+            if slope_r.is_nodata(s) {
                 continue;
             }
-            let (sr, ar) = (s.to_radians(), a.to_radians());
-            let cos_i = alt.sin() * sr.cos() + alt.cos() * sr.sin() * (sun_az - ar).cos();
+            let sr = s.to_radians();
+            // terrano's aspect is nodata on flat cells
+            let toward_sun = if aspect_r.is_nodata(a) {
+                0.0
+            } else {
+                (sun_az - a.to_radians()).cos()
+            };
+            let cos_i = alt.sin() * sr.cos() + alt.cos() * sr.sin() * toward_sun;
             out.set(row, col, beam * cos_i.max(0.0));
         }
     }
@@ -1119,6 +1125,16 @@ mod tests {
             mean_irr(&north)
         );
         assert_eq!(mean_irr(&south), 0.0, "a south slope is in shadow");
+    }
+
+    #[test]
+    fn flat_ground_gets_the_sine_of_the_suns_altitude() {
+        let flat = Raster::from_vec(5, 5, vec![100.0; 25], 10.0, NODATA).unwrap();
+        let june_solstice = day_of_year("2026-06-21").unwrap();
+        let irradiance = solar_irradiance(&flat, 45.0, june_solstice);
+        // the declination is 23.4498 degrees, so the sun is 68.4498 degrees up
+        let middle = irradiance.get(2, 2).unwrap();
+        assert!((middle - 930.095).abs() < 0.01, "{middle}");
     }
 
     #[test]

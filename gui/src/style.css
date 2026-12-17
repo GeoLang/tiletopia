@@ -270,7 +270,6 @@ nav {
 .badge-critical { background: #f8514922; color: #f85149; }
 .badge-warning { background: #d2992222; color: #d29922; }
 .badge-success { background: #3fb95022; color: #3fb950; }
-.badge-info { background: #58a6ff22; color: #58a6ff; }
 
 .story-card {
   background: var(--sidebar);

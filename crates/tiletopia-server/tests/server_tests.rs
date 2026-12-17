@@ -1611,6 +1611,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn analysis_export_measures_slopes_on_the_ground_at_60_north() {
+        let state = test_state().await;
+        stage_dem_tile(&state, (60, 9), 121, |lat, _| {
+            64_000.0 * (lat - 60.0) as f32
+        });
+        // a degree of latitude is 111,319.49 m, so the plane falls south at 29.896 degrees.
+        // gdaldem's grey for that slope is 1 + 254 (sin 45 cos s + cos 45 sin s cos(315 - 180))
+        for (op, expected, tolerance) in [("slope", 29.896, 0.05), ("hillshade", 93.4, 1.0)] {
+            let bytes = export_bytes(
+                &state,
+                &format!("/api/v1/analysis/export/{op}?bbox=9.4,60.45,9.6,60.55&resolution=500"),
+            )
+            .await;
+            let cog = terrano_core::CogReader::open(&bytes[..]).expect("valid cog");
+            let (cols, rows) = (cog.levels()[0].width, cog.levels()[0].height);
+            let window = cog.read_window_bands(0, 0, 0, cols, rows).expect("window");
+            let band = window.band(0).expect("one band");
+            let middle = band.data()[rows / 2 * cols + cols / 2];
+            assert!((middle - expected).abs() <= tolerance, "{op} {middle}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn analysis_export_tiles_agree_with_a_smaller_export() {
         let state = test_state().await;
         let whole_bytes = export_bytes(
@@ -4711,7 +4734,10 @@ mod tests {
             .submit(
                 id,
                 input_path.to_string_lossy().into_owned(),
-                tiletopia_server::db::ModelPlacement::default(),
+                tiletopia_server::db::ModelPlacement {
+                    crs: Some("EPSG:4978".to_string()),
+                    ..Default::default()
+                },
                 tiletopia_core::glb_writer::MeshCompression::None,
                 Default::default(),
                 Default::default(),
@@ -6555,11 +6581,14 @@ f 1 2 4\nf 1 3 2\n";
         let (status, asset) = upload_parts(
             &state,
             Some(&token),
-            &[(
-                "file",
-                Some("cloud.ply"),
-                crate::common::PLY_FIXTURE.as_bytes().to_vec(),
-            )],
+            &[
+                ("crs", None, b"EPSG:4978".to_vec()),
+                (
+                    "file",
+                    Some("cloud.ply"),
+                    crate::common::PLY_FIXTURE.as_bytes().to_vec(),
+                ),
+            ],
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
@@ -6862,7 +6891,7 @@ f 1 2 4\nf 1 3 2\n";
     async fn a_format_the_server_does_not_export_is_refused_naming_the_ones_it_does() {
         let state = test_state().await;
         let token = bootstrap_export_owner(&state, "export-format@example.com").await;
-        for format in ["glb", "geojson", "dwg"] {
+        for format in ["glb", "geojson", "png", "citygml", "dwg"] {
             let (status, refusal) = post_export(
                 &state,
                 Some(&token),
@@ -6873,12 +6902,70 @@ f 1 2 4\nf 1 3 2\n";
             let reason = refusal["error"].as_str().expect("a reason");
             assert!(reason.contains(format), "{reason}");
             assert!(
-                reason.contains(
-                    "3dtiles_zip, las, laz, terrain_bundle, png, citygml, obj, offline_viewer"
-                ),
+                reason.contains("3dtiles_zip, las, laz, terrain_bundle, obj, offline_viewer"),
                 "{reason}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_export_request_with_bounds_is_refused() {
+        let state = test_state().await;
+        let token = bootstrap_export_owner(&state, "export-bounds@example.com").await;
+        let (status, _) = post_export(
+            &state,
+            Some(&token),
+            serde_json::json!({
+                "asset_id": EXPORT_ASSET,
+                "format": "las",
+                "bounds": [8.5, 47.3, 8.6, 47.4],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn an_export_is_placed_by_the_crs_field_of_the_upload() {
+        let state = test_state().await;
+        let token = bootstrap_editor(&state, "export-crs@example.com").await;
+        let cloud = "ply\nformat ascii 1.0\nelement vertex 1\nproperty double x\n\
+                     property double y\nproperty double z\nend_header\n465000 5248000 400\n";
+        let (status, asset) = upload_parts(
+            &state,
+            Some(&token),
+            &[
+                ("crs", None, b"EPSG:32632".to_vec()),
+                ("file", Some("cloud.ply"), cloud.as_bytes().to_vec()),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{asset}");
+
+        let (status, job) = post_export(
+            &state,
+            Some(&token),
+            serde_json::json!({ "asset_id": asset["id"], "format": "obj" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = job["id"].as_str().unwrap();
+        let settled = settled_export(&state, id, &token).await;
+        assert_eq!(settled["status"], "Ready", "{settled}");
+        let (_, _, bytes) =
+            get_export(&state, &format!("/api/v1/exports/download/{id}"), &token).await;
+        let body = String::from_utf8(bytes).unwrap();
+        let vertex: Vec<f64> = body
+            .lines()
+            .find_map(|line| line.strip_prefix("v "))
+            .unwrap()
+            .split(' ')
+            .map(|number| number.parse().unwrap())
+            .collect();
+        // cs2cs -d 10 EPSG:32632 EPSG:4326, which prints latitude first
+        assert!((vertex[0] - 8.536_290_908_9).abs() < 1e-8, "{vertex:?}");
+        assert!((vertex[1] - 47.384_519_152_3).abs() < 1e-8, "{vertex:?}");
+        assert!((vertex[2] - 400.0).abs() < 1e-6, "{vertex:?}");
     }
 
     /// Another tenant's job id answers 404, so ids leak nothing.

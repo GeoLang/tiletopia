@@ -89,8 +89,7 @@ pub fn point_cloud_route_to_ecef(source: CrsDef) -> Result<PointCloudRoute, Repr
 
 const LOCAL_WKT_KEYWORDS: [&str; 3] = ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"];
 
-fn las_well_known_text(header: &las::Header) -> Option<DetectedCrs> {
-    let text = String::from_utf8_lossy(header.get_wkt_crs_bytes()?);
+fn well_known_text_crs(text: &str) -> Option<DetectedCrs> {
     let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     let keyword = text.split(['[', '(']).next()?.trim_end();
     if keyword.is_empty()
@@ -116,7 +115,8 @@ pub fn detect_crs_from_las(path: &Path) -> DetectedCrs {
 
 pub fn detect_crs_from_las_header(header: &las::Header) -> DetectedCrs {
     if header.has_wkt_crs()
-        && let Some(crs) = las_well_known_text(header)
+        && let Some(text) = header.get_wkt_crs_bytes()
+        && let Some(crs) = well_known_text_crs(&String::from_utf8_lossy(text))
     {
         return crs;
     }
@@ -157,10 +157,6 @@ fn parse_geo_key_directory(data: &[u8]) -> DetectedCrs {
     geo_keys_epsg(&keys).map_or(DetectedCrs::Unknown, classify_epsg)
 }
 
-/// Detect CRS from a GeoTIFF's tags.
-///
-/// Reads tag 34735 (GeoKeyDirectoryTag) for EPSG codes, and
-/// tag 34737 (GeoAsciiParamsTag) for WKT-based identification.
 pub fn detect_crs_from_geotiff(path: &Path) -> DetectedCrs {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -173,83 +169,25 @@ pub fn detect_crs_from_geotiff(path: &Path) -> DetectedCrs {
         Err(_) => return DetectedCrs::Unknown,
     };
 
-    // Try GeoKeyDirectoryTag (34735)
     if let Ok(keys) = decoder.get_tag_u16_vec(tiff::tags::Tag::GeoKeyDirectoryTag)
         && let Some(code) = geo_keys_epsg(&keys)
     {
         return classify_epsg(code);
     }
 
-    // Try GeoAsciiParamsTag (34737) for WKT strings
-    if let Ok(ascii) = decoder.get_tag_ascii_string(tiff::tags::Tag::GeoAsciiParamsTag) {
-        return detect_crs_from_wkt(&ascii);
-    }
-
     DetectedCrs::Unknown
 }
 
-/// Detect CRS from a .prj sidecar file (ESRI WKT format).
 pub fn detect_crs_from_prj(path: &Path) -> DetectedCrs {
-    let prj_path = path.with_extension("prj");
-    let content = match std::fs::read_to_string(&prj_path) {
-        Ok(s) => s,
-        Err(_) => return DetectedCrs::Unknown,
-    };
-    detect_crs_from_wkt(&content)
-}
-
-/// Basic WKT CRS detection.
-fn detect_crs_from_wkt(wkt: &str) -> DetectedCrs {
-    let upper = wkt.to_uppercase();
-
-    // Check for UTM zones (underscore format)
-    if let Some(crs) = parse_utm_from_wkt(&upper, "UTM_ZONE_") {
-        return crs;
-    }
-
-    // Check for UTM in "Zone XX" format
-    if let Some(crs) = parse_utm_from_wkt(&upper, "UTM ZONE ") {
-        return crs;
-    }
-
-    // WGS 84
-    if (upper.contains("GCS_WGS_1984")
-        || upper.contains("\"WGS 84\"")
-        || upper.contains("\"WGS_1984\""))
-        && !upper.starts_with("PROJCS")
-    {
-        return DetectedCrs::Wgs84;
-    }
-
-    // Try to find EPSG code in AUTHORITY tag
-    if let Some(pos) = upper.find("AUTHORITY[\"EPSG\",\"") {
-        let after = &upper[pos + 18..];
-        if let Some(code) = after
-            .find('"')
-            .and_then(|end| after[..end].parse::<u32>().ok())
-        {
-            return classify_epsg(code);
-        }
-    }
-
-    DetectedCrs::Unknown
-}
-
-fn parse_utm_from_wkt(upper: &str, pattern: &str) -> Option<DetectedCrs> {
-    let pos = upper.find(pattern)?;
-    let after = &upper[pos + pattern.len()..];
-    let zone_str = after.split(|c: char| !c.is_ascii_digit()).next()?;
-    let zone: u32 = zone_str.parse().ok()?;
-    if !(1..=60).contains(&zone) {
-        return None;
-    }
-    let north = !upper.contains("SOUTH") && !after.starts_with('S');
-    Some(DetectedCrs::Utm { zone, north })
+    std::fs::read_to_string(path.with_extension("prj"))
+        .ok()
+        .and_then(|text| well_known_text_crs(&text))
+        .unwrap_or(DetectedCrs::Unknown)
 }
 
 /// Attempt to detect CRS for any file (tries all methods).
 pub fn detect_crs(path: &Path) -> DetectedCrs {
-    match path.extension().and_then(|e| e.to_str()) {
+    match crate::lowercase_extension(path).as_deref() {
         Some("las" | "laz") => {
             let crs = detect_crs_from_las(path);
             if matches!(crs, DetectedCrs::Unknown) {
@@ -441,30 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn wkt_utm_detection() {
-        let wkt = r#"PROJCS["WGS 84 / UTM_Zone_32N",GEOGCS["GCS_WGS_1984"]]"#;
-        match detect_crs_from_wkt(wkt) {
-            DetectedCrs::Utm { zone, north } => {
-                assert_eq!(zone, 32);
-                assert!(north);
-            }
-            other => panic!("expected UTM zone 32N, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn wkt_wgs84_detection() {
-        let wkt = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984"]]"#;
-        assert!(matches!(detect_crs_from_wkt(wkt), DetectedCrs::Wgs84));
-    }
-
-    #[test]
-    fn wkt_authority_detection() {
-        let wkt = r#"GEOGCS["foo",AUTHORITY["EPSG","4978"]]"#;
-        assert!(matches!(detect_crs_from_wkt(wkt), DetectedCrs::Ecef));
-    }
-
-    #[test]
     fn reproject_utm_to_wgs84() {
         // Zurich is roughly at UTM 32N: easting=465000, northing=5248000
         let mut points = [[465_000.0, 5_248_000.0, 400.0]];
@@ -538,7 +452,7 @@ mod tests {
             .unwrap();
         writer.close().unwrap();
 
-        let scan = crate::read_located_point_cloud(&path, None).unwrap();
+        let scan = crate::read_located_point_cloud(&path, None, u64::MAX).unwrap();
 
         // echo 51.05 3.72 45.5 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:4979 EPSG:4978
         assert_ecef_near(
@@ -591,7 +505,7 @@ mod tests {
         let path = dir.path().join("scan.las");
         write_las_with_well_known_text(&path, OREGON_FEET_WKT, [640_000.0, 850_000.0, 1000.0]);
 
-        let scan = crate::read_located_point_cloud(&path, Some(32632)).unwrap();
+        let scan = crate::read_located_point_cloud(&path, Some(32632), u64::MAX).unwrap();
 
         // echo 640000 850000 1000 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:2992+6360 EPSG:4978
         assert_ecef_near(
@@ -616,7 +530,7 @@ mod tests {
             [640_000.0, 850_000.0, 1000.0],
         );
 
-        let scan = crate::read_located_point_cloud(&path, None).unwrap();
+        let scan = crate::read_located_point_cloud(&path, None, u64::MAX).unwrap();
         // echo 640000 850000 304.8 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:2992 EPSG:4978
         assert_ecef_near(
             scan.earth_position(&scan.cloud.points()[0]).unwrap(),
@@ -627,12 +541,12 @@ mod tests {
             ],
         );
 
-        let exported = crate::read_point_cloud_wgs84(&path).unwrap();
+        let exported = crate::read_point_cloud_wgs84(&path, None).unwrap().points;
         assert!((exported[0].z - 304.8).abs() < 1e-6, "{}", exported[0].z);
     }
 
     #[test]
-    fn a_las_file_with_a_local_crs_is_read_as_one_with_no_crs() {
+    fn a_las_file_with_a_local_crs_is_refused_as_one_with_no_crs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scan.las");
         write_las_with_well_known_text(
@@ -641,11 +555,47 @@ mod tests {
             [1.0, 2.0, 3.0],
         );
 
-        let scan = crate::read_located_point_cloud(&path, None).unwrap();
+        let Err(error) = crate::read_located_point_cloud(&path, None, u64::MAX) else {
+            panic!("a scan in its scanner's coordinates has no place on the earth");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("scan.las") && message.contains("crs"),
+            "{message}"
+        );
 
+        let geocentric = crate::read_located_point_cloud(&path, Some(4978), u64::MAX).unwrap();
         assert_eq!(
-            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
+            geocentric
+                .earth_position(&geocentric.cloud.points()[0])
+                .unwrap(),
             [1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn a_prj_file_in_an_older_datum_reaches_ecef_as_cs2cs() {
+        const ED50_UTM_32N_PRJ: &str = r#"PROJCS["ED_1950_UTM_Zone_32N",GEOGCS["GCS_European_1950",DATUM["D_European_1950",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",9.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty double x\nproperty double y\n\
+             property double z\nend_header\n500000 5300000 100\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("scan.prj"), ED50_UTM_32N_PRJ).unwrap();
+
+        let scan = crate::read_located_point_cloud(&path, None, u64::MAX).unwrap();
+
+        // echo 500000 5300000 100 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 9 EPSG:23032 EPSG:4978
+        assert_ecef_near(
+            scan.earth_position(&scan.cloud.points()[0]).unwrap(),
+            [
+                4_235_257.553_726_329,
+                670_715.202_202_163,
+                4_705_889.430_614_822,
+            ],
         );
     }
 
@@ -655,9 +605,9 @@ mod tests {
         let path = dir.path().join("scan.las");
         write_las_with_well_known_text(&path, r#"PROJCS["cut off"#, [155_000.0, 463_000.0, 10.0]);
 
-        assert!(crate::read_located_point_cloud(&path, None).is_err());
+        assert!(crate::read_located_point_cloud(&path, None, u64::MAX).is_err());
 
-        let scan = crate::read_located_point_cloud(&path, Some(7415)).unwrap();
+        let scan = crate::read_located_point_cloud(&path, Some(7415), u64::MAX).unwrap();
         assert_ecef_near(
             scan.earth_position(&scan.cloud.points()[0]).unwrap(),
             [

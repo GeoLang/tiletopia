@@ -397,7 +397,6 @@ async fn build_state_with_account_limits(
         webhooks,
         export_engine,
         scheduler,
-        model_registry: tiletopia_server::model_registry::ModelRegistry::new(),
         cog_engine: tiletopia_server::cog::CogEngine::new(),
         elevation_store,
         analysis_engines,
@@ -405,7 +404,6 @@ async fn build_state_with_account_limits(
         global_terrain,
         osm_buildings,
         world_imagery: None,
-        entity_link_store: tiletopia_server::entity_linking::EntityLinkStore::new(),
         ids_check,
         #[cfg(feature = "martin")]
         martin_backend: tiletopia_server::map_tiles::martin_backend::MartinTileBackend::new(),

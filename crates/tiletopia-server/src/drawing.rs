@@ -9,10 +9,10 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use tiletopia_ingest::MeshData;
 use tiletopia_ingest::mesh_section::{Axis, section_of};
+use tiletopia_ingest::{IngestError, MeshData};
 
-use crate::dxf_export::{mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
 use crate::section::{not_ifc_section, parsed_axis, parsed_position};
 use crate::{AppState, may_view_asset};
@@ -458,11 +458,11 @@ async fn get_drawing(
     let drawing = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         let meshes = read_meshes_in_tileset_frame(&source.job, &source.extension)?;
-        Ok::<_, String>(project_drawing(&meshes, axis, position, flip))
+        Ok::<_, IngestError>(project_drawing(&meshes, axis, position, flip))
     })
     .await
     .map_err(|error| server_failure("the drawing could not be projected", error))?
-    .map_err(|reason| server_failure("the drawing could not be projected", reason))?;
+    .map_err(|error| mesh_read_failure(&id, "the drawing could not be projected", error))?;
     Ok(Json(drawing))
 }
 

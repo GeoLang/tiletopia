@@ -470,7 +470,7 @@ fn read_drawing<R: BufRead>(
 
         let bytes_held = (drawing.source_vertices() as u64).saturating_mul(BYTES_HELD_PER_VERTEX);
         if bytes_held > max_bytes_held {
-            return Err(IngestError::ParseError(format!(
+            return Err(IngestError::TooLarge(format!(
                 "DXF stores {} vertices at {BYTES_HELD_PER_VERTEX} bytes each, past the \
                  {max_bytes_held} byte limit",
                 drawing.source_vertices()
@@ -854,7 +854,7 @@ impl Placement<'_> {
     fn place(&mut self, part: &Part, transform: &Affine, depth: usize) -> Result<(), IngestError> {
         let vertices_held = self.source_vertices + self.positions.len() + part.positions.len();
         if (vertices_held as u64).saturating_mul(BYTES_HELD_PER_VERTEX) > self.max_bytes_held {
-            return Err(IngestError::ParseError(format!(
+            return Err(IngestError::TooLarge(format!(
                 "DXF stores {} vertices and its INSERTs place {} more, at \
                  {BYTES_HELD_PER_VERTEX} bytes each past the {} byte limit",
                 self.source_vertices,

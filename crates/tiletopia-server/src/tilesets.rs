@@ -21,6 +21,8 @@ use uuid::Uuid;
 use crate::audit::AuditedResource;
 use crate::db::{Database, TilesetRecord, TilesetStatus};
 use crate::map_tiles::martin_backend::MartinTileBackend;
+use crate::past_disconnect::run_past_disconnect;
+use crate::scratch_files::UploadDir;
 use crate::{AppState, auth, users};
 
 /// Directory the built archives live in. Unset puts them under
@@ -541,6 +543,31 @@ fn may_modify(claims: &auth::Claims, tileset: &TilesetRecord) -> bool {
     claims.can_admin() || claims.sub == tileset.owner_id
 }
 
+async fn queue_build(
+    state: Arc<AppState>,
+    upload_dir: UploadDir,
+    tileset: TilesetRecord,
+) -> Result<TilesetRecord, RouteError> {
+    let not_stored = |error: &dyn std::fmt::Display| {
+        tracing::error!("storing tileset {} failed: {error}", tileset.id);
+        server_error("could not store the tileset")
+    };
+    let scratch = build_dir(&state.data_dir, tileset.id);
+    let builds = scratch.parent().expect("a build directory has a parent");
+    tokio::fs::create_dir_all(builds)
+        .await
+        .map_err(|error| not_stored(&error))?;
+    upload_dir
+        .move_to(&scratch)
+        .await
+        .map_err(|error| not_stored(&error))?;
+    if let Err(error) = state.db.create_tileset(&tileset).await {
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+        return Err(not_stored(&error));
+    }
+    Ok(tileset)
+}
+
 /// Take a vector file, write it aside, and queue the build that turns it into
 /// a PMTiles archive.
 pub async fn upload_tileset(
@@ -553,28 +580,15 @@ pub async fn upload_tileset(
         .map_err(|status| (status, String::new()))?
         .sub;
 
-    let id = Uuid::new_v4();
-    let scratch = build_dir(&state.data_dir, id);
+    let upload_dir = UploadDir::new(&state.data_dir)
+        .await
+        .map_err(|_| server_error("could not create the upload directory"))?;
     let mut name = None;
     let mut source = None;
 
-    loop {
-        let mut field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(error) => {
-                let _ = tokio::fs::remove_dir_all(&scratch).await;
-                return Err(error);
-            }
-        };
+    while let Some(mut field) = multipart.next_field().await? {
         match field.name().unwrap_or("") {
-            "name" => match read_name(&mut field).await {
-                Ok(text) => name = Some(text),
-                Err(error) => {
-                    let _ = tokio::fs::remove_dir_all(&scratch).await;
-                    return Err(error);
-                }
-            },
+            "name" => name = Some(read_name(&mut field).await?),
             "file" => {
                 let original_filename = field.file_name().unwrap_or("upload").to_string();
                 let extension = accepted_extension(&original_filename).ok_or_else(|| {
@@ -586,21 +600,21 @@ pub async fn upload_tileset(
 
                 // the uploader's filename never becomes a path here, only the
                 // extension manby reads the format from
-                let input = scratch.join(format!("source{extension}"));
-                if let Err(error) = crate::upload::write_field(&mut field, &input).await {
-                    let _ = tokio::fs::remove_dir_all(&scratch).await;
-                    return Err(error);
-                }
-                source = Some((original_filename, extension, input));
+                let input_name = format!("source{extension}");
+                crate::upload::write_field(&mut field, &upload_dir.path().join(&input_name))
+                    .await?;
+                source = Some((original_filename, extension, input_name));
             }
             _ => {}
         }
     }
 
-    let Some((original_filename, extension, input)) = source else {
+    let Some((original_filename, extension, input_name)) = source else {
         return Err(bad_request("no file field in the upload"));
     };
 
+    let id = Uuid::new_v4();
+    let scratch = build_dir(&state.data_dir, id);
     let layer_name = layer_name(&original_filename, extension);
     let object_key = format!("{id}.pmtiles");
     let archive = state.tileset_dir.join(&object_key);
@@ -612,7 +626,12 @@ pub async fn upload_tileset(
         source_id: id.to_string(),
         object_key,
         original_filename,
-        argv: manby_argv(&input, &archive, &layer_name, &temporary_dir(&scratch)),
+        argv: manby_argv(
+            &scratch.join(input_name),
+            &archive,
+            &layer_name,
+            &temporary_dir(&scratch),
+        ),
         layer_name,
         size_bytes: 0,
         created_at: jiff::Timestamp::now(),
@@ -622,17 +641,13 @@ pub async fn upload_tileset(
         owner_id,
     };
 
-    state
-        .db
-        .create_tileset(&tileset)
-        .await
-        .map_err(|_| server_error("could not store the tileset"))?;
+    let tileset = run_past_disconnect(queue_build(state, upload_dir, tileset)).await?;
 
     Ok((
         StatusCode::ACCEPTED,
         Extension(AuditedResource(tileset.id.to_string())),
         Json(UploadResponse {
-            job_id: id,
+            job_id: tileset.id,
             tileset,
         }),
     ))

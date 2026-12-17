@@ -10,8 +10,8 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use tiletopia_ingest::MeshData;
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
+use tiletopia_ingest::{IngestError, MeshData};
 
 use crate::db::JobRecord;
 use crate::drawing::paper;
@@ -117,7 +117,7 @@ pub(crate) async fn mesh_source(
 pub(crate) fn read_meshes_in_tileset_frame(
     job: &JobRecord,
     extension: &str,
-) -> Result<Vec<MeshData>, String> {
+) -> Result<Vec<MeshData>, IngestError> {
     let path = Path::new(&job.input_path);
     if extension == "dxf" {
         let upload_unit = job
@@ -125,23 +125,31 @@ pub(crate) fn read_meshes_in_tileset_frame(
             .units
             .as_deref()
             .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        return tiletopia_ingest::dxf_reader::read(path, JOB_BUDGET_BYTES, upload_unit)
-            .map_err(|error| error.to_string());
+            .transpose()?;
+        return tiletopia_ingest::dxf_reader::read(path, JOB_BUDGET_BYTES, upload_unit);
     }
     // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
     ifc_lite_processing::run_on_geometry_pool(|| {
-        let mut meshes = tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES)
-            .map_err(|error| error.to_string())?;
+        let mut meshes = tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES)?;
         if extension == "ifc" {
-            let source = tiletopia_ingest::ifc_reader::mapped_ifc(path)
-                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-            move_into_tileset_frame(&job.placement, &source, &mut meshes)?;
+            let source = tiletopia_ingest::ifc_reader::mapped_ifc(path)?;
+            move_into_tileset_frame(&job.placement, &source, &mut meshes)
+                .map_err(IngestError::ParseError)?;
         }
         Ok(meshes)
     })
-    .map_err(|error| format!("could not start the geometry threads: {error}"))?
+    .map_err(std::io::Error::other)?
+}
+
+pub(crate) fn mesh_read_failure(id: &str, message: &str, error: IngestError) -> IonError {
+    match error {
+        IngestError::TooLarge(reason) => element_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "MODEL_TOO_LARGE",
+            format!("asset {id}'s source has more geometry than this route reads: {reason}"),
+        ),
+        error => server_failure(message, error),
+    }
 }
 
 pub(crate) fn z_up<T: Copy + std::ops::Neg<Output = T>>(
@@ -488,17 +496,17 @@ async fn export_dxf(
         match section {
             Some(plane) => {
                 let cut = section_of(&meshes, plane.axis, plane.position);
-                write_section_dxf(&output_path, &cut)
-                    .map_err(|error| format!("writing the DXF failed: {error}"))
+                write_section_dxf(&output_path, &cut).map_err(IngestError::Io)
             }
             None => write_dxf(&output_path, &meshes, source_is_z_up, cut_height)
-                .map_err(|error| format!("writing the DXF failed: {error}")),
+                .map_err(IngestError::Io),
         }
     })
     .await
     .map_err(|error| server_failure("the DXF export could not be written", error))
     .and_then(|written| {
-        written.map_err(|reason| server_failure("the DXF export could not be written", reason))
+        written
+            .map_err(|error| mesh_read_failure(&id, "the DXF export could not be written", error))
     });
 
     let faces = match written {
@@ -616,6 +624,26 @@ mod tests {
             .unwrap();
 
         assert!(meshes.iter().any(|mesh| !mesh.indices.is_empty()));
+    }
+
+    #[test]
+    fn a_model_past_the_byte_limit_is_refused_by_name_and_a_broken_one_is_a_server_error() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tiletopia-ingest/tests/fixtures/bath_csg_solid.ifc");
+        let past_the_limit = ifc_lite_processing::run_on_geometry_pool(|| {
+            tiletopia_ingest::read_mesh(&fixture, 1).unwrap_err()
+        })
+        .unwrap();
+        let missing = tiletopia_ingest::read_mesh(Path::new("missing.ifc"), 1).unwrap_err();
+
+        let (status, body) = mesh_read_failure("7", "the section failed", past_the_limit);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body.0["code"], "MODEL_TOO_LARGE");
+        let message = body.0["message"].as_str().unwrap();
+        assert!(message.contains("past the 1 byte limit"), "{message}");
+
+        let (status, _) = mesh_read_failure("7", "the section failed", missing);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

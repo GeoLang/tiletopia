@@ -22,7 +22,7 @@ use crate::element_store::{
     search_elements, store_edited_property, tree_children, tree_path,
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
-use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, users};
+use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, past_disconnect, users};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
     MAX_TEXT_BYTES, PropertyLiteral, PropertyWriteError, rewrite_property,
@@ -537,7 +537,7 @@ async fn update_property(
         return Err(invalid_parameter("a property value cannot be null"));
     }
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
-    let (_writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
+    let (writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
     let slot = OPEN_STORE_SLOTS
         .acquire()
         .await
@@ -591,7 +591,7 @@ async fn update_property(
     let path = PathBuf::from(source.job.input_path);
     let source_path = path.clone();
     let key = update.key.clone();
-    let _build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.elevation_store.build_slot().await;
     let rewritten = tokio::task::spawn_blocking(move || {
         let previous = std::fs::read(&source_path).map_err(WriteFailure::Io)?;
         let next = rewrite_property(&previous, express_id, &key, &literal)
@@ -609,36 +609,40 @@ async fn update_property(
             return Err(refused_property(&update.key, &element_id, error));
         }
     };
-    replace_file(&path, &next)
-        .await
-        .map_err(|error| server_failure("the property could not be written", error))?;
-    drop(next);
+    past_disconnect::run_past_disconnect(async move {
+        let _held = (writes, build_slot);
+        replace_file(&path, &next)
+            .await
+            .map_err(|error| server_failure("the property could not be written", error))?;
+        drop(next);
 
-    match store_edited_property(
-        &asset_dir,
-        found.element_row,
-        &update.key,
-        text,
-        number,
-        boolean,
-    )
-    .await
-    {
-        Ok(view) => Ok(Json(view)),
-        Err(error) => {
-            if let Err(error) = replace_file(&path, &previous).await {
-                tracing::error!(
-                    "the IFC could not be restored after the element store refused the edit: {error}"
-                );
+        match store_edited_property(
+            &asset_dir,
+            found.element_row,
+            &update.key,
+            text,
+            number,
+            boolean,
+        )
+        .await
+        {
+            Ok(view) => Ok(Json(view)),
+            Err(error) => {
+                if let Err(error) = replace_file(&path, &previous).await {
+                    tracing::error!(
+                        "the IFC could not be restored after the element store refused the edit: {error}"
+                    );
+                }
+                Err(stored_property_failure(
+                    &id,
+                    &element_id,
+                    &update.key,
+                    error,
+                ))
             }
-            Err(stored_property_failure(
-                &id,
-                &element_id,
-                &update.key,
-                error,
-            ))
         }
-    }
+    })
+    .await
 }
 
 fn stored_literal(

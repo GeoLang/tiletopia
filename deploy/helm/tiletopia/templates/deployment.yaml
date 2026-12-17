@@ -44,7 +44,15 @@ spec:
               value: "3000"
             - name: TILETOPIA_ION_BASE_URL
               value: {{ required "ionBaseUrl must be the http or https origin clients reach this server at" .Values.ionBaseUrl | quote }}
+            - name: TILETOPIA_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "auth.existingSecret is required: name a Secret with TILETOPIA_JWT_SECRET, 32+ random bytes" .Values.auth.existingSecret | quote }}
+                  key: {{ .Values.auth.existingSecretKey | quote }}
             {{- range $key, $value := .Values.env }}
+            {{- if eq $key "TILETOPIA_JWT_SECRET" }}
+            {{- fail "env.TILETOPIA_JWT_SECRET is not allowed: set auth.existingSecret to the Secret it is in" }}
+            {{- end }}
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}

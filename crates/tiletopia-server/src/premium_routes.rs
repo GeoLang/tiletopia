@@ -640,11 +640,10 @@ async fn owned_job(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateExportRequest {
     asset_id: Uuid,
     format: String,
-    #[serde(default)]
-    bounds: Option<[f64; 4]>,
 }
 
 async fn create_export(
@@ -666,9 +665,17 @@ async fn create_export(
     crate::viewable_asset(&state, req.asset_id, &claims)
         .await
         .map_err(refused)?;
+    let upload_crs = state
+        .db
+        .list_jobs_for_asset(req.asset_id)
+        .await
+        .map_err(|_| refused(StatusCode::INTERNAL_SERVER_ERROR))?
+        .into_iter()
+        .next()
+        .and_then(|tiling| tiling.placement.crs);
     let job = state
         .export_engine
-        .create_export(tenant_id, req.asset_id, format, req.bounds)
+        .create_export(tenant_id, req.asset_id, format, upload_crs)
         .await;
 
     // encoding runs off the request so the caller can poll the job it just got
@@ -1487,55 +1494,6 @@ async fn geostat_interpolate(
     .expect("the interpolation panicked")
     .map(Json)
     .map_err(|refusal| (refusal.status(), refusal.to_string()))
-}
-
-// ─── Entity Linking Routes ──────────────────────────────────────────────────
-
-/// Routes for entity linking (mapping external IDs to 3D assets).
-pub fn entity_linking_routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/entity-links", get(list_entity_links))
-        .route(
-            "/api/v1/entity-links/by-entity/{entity_id}",
-            get(query_entity_links),
-        )
-        .route(
-            "/api/v1/entity-links/nearby",
-            get(query_entity_links_by_position),
-        )
-}
-
-async fn list_entity_links(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let store = &state.entity_link_store;
-    let links = store.list(None);
-    Json(serde_json::json!({ "links": links }))
-}
-
-async fn query_entity_links(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path(entity_id): axum::extract::Path<String>,
-) -> Json<serde_json::Value> {
-    let store = &state.entity_link_store;
-    let links = store.query_by_entity(&entity_id);
-    Json(serde_json::json!({ "links": links }))
-}
-
-#[derive(Deserialize)]
-struct NearbyQuery {
-    x: f64,
-    y: f64,
-    z: f64,
-    radius: Option<f64>,
-}
-
-async fn query_entity_links_by_position(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<NearbyQuery>,
-) -> Json<serde_json::Value> {
-    let store = &state.entity_link_store;
-    let radius = params.radius.unwrap_or(100.0);
-    let links = store.query_by_position([params.x, params.y, params.z], radius);
-    Json(serde_json::json!({ "links": links }))
 }
 
 #[cfg(test)]

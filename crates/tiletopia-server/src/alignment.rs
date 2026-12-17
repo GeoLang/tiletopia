@@ -11,9 +11,10 @@ use ifc_lite_geometry::{
     AlignmentSamplingOptions, AlignmentSamplingReport, SampledAlignmentAxis, sample_alignment_axes,
 };
 use serde::Serialize;
+use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{map_conversion_placement, mapped_ifc};
 
-use crate::dxf_export::mesh_source;
+use crate::dxf_export::{mesh_read_failure, mesh_source};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::{AppState, may_view_asset};
@@ -76,19 +77,19 @@ async fn get_alignments(
     .await
     .map_err(|error| server_failure("the alignments could not be read", error))?
     .map_err(|error| server_failure("the geometry threads could not be started", error))?
-    .map_err(|reason| server_failure("the alignments could not be read", reason))?;
+    .map_err(|error| mesh_read_failure(&id, "the alignments could not be read", error))?;
     Ok(Json(alignments))
 }
 
-fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, String> {
+fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, IngestError> {
     let path = std::path::Path::new(&job.input_path);
-    let bytes = mapped_ifc(path).map_err(|error| error.to_string())?;
+    let bytes = mapped_ifc(path)?;
     let AlignmentSamplingReport {
         mut axes,
         diagnostics,
         ..
     } = sample_alignment_axes(&bytes, AlignmentSamplingOptions::default())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| IngestError::ParseError(error.to_string()))?;
     place_axes(job, &bytes, &mut axes)?;
     // ifc-lite also reports the axes it samples coarsely or approximately
     let unreadable = diagnostics
@@ -129,33 +130,24 @@ fn place_axes(
     job: &crate::db::JobRecord,
     source: &[u8],
     axes: &mut [SampledAlignmentAxis],
-) -> Result<(), String> {
+) -> Result<(), IngestError> {
     let upload_places = job.placement.longitude.is_some() && job.placement.latitude.is_some();
     if upload_places {
         return Ok(());
     }
-    let Some(placement) = map_conversion_placement(source).map_err(|error| error.to_string())?
-    else {
+    let Some(placement) = map_conversion_placement(source)? else {
         return Ok(());
     };
     let path = std::path::Path::new(&job.input_path);
-    let meshes =
-        tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES).map_err(|error| error.to_string())?;
-    if placement
-        .flat_frame_is_within_tolerance(&meshes)
-        .map_err(|error| error.to_string())?
-    {
+    let meshes = tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES)?;
+    if placement.flat_frame_is_within_tolerance(&meshes)? {
         return Ok(());
     }
     for sample in axes.iter_mut().flat_map(|axis| &mut axis.samples) {
         let stepped: [f64; 3] =
             std::array::from_fn(|axis| sample.point[axis] + sample.tangent[axis] * 0.01);
-        let point = placement
-            .east_north_up_of(sample.point)
-            .map_err(|error| error.to_string())?;
-        let stepped = placement
-            .east_north_up_of(stepped)
-            .map_err(|error| error.to_string())?;
+        let point = placement.east_north_up_of(sample.point)?;
+        let stepped = placement.east_north_up_of(stepped)?;
         let delta: [f64; 3] = std::array::from_fn(|axis| stepped[axis] - point[axis]);
         let span = delta.iter().map(|axis| axis * axis).sum::<f64>().sqrt();
         sample.point = point;

@@ -2,58 +2,93 @@
 
 use crate::{IngestError, Point3D};
 use ply_rs::parser::Parser;
-use ply_rs::ply::{DefaultElement, Property};
+use ply_rs::ply::{Header, Property, PropertyAccess};
+use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-fn prop_f64(element: &DefaultElement, key: &str) -> f64 {
-    match element.get(key) {
-        Some(Property::Float(v)) => *v as f64,
-        Some(Property::Double(v)) => *v,
+const VERTEX: &str = "vertex";
+
+fn coordinate(property: &Property) -> f64 {
+    match property {
+        Property::Float(value) => f64::from(*value),
+        Property::Double(value) => *value,
         _ => 0.0,
     }
 }
 
-fn prop_u8(element: &DefaultElement, key: &str) -> u8 {
-    match element.get(key) {
-        Some(Property::UChar(v)) => *v,
-        Some(Property::UInt(v)) => *v as u8,
-        Some(Property::Float(v)) => *v as u8,
+fn color_channel(property: &Property) -> u8 {
+    match property {
+        Property::UChar(value) => *value,
+        Property::UInt(value) => *value as u8,
+        Property::Float(value) => *value as u8,
         _ => 0,
     }
 }
 
-/// Read a PLY file into a vector of points.
-pub fn read(path: &Path) -> Result<Vec<Point3D>, IngestError> {
-    let file = std::fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let parser = Parser::<DefaultElement>::new();
-
-    let ply = parser
-        .read_ply(&mut reader)
-        .map_err(|e| IngestError::ParseError(format!("PLY parse error: {e}")))?;
-
-    let vertices = ply
-        .payload
-        .get("vertex")
-        .ok_or_else(|| IngestError::ParseError("PLY: no vertex element found".to_string()))?;
-
-    let points: Vec<Point3D> = vertices
-        .iter()
-        .map(|v| Point3D {
-            x: prop_f64(v, "x"),
-            y: prop_f64(v, "y"),
-            z: prop_f64(v, "z"),
-            r: prop_u8(v, "red"),
-            g: prop_u8(v, "green"),
-            b: prop_u8(v, "blue"),
+impl PropertyAccess for Point3D {
+    fn new() -> Self {
+        Point3D {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            r: 0,
+            g: 0,
+            b: 0,
             classification: 0,
             intensity: 0,
-        })
-        .collect();
+        }
+    }
 
-    tracing::info!("Read {} points from {}", points.len(), path.display());
-    Ok(points)
+    fn set_property(&mut self, name: String, property: Property) {
+        match name.as_str() {
+            "x" => self.x = coordinate(&property),
+            "y" => self.y = coordinate(&property),
+            "z" => self.z = coordinate(&property),
+            "red" => self.r = color_channel(&property),
+            "green" => self.g = color_channel(&property),
+            "blue" => self.b = color_channel(&property),
+            _ => {}
+        }
+    }
+}
+
+fn parse_error(error: std::io::Error) -> IngestError {
+    IngestError::ParseError(format!("PLY parse error: {error}"))
+}
+
+fn no_vertices() -> IngestError {
+    IngestError::ParseError("PLY: no vertex element found".to_string())
+}
+
+fn open(path: &Path) -> Result<(Header, BufReader<File>), IngestError> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let header = Parser::<Point3D>::new()
+        .read_header(&mut reader)
+        .map_err(parse_error)?;
+    Ok((header, reader))
+}
+
+pub fn point_count(path: &Path) -> Result<u64, IngestError> {
+    let (header, _) = open(path)?;
+    let vertices = header.elements.get(VERTEX).ok_or_else(no_vertices)?;
+    Ok(vertices.count as u64)
+}
+
+/// Read a PLY file into a vector of points.
+pub fn read(path: &Path) -> Result<Vec<Point3D>, IngestError> {
+    let (header, mut reader) = open(path)?;
+    let parser = Parser::<Point3D>::new();
+    for (name, element) in &header.elements {
+        let points = parser
+            .read_payload_for_element(&mut reader, element, &header)
+            .map_err(parse_error)?;
+        if name == VERTEX {
+            tracing::info!("Read {} points from {}", points.len(), path.display());
+            return Ok(points);
+        }
+    }
+    Err(no_vertices())
 }
 
 #[cfg(test)]

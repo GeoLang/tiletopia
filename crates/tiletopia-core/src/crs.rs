@@ -154,13 +154,6 @@ impl PointCloudRoute {
         })
     }
 
-    pub fn unchanged() -> Self {
-        Self {
-            route: Route::Identity,
-            route_heights_per_file_height: 1.0,
-        }
-    }
-
     pub fn apply(&self, [x, y, z]: [f64; 3]) -> Result<[f64; 3], ReprojError> {
         let z = z * self.route_heights_per_file_height;
         let Coord3D { x, y, z } = self.route.apply(Coord3D { x, y, z })?;

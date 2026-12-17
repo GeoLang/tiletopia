@@ -52,15 +52,16 @@ use geoplumb::caps::{
 use geoplumb::chunk::{Chunk, RasterChunk};
 use geoplumb::element::{Source, Transform};
 use geoplumb::elements::{
-    BandMath, Composite, Hillshade, ItemMask, Reproject, Slope, StacSearch, StacSrc,
+    BandMath, Composite, GroundMetres, Hillshade, ItemMask, Reproject, Slope, StacSearch, StacSrc,
+    gdaldem_hillshade,
 };
 use geoplumb::export::{COG_TILE_PX, ExportGrid, TiffOptions, write_geotiff};
 use geoplumb::tile::{XyzTile, render_tile};
-use geoplumb::window::{Bbox, GridSpec, WindowReq};
+use geoplumb::window::{Bbox, DirtyArea, GridSpec, WindowReq};
 use geoplumb::{Engine, Graph, NodeId, RasterBands};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use terrano_core::Raster;
+use terrano_core::{CellSpacing, Raster, SampleGrid, TypedBand, slope_with_spacing};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
@@ -416,6 +417,119 @@ pub(crate) fn open_dem(
     }
 }
 
+enum MercatorRelief {
+    Slope,
+    Hillshade { azimuth: f64, altitude: f64 },
+}
+
+fn ground_metres_per_mercator_metre(mercator_y: f64) -> f64 {
+    // web mercator lengths are 1 / cos(latitude) too long, and cos(latitude) is 1 / cosh(y / radius)
+    (mercator_y * std::f64::consts::PI / WEB_MERCATOR_EXTENT)
+        .cosh()
+        .recip()
+}
+
+fn shaded_by_row<T: Copy>(
+    dem: &Raster,
+    nodata: T,
+    shade: impl Fn(&Raster, usize) -> Vec<T>,
+) -> Vec<T> {
+    let width = dem.width();
+    let mut shaded = vec![nodata; width * dem.height()];
+    for row in 1..dem.height().saturating_sub(1) {
+        let cells = dem.data()[(row - 1) * width..(row + 2) * width].to_vec();
+        let three_rows = Raster::from_vec(width, 3, cells, dem.cell_size, dem.nodata)
+            .expect("three whole rows of the dem");
+        let shades = shade(&three_rows, row);
+        for col in 0..width {
+            let index = row * width + col;
+            if !dem.is_nodata(dem.data()[index]) {
+                shaded[index] = shades[width + col];
+            }
+        }
+    }
+    shaded
+}
+
+impl Transform for MercatorRelief {
+    fn constraint(&self) -> Constraint {
+        match *self {
+            MercatorRelief::Slope => Slope::default().constraint(),
+            MercatorRelief::Hillshade { azimuth, altitude } => {
+                Hillshade::new(azimuth, altitude).constraint()
+            }
+        }
+    }
+
+    fn identity(&self) -> String {
+        match self {
+            MercatorRelief::Slope => "MercatorSlope".to_string(),
+            MercatorRelief::Hillshade { azimuth, altitude } => {
+                format!("MercatorHillshade azimuth={azimuth:?} altitude={altitude:?}")
+            }
+        }
+    }
+
+    fn plan(&self, out: &WindowReq) -> geoplumb::Result<WindowReq> {
+        Slope::default().plan(out)
+    }
+
+    fn spread(&self, dirty: &Bbox, resolution: f64) -> DirtyArea {
+        Slope::default().spread(dirty, resolution)
+    }
+
+    fn compute(&self, out: &WindowReq, input: &Chunk) -> geoplumb::Result<Chunk> {
+        let input = input.raster()?;
+        let dem = input
+            .bands
+            .band(0)
+            .ok_or(geoplumb::Error::Kind("raster with a band"))?
+            .to_raster()?;
+        let (width, height) = (dem.width(), dem.height());
+        let ground_metres = |row: usize| {
+            let mercator_y = input.bbox.max_y - (row as f64 + 0.5) * input.resolution;
+            ground_metres_per_mercator_metre(mercator_y)
+        };
+        let relief = match *self {
+            MercatorRelief::Slope => {
+                let slopes = shaded_by_row(&dem, dem.nodata, |three_rows, row| {
+                    let cell = input.resolution * ground_metres(row);
+                    slope_with_spacing(three_rows, CellSpacing { x: cell, y: cell }).into_data()
+                });
+                TypedBand::F64(Raster::from_vec(
+                    width,
+                    height,
+                    slopes,
+                    dem.cell_size,
+                    dem.nodata,
+                )?)
+            }
+            MercatorRelief::Hillshade { azimuth, altitude } => {
+                const NODATA_GREY: u8 = 0;
+                let greys = shaded_by_row(&dem, NODATA_GREY, |three_rows, row| {
+                    let per_unit = ground_metres(row);
+                    let ground = GroundMetres {
+                        per_x_unit: per_unit,
+                        per_y_unit: per_unit,
+                    };
+                    gdaldem_hillshade(three_rows, ground, input.resolution, azimuth, altitude)
+                });
+                TypedBand::U8 {
+                    samples: SampleGrid::new(width, height, input.resolution, greys)?,
+                    nodata: Some(NODATA_GREY),
+                }
+            }
+        };
+        let with_halo = RasterChunk {
+            bands: RasterBands::new(vec![relief])?,
+            bbox: input.bbox,
+            resolution: input.resolution,
+            crs: input.crs.clone(),
+        };
+        Ok(Chunk::Raster(with_halo.crop_to(&out.bbox)))
+    }
+}
+
 fn build_engine(
     key: EngineKey,
     source: &SourceConfig,
@@ -442,14 +556,14 @@ fn build_engine(
         Op::Hillshade | Op::Slope => {
             let dem = graph.add_source(open_dem(source, elevation)?);
             let merc = graph.add_transform(dem, Box::new(Reproject::new(Crs::web_mercator())));
-            let element: Box<dyn Transform> = match key.op {
-                Op::Hillshade => Box::new(Hillshade::new(
-                    key.azimuth as f64 / 10.0,
-                    key.altitude as f64 / 10.0,
-                )),
-                _ => Box::new(Slope::default()),
+            let relief = match key.op {
+                Op::Hillshade => MercatorRelief::Hillshade {
+                    azimuth: key.azimuth as f64 / 10.0,
+                    altitude: key.altitude as f64 / 10.0,
+                },
+                _ => MercatorRelief::Slope,
             };
-            graph.add_transform(merc, element)
+            graph.add_transform(merc, Box::new(relief))
         }
     };
     Ok((Arc::new(Engine::new(graph, CHUNK_BUDGET_BYTES)?), out))

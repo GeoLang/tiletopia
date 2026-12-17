@@ -17,6 +17,7 @@
 //! [`MAX_RUN_ATTEMPTS`] times in a row is disabled with the failure left on the
 //! row.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -169,6 +170,37 @@ impl Schedule {
 /// week.
 const CRON_FIELDS: usize = 5;
 
+fn with_sunday_as_1(days: &str) -> Result<String, String> {
+    const SUNDAY_AFTER_SATURDAY: u32 = 7;
+    let (range, step) = match days.split_once('/') {
+        Some((range, step)) => (range, Some(step)),
+        None => (days, None),
+    };
+    let (first, last) = match range.split_once('-') {
+        Some((first, last)) => (first, Some(last)),
+        None => (range, None),
+    };
+    let Ok(first) = first.parse::<u32>() else {
+        return Ok(days.to_string());
+    };
+    let refused = || format!("'{days}' is not a day of week, which is 0 to 7 or a name");
+    let last = match (last, step) {
+        (Some(last), _) => last.parse::<u32>().map_err(|_| refused())?,
+        (None, Some(_)) => SUNDAY_AFTER_SATURDAY,
+        (None, None) => first,
+    };
+    let step: NonZeroUsize = step.unwrap_or("1").parse().map_err(|_| refused())?;
+    if first > last || last > SUNDAY_AFTER_SATURDAY {
+        return Err(refused());
+    }
+    // the cron crate counts Sunday as 1 and Saturday as 7, standard cron counts Sunday as 0 or 7
+    let days: Vec<String> = (first..=last)
+        .step_by(step.get())
+        .map(|day| (day % 7 + 1).to_string())
+        .collect();
+    Ok(days.join(","))
+}
+
 /// A cron expression as the `cron` crate reads it. Five standard fields, so a job
 /// runs at second 0 of the minute it names, in UTC. The crate wants seconds and a
 /// year of its own, which is what the padding supplies.
@@ -176,14 +208,24 @@ const CRON_FIELDS: usize = 5;
 /// The count is checked first: four fields padded the same way is a valid
 /// six-field expression to the crate, meaning something else entirely.
 pub fn parse_cron(expression: &str) -> Result<cron::Schedule, String> {
-    let fields = expression.split_whitespace().count();
-    if fields != CRON_FIELDS {
-        return Err(format!(
-            "'{expression}' is not a cron expression: {CRON_FIELDS} fields expected, found {fields}"
-        ));
-    }
-    cron::Schedule::from_str(&format!("0 {expression} *"))
-        .map_err(|error| format!("'{expression}' is not a cron expression: {error}"))
+    let refused = |reason: String| format!("'{expression}' is not a cron expression: {reason}");
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    let &[minute, hour, day_of_month, month, day_of_week] = fields.as_slice() else {
+        return Err(refused(format!(
+            "{CRON_FIELDS} fields expected, found {}",
+            fields.len()
+        )));
+    };
+    let days_of_week = day_of_week
+        .split(',')
+        .map(with_sunday_as_1)
+        .collect::<Result<Vec<String>, String>>()
+        .map_err(refused)?
+        .join(",");
+    cron::Schedule::from_str(&format!(
+        "0 {minute} {hour} {day_of_month} {month} {days_of_week} *"
+    ))
+    .map_err(|error| refused(error.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -681,6 +723,45 @@ mod tests {
                 serde_json::from_value::<ScheduledAction>(json.clone()).is_err(),
                 "{json}"
             );
+        }
+    }
+
+    #[test]
+    fn numeric_weekdays_count_from_sunday_as_0() {
+        // 2026-12-20 is a Sunday
+        let saturday_night: Timestamp = "2026-12-19T23:30:00Z".parse().unwrap();
+        let week_later: Timestamp = "2026-12-27T00:00:00Z".parse().unwrap();
+        let december_days = |day_of_week: &str| -> Vec<u32> {
+            let schedule = parse_cron(&format!("0 9 * * {day_of_week}"))
+                .unwrap_or_else(|error| panic!("{error}"));
+            let mut after = saturday_night;
+            let mut days = Vec::new();
+            while let Some(next) = next_cron_run(&schedule, after)
+                && next < week_later
+            {
+                days.push(next.strftime("%d").to_string().parse().unwrap());
+                after = next;
+            }
+            days
+        };
+
+        assert_eq!(december_days("1"), [21]);
+        assert_eq!(december_days("1-5"), [21, 22, 23, 24, 25]);
+        assert_eq!(december_days("0"), [20]);
+        assert_eq!(december_days("7"), [20]);
+        assert_eq!(december_days("5-7"), [20, 25, 26]);
+        assert_eq!(december_days("1-5/2"), [21, 23, 25]);
+        assert_eq!(december_days("2/3"), [22, 25]);
+        assert_eq!(december_days("0,3"), [20, 23]);
+        assert_eq!(december_days("MON-FRI"), [21, 22, 23, 24, 25]);
+        assert_eq!(december_days("*/2"), [20, 22, 24, 26]);
+    }
+
+    #[test]
+    fn an_impossible_weekday_is_refused() {
+        for day_of_week in ["8", "5-1", "1-8", "1/0", "1-", "1-Fri"] {
+            let error = parse_cron(&format!("0 9 * * {day_of_week}")).unwrap_err();
+            assert!(error.contains("not a day of week"), "{error}");
         }
     }
 

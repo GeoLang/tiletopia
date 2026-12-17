@@ -348,9 +348,7 @@ def main():
     print(f"  ONNX model: {onnx_path}")
     print(f"  History:    {args.output}/history.json")
     print(f"\nTo deploy in TileTopia:")
-    print(f"  1. Register: POST /api/v1/models with artifact_path={onnx_path}")
-    print(f"  2. Set default: PUT /api/v1/models/{{id}}/default")
-    print(f"  3. Or use PyTorch sidecar: python ml_classifier.py --weights {args.output}/best_model.pt")
+    print(f"  python ml_classifier.py --weights {args.output}/best_model.pt")
     print(f"{'='*60}")
 
 

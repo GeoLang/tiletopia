@@ -17,6 +17,35 @@ pub(crate) async fn new_scratch_dir(data_dir: &Path) -> std::io::Result<PathBuf>
     Ok(directory)
 }
 
+pub(crate) struct UploadDir {
+    path: PathBuf,
+}
+
+impl UploadDir {
+    pub(crate) async fn new(data_dir: &Path) -> std::io::Result<Self> {
+        let path = new_scratch_dir(data_dir).await?;
+        Ok(UploadDir { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) async fn move_to(self, destination: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(&self.path, destination).await
+    }
+}
+
+impl Drop for UploadDir {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!("removing {} failed: {error}", self.path.display()),
+        }
+    }
+}
+
 pub(crate) async fn download_and_remove(
     directory: &Path,
     file_name: &str,

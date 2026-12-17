@@ -9,9 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-17: slope and hillshade tiles and exports are measured on the ground at every latitude. A 30 degree slope at 60 degrees north read 16 degrees, and its hillshade was too flat.
+- 2026-12-17: a cell with no staged DEM file beside one that has a file is read from SRTM, where it was sea level in terrain tiles and 404 in a profile. A staged DEM file that cannot be read answers 503 naming it, where it was left out. A server with staged files and no network needs `TILETOPIA_SRTM_BASE_URL` set to an empty string, or requests that reach an unstaged cell answer 503.
+- 2026-12-17: numbers in a cron day of week count from Sunday as 0 or 7, where 1 ran on Sunday and 0 was refused. A stored job moves to the right day after its next run.
+- 2026-12-17: the hillshade under a static map takes slopes from the cell width and height, where it took their mean, which made east and west slopes too shallow away from the equator.
+- 2026-12-17: flat ground has its irradiance in the solar analysis, where it was transparent.
+- 2026-12-17: a `.prj` file is read as WKT with its datum, where any UTM name was taken as WGS84, so an ED50 or NAD27 scan landed 100 to 200 m off. A DEM whose GeoTIFF has no EPSG code for its CRS fails asking for `crs`, where a UTM name in its citation was taken as WGS84.
+- 2026-12-17: a point cloud with no CRS in its file or its upload fails, where it was tiled near the Earth's centre. Upload it with `crs`, `EPSG:4978` for geocentric coordinates.
+- 2026-12-17: a point cloud job refuses more than 13,765,920 LAS or LAZ points, or 6,170,930 E57 or PLY points, where a larger cloud could use up the server's memory. `tiletopia tile` has no limit. A PLY is read with 32 bytes a point, where every vertex was a map of its properties.
+- 2026-12-17: a `.LAS`, `.LAZ`, `.E57` or `.PLY` file in capitals is tiled, where its job failed as an unsupported format.
+- 2026-12-17: CityGML windows and courtyards are open, concave roofs and walls cover only their outline, rings written as separate `gml:pos` elements are read, and each city object is drawn once at its highest level of detail. A ring that is not x y z corners fails the job.
+- 2026-12-17: a `las`, `laz` or `obj` export of a point cloud placed by the upload's `crs` is in longitude and latitude, where it had the file's eastings and northings. A `las` or `laz` export has a CRS record and the cloud's colours. An export request with `bounds`, which was accepted and cropped nothing, answers 422.
+- 2026-12-17: the section, drawing, DXF, alignment, element volume and edit routes answer 422 `MODEL_TOO_LARGE` on an IFC whose meshes are past the memory budget, where they answered 500. The tiling job writes such a model in batches.
+- 2026-12-17: an SRTM download that stops sending for 30 seconds fails, and a download no longer takes one of the two build slots. Two stalled downloads left every imagery upload, terrain tile, building tile, section and edit waiting.
+- 2026-12-17: a building tile whose Overpass query ran out of time or memory answers 503, where it was cached and served for seven days with no buildings or some of them.
+- 2026-12-17: a `base_asset_id` upload field over 64 KiB answers 400, where up to 4 GiB of it was read into memory.
+- 2026-12-17: an IFC edit or property write finishes when its client disconnects. The IFC was changed and the edit preview and the element store were not, and a retry moved the element twice.
+- 2026-12-17: an asset or tileset upload cut off by its client leaves no files in the data directory. An upload whose client disconnects after the last byte is stored. An upload is written under `coordination_scratch`, which is emptied at startup, and moved when it is complete.
+- 2026-12-17: breaking: the Helm chart needs `auth.existingSecret`, the name of a Secret with `TILETOPIA_JWT_SECRET`. The chart did not set it, so the server exited at startup.
 - 2026-12-17: a `3dtiles_zip` export has the asset's tileset and tiles, where it was an empty tileset for every asset. An asset with no tileset fails the job.
 - 2026-12-17: a `terrain_bundle` export is the bundle tiled from the asset's DEM, where it was made-up hills for an asset with no DEM, and a DEM in a projected CRS had its metres written as degrees. An asset with no DEM, or whose DEM could not be tiled, fails the job.
-- 2026-12-17: `obj`, `png` and `citygml` exports of a point cloud with no points fail, where the CityGML had a point at 0, 0 as its extent.
+- 2026-12-17: an `obj` export of a point cloud with no points fails, where it was a file with no vertices.
 - 2026-12-17: an `offline_viewer` export has only the tileset, where it also had the element store and the other files kept in the asset's directory.
 - 2026-12-17: a portal item shared with the organization is listed only for accounts in the owner's organization, where every signed-in account saw it. An owner in no organization shares it with nobody. An admin puts an account in an organization.
 - 2026-12-17: the hillshade under a static map is lit from the north west, where the light came from the wrong side and relief looked inverted. terrano is locked to 9890168, which has the fix.
@@ -634,6 +652,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-17: breaking: the `png` and `citygml` export formats. The PNG was white dots on black with south at the top, and the CityGML had the first 2,000 points of the cloud and no buildings. A request for one answers 400 with the valid formats.
+- 2026-12-17: breaking: the `/api/v1/models` routes, a list of classification models that nothing ran and any account could change, and the `/api/v1/entity-links` routes, which always answered an empty list, with their panel in `gui/`.
+- 2026-12-17: breaking: `/metrics`, which answered `tiletopia_up 1` and no other metric.
+- 2026-12-17: `deploy/terraform` and `deploy/DEPLOY.md`. The server it deployed exited at startup with no JWT secret, and it had no persistent storage.
 - 2026-12-17: breaking: the `glb` and `geojson` export formats, which were an empty scene and an empty collection for every asset. A request for one answers 400 with the valid formats. A mesh asset's GLB tiles are in its `3dtiles_zip` export.
 - 2026-12-17: `tiletopia_terrain::generate_terrain`, `generate_quantized_mesh`, `generate_terrain_quadtree` and `Heightmap`, which only the export used.
 - 2026-12-01: the `wasm-plugins` feature and its wasmtime 30 dependency. Nothing called wasmtime, so the feature built the runtime and ran no plugin.

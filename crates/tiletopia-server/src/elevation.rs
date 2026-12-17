@@ -271,9 +271,9 @@ impl ElevationSources {
         })
     }
 
-    /// One-degree DEM tiles covering `bounds`: staged files first, then the
-    /// SRTM cache. Empty when nothing is staged and the area is too wide to
-    /// fetch, or when the SRTM fallback is off.
+    /// One-degree DEM tiles covering `bounds`: the staged file of a cell, else
+    /// its SRTM tile. A cell with no staged file has no tile when the area is
+    /// too wide to fetch, or when the SRTM fallback is off.
     ///
     /// A tile the fetch reaches for but cannot get is an error, not a gap:
     /// skadi covers the whole globe, ocean and poles included, so an
@@ -282,34 +282,36 @@ impl ElevationSources {
     /// simply flat.
     pub async fn dem_tiles(&self, bounds: [f64; 4]) -> Result<DemCoverage, ElevationGap> {
         let bounds = whole_degrees(bounds);
-        let staged = self.staged_tiles(bounds);
-        if !staged.is_empty() {
+        let mut tiles = self.staged_tiles(bounds)?;
+        let staged_count = tiles.len();
+        if self.srtm_base_url.is_empty() {
             return Ok(DemCoverage {
-                tiles: staged,
-                source: ElevationSource::LocalDem,
+                tiles,
+                staged_count,
                 _srtm_build_slot: None,
             });
-        }
-        if self.srtm_base_url.is_empty() {
-            return Ok(DemCoverage::none());
         }
 
         let cache = tiletopia_terrain::dem_cache::DemCache::new(
             self.data_dir.join("dem_cache"),
             self.srtm_base_url.clone(),
         );
-        let to_fetch = srtm_tiles_to_fetch(bounds);
-        let srtm_build_slot = if to_fetch.is_empty() {
-            None
-        } else {
-            Some(self.grids.build_slot().await)
-        };
-        let mut tiles = Vec::new();
+        let mut to_fetch = srtm_tiles_to_fetch(bounds);
+        to_fetch.retain(|&(lat, lon)| !self.staged_path(lat, lon).exists());
+        let mut fetched = Vec::new();
         for (lat, lon) in to_fetch {
             let name = tiletopia_terrain::dem_cache::srtm_tile_name(lat, lon);
             let hgt_path = cache.get_srtm_tile(lat, lon).await.map_err(|e| {
                 ElevationGap::Unreadable(format!("SRTM tile {name} could not be fetched: {e}"))
             })?;
+            fetched.push((lat, lon, name, hgt_path));
+        }
+        let srtm_build_slot = if fetched.is_empty() {
+            None
+        } else {
+            Some(self.grids.build_slot().await)
+        };
+        for (lat, lon, name, hgt_path) in fetched {
             let tile = dem_tile_from_hgt(&hgt_path, lat, lon).map_err(|e| {
                 ElevationGap::Unreadable(format!("SRTM tile {name} is unusable: {e}"))
             })?;
@@ -317,44 +319,38 @@ impl ElevationSources {
         }
         Ok(DemCoverage {
             tiles,
-            source: ElevationSource::Srtm30m,
+            staged_count,
             _srtm_build_slot: srtm_build_slot,
         })
     }
 
+    fn staged_path(&self, lat: i32, lon: i32) -> PathBuf {
+        self.data_dir.join(format!("dem/{lat}_{lon}.bin"))
+    }
+
     /// DEM tiles for these bounds that are already on disk under `dem/`.
-    fn staged_tiles(&self, bounds: [f64; 4]) -> Vec<DemTile> {
-        let mut tiles = Vec::new();
-        for (lat, lon) in tiletopia_terrain::global_dem::required_dem_tiles(bounds) {
-            let path = self.data_dir.join(format!("dem/{lat}_{lon}.bin"));
-            if path.exists()
-                && let Ok(tile) = staged_tile_from_file(&path, lat, lon)
-            {
-                tiles.push(tile);
-            }
-        }
-        tiles
+    fn staged_tiles(&self, bounds: [f64; 4]) -> Result<Vec<DemTile>, ElevationGap> {
+        tiletopia_terrain::global_dem::required_dem_tiles(bounds)
+            .into_iter()
+            .map(|(lat, lon)| (self.staged_path(lat, lon), lat, lon))
+            .filter(|(path, _, _)| path.exists())
+            .map(|(path, lat, lon)| {
+                staged_tile_from_file(&path, lat, lon).map_err(|e| {
+                    ElevationGap::Unreadable(format!(
+                        "staged DEM tile dem/{lat}_{lon}.bin is unusable: {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 }
 
-/// DEM tiles covering an area, and which store they came from.
+/// DEM tiles covering an area, the staged ones first.
 pub struct DemCoverage {
     pub tiles: Vec<DemTile>,
-    source: ElevationSource,
+    staged_count: usize,
     // held until the fetched tiles are dropped
     _srtm_build_slot: Option<OwnedSemaphorePermit>,
-}
-
-impl DemCoverage {
-    /// No tile covers the area. The source label is unread: every caller checks
-    /// for a sample first.
-    fn none() -> Self {
-        DemCoverage {
-            tiles: Vec::new(),
-            source: ElevationSource::LocalDem,
-            _srtm_build_slot: None,
-        }
-    }
 }
 
 /// Elevation over one area, resolved once and then sampled per point.
@@ -377,14 +373,20 @@ impl ElevationField {
                 source: ElevationSource::LocalDem,
             });
         }
-        self.coverage.tiles.iter().find_map(|tile| {
+        let mut tiles = self.coverage.tiles.iter().enumerate();
+        tiles.find_map(|(index, tile)| {
             let elevation_m = tile.sample(latitude, longitude)? as f64;
+            let is_staged = index < self.coverage.staged_count;
             Some(ElevationPoint {
                 latitude,
                 longitude,
                 elevation_m,
                 resolution_m: tile.resolution_deg() * METERS_PER_DEG_LAT,
-                source: self.coverage.source,
+                source: if is_staged {
+                    ElevationSource::LocalDem
+                } else {
+                    ElevationSource::Srtm30m
+                },
             })
         })
     }
@@ -523,10 +525,7 @@ fn staged_tile_from_file(path: &Path, lat: i32, lon: i32) -> std::io::Result<Dem
         .collect();
 
     DemTile::from_south_up(lat, lon, elevations, samples, DEM_NODATA).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: not a square f32 DEM grid", path.display()),
-        )
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "not a square f32 DEM grid")
     })
 }
 
@@ -705,6 +704,32 @@ mod tests {
         assert!(matches!(narrow, Err(ElevationGap::Unreadable(_))));
     }
 
+    #[tokio::test]
+    async fn stalled_srtm_downloads_leave_the_build_slots_free() {
+        let dir = StagedDir::new("stalled-downloads");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bucket = format!("http://{}", listener.local_addr().unwrap());
+        let sources = ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), bucket);
+
+        let mut stalled = Vec::new();
+        for south in [43.2, 45.2] {
+            let sources = sources.clone();
+            let request = tokio::spawn(async move {
+                let _ = sources.dem_tiles([7.2, south, 7.4, south + 0.2]).await;
+            });
+            let (connection, _) = listener.accept().await.unwrap();
+            stalled.push((request, connection));
+        }
+
+        let five_seconds = std::time::Duration::from_secs(5);
+        let free_slot = tokio::time::timeout(five_seconds, sources.grids().build_slot()).await;
+        assert!(free_slot.is_ok(), "a stalled download has a build slot");
+        for (request, _connection) in stalled {
+            assert!(!request.is_finished());
+            request.abort();
+        }
+    }
+
     #[test]
     fn wide_areas_do_not_fetch_srtm() {
         // a degree cell is one tile, a continent is thousands
@@ -714,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_dem_files_are_skipped_not_sampled() {
+    fn truncated_dem_files_are_refused_by_name() {
         let dir = StagedDir::new("truncated");
 
         // empty file: the shape that crashed the sampler
@@ -727,12 +752,34 @@ mod tests {
         std::fs::write(&partial, vec![0u8; 4 * 10]).unwrap();
         assert!(staged_tile_from_file(&partial, 43, 8).is_err());
 
-        // the bounds scan drops both rather than propagating a failure
-        assert!(
-            dir.sources()
-                .staged_tiles([7.0, 43.0, 9.0, 44.0])
-                .is_empty()
-        );
+        let refusal = dir.sources().staged_tiles([8.0, 43.0, 9.0, 44.0]);
+        let Err(ElevationGap::Unreadable(message)) = refusal else {
+            panic!("a truncated staged tile was read");
+        };
+        assert!(message.contains("dem/43_8.bin"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_cell_beside_a_staged_tile_is_read_from_srtm() {
+        let dir = StagedDir::new("partly_staged");
+        dir.stage(43, 7, 3);
+        let cache = dir.path.join("dem_cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let flat_at_512_metres = 512i16.to_be_bytes().repeat(3 * 3);
+        std::fs::write(cache.join("N43E008.hgt"), flat_at_512_metres).unwrap();
+        // nothing listens here, so only the cached tile can answer
+        let unreachable = "http://127.0.0.1:9".to_string();
+        let sources =
+            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+
+        let field = sources.field([7.2, 43.2, 8.8, 43.8]).await.unwrap();
+
+        let staged = field.point(43.5, 7.5).unwrap();
+        assert_eq!(staged.elevation_m, 200.0);
+        assert_eq!(staged.source, ElevationSource::LocalDem);
+        let from_srtm = field.point(43.5, 8.5).unwrap();
+        assert_eq!(from_srtm.elevation_m, 512.0);
+        assert_eq!(from_srtm.source, ElevationSource::Srtm30m);
     }
 
     #[test]

@@ -221,7 +221,6 @@ const panelMap = {
   admin: 'panel-admin',
   stories: 'panel-stories',
   terrain: 'panel-terrain',
-  entities: 'panel-entities',
 };
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -237,7 +236,6 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
     if (view === 'admin') loadAdmin();
     if (view === 'stories') loadStories();
     if (view === 'terrain') loadTerrain();
-    if (view === 'entities') loadEntities();
   });
 });
 
@@ -399,41 +397,6 @@ async function loadTerrain() {
       });
       viewer.terrainProvider = terrainProvider;
     });
-  } catch(e) {
-    panel.innerHTML = `<div class="feature-panel"><p style="color:#f85149">Error: ${e.message}</p></div>`;
-  }
-}
-
-// ─── Entity Linking Panel ────────────────────────────────────────────────────
-
-async function loadEntities() {
-  const panel = document.getElementById('panel-entities');
-  panel.innerHTML = '<div class="feature-panel"><p style="color:var(--muted)">Loading entity links...</p></div>';
-  try {
-    const res = await apiFetch(`${API}/entity-links`);
-    const data = await res.json();
-    const links = data.links || [];
-    panel.innerHTML = `<div class="feature-panel">
-      <h2>🔗 Entity Links</h2>
-      <p class="subtitle">Map 3D tiles to metadata — building IDs, sensor readings, BIM elements</p>
-      <div class="card-grid">
-        <div class="metric-card"><div class="label">Total Links</div><div class="value">${links.length}</div></div>
-        <div class="metric-card"><div class="label">Entity Types</div><div class="value">${[...new Set(links.map(l => l.entity_type))].length}</div></div>
-      </div>
-      ${links.length > 0 ? `
-        <h3 class="section-title">Linked Entities</h3>
-        <table class="data-table">
-          <thead><tr><th>Entity ID</th><th>Type</th><th>Asset</th><th>Position</th><th>Metadata</th></tr></thead>
-          <tbody>${links.slice(0, 50).map(l => `<tr>
-            <td>${l.entity_id}</td>
-            <td><span class="badge badge-info">${l.entity_type}</span></td>
-            <td>${l.asset_id}</td>
-            <td>${l.position ? `[${l.position.map(v => v.toFixed(2)).join(', ')}]` : '—'}</td>
-            <td><code>${JSON.stringify(l.metadata || {}).slice(0, 80)}</code></td>
-          </tr>`).join('')}</tbody>
-        </table>
-      ` : '<p style="color:var(--muted)">No entity links configured yet. Use the REST API to create links.</p>'}
-    </div>`;
   } catch(e) {
     panel.innerHTML = `<div class="feature-panel"><p style="color:#f85149">Error: ${e.message}</p></div>`;
   }

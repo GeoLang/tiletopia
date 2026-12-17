@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::collections::HashSet;
-use tiletopia_core::crs::PointCloudRoute;
+use tiletopia_core::crs::{CrsDef, PointCloudRoute};
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud, tile_point_cloud};
 use tiletopia_core::{BoundingVolume, Tile, Tileset};
 
@@ -68,9 +68,10 @@ fn with_descendants(tile: &Tile) -> Vec<&Tile> {
 }
 
 fn in_earth_coordinates(cloud: PointCloud) -> LocatedPointCloud {
+    let geocentric = CrsDef::Epsg(4978);
     LocatedPointCloud {
         cloud,
-        to_earth: PointCloudRoute::unchanged(),
+        to_earth: PointCloudRoute::new(geocentric.clone(), geocentric).unwrap(),
     }
 }
 

@@ -105,7 +105,7 @@
 <li>CORS for CesiumJS</li>
 <li>Multipart upload</li>
 <li>3D annotation layers, writes owner-or-admin</li>
-<li>Export jobs: 3D Tiles zip, LAS/LAZ, terrain bundle, GeoJSON, PNG, CityGML, OBJ, GLB, and an offline viewer bundle zipping the tileset with a CesiumJS page. That page loads CesiumJS from cesium.com unless TILETOPIA_CESIUM_DIR names a build to copy in</li>
+<li>Export jobs: 3D Tiles zip, LAS/LAZ, terrain bundle, OBJ, and an offline viewer bundle zipping the tileset with a CesiumJS page. That page loads CesiumJS from cesium.com unless TILETOPIA_CESIUM_DIR names a build to copy in</li>
 </ul>
 </div>
 <div class="card">
@@ -133,7 +133,6 @@
 <li>Local filesystem</li>
 <li>Single binary, Docker</li>
 <li>JWT roles admin / editor / viewer + per-asset ownership</li>
-<li>Prometheus /metrics</li>
 <li>Web dashboard with CesiumJS</li>
 </ul>
 </div>
@@ -258,7 +257,6 @@
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/{z}/{x}/{y}.terrain</code></td><td>Quantized-mesh tile</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/bundles</code></td><td>Prebuilt terrain bundles</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png</code></td><td>Hillshade, slope or ndvi tiles</td></tr>
-<tr><td><code>GET</code></td><td><code>/metrics</code></td><td>Prometheus metrics</td></tr>
 </table></div>
 <h3>Additional API services</h3>
 <ul>

@@ -12,9 +12,9 @@
 
 use image::{ImageBuffer, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
 use serde::Deserialize;
-use terrano_core::hillshade;
+use terrano_core::{CellSpacing, hillshade_with_spacing};
 
-use crate::analysis::{dem_over_bbox, hillshade_color};
+use crate::analysis::{cell_meters, dem_over_bbox, hillshade_color};
 use crate::elevation::{ElevationField, ElevationGap, on_the_globe};
 
 /// Most pixels per side. One request holds the whole image in memory twice, as
@@ -469,7 +469,9 @@ fn base_canvas(
         Err(gap) => return Err(gap),
     };
 
-    let shade = hillshade(&dem, HILLSHADE_AZIMUTH, HILLSHADE_ALTITUDE);
+    let (x, y) = cell_meters(plan.bbox, columns, rows);
+    let spacing = CellSpacing { x, y };
+    let shade = hillshade_with_spacing(&dem, spacing, HILLSHADE_AZIMUTH, HILLSHADE_ALTITUDE);
     let mut canvas = flat();
     for (x, y, pixel) in canvas.enumerate_pixels_mut() {
         let row = (y as usize * rows / plan.height as usize).min(rows - 1);
@@ -868,7 +870,10 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::elevation::{DemGrid, DemStore, ElevationSources, METERS_PER_DEG_LAT};
 
     fn request(format: ImageFormat) -> StaticMapRequest {
         StaticMapRequest {
@@ -882,6 +887,35 @@ mod tests {
             overlays: Vec::new(),
             dpi: 72,
         }
+    }
+
+    #[tokio::test]
+    async fn a_static_map_at_60_north_shades_the_slope_on_the_ground() {
+        let metres_per_degree_of_longitude = METERS_PER_DEG_LAT * 60f64.to_radians().cos();
+        let mut store = DemStore::new();
+        store.add_grid(DemGrid {
+            bounds: [6.0, 58.0, 9.0, 62.0],
+            width: 2,
+            height: 2,
+            cell_size_x: 3.0,
+            cell_size_y: 4.0,
+            // falls half a metre per metre eastwards
+            elevations: [1.5 * metres_per_degree_of_longitude, 0.0].repeat(2),
+            nodata: -9999.0,
+        });
+        let bounds = [7.0, 59.5, 8.0, 60.5];
+        let field = ElevationSources::new(Arc::new(store), std::env::temp_dir(), String::new())
+            .field(bounds)
+            .await
+            .unwrap();
+        let mut request = request(ImageFormat::Png);
+        request.bbox = Some(bounds);
+
+        let (canvas, _) = base_canvas(&request.plan().unwrap(), &field).unwrap();
+
+        let [red, _, _] = canvas.get_pixel(32, 32).0;
+        // 255 (sin 45 cos s + cos 45 sin s cos(315 - 90)) with tan s = 0.5
+        assert!(red.abs_diff(104) <= 1, "{red}");
     }
 
     #[test]

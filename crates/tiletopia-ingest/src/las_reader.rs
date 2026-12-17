@@ -87,6 +87,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_over_the_byte_budget_is_refused_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = dir.path().join("scan.las");
+        let header = las::Builder::from((1, 2)).into_header().unwrap();
+        let mut writer = las::Writer::from_path(&written, header).unwrap();
+        for _ in 0..2 {
+            writer.write_point(las::Point::default()).unwrap();
+        }
+        writer.close().unwrap();
+        // the extension is matched in any case
+        let path = dir.path().join("SCAN.LAS");
+        std::fs::rename(written, &path).unwrap();
+
+        let fits = crate::read_located_point_cloud(&path, Some(4978), 2 * 26).unwrap();
+        assert_eq!(fits.cloud.points().len(), 2);
+        let Err(error) = crate::read_located_point_cloud(&path, Some(4978), 2 * 26 - 1) else {
+            panic!("two points were read into the budget of one");
+        };
+        let message = error.to_string();
+        assert!(message.contains("2 points"), "{message}");
+        assert!(message.contains("at most 1 "), "{message}");
+    }
+
+    #[test]
     fn colors_read_the_same_from_8_bit_and_16_bit_values() {
         let expected = [200, 120, 40];
         assert_eq!(color_read_back(las::Color::new(200, 120, 40)), expected);

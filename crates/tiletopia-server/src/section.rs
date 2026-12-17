@@ -9,9 +9,10 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
+use tiletopia_ingest::IngestError;
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of, section_on_plane, unit};
 
-use crate::dxf_export::{mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
 use crate::element_store::{classes_by_global_id, open_store};
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
 use crate::ion_compat::IonError;
@@ -138,7 +139,7 @@ async fn get_section(
             let class = mesh.asset_id.as_deref().and_then(|id| classes.get(id));
             mesh.class = class.cloned();
         }
-        Ok::<_, String>(match (plane, axis_cut) {
+        Ok::<_, IngestError>(match (plane, axis_cut) {
             (Some((normal, offset)), _) => section_on_plane(&meshes, normal, offset),
             (None, Some((axis, position))) => section_of(&meshes, axis, position),
             (None, None) => unreachable!("a missing plane asks for an axis"),
@@ -146,7 +147,7 @@ async fn get_section(
     })
     .await
     .map_err(|error| server_failure("the section could not be computed", error))?
-    .map_err(|reason| server_failure("the section could not be computed", reason))?;
+    .map_err(|error| mesh_read_failure(&id, "the section could not be computed", error))?;
     Ok(Json(section))
 }
 

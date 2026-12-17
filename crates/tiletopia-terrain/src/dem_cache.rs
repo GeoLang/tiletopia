@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 /// DEM cache errors.
 #[derive(Debug, Error)]
@@ -30,6 +32,11 @@ pub fn srtm_base_url_from_env() -> String {
     std::env::var("TILETOPIA_SRTM_BASE_URL").unwrap_or_else(|_| DEFAULT_SRTM_BASE_URL.to_string())
 }
 
+// each download is about 25 MB in memory before it is unpacked
+static DOWNLOAD_SLOTS: Semaphore = Semaphore::const_new(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Cached SRTM tile downloader.
 pub struct DemCache {
     cache_dir: PathBuf,
@@ -41,7 +48,11 @@ impl DemCache {
     pub fn new(cache_dir: PathBuf, base_url: String) -> Self {
         Self {
             cache_dir,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .build()
+                .expect("rustls http client"),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
@@ -58,6 +69,13 @@ impl DemCache {
             return Ok(hgt_path);
         }
 
+        let _download_slot = DOWNLOAD_SLOTS
+            .acquire()
+            .await
+            .expect("the download semaphore is never closed");
+        if hgt_path.exists() {
+            return Ok(hgt_path);
+        }
         std::fs::create_dir_all(&self.cache_dir)?;
 
         let ns = if lat >= 0 { "N" } else { "S" };
@@ -74,18 +92,20 @@ impl DemCache {
         }
         let compressed = response.bytes().await?;
 
-        // Decompress gzip
-        use std::io::Read;
-        let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
-        let mut decompressed = Vec::new();
-        decoder
-            .read_to_end(&mut decompressed)
-            .map_err(|e| DemError::Decompress(e.to_string()))?;
+        tokio::task::spawn_blocking(move || -> Result<PathBuf, DemError> {
+            use std::io::Read;
+            let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
+            let mut decompressed = Vec::new();
+            decoder
+                .read_to_end(&mut decompressed)
+                .map_err(|e| DemError::Decompress(e.to_string()))?;
 
-        write_atomic(&hgt_path, &decompressed)?;
-        tracing::info!("Cached SRTM tile: {}", hgt_path.display());
-
-        Ok(hgt_path)
+            write_atomic(&hgt_path, &decompressed)?;
+            tracing::info!("Cached SRTM tile: {}", hgt_path.display());
+            Ok(hgt_path)
+        })
+        .await
+        .expect("SRTM unpack task panicked")
     }
 
     /// Get a heightmap for a geographic region by mosaicing SRTM tiles.
@@ -386,6 +406,32 @@ mod tests {
         assert!(leftovers.is_empty(), "temp files left in the cache dir");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_stalls_partway_fails() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bucket = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let cache_dir = std::env::temp_dir().join("tiletopia_stalled_download_test");
+        let cache = DemCache::new(cache_dir.clone(), bucket);
+
+        let downloaded =
+            tokio::time::timeout(Duration::from_secs(3600), cache.get_srtm_tile(43, 7))
+                .await
+                .expect("the download never gave up");
+
+        std::fs::remove_dir_all(&cache_dir).ok();
+        assert!(matches!(downloaded, Err(DemError::Http(_))));
     }
 
     #[test]

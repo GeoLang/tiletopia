@@ -6,7 +6,7 @@ Tiletopia has **real, working** code for:
 - Point cloud tiling pipeline (LAS/LAZ/E57/PLY → octree → .pnts 3D Tiles)
 - 15 format readers: LAS/LAZ, E57, PLY, GeoTIFF, DTED, HGT, USGS DEM, glTF/GLB, OBJ, FBX, DAE, DXF, CityGML, CityJSON, IFC, plus a TopoJSON to GeoJSON decoder in front of mago-3d-tiler
 - Quantized-mesh terrain generation from heightmaps, prebuilt ctb-tile bundles, and global terrain from Copernicus DEM GLO-30
-- HTTP tile server (Axum) with JWT auth, multipart upload, Prometheus metrics
+- HTTP tile server (Axum) with JWT auth, multipart upload
 - Local filesystem tile store
 - CesiumJS/deck.gl/MapLibre web viewer with asset management
 - meshopt simplification for mesh LODs, meshopt or Draco geometry compression and KTX2 textures on mesh tiles. `implicit_tiling` compiles but nothing in the tiling pipeline calls it
@@ -47,7 +47,7 @@ Each item below says whether it is done or still open.
 *Goal: "match Ion's input format support and output quality"*
 
 ### 2.1 Automatic CRS reprojection
-- **Done for point clouds**: the tiling job calls `read_located_point_cloud`, which takes the CRS from `crs_detect` (a LAS GeoKey VLR, GeoTIFF tags or a `.prj` sidecar) or else from the upload's `crs` field, and reprojects to ECEF through projicio. A point cloud with no CRS from either is tiled in its own coordinates, with a warning naming the file
+- **Done for point clouds**: the tiling job calls `read_located_point_cloud`, which takes the CRS from `crs_detect` (a LAS WKT or GeoKey record or a `.prj` sidecar) or else from the upload's `crs` field, and reprojects to ECEF through projicio. A point cloud with no CRS from either fails its job, naming the `crs` field
 - **Done for meshes other than IFC**: an upload `crs` that is an EPSG code reprojects vertex easting, northing and ellipsoidal height through `photogrammetry::placement::place_in_east_north_up` (`crs_detect::reproject_to_ecef` and projicio) into a z-up east-north-up frame. Ingest mesh positions are `[f64; 3]`. Longitude and latitude together with `crs` answer 400
 - **Left**: an IFC upload that names `crs` answers 400. Its placement stays the map conversion or longitude and latitude
 
@@ -108,7 +108,7 @@ Each item below says whether it is done or still open.
 - **Impact**: Matches Ion's viewer capabilities
 
 ### 3.5 Containerized deployment
-- **Done**: `Dockerfile`, `docker-compose.yml`, a Helm chart under `deploy/helm` and terraform under `deploy/terraform`
+- **Done**: `Dockerfile`, `docker-compose.yml` and a Helm chart under `deploy/helm`
 
 ---
 

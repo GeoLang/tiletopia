@@ -33,8 +33,6 @@ tower-http = { workspace = true }
 uuid = { workspace = true }
 jiff = { workspace = true }
 jsonwebtoken = { workspace = true }
-metrics = { workspace = true }
-metrics-exporter-prometheus = { workspace = true }
 bytes = { workspace = true }
 # the COG reader is synchronous, so its range requests go through the blocking
 # client on a blocking thread. multipart carries photos to NodeODM

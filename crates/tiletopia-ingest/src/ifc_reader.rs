@@ -592,7 +592,7 @@ pub fn read_elements_with_progress(
 }
 
 fn mesh_byte_limit(bytes_held: u64, express_id: u32, max_bytes_held: u64) -> IngestError {
-    IngestError::ParseError(format!(
+    IngestError::TooLarge(format!(
         "the IFC's meshes hold {bytes_held} bytes after #{express_id}, past the {max_bytes_held} byte limit"
     ))
 }

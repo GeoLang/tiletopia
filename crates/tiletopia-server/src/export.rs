@@ -4,7 +4,6 @@
 //! - 3D Tiles packages (zip)
 //! - Point clouds (LAS/LAZ)
 //! - Terrain tiles (quantized mesh bundle)
-//! - Screenshots / rendered images
 //! - Offline viewer bundles (zip: the tileset plus a CesiumJS page)
 
 use jiff::{SignedDuration, Timestamp};
@@ -13,6 +12,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use tiletopia_ingest::PointsForExport;
+
+use crate::job_queue::point_cloud_upload_epsg;
 use crate::offline_export::copy_tileset;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
 use crate::upload::slash_separated;
@@ -28,10 +30,6 @@ pub enum ExportFormat {
     Laz,
     /// Terrain tiles bundle
     TerrainBundle,
-    /// Rendered image (PNG)
-    Png,
-    /// CityGML
-    CityGml,
     /// OBJ mesh
     Obj,
     /// The tileset plus a CesiumJS viewer page (.zip)
@@ -73,18 +71,6 @@ pub const EXPORT_FORMATS: &[FormatInfo] = &[
         name: "Terrain Bundle",
         extension: ".zip",
         format: ExportFormat::TerrainBundle,
-    },
-    FormatInfo {
-        id: "png",
-        name: "Rendered Image",
-        extension: ".png",
-        format: ExportFormat::Png,
-    },
-    FormatInfo {
-        id: "citygml",
-        name: "CityGML",
-        extension: ".gml",
-        format: ExportFormat::CityGml,
     },
     FormatInfo {
         id: "obj",
@@ -146,7 +132,7 @@ pub struct ExportJob {
     pub completed_at: Option<Timestamp>,
     #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
     pub expires_at: Option<Timestamp>,
-    pub bounds: Option<[f64; 4]>, // Optional crop bounds
+    pub upload_crs: Option<String>,
 }
 
 /// Export engine.
@@ -173,7 +159,7 @@ impl ExportEngine {
         tenant_id: Uuid,
         asset_id: Uuid,
         format: ExportFormat,
-        bounds: Option<[f64; 4]>,
+        upload_crs: Option<String>,
     ) -> ExportJob {
         let job = ExportJob {
             id: Uuid::new_v4(),
@@ -189,7 +175,7 @@ impl ExportEngine {
             expires_at: Some(
                 Timestamp::now() + SignedDuration::from_hours(EXPORT_LIFETIME_DAYS * 24),
             ),
-            bounds,
+            upload_crs,
         };
         self.jobs.write().await.push(job.clone());
         job
@@ -300,7 +286,7 @@ impl ExportEngine {
         let path = match &job.format {
             ExportFormat::Obj => {
                 let path = output_dir.join("export.obj");
-                let points = read_asset_points(data_dir, job.asset_id)?;
+                let points = read_asset_points(data_dir, job)?.points;
                 let mut obj = format!(
                     "# TileTopia OBJ Export\n# Asset: {}\n# Exported: {}\n# Points: {}\n\n",
                     job.asset_id,
@@ -321,24 +307,9 @@ impl ExportEngine {
             }
             ExportFormat::Las | ExportFormat::Laz => {
                 let compress = matches!(job.format, ExportFormat::Laz);
-                let points = read_asset_points(data_dir, job.asset_id)?;
+                let cloud = read_asset_points(data_dir, job)?;
                 let path = output_dir.join(if compress { "export.laz" } else { "export.las" });
-                write_las(&path, &points)?;
-                path
-            }
-            ExportFormat::Png => {
-                let points = read_asset_points(data_dir, job.asset_id)?;
-                let tuples: Vec<(f64, f64, f64)> = points.iter().map(|p| (p.x, p.y, p.z)).collect();
-                let png = crate::generate_point_cloud_thumbnail(&tuples, 512, 512);
-                let path = output_dir.join("export.png");
-                std::fs::write(&path, &png).map_err(|e| format!("Write error: {e}"))?;
-                path
-            }
-            ExportFormat::CityGml => {
-                let points = read_asset_points(data_dir, job.asset_id)?;
-                let path = output_dir.join("export.gml");
-                std::fs::write(&path, build_citygml(job.asset_id, &points))
-                    .map_err(|e| format!("Write error: {e}"))?;
+                write_las(&path, &cloud)?;
                 path
             }
             ExportFormat::TerrainBundle => {
@@ -392,20 +363,22 @@ fn find_input_point_cloud(
 /// Read the asset's point cloud from its original upload, reprojected to WGS84.
 fn read_asset_points(
     data_dir: &std::path::Path,
-    asset_id: Uuid,
-) -> Result<Vec<tiletopia_ingest::Point3D>, String> {
-    let input = find_input_point_cloud(data_dir, asset_id)
-        .ok_or_else(|| format!("no input point cloud on disk for asset {asset_id}"))?;
-    let points = tiletopia_ingest::read_point_cloud_wgs84(&input)
+    job: &ExportJob,
+) -> Result<PointsForExport, String> {
+    let input = find_input_point_cloud(data_dir, job.asset_id)
+        .ok_or_else(|| format!("no input point cloud on disk for asset {}", job.asset_id))?;
+    let upload_epsg = point_cloud_upload_epsg(job.upload_crs.as_deref())?;
+    let cloud = tiletopia_ingest::read_point_cloud_wgs84(&input, upload_epsg)
         .map_err(|e| format!("failed to read point cloud: {e}"))?;
-    if points.is_empty() {
+    if cloud.points.is_empty() {
         return Err("point cloud has no points to export".to_string());
     }
-    Ok(points)
+    Ok(cloud)
 }
 
-/// Write points as a LAS 1.2 point-data-format-0 file (format-0 has no colour).
-fn write_las(path: &std::path::Path, points: &[tiletopia_ingest::Point3D]) -> Result<(), String> {
+fn write_las(path: &std::path::Path, cloud: &PointsForExport) -> Result<(), String> {
+    let PointsForExport { points, is_wgs84 } = cloud;
+    let has_color = points.iter().any(|p| [p.r, p.g, p.b] != [0; 3]);
     // derive scale/offset per axis from the data extent so coordinates fit the
     // i32 storage range without overflow (default transform has scale 0 = div by zero)
     let mut min = [f64::MAX; 3];
@@ -423,7 +396,23 @@ fn write_las(path: &std::path::Path, points: &[tiletopia_ingest::Point3D]) -> Re
 
     let mut builder = las::Builder::new(Default::default()).map_err(|e| e.to_string())?;
     builder.version = las::Version::new(1, 2);
-    builder.point_format = las::point::Format::new(0).map_err(|e| e.to_string())?;
+    builder.point_format =
+        las::point::Format::new(if has_color { 2 } else { 0 }).map_err(|e| e.to_string())?;
+    if *is_wgs84 {
+        // GeoTIFF keys: model type geographic, raster type area, EPSG:4326, angles in degrees
+        const GEO_KEYS: [u16; 20] = [
+            1, 1, 0, 4, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, 2054, 0, 1, 9102,
+        ];
+        builder.vlrs.push(las::Vlr {
+            user_id: "LASF_Projection".to_string(),
+            record_id: 34735,
+            description: "GeoTIFF GeoKeyDirectoryTag".to_string(),
+            data: GEO_KEYS
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        });
+    }
     builder.transforms = las::Vector {
         x: transform(0),
         y: transform(1),
@@ -443,58 +432,19 @@ fn write_las(path: &std::path::Path, points: &[tiletopia_ingest::Point3D]) -> Re
                 intensity: p.intensity,
                 classification: las::point::Classification::new(p.classification)
                     .unwrap_or(las::point::Classification::Unclassified),
+                // 257 takes 255 to 65535, the full range of LAS's 16-bit channels
+                color: has_color.then(|| {
+                    las::Color::new(
+                        u16::from(p.r) * 257,
+                        u16::from(p.g) * 257,
+                        u16::from(p.b) * 257,
+                    )
+                }),
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
     }
     writer.close().map_err(|e| e.to_string())
-}
-
-/// Build a minimal valid CityGML 2.0 document.
-///
-/// no building/feature semantics are persisted per asset, so the point cloud is
-/// emitted as a generic city object (extent envelope plus a sampled MultiPoint).
-fn build_citygml(asset_id: Uuid, points: &[tiletopia_ingest::Point3D]) -> String {
-    let mut min = [f64::MAX; 3];
-    let mut max = [f64::MIN; 3];
-    for p in points {
-        for (i, v) in [p.x, p.y, p.z].into_iter().enumerate() {
-            min[i] = min[i].min(v);
-            max[i] = max[i].max(v);
-        }
-    }
-
-    let mut members = String::new();
-    for p in points.iter().take(2000) {
-        members.push_str(&format!(
-            "          <gml:pointMember><gml:Point><gml:pos>{} {} {}</gml:pos></gml:Point></gml:pointMember>\n",
-            p.x, p.y, p.z
-        ));
-    }
-
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0" xmlns:gen="http://www.opengis.net/citygml/generics/2.0" xmlns:gml="http://www.opengis.net/gml">
-  <gml:name>tiletopia export {asset_id}</gml:name>
-  <gml:boundedBy>
-    <gml:Envelope srsName="EPSG:4326" srsDimension="3">
-      <gml:lowerCorner>{} {} {}</gml:lowerCorner>
-      <gml:upperCorner>{} {} {}</gml:upperCorner>
-    </gml:Envelope>
-  </gml:boundedBy>
-  <core:cityObjectMember>
-    <gen:GenericCityObject gml:id="asset-{asset_id}">
-      <gml:name>asset {asset_id}</gml:name>
-      <gen:geometry>
-        <gml:MultiPoint>
-{members}        </gml:MultiPoint>
-      </gen:geometry>
-    </gen:GenericCityObject>
-  </core:cityObjectMember>
-</core:CityModel>
-"#,
-        min[0], min[1], min[2], max[0], max[1], max[2]
-    )
 }
 
 fn write_terrain_bundle(
@@ -603,12 +553,7 @@ mod tests {
     async fn test_create_export() {
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                ExportFormat::Obj,
-                Some([-122.5, 37.7, -122.3, 37.9]),
-            )
+            .create_export(Uuid::new_v4(), Uuid::new_v4(), ExportFormat::Obj, None)
             .await;
         assert_eq!(job.status, ExportStatus::Queued);
         assert_eq!(job.progress_percent, 0);
@@ -652,18 +597,25 @@ mod tests {
                 intensity: 100,
             })
             .collect();
-        write_las(&input_dir.join("cloud.las"), &points).unwrap();
+        write_las(
+            &input_dir.join("cloud.las"),
+            &PointsForExport {
+                points,
+                is_wgs84: false,
+            },
+        )
+        .unwrap();
     }
 
     async fn export_to_file(
         data_dir: &std::path::Path,
         asset_id: Uuid,
         format: ExportFormat,
-        bounds: Option<[f64; 4]>,
+        upload_crs: Option<String>,
     ) -> std::path::PathBuf {
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), asset_id, format, bounds)
+            .create_export(Uuid::new_v4(), asset_id, format, upload_crs)
             .await;
         engine.execute_export(job.id, data_dir).await.unwrap()
     }
@@ -718,53 +670,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_export_png_is_decodable() {
+    async fn a_cloud_placed_by_the_uploads_crs_is_exported_in_wgs84_with_its_colours() {
+        use tiletopia_ingest::crs_detect::{DetectedCrs, detect_crs};
+
         let tmp = tempfile::TempDir::new().unwrap();
         let asset_id = Uuid::new_v4();
-        write_input_cloud(
+        let input_dir = tmp.path().join(asset_id.to_string()).join("input");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        let point = |x, y, z| tiletopia_ingest::Point3D {
+            x,
+            y,
+            z,
+            r: 200,
+            g: 120,
+            b: 40,
+            classification: 2,
+            intensity: 7,
+        };
+        write_las(
+            &input_dir.join("cloud.las"),
+            &PointsForExport {
+                points: vec![
+                    point(465_000.0, 5_248_000.0, 400.0),
+                    point(465_100.0, 5_248_200.0, 410.0),
+                ],
+                is_wgs84: false,
+            },
+        )
+        .unwrap();
+
+        let placed = export_to_file(
             tmp.path(),
             asset_id,
-            &[(1.0, 2.0, 0.0), (5.0, 9.0, 0.0), (3.0, 4.0, 0.0)],
-        );
-
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::Png, None).await;
-        let bytes = std::fs::read(&out).unwrap();
-        assert_eq!(
-            &bytes[0..8],
-            &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        );
-
-        let img = image::load_from_memory(&bytes).unwrap();
-        assert_eq!(img.width(), 512);
-        assert_eq!(img.height(), 512);
-    }
-
-    #[tokio::test]
-    async fn test_export_citygml_parses() {
-        use quick_xml::events::Event;
-        use quick_xml::reader::Reader;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let asset_id = Uuid::new_v4();
-        write_input_cloud(tmp.path(), asset_id, &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]);
-
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::CityGml, None).await;
-        let xml = std::fs::read_to_string(&out).unwrap();
-
-        let mut reader = Reader::from_str(&xml);
-        let mut elements = Vec::new();
-        loop {
-            match reader.read_event().unwrap() {
-                Event::Eof => break,
-                Event::Start(e) => {
-                    elements.push(String::from_utf8_lossy(e.name().as_ref()).into_owned())
-                }
-                _ => {}
-            }
+            ExportFormat::Las,
+            Some("EPSG:32632".to_string()),
+        )
+        .await;
+        assert_eq!(detect_crs(&placed), DetectedCrs::Wgs84);
+        let points = tiletopia_ingest::read_point_cloud(&placed).unwrap();
+        // cs2cs -d 10 EPSG:32632 EPSG:4326, which prints latitude first
+        for (point, [latitude, longitude, height]) in points.iter().zip([
+            [47.384_519_152_3, 8.536_290_908_9, 400.0],
+            [47.386_324_076_3, 8.537_600_010_2, 410.0],
+        ]) {
+            assert!((point.x - longitude).abs() < 1e-8, "{point:?}");
+            assert!((point.y - latitude).abs() < 1e-8, "{point:?}");
+            assert!((point.z - height).abs() < 1e-6, "{point:?}");
+            assert_eq!([point.r, point.g, point.b], [200, 120, 40]);
         }
-        assert!(elements.iter().any(|n| n.ends_with("CityModel")));
-        assert!(elements.iter().any(|n| n.ends_with("cityObjectMember")));
-        assert!(elements.iter().any(|n| n.ends_with("Point")));
+        assert_eq!(points.len(), 2);
+
+        let unplaced = export_to_file(tmp.path(), asset_id, ExportFormat::Las, None).await;
+        assert_eq!(detect_crs(&unplaced), DetectedCrs::Unknown);
     }
 
     async fn failed_export_reason(
@@ -815,13 +772,7 @@ mod tests {
         )
         .unwrap();
 
-        for format in [
-            ExportFormat::Las,
-            ExportFormat::Laz,
-            ExportFormat::Obj,
-            ExportFormat::Png,
-            ExportFormat::CityGml,
-        ] {
+        for format in [ExportFormat::Las, ExportFormat::Laz, ExportFormat::Obj] {
             let reason = failed_export_reason(tmp.path(), asset_id, format.clone()).await;
             assert!(reason.contains("no points"), "{format:?}: {reason}");
         }

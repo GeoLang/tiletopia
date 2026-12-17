@@ -122,7 +122,8 @@ async fn main() -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("--crs {crs}: not an EPSG code"))
                 })
                 .transpose()?;
-            let scan = tiletopia_ingest::read_located_point_cloud(&input, fallback_source_epsg)?;
+            let scan =
+                tiletopia_ingest::read_located_point_cloud(&input, fallback_source_epsg, u64::MAX)?;
             tracing::info!("Read {} points", scan.cloud.points().len());
             let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, &output)?;
             tracing::info!("Done! {tiles} tiles");
@@ -327,7 +328,6 @@ async fn main() -> anyhow::Result<()> {
                 webhooks,
                 export_engine,
                 scheduler,
-                model_registry: tiletopia_server::model_registry::ModelRegistry::new(),
                 cog_engine,
                 elevation_store,
                 analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines::new(),
@@ -335,7 +335,6 @@ async fn main() -> anyhow::Result<()> {
                 global_terrain,
                 osm_buildings,
                 world_imagery,
-                entity_link_store: tiletopia_server::entity_linking::EntityLinkStore::new(),
                 ids_check,
                 #[cfg(feature = "martin")]
                 martin_backend,

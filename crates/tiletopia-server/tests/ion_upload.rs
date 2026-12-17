@@ -221,7 +221,16 @@ fn element_text<'a>(xml: &'a str, name: &str) -> &'a str {
 #[tokio::test]
 async fn a_point_cloud_goes_from_create_through_an_aws_chunked_put_to_complete() {
     let state = test_state().await;
-    let created = created(&state, "3DTILES", "POINT_CLOUD").await;
+    let (status, created) = create(
+        &state,
+        json!({
+            "name": "survey",
+            "type": "3DTILES",
+            "options": { "sourceType": "POINT_CLOUD", "inputCrs": "EPSG:4978" },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["assetMetadata"]["status"], "AWAITING_FILES");
     assert_eq!(location(&created, "bucket"), "tiletopia_ion_uploads");
     assert_eq!(created["onComplete"]["method"], "POST");

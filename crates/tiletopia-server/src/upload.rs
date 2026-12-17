@@ -16,12 +16,15 @@ use tiletopia_core::glb_writer::MeshCompression;
 use uuid::Uuid;
 
 use crate::audit::AuditedResource;
+use crate::auth::Claims;
 use crate::db::ModelPlacement;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::job_queue::{Tiler, stored_input_path, tiler_for};
 use crate::model_versions;
+use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
+use crate::scratch_files::UploadDir;
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 use tiletopia_core::mesh_tiler::TextureCompression;
@@ -182,9 +185,19 @@ pub async fn upload_asset(
     // the route sits behind require_editor, so a valid token is always present
     let claims = users::claims_from_headers(&headers).map_err(|status| (status, String::new()))?;
 
-    let id = Uuid::new_v4();
-    let asset_dir = state.data_dir.join(id.to_string());
+    let upload_dir = UploadDir::new(&state.data_dir)
+        .await
+        .map_err(|_| server_error("could not create the upload directory"))?;
+    let fields = read_fields(&mut multipart, upload_dir.path()).await?;
+    run_past_disconnect(store_upload(state, claims, upload_dir, fields)).await
+}
 
+async fn store_upload(
+    state: Arc<AppState>,
+    claims: Claims,
+    upload_dir: UploadDir,
+    fields: UploadFields,
+) -> Result<(StatusCode, Extension<AuditedResource>, Json<UploadResponse>), UploadError> {
     let UploadFields {
         name,
         world_file,
@@ -200,53 +213,35 @@ pub async fn upload_asset(
         photogrammetry_preset,
         base_asset_id,
         carries_ids,
-    } = match read_fields(&mut multipart, &asset_dir).await {
-        Ok(fields) => fields,
-        Err(error) => return Err(discard(&asset_dir, error).await),
-    };
+    } = fields;
 
     let base_asset = match &base_asset_id {
         Some(base_asset_id) => {
-            match model_versions::checked_base_asset(&state, &claims, base_asset_id).await {
-                Ok(base_asset) => Some(base_asset),
-                Err(error) => return Err(discard(&asset_dir, error).await),
-            }
+            Some(model_versions::checked_base_asset(&state, &claims, base_asset_id).await?)
         }
         None => None,
     };
 
     if longitude.is_some() != latitude.is_some() {
-        return Err(discard(
-            &asset_dir,
-            bad_request(
-                "longitude and latitude place a model together, so one without the other is refused",
-            ),
-        )
-        .await);
+        return Err(bad_request(
+            "longitude and latitude place a model together, so one without the other is refused",
+        ));
     }
 
     let Some(streamed_path) = streamed_path else {
-        return Err(discard(&asset_dir, bad_request("no file field in the upload")).await);
+        return Err(bad_request("no file field in the upload"));
     };
     let asset_name = name.unwrap_or_else(|| "unnamed".into());
 
     let Some(detected_type) = detect_asset_type(&asset_name) else {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!(
-                "{asset_name}: unrecognised extension. accepted extensions are {ACCEPTED_EXTENSIONS}"
-            )),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: unrecognised extension. accepted extensions are {ACCEPTED_EXTENSIONS}"
+        )));
     };
     if base_asset.is_some() && detected_type != AssetType::Model {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!(
-                "{asset_name}: base_asset_id applies to a model upload"
-            )),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: base_asset_id applies to a model upload"
+        )));
     }
 
     let imagery_form = ImageryForm {
@@ -266,85 +261,53 @@ pub async fn upload_asset(
             photogrammetry_preset,
         },
     ) {
-        return Err(discard(&asset_dir, bad_request(format!("{asset_name}: {refusal}"))).await);
+        return Err(bad_request(format!("{asset_name}: {refusal}")));
     }
     let tiles_natively = matches!(tiler_for(&extension), Ok(Tiler::Native { .. }));
     if crs.is_some() && tiles_natively {
         if extension == "ifc" || extension == "ifczip" {
-            return Err(discard(
-                &asset_dir,
-                bad_request(format!(
-                    "{asset_name}: crs does not apply to an IFC, which is placed by its map conversion or by longitude and latitude"
-                )),
-            )
-            .await);
+            return Err(bad_request(format!(
+                "{asset_name}: crs does not apply to an IFC, which is placed by its map conversion or by longitude and latitude"
+            )));
         }
         if longitude.is_some() || latitude.is_some() {
-            return Err(discard(
-                &asset_dir,
-                bad_request(format!(
-                    "{asset_name}: crs already places the mesh, so longitude and latitude do not apply"
-                )),
-            )
-            .await);
+            return Err(bad_request(format!(
+                "{asset_name}: crs already places the mesh, so longitude and latitude do not apply"
+            )));
         }
     }
     if texture_compression != TextureCompression::None && !tiles_natively {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!(
-                "{asset_name}: texture_compression applies to meshes the native tiler takes"
-            )),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: texture_compression applies to meshes the native tiler takes"
+        )));
     }
     if carries_ids && extension != "ifc" && extension != "ifczip" {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!(
-                "{asset_name}: ids applies to ifc and ifczip uploads"
-            )),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: ids applies to ifc and ifczip uploads"
+        )));
     }
     if units.is_some() && extension != "dxf" {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!("{asset_name}: units applies to dxf uploads")),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: units applies to dxf uploads"
+        )));
     }
     if imagery_form.places_a_raster() && !imagery::takes_imagery_form(&extension) {
-        return Err(discard(
-            &asset_dir,
-            bad_request(format!(
-                "{asset_name}: world_file, bounds and asset_type apply to tif, tiff, jpg, jpeg, png, jp2 and j2k uploads"
-            )),
-        )
-        .await);
+        return Err(bad_request(format!(
+            "{asset_name}: world_file, bounds and asset_type apply to tif, tiff, jpg, jpeg, png, jp2 and j2k uploads"
+        )));
     }
 
-    let input_path = asset_dir.join("input").join(&asset_name);
-    let size_bytes = match finish_input(&streamed_path, &input_path).await {
-        Ok(size_bytes) => size_bytes,
-        Err(error) => return Err(discard(&asset_dir, error).await),
-    };
+    let input_path = upload_dir.path().join("input").join(&asset_name);
+    let size_bytes = finish_input(&streamed_path, &input_path).await?;
 
     let input_path = if extension == "ifczip" {
         let zip_path = input_path;
-        let scratch_dir = asset_dir.join("ifczip_unpacked");
+        let scratch_dir = upload_dir.path().join("ifczip_unpacked");
         let unpacked =
             tokio::task::spawn_blocking(move || unpack_single_ifc(&zip_path, &scratch_dir))
                 .await
                 .expect("IFC zip unpack task panicked");
-        match unpacked {
-            Ok(ifc_path) => ifc_path,
-            Err(reason) => {
-                return Err(
-                    discard(&asset_dir, bad_request(format!("{asset_name}: {reason}"))).await,
-                );
-            }
-        }
+        unpacked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
     } else {
         input_path
     };
@@ -356,20 +319,28 @@ pub async fn upload_asset(
         })
         .await
         .expect("DXF unit check task panicked");
-        if let Err(reason) = checked {
-            return Err(discard(&asset_dir, bad_request(format!("{asset_name}: {reason}"))).await);
-        }
+        checked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
     let PreparedUpload {
         asset_type,
         tiles_ready,
-    } = match prepare_input(&state, &input_path, &asset_dir, detected_type, imagery_form).await {
-        Ok(prepared) => prepared,
-        Err(reason) => {
-            return Err(discard(&asset_dir, bad_request(format!("{asset_name}: {reason}"))).await);
-        }
-    };
+    } = prepare_input(
+        &state,
+        &input_path,
+        upload_dir.path(),
+        detected_type,
+        imagery_form,
+    )
+    .await
+    .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
+
+    let id = Uuid::new_v4();
+    let asset_dir = state.data_dir.join(id.to_string());
+    upload_dir
+        .move_to(&asset_dir)
+        .await
+        .map_err(|_| server_error("could not store the uploaded file"))?;
 
     let asset = Asset {
         id,
@@ -560,12 +531,8 @@ async fn read_fields(
                 };
             }
             "base_asset_id" => {
-                fields.base_asset_id = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|_| bad_request("base_asset_id is not text"))?,
-                );
+                fields.base_asset_id =
+                    Some(read_text_field(&mut field, "base_asset_id", MAX_TEXT_FIELD_BYTES).await?);
             }
             "photogrammetry_preset" => {
                 let text =
@@ -744,8 +711,6 @@ fn unpack_single_ifc(zip_path: &Path, scratch_dir: &Path) -> Result<PathBuf, Str
     Ok(ifc_path)
 }
 
-/// Drop the directory the upload streamed into, so a refusal after the write
-/// leaves no file behind.
 async fn discard(asset_dir: &Path, error: UploadError) -> UploadError {
     let _ = tokio::fs::remove_dir_all(asset_dir).await;
     error
@@ -942,6 +907,31 @@ mod tests {
         assert_eq!(refusal.0, StatusCode::BAD_REQUEST);
         assert!(refusal.1.contains("16 MiB"), "{}", refusal.1);
         assert!(!asset_dir.path().join(IDS_DIR).exists());
+    }
+
+    #[tokio::test]
+    async fn a_base_asset_id_past_the_cap_is_refused() {
+        let head = b"--bound\r\nContent-Disposition: form-data; name=\"base_asset_id\"\r\n\r\n";
+        let filler = vec![b'x'; MAX_TEXT_FIELD_BYTES + 1];
+        let body = [
+            head.as_slice(),
+            filler.as_slice(),
+            b"\r\n--bound--\r\n".as_slice(),
+        ]
+        .concat();
+        let mut multipart = multipart_limited_to(Body::from(body), MAX_BYTES_AWAITING_FIELD).await;
+        let upload_dir = tempfile::tempdir().unwrap();
+
+        let Err(refusal) = read_fields(&mut multipart, upload_dir.path()).await else {
+            panic!("a base_asset_id past 64 KiB was accepted");
+        };
+
+        assert_eq!(refusal.0, StatusCode::BAD_REQUEST);
+        assert!(
+            refusal.1.contains("base_asset_id is longer than"),
+            "{}",
+            refusal.1
+        );
     }
 
     #[tokio::test]

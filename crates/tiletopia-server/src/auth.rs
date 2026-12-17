@@ -527,7 +527,6 @@ pub async fn auth_middleware(
 
     // Health endpoint is always public
     if request.uri().path() == "/api/v1/health"
-        || request.uri().path() == "/metrics"
         || request.uri().path().starts_with("/api/v1/auth/")
         || request.uri().path().starts_with("/api/v1/stories/share/")
     {

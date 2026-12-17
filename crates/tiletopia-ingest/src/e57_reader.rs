@@ -4,6 +4,12 @@ use crate::{IngestError, Point3D};
 use e57::CartesianCoordinate;
 use std::path::Path;
 
+pub fn point_count(path: &Path) -> Result<u64, IngestError> {
+    let reader = e57::E57Reader::from_file(path)
+        .map_err(|e| IngestError::ParseError(format!("E57 open error: {e}")))?;
+    Ok(reader.pointclouds().iter().map(|cloud| cloud.records).sum())
+}
+
 /// Read an E57 file into a vector of points.
 pub fn read(path: &Path) -> Result<Vec<Point3D>, IngestError> {
     let mut reader = e57::E57Reader::from_file(path)

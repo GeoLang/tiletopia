@@ -656,20 +656,28 @@ fn tile_splats(
     Ok(tiles as u64)
 }
 
-fn tile_point_cloud(
-    input_path: &Path,
-    asset_dir: &Path,
-    upload_crs: Option<&str>,
-) -> Result<u64, String> {
-    let fallback_source_epsg = upload_crs
+pub(crate) fn point_cloud_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, String> {
+    upload_crs
         .map(|crs| {
             tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
                 format!("crs {crs}: point clouds take an EPSG code, such as EPSG:32632")
             })
         })
-        .transpose()?;
-    let scan = tiletopia_ingest::read_located_point_cloud(input_path, fallback_source_epsg)
-        .map_err(|e| e.to_string())?;
+        .transpose()
+}
+
+fn tile_point_cloud(
+    input_path: &Path,
+    asset_dir: &Path,
+    upload_crs: Option<&str>,
+) -> Result<u64, String> {
+    let fallback_source_epsg = point_cloud_upload_epsg(upload_crs)?;
+    let scan = tiletopia_ingest::read_located_point_cloud(
+        input_path,
+        fallback_source_epsg,
+        JOB_BUDGET_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
     let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, asset_dir)
         .map_err(|e| e.to_string())?;
     Ok(tiles as u64)
@@ -1618,6 +1626,13 @@ mod tests {
         property float y\nproperty float z\nproperty uchar red\nproperty uchar green\n\
         property uchar blue\nend_header\n1 2 3 255 0 0\n4 5 6 0 255 0\n7 8 9 0 0 255\n";
 
+    fn geocentric_placement() -> ModelPlacement {
+        ModelPlacement {
+            crs: Some("EPSG:4978".to_string()),
+            ..Default::default()
+        }
+    }
+
     async fn queue_with_point_cloud_job(queue: &JobQueue, data_dir: &Path) -> JobRecord {
         let asset = crate::Asset {
             id: Uuid::new_v4(),
@@ -1640,7 +1655,7 @@ mod tests {
             .submit(
                 asset.id,
                 input.to_string_lossy().into_owned(),
-                ModelPlacement::default(),
+                geocentric_placement(),
                 MeshCompression::None,
                 TextureCompression::None,
                 PhotogrammetryPreset::Default,
@@ -2460,9 +2475,12 @@ mod tests {
             + feature_table["POSITION"]["byteOffset"].as_u64().unwrap() as usize;
         let positions = &tile[positions_start..positions_start + point_count * PNTS_POSITION_BYTES];
 
-        let scan =
-            tiletopia_ingest::read_located_point_cloud(&dir.path().join(FIXTURE_FILE_NAME), None)
-                .unwrap();
+        let scan = tiletopia_ingest::read_located_point_cloud(
+            &dir.path().join(FIXTURE_FILE_NAME),
+            None,
+            JOB_BUDGET_BYTES,
+        )
+        .unwrap();
         let earth_positions: Vec<[f64; 3]> = scan
             .cloud
             .points()
@@ -2499,12 +2517,39 @@ mod tests {
     }
 
     #[test]
-    fn point_cloud_without_a_crs_is_tiled_in_its_own_coordinates() {
-        let center = tile_fixture_root_box_center(None, None);
-        assert!(
-            (center[0] - FIXTURE_ORIGIN_EASTING).abs() < FIXTURE_CENTER_TOLERANCE_METRES,
-            "root box center {center:?}"
-        );
+    fn point_cloud_without_a_crs_fails_naming_the_crs_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join(FIXTURE_FILE_NAME);
+        write_fixture_las(&input, None);
+        let asset_dir = dir.path().join("asset");
+
+        let error = tile_point_cloud(&input, &asset_dir, None).unwrap_err();
+
+        assert!(error.contains("upload it with crs"), "{error}");
+        assert!(!asset_dir.join("tileset.json").exists());
+    }
+
+    #[test]
+    fn point_cloud_over_the_job_budget_is_refused_from_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("scan.ply");
+        // a third of 1 GiB is 357,913,941 bytes, and a PLY point takes 58
+        std::fs::write(
+            &input,
+            "ply\nformat ascii 1.0\nelement vertex 6170931\nproperty float x\n\
+             property float y\nproperty float z\nend_header\n",
+        )
+        .unwrap();
+
+        let error = tile_point_cloud(
+            &input,
+            &dir.path().join("asset"),
+            Some(UTM_32_NORTH_UPLOAD_CRS),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("6170931 points"), "{error}");
+        assert!(error.contains("at most 6170930"), "{error}");
     }
 
     const SPLAT_PLY_PROPERTIES: [&str; 14] = [
@@ -2558,7 +2603,7 @@ mod tests {
         .unwrap();
         let asset_dir = dir.path().join("asset");
 
-        tile_point_cloud_upload(&input, &asset_dir, &ModelPlacement::default()).unwrap();
+        tile_point_cloud_upload(&input, &asset_dir, &geocentric_placement()).unwrap();
 
         assert!(asset_dir.join("tiles/root.pnts").exists());
         assert!(!asset_dir.join("tiles/root.glb").exists());

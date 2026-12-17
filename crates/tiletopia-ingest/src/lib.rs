@@ -25,7 +25,7 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
-use tiletopia_core::crs::{CrsDef, PointCloudRoute};
+use tiletopia_core::crs::PointCloudRoute;
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 
 // MeshData and the tiler's material group each have 24 + 12 + 8 bytes of position, normal and texcoord a vertex, and the tiler holds 12 more for simplification and 4 for colour
@@ -48,9 +48,13 @@ pub enum IngestError {
     #[error("{0}")]
     DemRefused(String),
     #[error("{0}")]
+    PointCloudRefused(String),
+    #[error("{0}")]
     SplatRefused(String),
     #[error("{0}")]
     ElementRefused(String),
+    #[error("{0}")]
+    TooLarge(String),
 }
 
 /// A 3D point with optional colour and classification.
@@ -243,9 +247,13 @@ impl From<MeshData> for tiletopia_core::mesh_tiler::MeshData {
     }
 }
 
+pub(crate) fn lowercase_extension(path: &std::path::Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_ascii_lowercase())
+}
+
 /// Read a point cloud file (LAS/LAZ).
 pub fn read_point_cloud(path: &std::path::Path) -> Result<Vec<Point3D>, IngestError> {
-    match path.extension().and_then(|e| e.to_str()) {
+    match lowercase_extension(path).as_deref() {
         Some("las" | "laz") => las_reader::read(path),
         Some("e57") => e57_reader::read(path),
         Some("ply") => ply_reader::read(path),
@@ -254,10 +262,18 @@ pub fn read_point_cloud(path: &std::path::Path) -> Result<Vec<Point3D>, IngestEr
     }
 }
 
+pub struct PointsForExport {
+    pub points: Vec<Point3D>,
+    pub is_wgs84: bool,
+}
+
 /// Read a point cloud file and reproject to WGS84 if needed.
-pub fn read_point_cloud_wgs84(path: &std::path::Path) -> Result<Vec<Point3D>, IngestError> {
+pub fn read_point_cloud_wgs84(
+    path: &std::path::Path,
+    fallback_source_epsg: Option<u32>,
+) -> Result<PointsForExport, IngestError> {
     let mut points = read_point_cloud(path)?;
-    let crs = crs_detect::detect_crs(path);
+    let crs = source_crs(path, fallback_source_epsg);
     if !matches!(
         crs,
         crs_detect::DetectedCrs::Wgs84 | crs_detect::DetectedCrs::Unknown
@@ -268,22 +284,59 @@ pub fn read_point_cloud_wgs84(path: &std::path::Path) -> Result<Vec<Point3D>, In
             [point.x, point.y, point.z] = coord;
         }
     }
-    Ok(points)
+    Ok(PointsForExport {
+        points,
+        is_wgs84: crs != crs_detect::DetectedCrs::Unknown,
+    })
 }
+
+// tiling a laz of 10.6 million points took 270 MB, 20 bytes of each point in CloudPoint
+const BYTES_HELD_PER_TILED_POINT: u64 = 26;
+// the e57 and ply readers return every point as a Point3D before the first one is copied for tiling
+const BYTES_HELD_PER_READ_AND_TILED_POINT: u64 =
+    BYTES_HELD_PER_TILED_POINT + std::mem::size_of::<Point3D>() as u64;
 
 pub fn read_located_point_cloud(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
+    max_bytes_held: u64,
 ) -> Result<LocatedPointCloud, IngestError> {
+    let extension = lowercase_extension(path);
+    let (point_count, bytes_per_point) = match extension.as_deref() {
+        Some("las" | "laz") => (
+            las_reader::open(path)?.header().number_of_points(),
+            BYTES_HELD_PER_TILED_POINT,
+        ),
+        Some("e57") => (
+            e57_reader::point_count(path)?,
+            BYTES_HELD_PER_READ_AND_TILED_POINT,
+        ),
+        Some("ply") => (
+            ply_reader::point_count(path)?,
+            BYTES_HELD_PER_READ_AND_TILED_POINT,
+        ),
+        other => {
+            return Err(IngestError::UnsupportedFormat(
+                other.unwrap_or("unknown").to_string(),
+            ));
+        }
+    };
+    let most_points = max_bytes_held / bytes_per_point;
+    if point_count > most_points {
+        return Err(IngestError::PointCloudRefused(format!(
+            "{} has {point_count} points, and a tiling job on this server takes at most {most_points} from this format. \
+             Thin or split the file, or tile it with the tiletopia command, which has no limit",
+            path.display()
+        )));
+    }
+
     let to_earth = route_to_ecef(path, fallback_source_epsg)?;
     let mut cloud = PointCloud::default();
-    if let Some("las" | "laz") = path.extension().and_then(|e| e.to_str()) {
-        let mut reader = las_reader::open(path)?;
-        let point_count = reader.header().number_of_points();
-        cloud
-            .try_reserve_exact(point_count as usize)
-            .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
-        for point in las_reader::points(&mut reader)? {
+    cloud
+        .try_reserve_exact(point_count as usize)
+        .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
+    if let Some("las" | "laz") = extension.as_deref() {
+        for point in las_reader::points(&mut las_reader::open(path)?)? {
             point?.push_to(&mut cloud);
         }
     } else {
@@ -294,31 +347,40 @@ pub fn read_located_point_cloud(
     Ok(LocatedPointCloud { cloud, to_earth })
 }
 
+fn source_crs(
+    path: &std::path::Path,
+    fallback_source_epsg: Option<u32>,
+) -> crs_detect::DetectedCrs {
+    let in_file = crs_detect::detect_crs(path);
+    let Some(fallback) = fallback_source_epsg.map(crs_detect::DetectedCrs::Epsg) else {
+        return in_file;
+    };
+    let Some(definition) = in_file.definition() else {
+        return fallback;
+    };
+    if let Err(error) = crs_detect::point_cloud_route_to_ecef(definition) {
+        tracing::warn!(
+            "{}: the upload's CRS is used, the file's failed: {error}",
+            path.display()
+        );
+        return fallback;
+    }
+    in_file
+}
+
 fn route_to_ecef(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
 ) -> Result<PointCloudRoute, IngestError> {
-    let fallback = fallback_source_epsg.map(CrsDef::Epsg);
-    let in_file = crs_detect::detect_crs(path).definition();
-    let source = match (&in_file, &fallback) {
-        (Some(unreadable), Some(_))
-            if let Err(error) = crs_detect::point_cloud_route_to_ecef(unreadable.clone()) =>
-        {
-            tracing::warn!(
-                "{}: the upload's CRS is used, the file's failed: {error}",
+    let source = source_crs(path, fallback_source_epsg)
+        .definition()
+        .ok_or_else(|| {
+            IngestError::PointCloudRefused(format!(
+                "{} names no coordinate reference system, so its place on the earth is unknown: \
+             upload it with crs, or run tiletopia tile with --crs, such as EPSG:32632",
                 path.display()
-            );
-            fallback
-        }
-        _ => in_file.or(fallback),
-    };
-    let Some(source) = source else {
-        tracing::warn!(
-            "{}: no coordinate reference system found, tiling its coordinates unchanged",
-            path.display()
-        );
-        return Ok(PointCloudRoute::unchanged());
-    };
+            ))
+        })?;
     Ok(crs_detect::point_cloud_route_to_ecef(source)?)
 }
 

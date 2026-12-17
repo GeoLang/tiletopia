@@ -25,7 +25,6 @@ pub(crate) mod element_query;
 pub mod element_store;
 pub mod elements;
 pub mod elevation;
-pub mod entity_linking;
 pub mod export;
 pub mod geoprocessing;
 pub mod geostatistics;
@@ -41,11 +40,10 @@ pub mod job_queue;
 #[cfg(any(feature = "jp2", test))]
 mod jp2;
 pub mod map_tiles;
-pub mod metrics;
-pub mod model_registry;
 pub mod model_versions;
 pub mod offline_export;
 pub mod osm_buildings;
+mod past_disconnect;
 pub mod photogrammetry;
 pub mod plugin_registry;
 pub mod portal;
@@ -118,7 +116,6 @@ pub struct AppState {
     /// [`job_queue::JobQueue`] the routes use, so a scheduled re-tile lands on
     /// the same queue an uploader's does.
     pub scheduler: Arc<scheduler::Scheduler>,
-    pub model_registry: model_registry::ModelRegistry,
     pub cog_engine: cog::CogEngine,
     /// Shared, so the analysis tile engines can sample it from their own graph.
     pub elevation_store: Arc<elevation::DemStore>,
@@ -127,7 +124,6 @@ pub struct AppState {
     pub global_terrain: global_terrain::GlobalTerrain,
     pub osm_buildings: osm_buildings::OsmBuildings,
     pub world_imagery: Option<world_imagery::WorldImagery>,
-    pub entity_link_store: entity_linking::EntityLinkStore,
     pub ids_check: Option<ids_check::IdsCheckSidecar>,
     /// Sources served under `/martin`. Filled in before [`router`] is called,
     /// because registering an archive is async and `router` is not.
@@ -333,7 +329,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(admin_routes)
         .merge(org_routes)
         .route("/api/v1/health", get(health))
-        .route("/metrics", get(metrics::metrics_handler))
         .merge(audit::audit_routes())
         .merge(catalog::catalog_routes())
         .merge(terrain_api::terrain_routes())
@@ -346,7 +341,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(premium_routes::export_routes())
         .merge(premium_routes::scheduler_routes())
         .merge(photogrammetry::photogrammetry_routes())
-        .merge(model_registry::model_registry_routes())
         .merge(premium_routes::stac_routes())
         .merge(premium_routes::cog_routes())
         // Batch 2: competitive gap-closing
@@ -359,7 +353,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(imagery_services::imagery_service_routes())
         .merge(czml::czml_routes())
         .merge(premium_routes::geostatistics_routes())
-        .merge(premium_routes::entity_linking_routes())
         .merge(stories_api::story_routes())
         .merge(portal::portal_routes())
         .merge(catalog::add_dataset_routes())
@@ -783,69 +776,4 @@ async fn delete_annotation(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Generate a simple top-down point cloud thumbnail (256×256 PNG).
-pub fn generate_point_cloud_thumbnail(
-    points: &[(f64, f64, f64)],
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    use image::{ImageBuffer, Rgba};
-
-    let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(width, height, Rgba([0, 0, 0, 255]));
-
-    if points.is_empty() {
-        let mut buf = Vec::new();
-        let encoder = image::codecs::png::PngEncoder::new(&mut buf);
-        image::ImageEncoder::write_image(
-            encoder,
-            img.as_raw(),
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        )
-        .unwrap_or(());
-        return buf;
-    }
-
-    // Compute XY bounds
-    let (mut min_x, mut max_x) = (f64::MAX, f64::MIN);
-    let (mut min_y, mut max_y) = (f64::MAX, f64::MIN);
-    for &(x, y, _) in points {
-        if x < min_x {
-            min_x = x;
-        }
-        if x > max_x {
-            max_x = x;
-        }
-        if y < min_y {
-            min_y = y;
-        }
-        if y > max_y {
-            max_y = y;
-        }
-    }
-    let range_x = (max_x - min_x).max(1e-6);
-    let range_y = (max_y - min_y).max(1e-6);
-
-    for &(x, y, _) in points {
-        let px = ((x - min_x) / range_x * (width as f64 - 1.0)) as u32;
-        let py = ((y - min_y) / range_y * (height as f64 - 1.0)) as u32;
-        if px < width && py < height {
-            img.put_pixel(px, py, Rgba([255, 255, 255, 255]));
-        }
-    }
-
-    let mut buf = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut buf);
-    image::ImageEncoder::write_image(
-        encoder,
-        img.as_raw(),
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-    )
-    .unwrap_or(());
-    buf
 }

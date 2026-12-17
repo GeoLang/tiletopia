@@ -575,7 +575,7 @@ fn check_bytes_held(
     let vertex_bytes = (vertex_count as u64).saturating_mul(BYTES_HELD_PER_VERTEX);
     let bytes_held = (texture_bytes as u64).saturating_add(vertex_bytes);
     if bytes_held > max_bytes_held {
-        return Err(IngestError::ParseError(format!(
+        return Err(IngestError::TooLarge(format!(
             "COLLADA scene has {texture_bytes} bytes of texture copies and {vertex_count} \
              vertices at {BYTES_HELD_PER_VERTEX} bytes each, past the {max_bytes_held} byte limit"
         )));

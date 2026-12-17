@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use common::{PLY_FIXTURE, test_state};
 use sqlx::AssertSqlSafe;
-use tiletopia_server::db::{JobRecord, JobStatus};
+use tiletopia_server::db::{JobRecord, JobStatus, ModelPlacement};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType};
 use uuid::Uuid;
 
@@ -35,7 +35,10 @@ async fn queued_point_cloud_job(state: &Arc<AppState>) -> JobRecord {
         .submit(
             asset.id,
             input.to_string_lossy().into_owned(),
-            Default::default(),
+            ModelPlacement {
+                crs: Some("EPSG:4978".to_string()),
+                ..Default::default()
+            },
             Default::default(),
             Default::default(),
             Default::default(),
