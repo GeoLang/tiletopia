@@ -2,8 +2,11 @@
 
 use axum::{
     Json,
-    extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header::RETRY_AFTER},
+    extract::{Query, Request, State},
+    http::{
+        HeaderMap, Method, StatusCode, Uri,
+        header::{AUTHORIZATION, RETRY_AFTER},
+    },
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -303,8 +306,9 @@ pub enum RouteAccess {
 ///   tile cache stats sit behind [`crate::users::require_admin`], which reads
 ///   JWTs only, and there is no Admin permission for a key to carry.
 /// - routes whose handler reads the caller's JWT `sub` to scope its answer
-///   (assets, exports, portal items, tilesets, `/api/v1/users/me`). A key has no
-///   platform user behind it, so those would 401 inside the handler anyway.
+///   (`/api/v1/assets`, exports, portal items, tilesets, `/api/v1/users/me`). A
+///   key has no platform user behind it, so those would 401 inside the handler
+///   anyway.
 pub fn route_access(method: &Method, path: &str) -> RouteAccess {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let read_only = matches!(*method, Method::GET | Method::HEAD);
@@ -328,6 +332,17 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         ["api", "v1", "analysis", "export", ..] => RouteAccess::None,
         ["api", "v1", "static-map", ..] if computes => RouteAccess::Needs(Permission::Export),
 
+        ["v1", "assets"]
+        | ["v1", "assets", _]
+        | ["v1", "assets", _, "endpoint"]
+        | ["v1", "assets", _, "elements"]
+        | ["v1", "assets", _, "elements", _]
+        | ["v1", "assets", _, "tree", "children" | "parents"]
+            if read_only =>
+        {
+            RouteAccess::Needs(Permission::Assets)
+        }
+
         // terrain and elevation compute
         ["api", "v1", "elevation", ..] if computes => RouteAccess::Needs(Permission::Terrain),
 
@@ -346,6 +361,22 @@ fn presented_api_key(headers: &HeaderMap) -> Option<&str> {
         .get(API_KEY_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|presented| !presented.is_empty())
+}
+
+#[derive(Deserialize)]
+struct IonQuery {
+    access_token: Option<String>,
+}
+
+fn ion_query_key(headers: &HeaderMap, method: &Method, uri: &Uri) -> Option<String> {
+    // cesiumjs puts its built-in ion token in the query even when the app sends an Authorization header
+    if headers.contains_key(AUTHORIZATION)
+        || route_access(method, uri.path()) != RouteAccess::Needs(Permission::Assets)
+    {
+        return None;
+    }
+    let Query(query) = Query::<IonQuery>::try_from_uri(uri).ok()?;
+    query.access_token.filter(|presented| !presented.is_empty())
 }
 
 /// A refusal naming the reason class. Never the key, and never which key.
@@ -464,7 +495,7 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
 }
 
 /// Auth middleware — validates the JWT in the Authorization header, or the API
-/// key in `X-Api-Key`.
+/// key in `X-Api-Key`, or in `access_token` on Ion's asset reads.
 ///
 /// If `TILETOPIA_JWT_SECRET` is not set, auth is disabled (open access);
 /// [`startup_check`] is what keeps the serve path from reaching that state by
@@ -507,10 +538,13 @@ pub async fn auth_middleware(
 
     // an X-Api-Key is the credential for the request that sends it: a bad key is
     // refused rather than falling back to whatever bearer token came with it
-    if let Some(presented) = presented_api_key(request.headers()) {
+    let presented = presented_api_key(request.headers())
+        .map(str::to_owned)
+        .or_else(|| ion_query_key(request.headers(), request.method(), request.uri()));
+    if let Some(presented) = presented {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
-        let key = match authorize_api_key(&state, presented, &method, &path).await {
+        let key = match authorize_api_key(&state, &presented, &method, &path).await {
             Ok(key) => key,
             Err(refusal) => return Ok(*refusal),
         };
@@ -892,6 +926,48 @@ mod tests {
             "/v1/assets/42/endpoint/elements",
         ] {
             assert!(!is_public_read(&Method::GET, path), "GET {path}");
+        }
+    }
+
+    #[test]
+    fn an_assets_key_reaches_ions_asset_reads_and_nothing_beside_them() {
+        for path in [
+            "/v1/assets",
+            "/v1/assets/42",
+            "/v1/assets/42/endpoint",
+            "/v1/assets/42/elements",
+            "/v1/assets/42/elements/2O2Fr$t4X7Zf8NOew3FLOH",
+            "/v1/assets/42/elements/search",
+            "/v1/assets/42/tree/children",
+            "/v1/assets/42/tree/parents",
+        ] {
+            assert_eq!(
+                route_access(&Method::GET, path),
+                RouteAccess::Needs(Permission::Assets),
+                "{path}"
+            );
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                assert_eq!(
+                    route_access(&method, path),
+                    RouteAccess::None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/v1/assets/42/uploadComplete",
+            "/v1/assets/42/elements/2O2Fr$t4X7Zf8NOew3FLOH/volume",
+            "/v1/assets/42/element-edits",
+            "/v1/assets/42/bcf/topics",
+            "/v1/assets/42/dxf",
+            "/v1/assets/42/section",
+            "/v1/assets/42/%65lements",
+            "/v1/assets/42/ELEMENTS",
+            "/v1/assets/42%2Felements/search",
+            "/v1/assets/42/endpoint/../elements",
+            "/v1/assetsandmore",
+            "/api/v1/assets/42/endpoint",
+        ] {
             assert_eq!(
                 route_access(&Method::GET, path),
                 RouteAccess::None,
@@ -1024,7 +1100,6 @@ mod tests {
             "/api/v1/exports/download/8d1f",
             "/api/v1/portal/items",
             "/api/v1/tilesets",
-            "/v1/assets",
         ] {
             for method in [Method::GET, Method::POST, Method::DELETE, Method::PUT] {
                 assert_eq!(

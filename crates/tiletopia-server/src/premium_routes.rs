@@ -54,6 +54,8 @@ pub fn api_key_routes() -> Router<Arc<AppState>> {
 pub struct CreateApiKeyRequest {
     pub name: String,
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub asset_ids: Option<Vec<i64>>,
     pub tier: String,
     /// RFC 3339, and in the future. Absent means the key never expires.
     #[serde(default)]
@@ -123,6 +125,19 @@ fn parse_create_request(
         }
     }
 
+    if let Some(asset_ids) = &request.asset_ids {
+        if !permissions.contains(&api_keys::Permission::Assets) {
+            return Err(bad_json_request(
+                "asset_ids needs the assets permission".into(),
+            ));
+        }
+        if asset_ids.is_empty() {
+            return Err(bad_json_request(
+                "asset_ids is empty, leave it out for every asset you own".into(),
+            ));
+        }
+    }
+
     if let Some(expires_at) = request.expires_at
         && expires_at <= jiff::Timestamp::now()
     {
@@ -151,6 +166,16 @@ async fn create_api_key_route(
         .map_err(|status| Refusal::from(status.into_response()))?
         .sub;
     let (permissions, tier) = parse_create_request(&request)?;
+    for &asset_id in request.asset_ids.iter().flatten() {
+        let asset = state
+            .db
+            .get_asset_by_ion_id(asset_id)
+            .await
+            .map_err(read_failed)?;
+        if asset.is_none() {
+            return Err(bad_json_request(format!("no asset has ion id {asset_id}")));
+        }
+    }
 
     let plaintext = api_keys::generate_key();
     let key_hash =
@@ -160,6 +185,7 @@ async fn create_api_key_route(
         name: request.name.trim().to_string(),
         key_hash,
         permissions,
+        asset_ids: request.asset_ids,
         tier,
         created_by,
         created_at: jiff::Timestamp::now(),

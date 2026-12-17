@@ -26,7 +26,7 @@ use crate::elements::{
     ReadableStore, bounded_integer, continuation_position, element_error, open_readable_store,
     permitted_asset, server_failure, store_error,
 };
-use crate::ion_compat::IonError;
+use crate::ion_compat::{AssetReader, IonError};
 use crate::model_versions::base_asset_id_of;
 use crate::upload::write_field;
 use crate::zip_unpack::unpack_zip;
@@ -330,7 +330,7 @@ async fn import_unpacked(
 
     let (ids, mut references) = referenced_ifc_guids(&archive.topics);
     {
-        let mut store = open_readable_store(state, headers, id).await?;
+        let mut store = open_readable_store(state, AssetReader::from_headers(headers), id).await?;
         references.unknown_ids = unknown_ids_in(&mut store, ids.into_iter().collect())
             .await
             .map_err(store_error)?;

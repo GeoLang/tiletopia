@@ -5,8 +5,8 @@
 
 use axum::{
     Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{FromRequestParts, Path, State},
+    http::{HeaderMap, StatusCode, request::Parts},
     middleware,
     response::Json,
     routing::{get, post},
@@ -16,6 +16,8 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::api_keys::ApiKey;
+use crate::auth::Claims;
 use crate::db::Database;
 use crate::{
     AppState, AssetType, czml, global_terrain, imagery, ion_upload, may_view_asset, osm_buildings,
@@ -179,13 +181,45 @@ pub(crate) async fn resolve_asset(
     state.db.get_asset_with_ion_id(uuid).await
 }
 
+pub(crate) enum AssetReader {
+    User(Claims),
+    Key(ApiKey),
+}
+
+impl AssetReader {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Result<Self, StatusCode> {
+        users::claims_from_headers(headers).map(Self::User)
+    }
+
+    pub(crate) fn may_view(&self, asset: &crate::Asset, ion_id: i64) -> bool {
+        let owner_id = asset.owner_id.as_deref();
+        match self {
+            Self::User(claims) => may_view_asset(claims, owner_id),
+            Self::Key(key) => match &key.asset_ids {
+                Some(asset_ids) => asset_ids.contains(&ion_id),
+                None => owner_id == Some(key.created_by.as_str()),
+            },
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for AssetReader {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, StatusCode> {
+        match parts.extensions.get::<ApiKey>() {
+            Some(key) => Ok(Self::Key(key.clone())),
+            None => Self::from_headers(&parts.headers),
+        }
+    }
+}
+
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 async fn list_assets(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    reader: AssetReader,
 ) -> Result<Json<IonAssetList>, StatusCode> {
-    let claims = users::claims_from_headers(&headers)?;
     let assets = state
         .db
         .list_assets_with_ion_ids()
@@ -204,7 +238,7 @@ async fn list_assets(
 
     let items: Vec<IonAsset> = assets
         .iter()
-        .filter(|(asset, _)| may_view_asset(&claims, asset.owner_id.as_deref()))
+        .filter(|(asset, ion_id)| reader.may_view(asset, *ion_id))
         .map(|(asset, ion_id)| {
             to_ion_asset(
                 asset,
@@ -220,13 +254,12 @@ async fn list_assets(
 async fn get_asset(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: AssetReader,
 ) -> Result<Json<IonAsset>, StatusCode> {
-    let claims = users::claims_from_headers(&headers)?;
     let (asset, ion_id) = resolve_asset(&state, &id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .filter(|(asset, _)| may_view_asset(&claims, asset.owner_id.as_deref()))
+        .filter(|(asset, ion_id)| reader.may_view(asset, *ion_id))
         .ok_or(StatusCode::NOT_FOUND)?;
     let awaiting_files = state
         .db
@@ -257,7 +290,7 @@ pub(crate) fn ion_error(status: StatusCode, message: impl Into<String>) -> IonEr
 async fn get_endpoint(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
 ) -> Result<Json<IonEndpoint>, IonError> {
     if state.global_terrain.is_named_by_ion_id(&id) {
         return global_terrain_endpoint(&state);
@@ -265,16 +298,16 @@ async fn get_endpoint(
     if state.osm_buildings.is_named_by_ion_id(&id) {
         return osm_buildings_endpoint(&state);
     }
-    let claims = users::claims_from_headers(&headers).map_err(|status| {
+    let reader = reader.map_err(|status| {
         ion_error(
             status,
-            "send the token in an Authorization: Bearer header, a query string is never a credential",
+            "send a login token in an Authorization: Bearer header, or an API key with the assets permission in access_token",
         )
     })?;
     let (asset, _) = resolve_asset(&state, &id)
         .await
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?
-        .filter(|(asset, _)| may_view_asset(&claims, asset.owner_id.as_deref()))
+        .filter(|(asset, ion_id)| reader.may_view(asset, *ion_id))
         .ok_or_else(|| ion_error(StatusCode::NOT_FOUND, format!("no asset {id}")))?;
 
     let base_url = &state.ion_base_url;

@@ -67,7 +67,7 @@ The tile tree is an octree over the splat centres. A cell with up to 32,768 spla
 
 The job reads the PLY a record at a time and holds 27 bytes a splat at degree 0, up to 72 at degree 3. In a third of the 1 GiB task that fits 12,979,364 splats at degree 0, 9,709,947 at degree 1, 6,825,167 at degree 2 and 4,805,821 at degree 3. A larger capture fails before its splats are read, naming its size.
 
-No CesiumJS run has drawn these tiles yet. What is checked: the CesiumJS 1.147 source names these two extensions and loads `ThirdParty/wasm_splats_bg.wasm` for splats, and the tests decode the tiles written here. From that source, `Cesium3DTileset.fromUrl` with no options is expected to draw them. It needs WebGL 2 and `ThirdParty/wasm_splats_bg.wasm` from the Cesium build. A client without the SPZ extension cannot load them, since the tiles carry no uncompressed copy. The SPZ extension draft asks for left, up, front packing. These tiles hold the capture's own z up axes with a node matrix that turns them y up, as Cesium ion's splat tiles do, and CesiumJS 1.147 unpacks SPZ with no axis conversion. A decoder that converts from left, up, front negates the stored x and z.
+CesiumJS 1.147 drew a capture of 60,000 splats on 2026-12-16 through `Cesium3DTileset.fromIonAssetId` with no options, and the tests decode the tiles written here. It needs WebGL 2 and `ThirdParty/wasm_splats_bg.wasm` from the Cesium build. A client without the SPZ extension cannot load them, since the tiles carry no uncompressed copy. The SPZ extension draft asks for left, up, front packing. These tiles hold the capture's own z up axes with a node matrix that turns them y up, as Cesium ion's splat tiles do, and CesiumJS 1.147 unpacks SPZ with no axis conversion. A decoder that converts from left, up, front negates the stored x and z.
 
 ### Photo sets
 
@@ -152,10 +152,11 @@ Storage is the local filesystem.
 ### Cesium Ion compatibility
 
 - `GET /v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` resolve asset ids and endpoints the way Ion does. Ion's token API is not implemented: `/api/v1/api-keys` mints this server's credentials
-- The three asset reads need `Authorization: Bearer <jwt>` and answer only for assets the caller may view, see [Access](#access). CesiumJS sends `Ion.defaultAccessToken` as an `access_token` query parameter, which this server does not read, so give it the header on the server resource: `Cesium.Ion.defaultServer = new Cesium.Resource({ url: 'https://tiles.example.com/', headers: { Authorization: 'Bearer <jwt>' } })`
+- The three asset reads take an API key with the `assets` permission as `?access_token=`, which is how CesiumJS sends `Ion.defaultAccessToken`. An app built for Ion sets two values, `Cesium.Ion.defaultServer = 'https://tiles.example.com/'` and `Cesium.Ion.defaultAccessToken = 'ttk_...'`. See [Keys for web pages](#keys-for-web-pages)
+- They also take `Authorization: Bearer <jwt>`, and answer only for assets the caller may view, see [Access](#access). With an `Authorization` header on the request, `access_token` is not read
 - A terrain asset resolves to a bundle named after the asset id, which a DEM upload builds itself
-- An imagery asset resolves to `externalType: URL_TEMPLATE`. Checked: `IonImageryProvider.fromAssetId` in the CesiumJS 1.147 source handles that answer's `type`, `externalType` and `options`, and a test fetches a tile from its URL. No CesiumJS run has loaded one yet
-- A CZML asset resolves to type `CZML` with the document's own URL. Checked: in the CesiumJS 1.147 source `IonResource` takes that `url` and `CzmlDataSource.load` fetches a resource as JSON. No CesiumJS run has loaded one yet
+- An imagery asset resolves to `externalType: URL_TEMPLATE`. CesiumJS 1.147 drew one through `IonImageryProvider.fromAssetId` on 2026-12-16
+- A CZML asset resolves to type `CZML` with the document's own URL. CesiumJS 1.147 drew one through `CzmlDataSource.load(await IonResource.fromAssetId(id))` on 2026-12-16
 - `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` resolves one id to the global terrain, with the Copernicus notice in `attributions`. New assets never take that id
 - `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID` resolves one id to the [global buildings](#global-buildings) the same way
 
@@ -206,10 +207,10 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
-- Every route needs `Authorization: Bearer <jwt>`, from the asset's owner or an admin. Another caller gets the same 404 as a missing asset. Any valid token reads an asset with no owner
+- The `GET` routes take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an API key with the `assets` permission as `?access_token=`, see [Keys for web pages](#keys-for-web-pages). The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`
 
-CesiumJS 1.147's `IonAssetElementService` reaches these routes when it is built with a `Resource` carrying the header, because `fromAssetId` sends its token in the query string:
+CesiumJS 1.147's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an API key. With a JWT, build the service from a `Resource` that has the header:
 
 ```js
 const resource = new Cesium.Resource({
@@ -652,7 +653,7 @@ Also anonymous, which matters before this goes on the internet:
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.
 
-Everything else needs `Authorization: Bearer <jwt>`, and writes need the editor or admin role.
+Everything else needs `Authorization: Bearer <jwt>`, and writes need the editor or admin role. Some read routes take an API key instead.
 
 The `role` claim must be exactly `admin`, `editor` or `viewer`. Any other value is refused, so a token from a service with its own role names gets no access here.
 
@@ -680,13 +681,28 @@ On top of the role tier:
 
 Assets created before ownership existed have no owner, and only admins can read or modify them. To give one an owner, set `owner_id` on its row in SQLite. Hiding an asset from the list does not hide its tiles, since tile URLs are public, and `imagery/tilejson.json`, WMTS capabilities and the TMS TileMap state the asset's name to anyone who has its uuid. The `/martin` routes need a token but not ownership, so any signed-in caller who knows a source id can read it. `/martin/catalog` lists only the archives from `TILETOPIA_PMTILES_DIR` plus the caller's own tilesets, so nobody can list another owner's source ids. Admins see every source.
 
+#### Keys for web pages
+
+An Ion token sits in the source of a public page, so anyone can copy it. A key with the `assets` permission is the same kind of credential: it reads, and it cannot write. An admin creates one:
+
+```bash
+curl -X POST https://tiles.example.com/api/v1/api-keys \
+  -H "Authorization: Bearer $ADMIN_JWT" -H 'Content-Type: application/json' \
+  -d '{"name": "city map", "permissions": ["assets"], "asset_ids": [12, 15], "tier": "pro"}'
+```
+
+- `asset_ids` is the list of Ion ids the key reads, whoever owns them. Without it the key reads the assets its creator owns, not every asset the admin may see
+- The key reaches `GET` on `/v1/assets`, `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`. No other route reads `access_token`, and those routes take the key in `X-Api-Key` too
+- A login JWT in `access_token` answers 401
+- The tier's limit counts every visitor of the page together: `free` is 10 requests a second and 10,000 a day, `pro` 100 and 500,000, `enterprise` 1,000 with no daily limit. Tiles are anonymous and do not count
+
 The realtime websocket needs any valid JWT. Browsers cannot set the Authorization header on a websocket handshake, so the token goes in as a subprotocol:
 
 ```js
 new WebSocket(`ws://host/api/v1/realtime/${room}`, ["bearer", jwt])
 ```
 
-That sends `Sec-WebSocket-Protocol: bearer, <jwt>`, marker first. The 101 response echoes `Sec-WebSocket-Protocol: bearer`, never the token. Non-browser clients can send `Authorization: Bearer <jwt>` instead. Query strings are never credentials.
+That sends `Sec-WebSocket-Protocol: bearer, <jwt>`, marker first. The 101 response echoes `Sec-WebSocket-Protocol: bearer`, never the token. Non-browser clients can send `Authorization: Bearer <jwt>` instead. A token in the query string is not read here.
 
 The server sets `user_id` on every collaboration message to the sender's JWT `sub` before rebroadcasting it. `user_name` stays client-chosen.
 

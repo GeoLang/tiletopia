@@ -10,6 +10,9 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use tiletopia_core::mesh_tiler::MeshData;
 use tiletopia_ingest::ifc_elements::ModelOrigin;
+use tiletopia_server::api_keys::{
+    ApiKey, Permission, RateLimitTier, generate_key, hash_presented_key,
+};
 use tiletopia_server::db::{JobRecord, JobStatus, ModelPlacement};
 use tiletopia_server::element_store::{build_store_and_label_meshes, finish_build, store_path};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
@@ -1099,6 +1102,24 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
     )
     .await;
     let missing = 999_999;
+    let key = generate_key();
+    state
+        .db
+        .create_api_key(&ApiKey {
+            id: Uuid::new_v4(),
+            name: "web page".to_string(),
+            key_hash: hash_presented_key(&key).unwrap(),
+            permissions: vec![Permission::Assets],
+            asset_ids: Some(vec![ion_id]),
+            tier: RateLimitTier::Enterprise,
+            created_by: "an-admin".to_string(),
+            created_at: jiff::Timestamp::now(),
+            last_used_at: None,
+            expires_at: None,
+            revoked: false,
+        })
+        .await
+        .unwrap();
 
     let routes = [
         "elements".to_string(),
@@ -1133,6 +1154,10 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
 
         let (status, _) = get_as(&state, &uri, Some("not-a-jwt")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "a bad token {uri}");
+
+        let key_uri = format!("{uri}{}", separator(&uri, &format!("access_token={key}")));
+        let (status, _) = get_as(&state, &key_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "an assets key {uri}");
 
         let (status, body) = get_as(&state, &uri, Some(&stranger)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "another owner {uri}");

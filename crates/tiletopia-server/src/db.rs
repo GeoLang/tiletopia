@@ -145,7 +145,7 @@ const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_fo
 
 const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original_filename, layer_name, argv, size_bytes, created_at, started_at, built_at, error, owner_id";
 
-const API_KEY_COLUMNS: &str = "id, name, key_hash, permissions, tier, created_by, created_at, expires_at, last_used_at, revoked";
+const API_KEY_COLUMNS: &str = "id, name, key_hash, permissions, asset_ids, tier, created_by, created_at, expires_at, last_used_at, revoked";
 
 const WEBHOOK_COLUMNS: &str = "id, url, events, secret, created_by, active, created_at";
 
@@ -363,6 +363,7 @@ impl Database {
                 name TEXT NOT NULL,
                 key_hash TEXT NOT NULL UNIQUE,
                 permissions TEXT NOT NULL DEFAULT '[]',
+                asset_ids TEXT,
                 tier TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -373,6 +374,17 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        let has_asset_ids =
+            sqlx::query("SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'asset_ids'")
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some();
+        if !has_asset_ids {
+            sqlx::query("ALTER TABLE api_keys ADD COLUMN asset_ids TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS webhook_subscriptions (
@@ -1058,13 +1070,14 @@ impl Database {
 
         sqlx::query(
             "INSERT INTO api_keys \
-             (id, name, key_hash, permissions, tier, created_by, created_at, expires_at, last_used_at, revoked) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, name, key_hash, permissions, asset_ids, tier, created_by, created_at, expires_at, last_used_at, revoked) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(key.id.to_string())
         .bind(&key.name)
         .bind(&key.key_hash)
         .bind(&permissions)
+        .bind(key.asset_ids.as_ref().map(|ids| serde_json::json!(ids).to_string()))
         .bind(key.tier.name())
         .bind(&key.created_by)
         .bind(rfc3339::format(key.created_at))
@@ -2344,11 +2357,12 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> JobRecord {
     }
 }
 
-/// A stored key. An unreadable permission or tier maps to the narrowest thing
+/// A stored key. An unreadable permission, asset list or tier maps to the narrowest thing
 /// there is, so a hand-edited row can only ever lose reach.
 fn row_to_api_key(row: &sqlx::sqlite::SqliteRow) -> ApiKey {
     let id_str: String = row.get("id");
     let permissions_str: String = row.get("permissions");
+    let asset_ids: Option<String> = row.get("asset_ids");
     let tier_str: String = row.get("tier");
     let created_at_str: String = row.get("created_at");
     let expires_at: Option<String> = row.get("expires_at");
@@ -2364,6 +2378,7 @@ fn row_to_api_key(row: &sqlx::sqlite::SqliteRow) -> ApiKey {
             .iter()
             .filter_map(|name| Permission::from_name(name))
             .collect(),
+        asset_ids: asset_ids.map(|ids| serde_json::from_str(&ids).unwrap_or_default()),
         tier: RateLimitTier::from_name(&tier_str).unwrap_or(RateLimitTier::Free),
         created_by: row.get("created_by"),
         created_at: parse_datetime(&created_at_str),
@@ -2649,6 +2664,35 @@ fn row_to_plugin(row: &sqlx::sqlite::SqliteRow) -> crate::plugin_registry::Insta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_key_stored_before_asset_ids_existed_names_no_assets() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            directory.path().join("old.db").display()
+        );
+        let db = Database::new(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        sqlx::query("ALTER TABLE api_keys DROP COLUMN asset_ids")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO api_keys (id, name, key_hash, permissions, tier, created_by, created_at) \
+             VALUES (?, 'old', 'digest', '[\"read\"]', 'free', 'admin', '2026-11-01T00:00:00Z')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        db.migrate().await.unwrap();
+
+        let key = db.api_key_by_hash("digest").await.unwrap().unwrap();
+        assert_eq!(key.asset_ids, None);
+        assert_eq!(key.permissions, [Permission::Read]);
+    }
 
     #[test]
     fn stored_timestamps_read_back_as_written() {

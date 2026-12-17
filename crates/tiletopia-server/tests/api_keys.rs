@@ -239,6 +239,7 @@ async fn an_expired_key_is_unauthorized() {
             name: "last year's key".into(),
             key_hash: hash_presented_key(&key).unwrap(),
             permissions: vec![Permission::Read],
+            asset_ids: None,
             tier: RateLimitTier::Free,
             created_by: "root".into(),
             created_at: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(400 * 24),
@@ -286,7 +287,7 @@ async fn no_key_reaches_an_admin_route_whatever_it_carries() {
         &state,
         serde_json::json!({
             "name": "every permission there is",
-            "permissions": ["read", "terrain", "analytics", "export"],
+            "permissions": ["read", "terrain", "analytics", "export", "assets"],
             "tier": "enterprise"
         }),
     )
@@ -462,6 +463,18 @@ async fn an_unknown_permission_or_tier_is_refused_at_create() {
         (
             serde_json::json!({ "name": " ", "permissions": ["read"], "tier": "free" }),
             "name must be",
+        ),
+        (
+            serde_json::json!({ "name": "k", "permissions": ["read"], "asset_ids": [1], "tier": "free" }),
+            "asset_ids needs the assets permission",
+        ),
+        (
+            serde_json::json!({ "name": "k", "permissions": ["assets"], "asset_ids": [], "tier": "free" }),
+            "asset_ids is empty",
+        ),
+        (
+            serde_json::json!({ "name": "k", "permissions": ["assets"], "asset_ids": [98765], "tier": "free" }),
+            "98765",
         ),
     ] {
         let (status, answer) = create_key(&state, body).await;

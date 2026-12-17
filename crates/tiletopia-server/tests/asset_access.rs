@@ -125,6 +125,152 @@ async fn asset_read_routes(state: &Arc<AppState>, id: Uuid, ion_id: i64) -> Vec<
     ]
 }
 
+async fn assets_key(state: &Arc<AppState>, creator: &str, asset_ids: Option<&[i64]>) -> String {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/api-keys")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token(creator, "admin")),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "web page",
+                "permissions": ["assets"],
+                "asset_ids": asset_ids,
+                "tier": "free",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    created["key"].as_str().unwrap().to_string()
+}
+
+fn listed_ids(answer: &Answer) -> Vec<i64> {
+    answer.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|asset| asset["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_key_in_the_query_reads_only_the_assets_it_names() {
+    let state = test_state().await;
+    let (named, named_ion_id) = seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
+    let (_, other_ion_id) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
+    let key = assets_key(&state, ADMIN, Some(&[named_ion_id])).await;
+
+    let endpoint = get(
+        &state,
+        &format!("/v1/assets/{named_ion_id}/endpoint?access_token={key}"),
+        None,
+    )
+    .await;
+    assert_eq!(endpoint.status, StatusCode::OK);
+    assert!(
+        endpoint.json()["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/api/v1/assets/{named}/tileset.json"))
+    );
+
+    for uri in [
+        format!("/v1/assets/{other_ion_id}/endpoint?access_token={key}"),
+        format!("/v1/assets/{other_ion_id}?access_token={key}"),
+    ] {
+        assert_eq!(
+            get(&state, &uri, None).await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    let listed = get(&state, &format!("/v1/assets?access_token={key}"), None).await;
+    assert_eq!(listed_ids(&listed), [named_ion_id]);
+}
+
+#[tokio::test]
+async fn a_key_that_names_no_assets_reads_the_ones_its_creator_owns() {
+    let state = test_state().await;
+    let (_, own) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
+    seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
+    seed_asset(&state, None, AssetType::PointCloud).await;
+    let key = assets_key(&state, ADMIN, None).await;
+
+    let listed = get(&state, &format!("/v1/assets?access_token={key}"), None).await;
+
+    assert_eq!(listed_ids(&listed), [own]);
+}
+
+#[tokio::test]
+async fn a_login_token_in_the_query_is_refused() {
+    let state = test_state().await;
+    let (_, ion_id) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
+    for uri in [
+        format!("/v1/assets?access_token={}", admin_token()),
+        format!(
+            "/v1/assets/{ion_id}/endpoint?access_token={}",
+            admin_token()
+        ),
+    ] {
+        assert_eq!(
+            get(&state, &uri, None).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_authorization_header_is_used_before_a_token_in_the_query() {
+    let state = test_state().await;
+    let (_, ion_id) = seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
+
+    let answer = get(
+        &state,
+        &format!("/v1/assets/{ion_id}/endpoint?access_token=cesiums-built-in-token"),
+        Some(&owner_token()),
+    )
+    .await;
+
+    assert_eq!(answer.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_key_in_the_query_is_no_credential_on_any_other_route() {
+    let state = test_state().await;
+    let (id, ion_id) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
+    let key = assets_key(&state, ADMIN, None).await;
+    for (method, path) in [
+        ("GET", format!("/api/v1/assets/{id}")),
+        ("GET", "/api/v1/assets".to_string()),
+        ("GET", "/api/v1/catalog".to_string()),
+        ("GET", format!("/v1/assets/{ion_id}/bcf/topics")),
+        ("POST", "/v1/assets".to_string()),
+        ("POST", format!("/v1/assets/{ion_id}/uploadComplete")),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{path}?access_token={key}"))
+            .body(Body::empty())
+            .unwrap();
+        let status = router(Arc::clone(&state))
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+}
+
 #[tokio::test]
 async fn anonymous_is_refused_on_every_asset_read() {
     let state = test_state().await;

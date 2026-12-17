@@ -21,8 +21,8 @@ use crate::element_store::{
     list_elements, list_property_names, load_property, open_store, property_index_status,
     search_elements, store_edited_property, tree_children, tree_path,
 };
-use crate::ion_compat::{IonError, resolve_asset};
-use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, may_view_asset, users};
+use crate::ion_compat::{AssetReader, IonError, resolve_asset};
+use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, users};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
     MAX_TEXT_BYTES, PropertyLiteral, PropertyWriteError, rewrite_property,
@@ -127,26 +127,37 @@ where
     .map_err(|error| internal_error("element store task failed", error))?
 }
 
+fn unauthorized(status: StatusCode) -> IonError {
+    element_error(
+        status,
+        "UNAUTHORIZED",
+        "element routes need Authorization: Bearer <token>",
+    )
+}
+
 pub(crate) async fn permitted_asset(
     state: &AppState,
     headers: &HeaderMap,
     id: &str,
     permits: fn(&auth::Claims, Option<&str>) -> bool,
 ) -> Result<(Asset, i64), IonError> {
-    let claims = users::claims_from_headers(headers).map_err(|status| {
-        element_error(
-            status,
-            "UNAUTHORIZED",
-            "element routes need Authorization: Bearer <token>",
-        )
-    })?;
+    let claims = users::claims_from_headers(headers).map_err(unauthorized)?;
+    find_asset(state, id, |asset, _| {
+        permits(&claims, asset.owner_id.as_deref())
+    })
+    .await
+}
+
+async fn find_asset(
+    state: &AppState,
+    id: &str,
+    permits: impl Fn(&Asset, i64) -> bool,
+) -> Result<(Asset, i64), IonError> {
     let resolved = resolve_asset(state, id)
         .await
         .map_err(|error| internal_error("asset lookup failed", error))?;
     // TODO: hidden and missing assets answer alike here, but the open GET /v1/assets lists every ion id
-    let Some((asset, ion_id)) =
-        resolved.filter(|(asset, _)| permits(&claims, asset.owner_id.as_deref()))
-    else {
+    let Some((asset, ion_id)) = resolved.filter(|(asset, ion_id)| permits(asset, *ion_id)) else {
         return Err(element_error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
@@ -158,10 +169,12 @@ pub(crate) async fn permitted_asset(
 
 pub(crate) async fn open_readable_store(
     state: &AppState,
-    headers: &HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     id: &str,
 ) -> Result<ReadableStore, IonError> {
-    let (asset, ion_id) = permitted_asset(state, headers, id, may_view_asset).await?;
+    let reader = reader.map_err(unauthorized)?;
+    let (asset, ion_id) =
+        find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
 
     let slot = OPEN_STORE_SLOTS
         .acquire()
@@ -231,10 +244,10 @@ struct ListParameters {
 async fn list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<ListParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     let filter = filter_from(parameters.filter.as_deref())?;
     let top = bounded_integer("top", parameters.top.as_deref(), DEFAULT_TOP, MAX_TOP)?;
     let after_row = continuation_position(parameters.continuation_token.as_deref())?;
@@ -255,9 +268,9 @@ async fn list(
 async fn get_one(
     State(state): State<Arc<AppState>>,
     Path((id, element_id)): Path<(String, String)>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
 ) -> Result<Json<element_store::ElementDetails>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, move |mut connection| async move {
         get_element(&mut connection, &element_id)
             .await
@@ -284,10 +297,10 @@ struct SearchParameters {
 async fn search(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<SearchParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     let search_text = parameters
         .search
         .as_deref()
@@ -320,10 +333,10 @@ struct AggregateParameters {
 async fn aggregate(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<AggregateParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     let filter = filter_from(parameters.filter.as_deref())?;
     let group_by = parameters
         .group_by
@@ -376,10 +389,10 @@ struct PropertiesParameters {
 async fn properties(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<PropertiesParameters>,
 ) -> Result<Response, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     let ion_id = store.ion_id;
     let limit = bounded_integer(
         "limit",
@@ -427,9 +440,9 @@ async fn properties(
 async fn property_index(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
 ) -> Result<Json<element_store::PropertyIndexStatus>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, |mut connection| async move {
         property_index_status(&mut connection)
             .await
@@ -448,10 +461,10 @@ struct ChildrenParameters {
 async fn children(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<ChildrenParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, move |mut connection| async move {
         let parent = parameters
             .node_key
@@ -482,10 +495,10 @@ struct ParentsParameters {
 async fn parents(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
+    reader: Result<AssetReader, StatusCode>,
     Query(parameters): Query<ParentsParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let store = open_readable_store(&state, &headers, &id).await?;
+    let store = open_readable_store(&state, reader, &id).await?;
     let element_id = parameters
         .element_id
         .ok_or_else(|| invalid_parameter("elementId is required"))?;

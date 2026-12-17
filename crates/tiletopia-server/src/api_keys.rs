@@ -37,6 +37,7 @@ pub struct ApiKey {
     #[serde(skip_serializing)]
     pub key_hash: String,
     pub permissions: Vec<Permission>,
+    pub asset_ids: Option<Vec<i64>>,
     pub tier: RateLimitTier,
     /// JWT `sub` of the admin who created the key.
     pub created_by: String,
@@ -78,14 +79,16 @@ pub enum Permission {
     Analytics,
     /// Rendered output a caller downloads: static maps and analysis exports.
     Export,
+    Assets,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 4] = [
+    pub const ALL: [Permission; 5] = [
         Permission::Read,
         Permission::Terrain,
         Permission::Analytics,
         Permission::Export,
+        Permission::Assets,
     ];
 
     /// Exact match, so an unknown or misspelled permission is refused at create
@@ -103,6 +106,7 @@ impl Permission {
             Permission::Terrain => "terrain",
             Permission::Analytics => "analytics",
             Permission::Export => "export",
+            Permission::Assets => "assets",
         }
     }
 }
@@ -450,6 +454,7 @@ mod tests {
             name: "k".into(),
             key_hash: "0".repeat(64),
             permissions: vec![Permission::Read],
+            asset_ids: None,
             tier: RateLimitTier::Free,
             created_by: "admin".into(),
             created_at: now,
@@ -471,6 +476,7 @@ mod tests {
             name: "listing".into(),
             key_hash: "a".repeat(64),
             permissions: vec![Permission::Read],
+            asset_ids: None,
             tier: RateLimitTier::Pro,
             created_by: "admin".into(),
             created_at: Timestamp::now(),
