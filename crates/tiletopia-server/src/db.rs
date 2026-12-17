@@ -2310,8 +2310,13 @@ impl Database {
         viewer_id: Uuid,
     ) -> Result<Vec<crate::portal::PortalItem>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, owner_id, title, description, item_type, sharing, config, created_at, updated_at
-             FROM portal_items WHERE owner_id = ? OR sharing IN ('public', 'org') ORDER BY updated_at DESC",
+            "SELECT item.id, item.owner_id, item.title, item.description, item.item_type, item.sharing,
+                    item.config, item.created_at, item.updated_at
+             FROM portal_items item LEFT JOIN users owner ON owner.id = item.owner_id
+             WHERE item.owner_id = ?1 OR item.sharing = 'public'
+                OR (item.sharing = 'org'
+                    AND owner.org_id = (SELECT org_id FROM users WHERE id = ?1))
+             ORDER BY item.updated_at DESC",
         )
         .bind(viewer_id.to_string())
         .fetch_all(&self.pool)

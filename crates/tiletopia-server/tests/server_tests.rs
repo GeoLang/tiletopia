@@ -770,6 +770,49 @@ mod tests {
         assert_eq!(other_items[0]["id"], shared["id"]);
     }
 
+    async fn join_org(state: &Arc<AppState>, user_id: &str, org_id: uuid::Uuid) {
+        let mut user = state
+            .db
+            .get_user(user_id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        user.org_id = Some(org_id);
+        state.db.update_user(&user).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn portal_org_items_reach_only_the_owners_organization() {
+        let state = test_state().await;
+        let (owner, owner_id) = signup(&state, "owner4@example.com").await;
+        let (colleague, colleague_id) = signup(&state, "colleague4@example.com").await;
+        let (outsider, outsider_id) = signup(&state, "outsider4@example.com").await;
+        let (no_org, _) = signup(&state, "no-org4@example.com").await;
+        let org = uuid::Uuid::new_v4();
+        join_org(&state, &owner_id, org).await;
+        join_org(&state, &colleague_id, org).await;
+        join_org(&state, &outsider_id, uuid::Uuid::new_v4()).await;
+
+        create_portal_item(&state, &owner, "Team map", "org").await;
+
+        assert_eq!(list_portal_items(&state, &owner).await.len(), 1);
+        assert_eq!(list_portal_items(&state, &colleague).await.len(), 1);
+        assert!(list_portal_items(&state, &outsider).await.is_empty());
+        assert!(list_portal_items(&state, &no_org).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn portal_org_items_of_an_owner_in_no_organization_reach_nobody_else() {
+        let state = test_state().await;
+        let (owner, _) = signup(&state, "owner5@example.com").await;
+        let (other, _) = signup(&state, "other5@example.com").await;
+
+        create_portal_item(&state, &owner, "Team map", "org").await;
+
+        assert_eq!(list_portal_items(&state, &owner).await.len(), 1);
+        assert!(list_portal_items(&state, &other).await.is_empty());
+    }
+
     #[tokio::test]
     async fn tile_path_traversal_blocked() {
         let app = router(test_state().await);

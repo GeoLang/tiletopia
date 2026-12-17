@@ -1,7 +1,8 @@
 //! Portal content catalog — persistent CRUD for the viewer's item catalog.
 //!
 //! Items are owned by the authenticated user. Listing returns the owner's own
-//! items plus any shared as public or org. Only the owner may delete.
+//! items, any shared as public, and any shared as org by an owner in the same
+//! organization. Only the owner may delete.
 
 use axum::{
     Extension, Router,
