@@ -499,7 +499,10 @@ async fn analysis_tile(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let png = tile_png(&chunk, op).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let png = tile_png(&chunk, op).map_err(|e| {
+        tracing::warn!("analysis tile paint failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
 }
 
@@ -637,14 +640,17 @@ async fn analysis_export(
 /// Paint the op band. The terrain ops use the one-shot endpoint's own
 /// renderer, so a tile and the panel's bbox preview of the same terrain look
 /// the same. NDVI has no one-shot counterpart, its ramp is defined here.
-fn tile_png(chunk: &RasterChunk, op: Op) -> Option<Vec<u8>> {
-    let band = chunk.bands.band(0)?;
+fn tile_png(chunk: &RasterChunk, op: Op) -> geoplumb::Result<Vec<u8>> {
+    let band = chunk
+        .bands
+        .band(0)
+        .ok_or(geoplumb::Error::Kind("raster with a band"))?;
     let color = match op {
         Op::Hillshade => analysis::hillshade_color,
         Op::Slope => analysis::slope_color,
         Op::Ndvi => ndvi_color,
     };
-    Some(analysis::raster_png(&band.to_raster(), color))
+    Ok(analysis::raster_png(&*band.to_raster()?, color))
 }
 
 /// NDVI over the usual diverging ramp: -1 reads as bare brown, zero as tan,
@@ -882,7 +888,7 @@ mod tests {
         let chunk = src.read(&req).await.unwrap().into_raster().unwrap();
         assert_eq!(chunk.width(), 40);
         assert_eq!(chunk.height(), 20);
-        let band = chunk.bands.band(0).unwrap().to_raster();
+        let band = chunk.bands.band(0).unwrap().to_raster().unwrap();
         assert!(band.data().iter().all(|v| v.is_finite()));
     }
 
@@ -897,7 +903,7 @@ mod tests {
             time: None,
         };
         let chunk = src.read(&req).await.unwrap().into_raster().unwrap();
-        let band = chunk.bands.band(0).unwrap().to_raster();
+        let band = chunk.bands.band(0).unwrap().to_raster().unwrap();
         assert_eq!(band.data().len(), 800);
         assert!(band.data().iter().all(|v| v.is_nan()));
     }

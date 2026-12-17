@@ -2349,9 +2349,9 @@ dependencies = [
 
 [[package]]
 name = "geolang-geotiff-reader"
-version = "0.2.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5bdec8772ad0d84c003c79799b89e7e934838690ddae0b1fe4f7ee76bddffef"
+checksum = "de9fec3f9a39965c7846bad7cfd4c3a85369efbbcc0bc956af7d2c3c511b7c28"
 dependencies = [
  "flate2",
  "hayro-ccitt",
@@ -2374,7 +2374,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#0d0d3fc50d6883270698d87a7e945401cdac7cfb"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#978ae4eaf0f16916ecfdda933e5dfd2ce16e3d8a"
 dependencies = [
  "base64 0.22.1",
  "blusc",
@@ -5423,9 +5423,9 @@ dependencies = [
 
 [[package]]
 name = "projicio-core"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a47094279cc29b222ef4a4012bbd56c372ca1c9ddbe9cffdc73f887956514e9e"
+checksum = "bc620510190adca32038b5008398fb6124ec49a9c76ede7e0afd3d7370d663fe"
 dependencies = [
  "geolang-geotiff-reader",
  "jiff",
@@ -5436,9 +5436,9 @@ dependencies = [
 
 [[package]]
 name = "projicio-epsg-format"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82a332ee589ab8b06ed8b97722bf514decd169639347de0af597847aa3b72d81"
+checksum = "300a9ae401ad4a6e70f1677ca0d8f1ef90a4a081c28f5901220fb781ad334205"
 
 [[package]]
 name = "protobuf"
@@ -7230,7 +7230,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#98901681bb9fd499e60ba219a07503e505cf20a2"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#ee48bfca51e332098ad5bebbe83cfa97d5df3cef"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",

@@ -406,7 +406,9 @@ mod grok {
             for col in 0..layout.cols {
                 for component in components {
                     let sample = unsafe { sample_at(component, row, col) };
-                    format.encode(sample, &mut pixels);
+                    format
+                        .encode(sample, &mut pixels)
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }

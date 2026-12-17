@@ -279,6 +279,13 @@ fn open_source(id: &str, href: &str) -> Result<RegisteredCog, CogError> {
     let (source, total_bytes) = RangeSource::open(href)?;
     let reader = CogReader::open(source).map_err(|e| open_failed(e.to_string()))?;
     let levels = reader.levels().to_vec();
+    let format = levels[0].sample_format();
+    if !format.fits_f64() {
+        return Err(open_failed(format!(
+            "windows are served as f64, and its {} samples do not fit one",
+            format.name()
+        )));
+    }
     let meta = reader
         .meta()
         .map_err(|e| open_failed(e.to_string()))?
@@ -437,7 +444,8 @@ fn content_range_total(header: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use terrano_core::{
-        CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat, write_cog,
+        CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat, SampleGrid,
+        TypedBand, typed_tile_bytes, write_cog, write_cog_tiles,
     };
 
     /// A 96-square ramp written as a real deflate COG with 32-pixel internal
@@ -617,6 +625,31 @@ mod tests {
         std::fs::write(&path, b"not a tiff at all").unwrap();
         let err = CogEngine::from_sources([path.to_str().unwrap()]).unwrap_err();
         assert!(err.contains("could not be opened"), "{err}");
+    }
+
+    #[test]
+    fn a_cog_of_64_bit_integers_stops_the_server_naming_the_type() {
+        let band = TypedBand::I64 {
+            samples: SampleGrid::new(16, 16, 1.0, vec![i64::MAX; 256]).unwrap(),
+            nodata: None,
+        };
+        let params = CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            overview_levels: 0,
+            geo_keys: GeoKeyDirectory::projected(32610),
+            format: SampleFormat::I64,
+            nodata: None,
+            ..CogParams::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counts.tif");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let tile =
+            |_, column, row| typed_tile_bytes(std::slice::from_ref(&band), column, row, &params);
+        write_cog_tiles(16, 16, 1, &params, tile, &mut file).unwrap();
+        let err = CogEngine::from_sources([path.to_str().unwrap()]).unwrap_err();
+        assert!(err.contains("i64"), "{err}");
     }
 
     #[test]

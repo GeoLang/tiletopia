@@ -26,7 +26,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImag
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use terrano_core::{
-    CogParams, CogReader, Compression, Predictor, Raster, SampleFormat, TypedBand, write_cog_tiles,
+    CogParams, CogReader, Compression, Nodata, Predictor, Raster, SampleFormat, write_cog_tiles,
 };
 use tiff::ColorType;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
@@ -500,7 +500,9 @@ fn band_layout(samples: usize, alpha_declared: bool, format: SampleFormat) -> Ba
     BandLayout {
         color_bands,
         alpha_band: (alpha_declared && samples > first_extra).then_some(first_extra),
-        opaque_alpha: format.integer_range().map_or(1.0, |(_, high)| high),
+        opaque_alpha: format
+            .integer_range()
+            .map_or(1.0, |range| *range.end() as f64),
     }
 }
 
@@ -538,16 +540,13 @@ fn form_or_embedded_georeference(
 }
 
 fn tiff_sample_format(tags: &TiffTags) -> Result<SampleFormat, String> {
-    match (
-        SampleFormat::from_tiff(tags.bits, tags.sample_format),
-        tags.bits,
-    ) {
-        (Some(format), _) => Ok(format),
-        // terrano has no 64 bit integer samples
-        (None, 64) => Ok(SampleFormat::F64),
-        (None, bits) => Err(format!(
-            "{bits} bit samples of TIFF format {} are not served",
-            tags.sample_format
+    match SampleFormat::from_tiff(tags.bits, tags.sample_format) {
+        // terrano reads no 64 bit integer samples as f64, which tiles are painted from
+        Some(SampleFormat::I64 | SampleFormat::U64) => Ok(SampleFormat::F64),
+        Some(format) if format.fits_f64() => Ok(format),
+        _ => Err(format!(
+            "{} bit samples of TIFF format {} are not served",
+            tags.bits, tags.sample_format
         )),
     }
 }
@@ -634,6 +633,9 @@ fn serves_as_is(input_path: &FilePath, tags: &TiffTags, georeference: &Georefere
         return false;
     };
     let levels = reader.levels();
+    if !levels[0].sample_format().fits_f64() {
+        return false;
+    }
     let tiles_are_small = levels
         .iter()
         .all(|level| level.tile_width.max(level.tile_height) <= MAX_DIRECT_READ_SIDE);
@@ -740,7 +742,7 @@ fn encoded_samples<T: Copy>(
     to_f64: impl Fn(T) -> f64,
     format: SampleFormat,
     float_nodata: Option<f64>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::with_capacity(values.len() * format.bytes() as usize);
     for &value in values {
         let value = to_f64(value);
@@ -749,9 +751,11 @@ fn encoded_samples<T: Copy>(
         } else {
             value
         };
-        format.encode(value, &mut bytes);
+        format
+            .encode(value, &mut bytes)
+            .map_err(|e| e.to_string())?;
     }
-    bytes
+    Ok(bytes)
 }
 
 // tiff decodes one strip or tile whole, and a striped file can be a single strip
@@ -848,7 +852,7 @@ fn decode_tiff(
                 encoded_samples(&values, f64::from, format, float_nodata)
             }
             DecodingResult::F64(values) => encoded_samples(&values, |v| v, format, float_nodata),
-        };
+        }?;
         let (data_width, data_height) = decoder.chunk_data_dimensions(chunk);
         let row_bytes = data_width as usize * pixel_bytes;
         if bytes.len() != row_bytes * data_height as usize {
@@ -878,7 +882,7 @@ fn decode_tiff(
 fn cog_nodata(format: SampleFormat, declared: Option<f64>) -> Option<f64> {
     match format.integer_range() {
         None => Some(f64::NAN),
-        Some((low, high)) => declared.filter(|v| v.fract() == 0.0 && (low..=high).contains(v)),
+        Some(range) => declared.filter(|v| v.fract() == 0.0 && range.contains(&(*v as i128))),
     }
 }
 
@@ -1178,7 +1182,7 @@ fn overview_level(
                 for source in &source_rows {
                     for source_col in source_cols.clone() {
                         let at = source_col * pixel_bytes + sample * sample_bytes;
-                        let value = format.decode(&source[at..]);
+                        let value = format.decode(&source[at..]).map_err(|e| e.to_string())?;
                         if !value.is_nan() && Some(value) != nodata {
                             sum += value;
                             count += 1;
@@ -1190,7 +1194,9 @@ fn overview_level(
                 } else {
                     absent
                 };
-                format.encode(value, &mut averaged);
+                format
+                    .encode(value, &mut averaged)
+                    .map_err(|e| e.to_string())?;
             }
         }
         coarser
@@ -1261,7 +1267,7 @@ fn write_source_cog(
         compression: Compression::Deflate,
         predictor: Predictor::None,
         striped: false,
-        nodata,
+        nodata: nodata.map(Nodata::F64),
         format,
         palette: None,
         mask: false,
@@ -1274,7 +1280,9 @@ fn write_source_cog(
     });
     let mut padding = Vec::new();
     for _ in 0..samples {
-        format.encode(padding_value, &mut padding);
+        format
+            .encode(padding_value, &mut padding)
+            .map_err(|e| e.to_string())?;
     }
     let path = asset_dir.join(SOURCE_COG_FILE);
     let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
@@ -1804,7 +1812,7 @@ impl Transform for FootprintReproject {
             let first_col = ((inside.bbox.min_x - out.bbox.min_x) / res).round() as usize;
             let first_row = ((out.bbox.max_y - inside.bbox.max_y) / res).round() as usize;
             for (plane, band) in planes.iter_mut().zip(warped.bands.bands()) {
-                let band = band.to_raster();
+                let band = band.to_raster()?;
                 let width = band.width();
                 for (row, values) in band.data().chunks_exact(width).enumerate() {
                     let start = (first_row + row) * cols + first_col;
@@ -1934,18 +1942,19 @@ fn encode_png(image: &RgbaImage) -> Vec<u8> {
     buffer.into_inner()
 }
 
-fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> Option<Vec<u8>> {
+fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Result<Vec<u8>> {
     let bands = &manifest.bands;
-    let color_rasters: Vec<_> = bands
+    let raster = |band: usize| {
+        let missing = geoplumb::Error::Kind("raster with the manifest's bands");
+        Ok(chunk.bands.band(band).ok_or(missing)?.to_raster()?)
+    };
+    let color_rasters = bands
         .color_bands
         .iter()
-        .map(|&band| chunk.bands.band(band).map(TypedBand::to_raster))
-        .collect::<Option<_>>()?;
+        .map(|&band| raster(band))
+        .collect::<geoplumb::Result<Vec<_>>>()?;
     let color: Vec<&[f64]> = color_rasters.iter().map(|raster| raster.data()).collect();
-    let alpha_raster = match bands.alpha_band {
-        Some(band) => Some(chunk.bands.band(band)?.to_raster()),
-        None => None,
-    };
+    let alpha_raster = bands.alpha_band.map(raster).transpose()?;
     let alpha = alpha_raster.as_deref().map(Raster::data);
     let channel = |value: f64| to_channel(value, manifest.value_low, manifest.value_high);
     let side = TILE_PX as u32;
@@ -1962,19 +1971,16 @@ fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> Option<Vec<u8>
             _ => Rgba([first, first, first, opacity]),
         };
     }
-    Some(encode_png(&image))
+    Ok(encode_png(&image))
 }
 
-async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Option<Vec<u8>>> {
+async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Vec<u8>> {
     let tile_bbox = tile.bbox();
     let resolution = tile.resolution();
     // bilinear resampling reads one pixel past the footprint edge
     let footprint = layer.manifest.mercator_footprint().expand(resolution);
     if !tile_bbox.intersects(&footprint) {
-        return Ok(Some(encode_png(&RgbaImage::new(
-            TILE_PX as u32,
-            TILE_PX as u32,
-        ))));
+        return Ok(encode_png(&RgbaImage::new(TILE_PX as u32, TILE_PX as u32)));
     }
     let clipped = Bbox::new(
         tile_bbox.min_x.max(footprint.min_x),
@@ -1994,8 +2000,8 @@ async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Resul
         )
         .await?;
     let value_kinds = &layer.engine.caps(layer.node).raster().value_kinds;
-    let chunk = resample_to_grid(pulled.raster()?, &tile_bbox, TILE_PX, TILE_PX, value_kinds);
-    Ok(paint_tile(&chunk, &layer.manifest))
+    let chunk = resample_to_grid(pulled.raster()?, &tile_bbox, TILE_PX, TILE_PX, value_kinds)?;
+    paint_tile(&chunk, &layer.manifest)
 }
 
 pub(crate) fn no_imagery(id: Uuid) -> Response {
@@ -2058,8 +2064,7 @@ pub(crate) async fn tile_png_response(
         .ok_or_else(|| no_imagery(id))?;
     let png = render_tile_png(&layer, tile)
         .await
-        .map_err(|e| server_error("imagery tile render failed", e))?
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        .map_err(|e| server_error("imagery tile render failed", e))?;
     let headers = [
         (
             header::CACHE_CONTROL,
@@ -2250,7 +2255,7 @@ mod tests {
         let asset_dir = tempfile::tempdir().unwrap();
         let mut samples = Vec::new();
         for value in [1.0, 100.0, f64::NAN, 200.0, 3.0, f64::NAN, f64::NAN, 600.0] {
-            SampleFormat::F32.encode(value, &mut samples);
+            SampleFormat::F32.encode(value, &mut samples).unwrap();
         }
         let finer = ScratchRaster::create(asset_dir.path(), DECODED_SCRATCH_FILE, 2, 2, 8).unwrap();
         finer.write_pixels(0, 0, &samples).unwrap();
@@ -2264,8 +2269,8 @@ mod tests {
         .unwrap();
         let mut pixel = [0; 8];
         coarser.read_pixels(0, 0, &mut pixel).unwrap();
-        assert_eq!(SampleFormat::F32.decode(&pixel[..4]), 2.0);
-        assert_eq!(SampleFormat::F32.decode(&pixel[4..]), 300.0);
+        assert_eq!(SampleFormat::F32.decode(&pixel[..4]).unwrap(), 2.0);
+        assert_eq!(SampleFormat::F32.decode(&pixel[4..]).unwrap(), 300.0);
     }
 
     #[test]

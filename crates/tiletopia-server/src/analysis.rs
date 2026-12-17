@@ -579,7 +579,11 @@ async fn covered_utm_dem(
         .await
         .and_then(Chunk::into_raster)
         .map_err(analysis_failure)?;
-    let band = dem.bands.into_rasters().swap_remove(0);
+    let band = dem
+        .bands
+        .into_rasters()
+        .map_err(analysis_failure)?
+        .swap_remove(0);
     if band.data().iter().all(|v| band.is_nodata(*v)) {
         return Err(no_dem_over(bbox).into());
     }
@@ -599,8 +603,10 @@ async fn pulled_onto_lonlat(
         .and_then(Chunk::into_raster)
         .map_err(analysis_failure)?;
     let value_kinds = &built.engine.caps(built.output).raster().value_kinds;
-    let on_grid = resample_to_grid(&pulled, &window.bbox, side, side, value_kinds);
-    Ok(on_grid.bands.into_rasters().swap_remove(0))
+    let mut rasters = resample_to_grid(&pulled, &window.bbox, side, side, value_kinds)
+        .and_then(|on_grid| on_grid.bands.into_rasters())
+        .map_err(analysis_failure)?;
+    Ok(rasters.swap_remove(0))
 }
 
 // ── DEM sampling ────────────────────────────────────────────────────────────
@@ -776,7 +782,7 @@ impl Transform for NoonIrradiance {
             .bands
             .band(0)
             .ok_or(geoplumb::Error::Kind("raster with a band"))?
-            .to_raster();
+            .to_raster()?;
         let irradiance = solar_irradiance(&dem, self.latitude_deg, self.day_of_year);
         let with_halo = RasterChunk {
             bands: RasterBands::from_rasters(vec![irradiance])?,

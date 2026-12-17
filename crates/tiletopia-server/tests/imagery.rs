@@ -10,7 +10,7 @@ use terrano_core::{
     BandedRaster, CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat,
     write_cog_bands,
 };
-use tiff::encoder::colortype::{ColorType, Gray8, Gray16, RGB8, RGBA8};
+use tiff::encoder::colortype::{ColorType, Gray8, Gray16, GrayI64, RGB8, RGBA8};
 use tiff::encoder::compression::Lzw;
 use tiff::encoder::{TiffEncoder, TiffValue};
 use tiff::tags::Tag;
@@ -868,6 +868,32 @@ async fn single_band_samples_stretch_and_nodata_is_transparent() {
 }
 
 #[tokio::test]
+async fn a_64_bit_integer_tiff_serves_tiles_with_nodata_transparent() {
+    let state = test_state().await;
+    let data: Vec<i64> = gray16_quadrants([100, 1100, 600, 0])
+        .into_iter()
+        .map(i64::from)
+        .collect();
+    let file = stripped_lzw_tiff::<GrayI64>(60, &data, Some(&ALPS), None, Some("0"));
+    let asset = upload_created(
+        &state,
+        &[
+            ("file", Some("counts.tif"), file),
+            ("asset_type", None, b"imagery".to_vec()),
+        ],
+    )
+    .await;
+    assert_eq!(asset["status"], "ready");
+    let id = asset_id(&asset);
+    assert_eq!(pixel_at(&state, &id, 7.1, 46.9, 12).await, [0, 0, 0, 255]);
+    assert_eq!(
+        pixel_at(&state, &id, 7.5, 46.9, 12).await,
+        [255, 255, 255, 255]
+    );
+    assert_eq!(pixel_at(&state, &id, 7.5, 46.5, 12).await[3], 0);
+}
+
+#[tokio::test]
 async fn one_band_of_elevation_is_terrain_with_no_imagery_tiles() {
     let state = test_state().await;
     let data = gray16_quadrants([100, 1100, 600, 0]);
@@ -946,7 +972,7 @@ async fn a_float_cog_with_nan_nodata_is_served_as_is() {
         compression: Compression::Deflate,
         predictor: Predictor::None,
         striped: false,
-        nodata: Some(f64::NAN),
+        nodata: Some(f64::NAN.into()),
         format: SampleFormat::F32,
         palette: None,
         mask: false,
