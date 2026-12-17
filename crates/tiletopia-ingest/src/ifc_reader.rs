@@ -6,11 +6,13 @@ use crate::ifc_elements::{IfcScan, RelationRecord, ScannedRelation, ScannedSpan}
 use crate::ifc_openings::cut_openings;
 use crate::{BYTES_HELD_PER_MESH, BYTES_HELD_PER_VERTEX, IngestError, MeshData};
 use ifc_lite_core::{
-    AttributeValue, EXPORTER_STRATUM_ALIASES, EntityDecoder, EntityIndex, EntityScanner,
-    GeoRefExtractor, GeoRefSource, GeoReference, GeoReferenceDetails, IfcType, RtcVerdict,
-    build_entity_index, ifc_type_from_keyword, is_geometry_job, keyword_eq, slot,
+    AttributeValue, DecodedEntity, EXPORTER_STRATUM_ALIASES, EntityDecoder, EntityIndex,
+    EntityScanner, GeoRefExtractor, GeoRefSource, GeoReference, GeoReferenceDetails, IfcType,
+    RtcVerdict, build_entity_index, ifc_type_from_keyword, is_geometry_job, keyword_eq, slot,
 };
-use ifc_lite_geometry::representation::{Select, product_shape};
+use ifc_lite_geometry::representation::{
+    Flow, NestedMaps, RepresentationWalk, Select, WalkCtx, WalkRefusal, WalkVisitor,
+};
 use ifc_lite_geometry::{
     BoolFailureReason, GeometryRouter, Mesh, SubMeshCollection, format_unsupported_breakdown,
     resolve_void_index,
@@ -373,6 +375,65 @@ fn left_the_right_shape(reason: &BoolFailureReason) -> bool {
     }
 }
 
+fn is_point_line_or_text(item: &DecodedEntity, decoder: &mut EntityDecoder) -> bool {
+    const TYPES_WITHOUT_SURFACE: [IfcType; 4] = [
+        IfcType::IfcPoint,
+        IfcType::IfcCurve,
+        IfcType::IfcGeometricCurveSet,
+        IfcType::IfcTextLiteral,
+    ];
+    let has_no_surface = |item: &DecodedEntity| {
+        TYPES_WITHOUT_SURFACE
+            .iter()
+            .any(|parent| item.ifc_type.is_subtype_of(parent.clone()))
+    };
+    if item.ifc_type != IfcType::IfcGeometricSet {
+        return has_no_surface(item);
+    }
+    item.get(slot::IfcGeometricSet::ELEMENTS.index())
+        .and_then(|elements| decoder.resolve_ref_list(elements).ok())
+        .is_some_and(|elements| elements.iter().all(has_no_surface))
+}
+
+#[derive(Default)]
+struct SurfaceSearch {
+    found: bool,
+}
+
+impl WalkVisitor for SurfaceSearch {
+    fn item(
+        &mut self,
+        item: &DecodedEntity,
+        _at: &WalkCtx<'_>,
+        decoder: &mut EntityDecoder,
+    ) -> Flow {
+        self.found = !is_point_line_or_text(item, decoder);
+        match self.found {
+            true => Flow::Stop,
+            false => Flow::Continue,
+        }
+    }
+
+    fn refused(&mut self, _item: &DecodedEntity, _why: WalkRefusal, _ctx: &WalkCtx<'_>) {
+        self.found = true;
+    }
+}
+
+fn has_surface_to_mesh(element: &DecodedEntity, decoder: &mut EntityDecoder) -> bool {
+    const MOST_NESTED_MAPS: u32 = 16;
+    const MOST_ITEMS_READ: u32 = 1 << 12;
+    let walk = RepresentationWalk {
+        select: Select::Meshed,
+        nested: NestedMaps::Expand {
+            max_depth: MOST_NESTED_MAPS,
+            max_levels: MOST_ITEMS_READ,
+        },
+    };
+    let mut search = SurfaceSearch::default();
+    let walked = walk.product(element, decoder, &mut search);
+    search.found || walked.is_err()
+}
+
 fn mesh_geometry(
     decoder: &mut EntityDecoder<'_>,
     router: &GeometryRouter,
@@ -424,10 +485,7 @@ fn mesh_geometry(
     let failed_cuts = [opening_cuts.failures, failed_clips].concat();
     let meshed_nothing = parts.sub_meshes.iter().all(|part| part.mesh.is_empty())
         && !opening_cuts.removed_everything
-        && product_shape(&entity, decoder)
-            .ok()
-            .flatten()
-            .is_some_and(|shape| shape.select(&entity, Select::Meshed).next().is_some());
+        && has_surface_to_mesh(&entity, decoder);
     let dropped = if !unsupported_items.is_empty() {
         let breakdown = format_unsupported_breakdown(&unsupported_items);
         Some(format!(
@@ -1770,6 +1828,67 @@ END-ISO-10303-21;
         assert!(elements.meshes.is_empty());
         assert_eq!(elements.dropped.count, 0);
         assert_eq!(elements.dropped.summary(), None);
+    }
+
+    fn ifc_of_wall_and_proxy_mapped_from_a_set_of(set_elements: &str) -> Vec<u8> {
+        ifc_file(&format!(
+            "{PROJECT_IN_METRES}{WALL}\
+             #500=IFCCARTESIANPOINT((0.,0.,0.));\n\
+             #501=IFCCARTESIANPOINT((1.,0.,0.));\n\
+             #502=IFCPOLYLINE((#500,#501));\n\
+             #503=IFCPLANE(#11);\n\
+             #520=IFCGEOMETRICSET(({set_elements}));\n\
+             #521=IFCSHAPEREPRESENTATION(#13,'Body','GeometricSet',(#520));\n\
+             #522=IFCREPRESENTATIONMAP(#11,#521);\n\
+             #523=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#12,$,$);\n\
+             #524=IFCMAPPEDITEM(#522,#523);\n\
+             #525=IFCSHAPEREPRESENTATION(#13,'Body','MappedRepresentation',(#524));\n\
+             #526=IFCPRODUCTDEFINITIONSHAPE($,$,(#525));\n\
+             #527=IFCPROXY('0Proxy0000000000000000',$,'Bedroom',$,$,#20,#526,.PRODUCT.,$);\n"
+        ))
+    }
+
+    #[test]
+    fn a_proxy_drawn_with_lines_is_no_lost_geometry() {
+        let source = ifc_of_wall_and_proxy_mapped_from_a_set_of("#502,#500");
+
+        let elements = read_elements(&source, u64::MAX).unwrap();
+
+        assert_eq!(elements.meshes.len(), 1);
+        assert_eq!(elements.dropped.count, 0, "{:?}", elements.dropped);
+    }
+
+    #[test]
+    fn a_proxy_with_a_surface_that_is_not_meshed_is_lost_geometry() {
+        let source = ifc_of_wall_and_proxy_mapped_from_a_set_of("#502,#503");
+
+        let elements = read_elements(&source, u64::MAX).unwrap();
+
+        assert_eq!(
+            elements.dropped.first_reasons,
+            ["IfcProxy #527: no triangles"]
+        );
+    }
+
+    #[test]
+    fn an_annotation_of_lines_and_text_is_no_lost_geometry() {
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}{WALL}\
+             #500=IFCCARTESIANPOINT((0.,0.));\n\
+             #501=IFCCARTESIANPOINT((1.,0.));\n\
+             #502=IFCPOLYLINE((#500,#501));\n\
+             #510=IFCGEOMETRICCURVESET((#502));\n\
+             #511=IFCTEXTLITERALWITHEXTENT('4.00',#31,.LEFT.,#512,'center');\n\
+             #512=IFCPLANAREXTENT(1.,1.);\n\
+             #513=IFCSHAPEREPRESENTATION(#13,'Annotation','Annotation2D',(#510,#511));\n\
+             #514=IFCPRODUCTDEFINITIONSHAPE($,$,(#513));\n\
+             #515=IFCANNOTATION('0Annotation00000000000',$,$,$,$,#20,#514);\n"
+        ));
+
+        let elements = read_elements(&source, u64::MAX).unwrap();
+
+        assert_eq!(elements.meshes.len(), 1);
+        assert_eq!(elements.dropped.count, 0, "{:?}", elements.dropped);
     }
 
     #[test]
