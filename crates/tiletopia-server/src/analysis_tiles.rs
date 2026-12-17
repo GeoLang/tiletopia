@@ -447,7 +447,7 @@ fn build_engine(
                     key.azimuth as f64 / 10.0,
                     key.altitude as f64 / 10.0,
                 )),
-                _ => Box::new(Slope),
+                _ => Box::new(Slope::default()),
             };
             graph.add_transform(merc, element)
         }
@@ -611,6 +611,7 @@ async fn analysis_export(
     // DEM sources carry no time dimension
     let mut file = write_geotiff(engine, node, grid, None, TiffOptions::DEFLATE_COG, file)
         .await
+        .map(|written| written.tiff)
         .map_err(|e| {
             tracing::warn!("analysis export failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -761,6 +762,7 @@ impl Source for DemSource {
             resolution: ResRange::at_least(self.base_resolution),
             chunk_px: SetField::Any,
             value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
+            masked: SetField::one(false),
         })))
     }
 
@@ -770,12 +772,18 @@ impl Source for DemSource {
             origin_y: self.origin_y,
             base_resolution: self.base_resolution,
             chunk_px: 256,
+            chunk_px_halving_levels: 0,
         }
     }
 
     fn extent(&self) -> Option<Bbox> {
         // ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
         Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
+    }
+
+    fn data_bounds(&self) -> Option<Bbox> {
+        // geoplumb blanks every cell of a utm reproject when these bounds are the whole globe
+        None
     }
 
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {

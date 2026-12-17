@@ -200,11 +200,11 @@ fn raster_op(op: &str, params: &TerrainParams, grid: &UtmGrid) -> Result<RasterO
     let (crs, region) = (grid.crs.clone(), grid.envelope);
     Ok(match op {
         "slope" => RasterOp {
-            element: Box::new(Slope),
+            element: Box::new(Slope::default()),
             color: Box::new(slope_color),
         },
         "aspect" => RasterOp {
-            element: Box::new(Aspect),
+            element: Box::new(Aspect::default()),
             color: Box::new(aspect_color),
         },
         "hillshade" => RasterOp {
@@ -298,10 +298,7 @@ async fn contour_lines(
         onto_lonlat(
             graph,
             utm_dem,
-            Box::new(Contours {
-                interval,
-                base: 0.0,
-            }),
+            Box::new(Contours::new(interval, 0.0)),
             bbox,
             side,
         )

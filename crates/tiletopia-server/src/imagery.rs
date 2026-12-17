@@ -16,7 +16,7 @@ use geoplumb::caps::{
     ResRange, SetField, ValueKind,
 };
 use geoplumb::chunk::{Chunk, RasterChunk};
-use geoplumb::element::{Source, Transform};
+use geoplumb::element::{InputArea, Source, Transform};
 use geoplumb::elements::Reproject;
 use geoplumb::resample::resample_to_grid;
 use geoplumb::tile::{TILE_PX, XyzTile};
@@ -1250,7 +1250,8 @@ fn write_source_cog(
     let (decoded, grid) = onto_square_pixels(asset_dir, decoded, georeference.grid)?;
     let geo_keys = Crs::from_epsg(georeference.epsg)
         .and_then(|crs| crs.geo_keys())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("EPSG:{} has no GeoTIFF keys", georeference.epsg))?;
     let DecodedRaster {
         scratch,
         samples,
@@ -1284,6 +1285,7 @@ fn write_source_cog(
         nodata,
         format,
         palette: None,
+        mask: false,
     };
     // terrano pads tiles past the image edge with nodata, or zero for integers and NaN for floats
     let padding_value = nodata.unwrap_or(if format.integer_range().is_some() {
@@ -1676,6 +1678,7 @@ impl Source for ImageryCogSource {
             resolution: ResRange::at_least(self.resolution),
             chunk_px: SetField::Any,
             value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
+            masked: SetField::one(false),
         })))
     }
 
@@ -1685,6 +1688,7 @@ impl Source for ImageryCogSource {
             origin_y: self.origin_y,
             base_resolution: self.resolution,
             chunk_px: 256,
+            chunk_px_halving_levels: 0,
         }
     }
 
@@ -1761,13 +1765,8 @@ impl Transform for FootprintReproject {
         )
     }
 
-    fn configure(
-        &mut self,
-        input: &Caps,
-        input_extent: Option<Bbox>,
-        output: &Caps,
-    ) -> geoplumb::Result<()> {
-        self.reproject.configure(input, input_extent, output)
+    fn configure(&mut self, input: &Caps, area: InputArea, output: &Caps) -> geoplumb::Result<()> {
+        self.reproject.configure(input, area, output)
     }
 
     fn output_grid(
@@ -2343,6 +2342,7 @@ mod tests {
                 resolution: ResRange::ANY,
                 chunk_px: 256,
                 value_kinds: BandKinds::from(ValueKind::Continuous),
+                masked: false,
             })
         };
         // utm zone 32n's transverse mercator has no image of the equator 90 degrees east of its 9 degree meridian
@@ -2360,7 +2360,7 @@ mod tests {
         footprint_reproject
             .configure(
                 &caps(Crs::from_epsg(32632).unwrap()),
-                None,
+                InputArea::default(),
                 &caps(Crs::web_mercator()),
             )
             .unwrap();

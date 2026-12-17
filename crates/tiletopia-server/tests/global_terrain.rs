@@ -62,6 +62,7 @@ fn float_cog(
         nodata: None,
         format: SampleFormat::F32,
         palette: None,
+        mask: false,
     };
     let mut bytes = Vec::new();
     write_cog(&raster, &params, &mut bytes).unwrap();

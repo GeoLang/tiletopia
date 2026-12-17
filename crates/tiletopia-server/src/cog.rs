@@ -279,7 +279,10 @@ fn open_source(id: &str, href: &str) -> Result<RegisteredCog, CogError> {
     let (source, total_bytes) = RangeSource::open(href)?;
     let reader = CogReader::open(source).map_err(|e| open_failed(e.to_string()))?;
     let levels = reader.levels().to_vec();
-    let meta = reader.meta().clone();
+    let meta = reader
+        .meta()
+        .map_err(|e| open_failed(e.to_string()))?
+        .clone();
     let file_size_bytes = total_bytes
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -458,6 +461,7 @@ mod tests {
             format: SampleFormat::F64,
             nodata: None,
             palette: None,
+            mask: false,
         };
         let mut bytes = std::io::Cursor::new(Vec::new());
         write_cog(&raster, &params, &mut bytes).unwrap();

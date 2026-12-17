@@ -62,6 +62,7 @@ fn tiled_gray_tiff() -> Vec<u8> {
         nodata: None,
         format: SampleFormat::U8,
         palette: None,
+        mask: false,
     };
     let mut file = Cursor::new(Vec::new());
     write_cog_tiles(

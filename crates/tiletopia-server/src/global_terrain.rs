@@ -281,13 +281,10 @@ struct TerrainSource {
 }
 
 fn coarsest_level_as_fine_as(reader: &CogReader<RemoteCog>, spacing: f64) -> usize {
-    (0..reader.levels().len())
-        .filter(|&level| PointGrid::of_level(reader, level).step_y <= spacing * (1.0 + 1e-9))
-        .max_by(|&a, &b| {
-            PointGrid::of_level(reader, a)
-                .step_y
-                .total_cmp(&PointGrid::of_level(reader, b).step_y)
-        })
+    let levels = reader.levels();
+    (0..levels.len())
+        .filter(|&level| levels[level].pixel_height <= spacing * (1.0 + 1e-9))
+        .max_by(|&a, &b| levels[a].pixel_height.total_cmp(&levels[b].pixel_height))
         .unwrap_or(0)
 }
 
@@ -416,7 +413,7 @@ impl TerrainSource {
         let [west, south, east, north] = coord.bounds();
         let spacing = (north - south) / (grid - 1) as f64;
         let level = coarsest_level_as_fine_as(&reader, spacing);
-        let globe = PointGrid::of_level(&reader, level);
+        let globe = PointGrid::of_level(&reader, url, level)?;
         let width = reader.levels()[level].width;
         let first_column = ((west - globe.first_x) / globe.step_x).floor() as i64;
         let last_column = ((east - globe.first_x) / globe.step_x).ceil() as i64;
@@ -474,7 +471,7 @@ impl TerrainSource {
         spacing: f64,
     ) -> Result<(usize, CellWindow), TileFailure> {
         let level = coarsest_level_as_fine_as(reader, spacing);
-        let grid = PointGrid::of_level(reader, level);
+        let grid = PointGrid::of_level(reader, url, level)?;
         let [west, south, east, north] = overlap;
         let first_column = grid.column(west).floor() as usize;
         let last_column = grid.column(east).ceil() as usize;
@@ -590,23 +587,27 @@ struct PointGrid {
 }
 
 impl PointGrid {
-    fn of_level<R: RangeRead>(reader: &CogReader<R>, level: usize) -> PointGrid {
-        let meta = reader.meta();
-        let base = &reader.levels()[0];
+    fn of_level<R: RangeRead>(
+        reader: &CogReader<R>,
+        url: &str,
+        level: usize,
+    ) -> Result<PointGrid, TileFailure> {
+        let meta = reader
+            .meta()
+            .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?;
         let this = &reader.levels()[level];
-        let step_x = meta.pixel_width * base.width as f64 / this.width as f64;
-        let step_y = meta.pixel_height * base.height as f64 / this.height as f64;
+        let (step_x, step_y) = (this.pixel_width, this.pixel_height);
         // terrano moves pixel-is-point tiepoints to the corner of the north-west pixel
         let west_edge = meta.origin_x;
         let north_edge = meta.origin_y;
-        PointGrid {
+        Ok(PointGrid {
             first_x: west_edge + step_x / 2.0,
             first_y: north_edge - step_y / 2.0,
             step_x,
             step_y,
             last_column: (this.width - 1) as f64,
             last_row: (this.height - 1) as f64,
-        }
+        })
     }
 
     fn column(&self, longitude: f64) -> f64 {
@@ -620,7 +621,7 @@ impl PointGrid {
 
 fn require_globe<R: RangeRead>(reader: &CogReader<R>, url: &str) -> Result<(), TileFailure> {
     let level = &reader.levels()[0];
-    let grid = PointGrid::of_level(reader, 0);
+    let grid = PointGrid::of_level(reader, url, 0)?;
     let covers_globe = (level.width as f64 * grid.step_x - 360.0).abs() < GLOBE_TOLERANCE_DEGREES
         && (grid.first_y - 90.0).abs() < GLOBE_TOLERANCE_DEGREES
         && ((level.height - 1) as f64 * grid.step_y - 180.0).abs() < GLOBE_TOLERANCE_DEGREES;
@@ -650,7 +651,7 @@ impl Geoid {
             )));
         }
         require_globe(reader, url)?;
-        let grid = PointGrid::of_level(reader, 0);
+        let grid = PointGrid::of_level(reader, url, 0)?;
         let undulations = reader
             .read_window(0, 0, 0, width, height)
             .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?
