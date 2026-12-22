@@ -31,7 +31,7 @@ pub fn token(subject: &str, role: &str) -> String {
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(signing_secret().as_bytes()),
+        &EncodingKey::from_secret(signing_secret().as_bytes()).unwrap(),
     )
     .unwrap()
 }
