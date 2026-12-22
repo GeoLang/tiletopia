@@ -6,7 +6,7 @@ ARG MANBY_SHA256=9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d015847
 ARG CESIUM_VERSION=1.119
 ARG CESIUM_SHA256=b171f3397eb8ee58dd1f07f99d4dfd75aecb7a8aaeec18e7baf2f4c18e301705
 # matches the grokj2k-sys tag in Cargo.toml
-ARG GROK_TAG=v21.1.0
+ARG GROK_TAG=v21.3.2
 
 # CesiumJS for the offline viewer export, the version the exported page falls
 # back to on the CDN

@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -14,7 +18,7 @@ env:
   MANBY_VERSION: 0.2.20
   MANBY_SHA256: 9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
   # matches the grokj2k-sys tag in Cargo.toml
-  GROK_TAG: v21.1.0
+  GROK_TAG: v21.3.2
 
 jobs:
   check:
