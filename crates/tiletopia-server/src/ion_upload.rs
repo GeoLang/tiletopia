@@ -19,6 +19,7 @@ use crate::audit::AuditedResource;
 use crate::db::{Database, ModelPlacement};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::ion_compat::{IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
+use crate::ion_s3_endpoint::{StoredFile, stored_files};
 use crate::job_queue::{is_splat_capture, stored_input_path};
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
@@ -531,24 +532,15 @@ pub(crate) async fn create_asset(
     ))
 }
 
-async fn staged_files(staging: &Path) -> Result<Vec<PathBuf>, IonError> {
-    let read_failed = |error: std::io::Error| {
+async fn staged_files(staging: &Path) -> Result<Vec<StoredFile>, IonError> {
+    let mut files = stored_files(staging).await.map_err(|error| {
         tracing::error!("reading {} failed: {error}", staging.display());
         ion_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not read the uploaded files",
         )
-    };
-    let mut entries = match tokio::fs::read_dir(staging).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(read_failed(error)),
-    };
-    let mut files = Vec::new();
-    while let Some(entry) = entries.next_entry().await.map_err(read_failed)? {
-        files.push(entry.path());
-    }
-    files.sort();
+    })?;
+    files.sort_by(|first, second| first.path.cmp(&second.path));
     Ok(files)
 }
 
@@ -595,18 +587,19 @@ fn is_zip_archive(path: &Path) -> bool {
 }
 
 async fn gather_source_files(
-    staged: &[PathBuf],
+    staged: &[StoredFile],
     staging: &Path,
     unpack_dir: &Path,
 ) -> Result<SourceFiles, IonError> {
     if let [staged_file] = staged
-        && is_zip_archive(staged_file)
+        && is_zip_archive(&staged_file.path)
     {
         let zip_name = staged_file
+            .path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        let zip_path = staged_file.clone();
+        let zip_path = staged_file.path.clone();
         let destination = unpack_dir.to_path_buf();
         let unpacked = tokio::task::spawn_blocking(move || unpack_zip(&zip_path, &destination))
             .await
@@ -621,31 +614,24 @@ async fn gather_source_files(
 
     let relative_paths: Vec<PathBuf> = staged
         .iter()
-        .filter_map(|path| path.file_name())
-        .map(PathBuf::from)
+        .map(|file| {
+            file.path
+                .strip_prefix(staging)
+                .expect("staged files are below the staging directory")
+                .to_path_buf()
+        })
         .collect();
-    if staged.iter().any(|path| is_zip_archive(path)) {
+    if relative_paths.iter().any(|path| is_zip_archive(path)) {
         return Err(bad_request(format!(
             "{} files were uploaded ({}): a zip must be the only file of its asset",
             relative_paths.len(),
             named_files(&relative_paths)
         )));
     }
-    let mut total_bytes = 0;
-    for path in staged {
-        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-            tracing::error!("reading {} failed: {error}", path.display());
-            ion_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not read the uploaded files",
-            )
-        })?;
-        total_bytes += metadata.len();
-    }
     Ok(SourceFiles {
         directory: staging.to_path_buf(),
         relative_paths,
-        total_bytes,
+        total_bytes: staged.iter().map(|file| file.bytes).sum(),
     })
 }
 

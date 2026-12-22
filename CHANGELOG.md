@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-22: an Ion upload takes object keys with subdirectories, such as `textures/wall.png`, where they answered 403.
+- 2026-12-22: the Docker image builds Grok with its mercury codec, as the CI `jp2` job does, where the image was built without it.
 - 2026-12-21: the section, drawing, DXF, alignment, element volume and edit routes read an IFC past the memory budget in batches, where they answered 422 `MODEL_TOO_LARGE`. That answer is left for a section, drawing, DXF or element past its limit.
 - 2026-12-17: slope and hillshade tiles and exports are measured on the ground at every latitude. A 30 degree slope at 60 degrees north read 16 degrees, and its hillshade was too flat.
 - 2026-12-17: a cell with no staged DEM file beside one that has a file is read from SRTM, where it was sea level in terrain tiles and 404 in a profile. A staged DEM file that cannot be read answers 503 naming it, where it was left out. A server with staged files and no network needs `TILETOPIA_SRTM_BASE_URL` set to an empty string, or requests that reach an unstaged cell answer 503.
@@ -43,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-22: removed `thin_voxel`, `remove_outliers`, `ground_filter` and the nubis conversions from tiletopia-ingest, which had no callers. tiletopia-ingest and tiletopia-server no longer depend on nubis-core.
 - 2026-12-22: reqwest is 0.13. Every HTTPS client reads its root certificates from the system, where most used roots built into the binary. Outside the image, install `ca-certificates` or set `SSL_CERT_FILE`.
 - 2026-12-17: projicio-core is 0.8.0, geoplumb is locked to 978ae4e and terrano to ee48bfc, which read 64 bit integer and complex TIFFs. An Int64 or UInt64 imagery upload is still converted to 64 bit floats, and a registered COG of 64 bit integer or complex samples still stops the server, now naming the sample type.
 - 2026-12-17: projicio-core is 0.7.0 and geoplumb is locked to 0d0d3fc, with the topoi, terrano, jung and nubis commits it needs. A registered COG or a global terrain COG without a pixel grid fails with the reason. The projicio changes between 0.2.1 and 0.7.0 and the geoplumb changes between e5ed84e and 0d0d3fc are in their CHANGELOGs.

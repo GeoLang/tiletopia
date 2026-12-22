@@ -39,7 +39,7 @@ RUN curl -fsSL -o /tmp/manby.tar.gz \
 
 # Grok decodes JPEG 2000 uploads. bookworm's libgrokj2k is older than the API the
 # jp2 feature binds, so it is built from the pinned tag
-FROM debian:bookworm-slim AS grok
+FROM rust:bookworm AS grok
 ARG GROK_TAG
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git cmake g++ make \
@@ -49,7 +49,7 @@ RUN git init /usr/src/grok && \
     git -C /usr/src/grok fetch --depth 1 origin "${GROK_TAG}" && \
     git -C /usr/src/grok checkout FETCH_HEAD && \
     git -C /usr/src/grok submodule update --init --recursive
-# grok's cmake fails without cargo unless its mercury codec is off, and this stage has no cargo
+# grok's cmake builds its mercury crate with cargo
 RUN cmake -S /usr/src/grok -B /usr/src/grok/build \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/grok \
@@ -57,8 +57,7 @@ RUN cmake -S /usr/src/grok -B /usr/src/grok/build \
       -DGRK_BUILD_CODEC=OFF \
       -DGRK_BUILD_CORE_EXAMPLES=OFF \
       -DGRK_BUILD_CORE_SWIG_BINDINGS=OFF \
-      -DGRK_BUILD_JPEG=OFF \
-      -DGRK_BUILD_MERCURY=OFF && \
+      -DGRK_BUILD_JPEG=OFF && \
     cmake --build /usr/src/grok/build -j"$(nproc)" && \
     cmake --install /usr/src/grok/build
 

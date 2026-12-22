@@ -7,7 +7,6 @@ description = "Format readers: LAS/LAZ, E57, PLY, GeoTIFF, DTED, HGT, USGS DEM, 
 
 [dependencies]
 tiletopia-core = { path = "../tiletopia-core", default-features = false }
-nubis-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

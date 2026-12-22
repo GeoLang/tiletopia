@@ -15,7 +15,6 @@ ifc-lite-processing = { workspace = true }
 geo = { workspace = true }
 earcutr = { workspace = true }
 topoi-core = { workspace = true }
-nubis-core = { workspace = true }
 terrano-core = { workspace = true }
 geoplumb = { workspace = true }
 platform-auth = { workspace = true }

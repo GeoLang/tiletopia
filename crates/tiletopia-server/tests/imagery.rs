@@ -1538,6 +1538,27 @@ mod jp2 {
     }
 
     #[tokio::test]
+    async fn gmljp2_files_from_gdal_are_placed_by_their_association_box() {
+        // gdal_translate 3.13.3 wrote these with GeoJP2=NO, so GML is their only placement
+        for gmljp2 in [
+            include_bytes!("fixtures/imagery_rgb_gdal_gmljp2_v1.jp2").as_slice(),
+            include_bytes!("fixtures/imagery_rgb_gdal_gmljp2_v2.jp2").as_slice(),
+        ] {
+            let state = test_state().await;
+            let asset = upload_created(&state, &[("file", Some("map.jp2"), gmljp2.to_vec())]).await;
+            assert_alps_quadrants(&state, &asset).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gml_in_a_plain_xml_box_places_nothing_as_in_gdal() {
+        let state = test_state().await;
+        let jp2 = include_bytes!("fixtures/imagery_rgb_gdal_gml_in_xml_box.jp2").to_vec();
+        let reason = upload_refused(&state, &[("file", Some("map.jp2"), jp2)]).await;
+        assert!(reason.contains("GMLJP2"), "{reason}");
+    }
+
+    #[tokio::test]
     async fn form_fields_override_the_boxes_of_a_jp2() {
         let state = test_state().await;
         let stub = stripped_lzw_tiff::<Gray8>(1, &[0], Some(&ALPS), None, None);

@@ -800,7 +800,7 @@ async fn a_multipart_upload_joins_its_parts_in_part_number_order() {
         &created,
         secret,
         "POST",
-        "cloud.ply",
+        "survey/cloud.ply",
         "uploads=",
         &sha256_hex(b""),
     )
@@ -818,7 +818,7 @@ async fn a_multipart_upload_joins_its_parts_in_part_number_order() {
             &created,
             secret,
             "PUT",
-            "cloud.ply",
+            "survey/cloud.ply",
             &format!("partNumber={part_number}&uploadId={upload_id}"),
             &sha256_hex(contents),
         )
@@ -844,7 +844,7 @@ async fn a_multipart_upload_joins_its_parts_in_part_number_order() {
         &created,
         secret,
         "POST",
-        "cloud.ply",
+        "survey/cloud.ply",
         &format!("uploadId={upload_id}"),
         &sha256_hex(complete.as_bytes()),
     )
@@ -857,7 +857,7 @@ async fn a_multipart_upload_joins_its_parts_in_part_number_order() {
     assert_eq!(
         element_text(&xml, "Location"),
         format!(
-            "{}/{}/{}cloud.ply",
+            "{}/{}/{}survey/cloud.ply",
             common::TEST_ION_BASE_URL,
             location(&created, "bucket"),
             location(&created, "prefix")
@@ -1202,6 +1202,73 @@ async fn an_obj_with_its_materials_as_separate_files_reaches_a_ready_asset() {
     let settled = poll_until_settled(&state, &created).await;
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
     assert_root_tile_has_a_texture(&state, &created).await;
+}
+
+#[tokio::test]
+async fn an_obj_with_its_texture_under_a_subdirectory_key_reaches_a_ready_asset() {
+    let state = test_state().await;
+    let created = created_placed_model(&state).await;
+    let materials = MATERIALS.replace("wall.png", "textures/wall.png");
+    let texture = texture_png();
+    let files = [
+        ("statue/statue.obj", TEXTURED_OBJ.as_bytes()),
+        ("statue/statue.mtl", materials.as_bytes()),
+        ("statue/textures/wall.png", texture.as_slice()),
+    ];
+    for (key, contents) in files {
+        let (status, body) = put_file(&state, &created, key, contents).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    assert_root_tile_has_a_texture(&state, &created).await;
+    let total_bytes: usize = files.iter().map(|(_, contents)| contents.len()).sum();
+    let asset = state
+        .db
+        .get_asset(created_asset_id(&created))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(asset.size_bytes, total_bytes as u64);
+}
+
+#[tokio::test]
+async fn a_key_that_leaves_the_upload_is_refused_and_stores_nothing() {
+    let state = test_state().await;
+    let created = created_placed_model(&state).await;
+    for key in [
+        "../escape.obj",
+        "statue/../../escape.obj",
+        "statue/%2E%2E/%2E%2E/escape.obj",
+        "/etc/escape.obj",
+        "statue//escape.obj",
+        "statue/./escape.obj",
+        "statue%5C..%5Cescape.obj",
+        "statue/",
+    ] {
+        let (status, body) = put_file(&state, &created, key, TEXTURED_OBJ.as_bytes()).await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {body}");
+        assert!(body.contains("AccessDenied"), "{key}: {body}");
+    }
+    assert!(!asset_dir(&state, &created).exists());
+}
+
+#[tokio::test]
+async fn a_key_that_is_a_file_and_a_directory_of_one_upload_is_refused() {
+    let state = test_state().await;
+    let created = created_placed_model(&state).await;
+    for (stored, refused) in [("statue", "statue/a/b.obj"), ("walls/a.png", "walls")] {
+        let (status, _) = put_file(&state, &created, stored, b"stored").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = put_file(&state, &created, refused, b"refused").await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("ObjectKeyConflict"), "{body}");
+    }
 }
 
 #[tokio::test]

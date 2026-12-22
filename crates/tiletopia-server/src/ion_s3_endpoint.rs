@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::ion_upload::{IonUpload, UPLOAD_BUCKET, parts_dir, staging_dir, upload_prefix};
 use crate::past_disconnect::run_past_disconnect;
-use crate::upload::{MAX_UPLOAD_BYTES, checked_file_name};
+use crate::upload::{MAX_UPLOAD_BYTES, checked_file_name, slash_separated};
 use crate::users::to_hex;
 use crate::zip_unpack::MOST_ZIP_ENTRIES;
 
@@ -800,25 +800,30 @@ impl Drop for IncomingFile {
     }
 }
 
-struct StoredFile {
-    path: PathBuf,
-    bytes: u64,
+pub(crate) struct StoredFile {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
 }
 
-async fn stored_files(directory: &Path) -> std::io::Result<Vec<StoredFile>> {
-    let mut entries = match tokio::fs::read_dir(directory).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
+pub(crate) async fn stored_files(directory: &Path) -> std::io::Result<Vec<StoredFile>> {
     let mut files = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        let metadata = entry.metadata().await?;
-        if metadata.is_file() {
-            files.push(StoredFile {
-                path: entry.path(),
-                bytes: metadata.len(),
-            });
+    let mut unread_directories = vec![directory.to_path_buf()];
+    while let Some(unread_directory) = unread_directories.pop() {
+        let mut entries = match tokio::fs::read_dir(&unread_directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let metadata = entry.metadata().await?;
+            if metadata.is_dir() {
+                unread_directories.push(entry.path());
+            } else if metadata.is_file() {
+                files.push(StoredFile {
+                    path: entry.path(),
+                    bytes: metadata.len(),
+                });
+            }
         }
     }
     Ok(files)
@@ -1016,16 +1021,46 @@ async fn read_request_body(body: Body, payload: &PayloadMode) -> Result<Bytes, S
 #[derive(Clone)]
 struct ObjectTarget {
     key: String,
-    file_name: String,
+    relative_key: String,
     staging: PathBuf,
     parts: PathBuf,
 }
 
-async fn existing_file_size(path: &Path) -> std::io::Result<Option<u64>> {
+async fn staged_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, S3Error> {
     match tokio::fs::metadata(path).await {
-        Ok(metadata) => Ok(Some(metadata.len())),
+        Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        Err(error) => Err(internal_error("reading the uploaded files failed", error)),
+    }
+}
+
+fn key_conflict(target: &ObjectTarget, file: &Path) -> S3Error {
+    // s3 stores a key `a` beside a key `a/b`, and a file system has no such pair
+    s3_error(
+        StatusCode::BAD_REQUEST,
+        "ObjectKeyConflict",
+        format!(
+            "{}: {} would be both a file and a directory of this upload",
+            target.key,
+            slash_separated(file)
+        ),
+    )
+}
+
+async fn earlier_copy_bytes(target: &ObjectTarget) -> Result<Option<u64>, S3Error> {
+    let relative_key = Path::new(&target.relative_key);
+    let mut top_down: Vec<&Path> = relative_key.ancestors().skip(1).collect();
+    top_down.reverse();
+    for directory in top_down {
+        match staged_metadata(&target.staging.join(directory)).await? {
+            Some(metadata) if metadata.is_file() => return Err(key_conflict(target, directory)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    match staged_metadata(&target.staging.join(relative_key)).await? {
+        Some(metadata) if metadata.is_dir() => Err(key_conflict(target, relative_key)),
+        earlier_copy => Ok(earlier_copy.map(|metadata| metadata.len())),
     }
 }
 
@@ -1034,12 +1069,14 @@ async fn move_into_staging(
     target: &ObjectTarget,
     ledger: &StagedLedger,
 ) -> Result<(), S3Error> {
-    let destination = target.staging.join(&target.file_name);
-    let replaced_file_size = async {
-        tokio::fs::create_dir_all(&target.staging).await?;
-        let replaced_file_size = existing_file_size(&destination).await?;
-        incoming.store_as(&destination).await?;
-        Ok::<Option<u64>, std::io::Error>(replaced_file_size)
+    let replaced_file_size = earlier_copy_bytes(target).await?;
+    let destination = target.staging.join(&target.relative_key);
+    let directory = destination
+        .parent()
+        .expect("a file below the staging directory has a parent");
+    async {
+        tokio::fs::create_dir_all(directory).await?;
+        incoming.store_as(&destination).await
     }
     .await
     .map_err(|error| internal_error("storing the uploaded file failed", error))?;
@@ -1059,9 +1096,7 @@ async fn put_object(
     if headers.contains_key("x-amz-copy-source") {
         return Err(not_implemented("CopyObject"));
     }
-    let earlier_copy = existing_file_size(&target.staging.join(&target.file_name))
-        .await
-        .map_err(|error| internal_error("reading the uploaded files failed", error))?;
+    let earlier_copy = earlier_copy_bytes(target).await?;
     let mut reservation = Reservation::new(Arc::clone(ledger), earlier_copy.unwrap_or(0));
     if !reservation.try_add_file(u64::from(earlier_copy.is_some())) {
         return Err(too_many_files(ledger));
@@ -1091,7 +1126,7 @@ async fn multipart_session(target: &ObjectTarget, upload_id: &str) -> Result<Pat
     let upload_id = Uuid::try_parse(upload_id).map_err(|_| no_such_upload())?;
     let session = target.parts.join(upload_id.simple().to_string());
     match tokio::fs::read_to_string(session.join(MULTIPART_KEY_FILE)).await {
-        Ok(file_name) if file_name == target.file_name => Ok(session),
+        Ok(relative_key) if relative_key == target.relative_key => Ok(session),
         Ok(_) => Err(no_such_upload()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(no_such_upload()),
         Err(error) => Err(internal_error("reading the multipart upload failed", error)),
@@ -1117,12 +1152,12 @@ async fn create_multipart_upload(
     }
     let upload_id = Uuid::new_v4().simple().to_string();
     let session = target.parts.join(&upload_id);
-    let file_name = target.file_name.clone();
+    let relative_key = target.relative_key.clone();
     let opened_ledger = Arc::clone(ledger);
     run_past_disconnect(async move {
         let created = async {
             tokio::fs::create_dir_all(&session).await?;
-            tokio::fs::write(session.join(MULTIPART_KEY_FILE), &file_name).await
+            tokio::fs::write(session.join(MULTIPART_KEY_FILE), &relative_key).await
         }
         .await;
         let Err(error) = created else {
@@ -1316,13 +1351,10 @@ async fn claim_session(
         ));
     }
 
-    let (usage, earlier_copy) = async {
-        let usage = session_usage(&session).await?;
-        let earlier_copy = existing_file_size(&target.staging.join(&target.file_name)).await?;
-        Ok::<_, std::io::Error>((usage, earlier_copy))
-    }
-    .await
-    .map_err(|error| internal_error("reading the multipart upload failed", error))?;
+    let usage = session_usage(&session)
+        .await
+        .map_err(|error| internal_error("reading the multipart upload failed", error))?;
+    let earlier_copy = earlier_copy_bytes(target).await?;
     let mut reservation =
         Reservation::new(Arc::clone(ledger), usage.bytes + earlier_copy.unwrap_or(0));
     if !reservation.try_add(total_bytes) {
@@ -1456,6 +1488,17 @@ fn query_parameters(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn stays_in_its_upload(relative_key: &str) -> bool {
+    let steps_are_file_names = relative_key
+        .split('/')
+        .all(|step| checked_file_name(step).is_ok());
+    // windows joins a path that starts with a drive letter as an absolute path
+    let has_no_drive = Path::new(relative_key)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)));
+    steps_are_file_names && has_no_drive
+}
+
 async fn serve(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -1468,20 +1511,20 @@ async fn serve(
     let payload = payload_mode(&headers)?;
 
     let prefix = upload_prefix(upload.asset_id);
-    let file_name = key
+    let relative_key = key
         .strip_prefix(&prefix)
-        .filter(|name| checked_file_name(name).is_ok())
+        .filter(|relative_key| stays_in_its_upload(relative_key))
         .ok_or_else(|| {
             s3_error(
                 StatusCode::FORBIDDEN,
                 "AccessDenied",
-                format!("{key}: these credentials write a file name directly under {prefix}"),
+                format!("{key}: these credentials write files under {prefix}, with no empty, . or .. step in the key"),
             )
         })?
         .to_string();
     let target = ObjectTarget {
         key: key.clone(),
-        file_name,
+        relative_key,
         staging: staging_dir(&state.data_dir, upload.asset_id),
         parts: parts_dir(&state.data_dir, upload.asset_id),
     };
@@ -1794,6 +1837,8 @@ mod tests {
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::create_dir_all(&session).unwrap();
         std::fs::write(staging.join("cloud.ply"), [0u8; 10]).unwrap();
+        std::fs::create_dir(staging.join("textures")).unwrap();
+        std::fs::write(staging.join("textures/wall.png"), [0u8; 3]).unwrap();
         std::fs::write(session.join("00001-etag"), [0u8; 20]).unwrap();
         std::fs::write(session.join(MULTIPART_KEY_FILE), [0u8; 5]).unwrap();
         std::fs::write(parts.join("cut-off.incoming"), [0u8; 40]).unwrap();
@@ -1801,8 +1846,8 @@ mod tests {
         assert_eq!(
             staged_usage_on_disk(&staging, &parts).await.unwrap(),
             StagedUsage {
-                bytes: 30,
-                files: 2,
+                bytes: 33,
+                files: 3,
                 sessions: 1,
             }
         );
@@ -1829,7 +1874,7 @@ mod tests {
     fn target_in(dir: &Path) -> ObjectTarget {
         ObjectTarget {
             key: "sources/7/cloud.ply".to_string(),
-            file_name: "cloud.ply".to_string(),
+            relative_key: "cloud.ply".to_string(),
             staging: dir.join("staging"),
             parts: dir.join("parts"),
         }
@@ -2016,7 +2061,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            std::fs::read(target.staging.join(&target.file_name)).unwrap(),
+            std::fs::read(target.staging.join(&target.relative_key)).unwrap(),
             b"body"
         );
 
@@ -2053,7 +2098,7 @@ mod tests {
         let refused = complete(&target, &refused_upload, &[(1, etag.as_str())], &ledger).await;
         assert_eq!(refused.unwrap_err().code, "EntityTooLarge");
         assert!(incoming_files(&target.parts).is_empty());
-        assert!(!target.staging.join(&target.file_name).exists());
+        assert!(!target.staging.join(&target.relative_key).exists());
         multipart_session(&target, &refused_upload).await.unwrap();
 
         drop(other_join);
@@ -2077,7 +2122,7 @@ mod tests {
         ));
         let put_empty = |file_name: &str| {
             let named = ObjectTarget {
-                file_name: file_name.to_string(),
+                relative_key: file_name.to_string(),
                 ..target.clone()
             };
             let ledger = Arc::clone(&ledger);
@@ -2215,7 +2260,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let stored = target.staging.join(&target.file_name);
+        let stored = target.staging.join(&target.relative_key);
         wait_until(|| stored.exists() && !joining.exists()).await;
 
         assert_eq!(reserved_during_the_join, 10);
