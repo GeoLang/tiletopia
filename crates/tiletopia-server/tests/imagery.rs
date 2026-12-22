@@ -88,17 +88,6 @@ async fn upload_refused(state: &Arc<AppState>, parts: &[Part<'_>]) -> String {
 }
 
 async fn fetch(state: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
-    // map libraries send no Authorization header
-    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
-    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, bytes.to_vec())
-}
-
-async fn fetch_as_owner(state: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
     let request = Request::builder()
         .uri(uri)
         .header("authorization", format!("Bearer {}", editor()))
@@ -213,7 +202,7 @@ const ALPS: TiffPlacement = TiffPlacement {
 };
 
 #[tokio::test]
-async fn a_gdal_cog_upload_serves_correct_pixels_to_an_anonymous_client() {
+async fn a_gdal_cog_upload_serves_correct_pixels() {
     let state = test_state().await;
     let asset = upload_created(&state, &[("file", Some("ortho.tif"), GDAL_COG.to_vec())]).await;
     assert_eq!(asset["asset_type"], "imagery");
@@ -1240,9 +1229,10 @@ async fn tilejson_describes_the_layer() {
     let tilejson: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(tilejson["tilejson"], "3.0.0");
     assert_eq!(tilejson["name"], "ortho.tif");
+    let key = asset["tile_key"].as_str().unwrap();
     assert_eq!(
         tilejson["tiles"][0],
-        format!("/api/v1/assets/{id}/imagery/{{z}}/{{x}}/{{y}}.png")
+        format!("/api/v1/assets/{id}/imagery/{{z}}/{{x}}/{{y}}.png?tile_key={key}")
     );
     assert_eq!(tilejson["minzoom"], 0);
     // a 0.001 degree pixel is 111 m, and z11 has 76 m pixels at the equator
@@ -1267,7 +1257,7 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
     let state = test_state().await;
     let asset = upload_created(&state, &[("file", Some("ortho.tif"), GDAL_COG.to_vec())]).await;
     let id = asset_id(&asset);
-    let (status, body) = fetch_as_owner(&state, &format!("/v1/assets/{id}/endpoint")).await;
+    let (status, body) = fetch(&state, &format!("/v1/assets/{id}/endpoint")).await;
     assert_eq!(status, StatusCode::OK);
     let endpoint: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(endpoint["type"], "IMAGERY");
@@ -1276,7 +1266,8 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
     let url = endpoint["options"]["url"].as_str().unwrap();
     assert!(
         url.ends_with(&format!(
-            "/api/v1/assets/{id}/imagery/{{z}}/{{x}}/{{y}}.png"
+            "/api/v1/assets/{id}/imagery/{{z}}/{{x}}/{{y}}.png?tile_key={}",
+            asset["tile_key"].as_str().unwrap()
         )),
         "{url}"
     );
@@ -1286,7 +1277,7 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
     let north = endpoint["options"]["rectangle"]["north"].as_f64().unwrap();
     assert!((north - 47.0_f64.to_radians()).abs() < 1e-9);
 
-    let (status, body) = fetch_as_owner(&state, &format!("/v1/assets/{id}")).await;
+    let (status, body) = fetch(&state, &format!("/v1/assets/{id}")).await;
     assert_eq!(status, StatusCode::OK);
     let ion_asset: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(ion_asset["type"], "IMAGERY");
@@ -1295,7 +1286,7 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
 
     // IonImageryProvider.fromAssetId takes only the number the asset list hands out
     let ion_id = ion_asset["id"].as_i64().unwrap();
-    let (status, body) = fetch_as_owner(&state, &format!("/v1/assets/{ion_id}/endpoint")).await;
+    let (status, body) = fetch(&state, &format!("/v1/assets/{ion_id}/endpoint")).await;
     assert_eq!(status, StatusCode::OK);
     let by_number: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(by_number, endpoint);
@@ -1769,7 +1760,7 @@ async fn a_tiling_request_leaves_ready_imagery_ready() {
     let error = failed_tiling_job_error(&state, &id).await;
     assert!(error.contains("not tiled"), "{error}");
 
-    let (_, body) = fetch_as_owner(&state, &format!("/v1/assets/{id}")).await;
+    let (_, body) = fetch(&state, &format!("/v1/assets/{id}")).await;
     let ion_asset: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(ion_asset["status"], "COMPLETE");
 }
@@ -1967,7 +1958,8 @@ async fn wmts_capabilities_describe_the_layer_its_bounds_and_tile_limits() {
     let template = resource.attribute("template");
     assert!(
         template.ends_with(&format!(
-            "/api/v1/assets/{id}/imagery/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.png"
+            "/api/v1/assets/{id}/imagery/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.png?tile_key={}",
+            asset["tile_key"].as_str().unwrap()
         )),
         "{template}"
     );
@@ -2121,7 +2113,10 @@ async fn tms_counts_rows_from_the_south() {
         assert_eq!(tile_set.attribute("order"), z.to_string());
         let href = tile_set.attribute("href");
         assert!(
-            href.ends_with(&format!("/api/v1/assets/{id}/imagery/tms/{z}")),
+            href.ends_with(&format!(
+                "/api/v1/assets/{id}/imagery/tms?tile_key={}&tile=/{z}",
+                asset["tile_key"].as_str().unwrap()
+            )),
             "{href}"
         );
         assert!(href.starts_with(common::TEST_ION_BASE_URL), "{href}");
@@ -2146,6 +2141,9 @@ async fn tms_counts_rows_from_the_south() {
     )
     .await;
     assert_eq!(tms, xyz);
+    let appended = format!("{}/{x}/{tms_y}.png", tile_sets[11].attribute("href"));
+    let path = appended.strip_prefix(common::TEST_ION_BASE_URL).unwrap();
+    assert_eq!(fetch(&state, path).await.1, xyz, "{path}");
     assert_eq!(pixel_of(&tms, col, row), opaque(RED));
 }
 

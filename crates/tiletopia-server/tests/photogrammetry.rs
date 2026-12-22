@@ -522,6 +522,7 @@ async fn a_photo_set_job_without_node_odm_fails_naming_the_variable() {
         description: String::new(),
         tags: vec![],
         owner_id: None,
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&asset).await.unwrap();
     state
@@ -789,6 +790,7 @@ async fn a_restart_fails_jobs_left_running_and_a_re_tile_recovers_the_asset() {
         description: String::new(),
         tags: vec![],
         owner_id: None,
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&imagery).await.unwrap();
     state

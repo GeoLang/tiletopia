@@ -4,7 +4,7 @@ use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, State},
     http::{StatusCode, header},
     response::{IntoResponse, Json, Response},
@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::analysis_tiles::{
     CHUNK_BUDGET_BYTES, MAX_ZOOM, MERCATOR_MAX_LAT, WEB_MERCATOR_EXTENT, mercator_x, mercator_y,
 };
+use crate::asset_tiles::LinkKey;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::http_cache::CachePolicy;
 #[cfg(feature = "jp2")]
@@ -2068,7 +2069,7 @@ pub(crate) async fn tile_png_response(
     let headers = [
         (
             header::CACHE_CONTROL,
-            CachePolicy::tile().cache_control_header(),
+            CachePolicy::asset_tile().cache_control_header(),
         ),
         (header::CONTENT_TYPE, "image/png".to_string()),
     ];
@@ -2077,6 +2078,7 @@ pub(crate) async fn tile_png_response(
 
 async fn imagery_tilejson(
     State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, Refusal> {
     let asset = state
@@ -2094,16 +2096,12 @@ async fn imagery_tilejson(
         "name": asset.name,
         "scheme": "xyz",
         "format": "png",
-        "tiles": [tile_template(id)],
+        "tiles": [link_key.append_to(&tile_template(id))],
         "minzoom": 0,
         "maxzoom": manifest.max_zoom,
         "bounds": manifest.bounds_degrees,
     });
-    let cache_control = [(
-        header::CACHE_CONTROL,
-        CachePolicy::metadata().cache_control_header(),
-    )];
-    Ok((cache_control, Json(tilejson)).into_response())
+    Ok(Json(tilejson).into_response())
 }
 
 #[cfg(test)]

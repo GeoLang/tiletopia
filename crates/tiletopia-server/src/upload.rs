@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tiletopia_core::glb_writer::MeshCompression;
 use uuid::Uuid;
 
+use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::ModelPlacement;
@@ -357,6 +358,7 @@ async fn store_upload(
         description: String::new(),
         tags: vec![],
         owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
+        tile_access: TileAccess::private(),
     };
 
     if state.db.create_asset(&asset).await.is_err() {

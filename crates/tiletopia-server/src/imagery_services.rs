@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -12,10 +12,11 @@ use axum::{
 use geoplumb::tile::{TILE_PX, XyzTile};
 use geoplumb::window::Bbox;
 use quick_xml::escape::escape;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::analysis_tiles::WEB_MERCATOR_EXTENT;
-use crate::http_cache::CachePolicy;
+use crate::asset_tiles::LinkKey;
 use crate::imagery::{self, ImageryManifest};
 use crate::terrain_api::Refusal;
 use crate::{AppState, Asset};
@@ -36,6 +37,7 @@ pub fn imagery_service_routes() -> Router<Arc<AppState>> {
             "/api/v1/assets/{id}/imagery/tms/tilemapresource.xml",
             get(tms_tile_map),
         )
+        .route("/api/v1/assets/{id}/imagery/tms", get(tms_query_tile))
         .route("/api/v1/assets/{id}/imagery/tms/{z}/{x}/{y}", get(tms_tile))
 }
 
@@ -58,14 +60,7 @@ async fn imagery_asset(state: &AppState, id: Uuid) -> Result<(Asset, ImageryMani
 }
 
 fn xml_response(content_type: &str, body: String) -> Response {
-    let headers = [
-        (header::CONTENT_TYPE, content_type.to_string()),
-        (
-            header::CACHE_CONTROL,
-            CachePolicy::metadata().cache_control_header(),
-        ),
-    ];
-    (headers, body).into_response()
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -272,6 +267,7 @@ impl KvpRequest {
 
 async fn wmts_kvp(
     State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
     Path(id): Path<Uuid>,
     Query(query): Query<Vec<(String, String)>>,
 ) -> Result<Response, Refusal> {
@@ -283,7 +279,7 @@ async fn wmts_kvp(
             request.check_accepted_versions()?;
             Ok(xml_response(
                 "application/xml",
-                capabilities_document(&state.ion_base_url, id, &asset.name, &manifest),
+                capabilities_document(&state.ion_base_url, &link_key, id, &asset.name, &manifest),
             ))
         }
         "GetTile" => {
@@ -301,21 +297,31 @@ async fn wmts_kvp(
 
 async fn wmts_capabilities(
     State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, Refusal> {
     let (asset, manifest) = imagery_asset(&state, id).await?;
     Ok(xml_response(
         "application/xml",
-        capabilities_document(&state.ion_base_url, id, &asset.name, &manifest),
+        capabilities_document(&state.ion_base_url, &link_key, id, &asset.name, &manifest),
     ))
 }
 
-fn kvp_operation(name: &str, service_url: &str) -> String {
+// ogc 07-057r7 table 29: a KVP client adds name=value pairs right after the href
+fn kvp_endpoint(service_url: &str) -> String {
+    match service_url.contains('?') {
+        true => format!("{service_url}&amp;"),
+        false => format!("{service_url}?"),
+    }
+}
+
+fn kvp_operation(name: &str, link_key: &LinkKey, service_url: &str) -> String {
+    let endpoint = kvp_endpoint(&link_key.append_to(service_url));
     format!(
         r#"    <ows:Operation name="{name}">
       <ows:DCP>
         <ows:HTTP>
-          <ows:Get xlink:href="{service_url}?">
+          <ows:Get xlink:href="{endpoint}">
             <ows:Constraint name="GetEncoding">
               <ows:AllowedValues>
                 <ows:Value>KVP</ows:Value>
@@ -331,6 +337,7 @@ fn kvp_operation(name: &str, service_url: &str) -> String {
 
 fn capabilities_document(
     ion_base_url: &str,
+    link_key: &LinkKey,
     id: Uuid,
     name: &str,
     manifest: &ImageryManifest,
@@ -340,7 +347,11 @@ fn capabilities_document(
     let title = escape(name);
     let imagery_url = imagery_url(ion_base_url, id);
     let service_url = format!("{imagery_url}/wmts");
-    let tile_template = format!("{ion_base_url}{}", imagery::tile_template(id))
+    let capabilities_url = link_key.append_to(&format!(
+        "{service_url}/{WMTS_VERSION}/WMTSCapabilities.xml"
+    ));
+    let tile_template = link_key
+        .append_to(&format!("{ion_base_url}{}", imagery::tile_template(id)))
         .replace("{z}", "{TileMatrix}")
         .replace("{x}", "{TileCol}")
         .replace("{y}", "{TileRow}");
@@ -377,8 +388,8 @@ fn capabilities_document(
             -WEB_MERCATOR_EXTENT
         ));
     }
-    let get_capabilities = kvp_operation("GetCapabilities", &service_url);
-    let get_tile = kvp_operation("GetTile", &service_url);
+    let get_capabilities = kvp_operation("GetCapabilities", link_key, &service_url);
+    let get_tile = kvp_operation("GetTile", link_key, &service_url);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd" version="{WMTS_VERSION}">
@@ -414,7 +425,7 @@ fn capabilities_document(
       <WellKnownScaleSet>urn:ogc:def:wkss:OGC:1.0:GoogleMapsCompatible</WellKnownScaleSet>
 {matrices}    </TileMatrixSet>
   </Contents>
-  <ServiceMetadataURL xlink:href="{service_url}/{WMTS_VERSION}/WMTSCapabilities.xml"/>
+  <ServiceMetadataURL xlink:href="{capabilities_url}"/>
 </Capabilities>
 "#
     )
@@ -422,17 +433,19 @@ fn capabilities_document(
 
 async fn tms_tile_map(
     State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, Refusal> {
     let (asset, manifest) = imagery_asset(&state, id).await?;
     Ok(xml_response(
         "text/xml",
-        tile_map_document(&state.ion_base_url, id, &asset.name, &manifest),
+        tile_map_document(&state.ion_base_url, &link_key, id, &asset.name, &manifest),
     ))
 }
 
 fn tile_map_document(
     ion_base_url: &str,
+    link_key: &LinkKey,
     id: Uuid,
     name: &str,
     manifest: &ImageryManifest,
@@ -442,8 +455,9 @@ fn tile_map_document(
     let footprint = manifest.mercator_footprint();
     let tile_sets: String = (0..=manifest.max_zoom)
         .map(|z| {
+            let href = link_key.tms_tile_set_url(&tms_url, z);
             format!(
-                r#"    <TileSet href="{tms_url}/{z}" units-per-pixel="{}" order="{z}"/>
+                r#"    <TileSet href="{href}" units-per-pixel="{}" order="{z}"/>
 "#,
                 level_resolution(z)
             )
@@ -491,8 +505,33 @@ async fn tms_tile(
     State(state): State<Arc<AppState>>,
     Path((id, z, x, tms_y)): Path<(Uuid, String, String, String)>,
 ) -> Result<Response, Refusal> {
-    let (_, manifest) = imagery_asset(&state, id).await?;
-    let Some(tile) = tms_tile_inside_limits(&manifest, &z, &x, &tms_y) else {
+    tms_tile_response(&state, id, [&z, &x, &tms_y]).await
+}
+
+#[derive(Deserialize)]
+struct TmsTileQuery {
+    tile: String,
+}
+
+async fn tms_query_tile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(TmsTileQuery { tile }): Query<TmsTileQuery>,
+) -> Result<Response, Refusal> {
+    let steps: Vec<&str> = tile.trim_start_matches('/').split('/').collect();
+    let &[z, x, tms_y] = steps.as_slice() else {
+        return Err(StatusCode::BAD_REQUEST.into_response().into());
+    };
+    tms_tile_response(&state, id, [z, x, tms_y]).await
+}
+
+async fn tms_tile_response(
+    state: &AppState,
+    id: Uuid,
+    [z, x, tms_y]: [&str; 3],
+) -> Result<Response, Refusal> {
+    let (_, manifest) = imagery_asset(state, id).await?;
+    let Some(tile) = tms_tile_inside_limits(&manifest, z, x, tms_y) else {
         let body = r#"<?xml version="1.0" encoding="UTF-8"?>
 <TileMapServerError>
   <Message>The requested tile is outside the zoom levels or the bounding box that tilemapresource.xml lists.</Message>
@@ -506,7 +545,7 @@ async fn tms_tile(
             .into_response()
             .into());
     };
-    imagery::tile_png_response(&state, id, tile).await
+    imagery::tile_png_response(state, id, tile).await
 }
 
 #[cfg(test)]

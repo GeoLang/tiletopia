@@ -319,6 +319,7 @@ async fn get_endpoint(
         .ok_or_else(|| ion_error(StatusCode::NOT_FOUND, format!("no asset {id}")))?;
 
     let base_url = &state.ion_base_url;
+    let link_key = asset.tile_access.link_key();
     let url = match asset.asset_type {
         // CesiumTerrainProvider appends layer.json to whatever url arrives
         // here, so it has to be the directory of a quantized-mesh bundle. A
@@ -353,7 +354,8 @@ async fn get_endpoint(
                         ),
                     )
                 })?;
-            let url = format!("{base_url}{}", imagery::tile_template(asset.id));
+            let url =
+                link_key.append_to(&format!("{base_url}{}", imagery::tile_template(asset.id)));
             let options = json!({
                 "url": url,
                 "maximumLevel": manifest.max_zoom,
@@ -375,7 +377,7 @@ async fn get_endpoint(
 
     Ok(Json(IonEndpoint {
         endpoint_type: map_asset_type(&asset.asset_type),
-        url,
+        url: link_key.append_to(&url),
         access_token: String::new(),
         attributions: Vec::new(),
         external_type: None,

@@ -96,6 +96,7 @@ async fn seed_asset(
             description: String::new(),
             tags: Vec::new(),
             owner_id: owner.map(str::to_string),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();
@@ -182,7 +183,7 @@ async fn a_key_in_the_query_reads_only_the_assets_it_names() {
         endpoint.json()["url"]
             .as_str()
             .unwrap()
-            .ends_with(&format!("/api/v1/assets/{named}/tileset.json"))
+            .contains(&format!("/api/v1/assets/{named}/tileset.json?tile_key="))
     );
 
     for uri in [
@@ -472,77 +473,488 @@ fn seed_bundle(state: &Arc<AppState>, name: &str) {
     write_file(dir.join("0/0/0.terrain"), b"tile bytes");
 }
 
-#[tokio::test]
-async fn tile_routes_answer_with_no_header() {
-    let state = test_state().await;
-    let (tiled, _) = seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
+const TILESET: &str = r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/0.pnts"},"children":[
+    {"content":{"uri":"data/RC0000.glb"}},{"content":{"uri":"ifc-pieces/0/tileset.json"}}]}}"#;
+const CHILD_TILESET: &str =
+    r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/037.glb"}}}"#;
+
+struct TileAssets {
+    tiled: Uuid,
+    imagery: Uuid,
+    czml: Uuid,
+    terrain: Uuid,
+}
+
+impl TileAssets {
+    fn urls(&self) -> Vec<(Uuid, String)> {
+        let Self {
+            tiled,
+            imagery,
+            czml,
+            terrain,
+        } = *self;
+        let mut urls = Vec::new();
+        for path in [
+            "tileset.json",
+            "tiles/0.pnts",
+            "data/RC0000.glb",
+            "ifc-pieces/0/tileset.json",
+            "ifc-pieces/0/tiles/037.glb",
+            "ifc-pieces/1/mesh-batches/0/tiles/0.glb",
+            "mesh-batches/2/tiles/01.glb",
+        ] {
+            urls.push((tiled, format!("/api/v1/assets/{tiled}/{path}")));
+        }
+        for path in [
+            "tilejson.json",
+            "0/0/0.png",
+            "wmts?SERVICE=WMTS&REQUEST=GetCapabilities",
+            "wmts/1.0.0/WMTSCapabilities.xml",
+            "tms/tilemapresource.xml",
+            "tms/0/0/0.png",
+            "tms?tile=/0/0/0.png",
+        ] {
+            urls.push((imagery, format!("/api/v1/assets/{imagery}/imagery/{path}")));
+        }
+        urls.push((czml, format!("/api/v1/assets/{czml}/czml")));
+        for path in ["layer.json", "0/0/0.terrain"] {
+            urls.push((terrain, format!("/api/v1/terrain/bundles/{terrain}/{path}")));
+        }
+        urls
+    }
+}
+
+async fn seed_tile_assets(state: &Arc<AppState>) -> TileAssets {
+    let (tiled, _) = seed_asset(state, Some(OWNER), AssetType::Model).await;
     let asset_dir = state.data_dir.join(tiled.to_string());
+    write_file(asset_dir.join("tileset.json"), TILESET.as_bytes());
     write_file(
-        asset_dir.join("tileset.json"),
-        br#"{"asset":{"version":"1.1"}}"#,
+        asset_dir.join("ifc-pieces/0/tileset.json"),
+        CHILD_TILESET.as_bytes(),
     );
-    write_file(asset_dir.join("tiles/0.pnts"), b"tile bytes");
-    write_file(asset_dir.join("data/RC0000.glb"), b"tile bytes");
+    for path in [
+        "tiles/0.pnts",
+        "data/RC0000.glb",
+        "ifc-pieces/0/tiles/037.glb",
+        "ifc-pieces/1/mesh-batches/0/tiles/0.glb",
+        "mesh-batches/2/tiles/01.glb",
+    ] {
+        write_file(asset_dir.join(path), b"tile bytes");
+    }
+    let imagery = upload(state, "ortho.tif", GDAL_COG).await;
+    let czml = upload(state, "scene.czml", CZML_DOCUMENT).await;
+    let (terrain, _) = seed_asset(state, Some(OWNER), AssetType::Terrain).await;
+    seed_bundle(state, &terrain.to_string());
+    TileAssets {
+        tiled,
+        imagery,
+        czml,
+        terrain,
+    }
+}
 
-    let imagery = upload(&state, "ortho.tif", GDAL_COG).await;
-    let czml = upload(&state, "scene.czml", CZML_DOCUMENT).await;
+async fn tile_key(state: &Arc<AppState>, id: Uuid) -> String {
+    let answer = get(state, &format!("/api/v1/assets/{id}"), Some(&owner_token())).await;
+    answer.json()["tile_key"].as_str().unwrap().to_string()
+}
 
+fn with_key(url: &str, key: &str) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}tile_key={key}")
+}
+
+async fn change_tile_access(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    bearer: &str,
+    body: &str,
+) -> Answer {
+    let response = router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    Answer {
+        status: response.status(),
+        cache_control: None,
+        vary: None,
+        bytes: axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    }
+}
+
+async fn assert_refused(state: &Arc<AppState>, uri: &str, bearer: Option<&str>) {
+    let answer = get(state, uri, bearer).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{uri}");
+    assert!(answer.bytes.is_empty(), "{uri}");
+    assert!(answer.cache_control.unwrap().contains("no-store"), "{uri}");
+}
+
+async fn assert_readable(state: &Arc<AppState>, uri: &str, bearer: Option<&str>) -> Answer {
+    let answer = get(state, uri, bearer).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{uri}: {}",
+        String::from_utf8_lossy(&answer.bytes)
+    );
+    let cache_control = answer.cache_control.as_deref().unwrap();
+    assert!(
+        cache_control.contains("private") || cache_control.contains("no-store"),
+        "{uri}: {cache_control}"
+    );
+    assert!(
+        !cache_control.contains("s-maxage"),
+        "{uri}: {cache_control}"
+    );
+    answer
+}
+
+#[tokio::test]
+async fn an_assets_tiles_open_for_its_key_its_owner_and_an_admin_only() {
+    let state = test_state().await;
+    let assets = seed_tile_assets(&state).await;
+    let missing = Uuid::new_v4();
+
+    for (id, url) in assets.urls() {
+        let key = tile_key(&state, id).await;
+        let mut key_of_another_asset = String::new();
+        for (other, _) in assets.urls() {
+            if other != id {
+                key_of_another_asset = tile_key(&state, other).await;
+            }
+        }
+        assert_refused(&state, &url, None).await;
+        assert_refused(&state, &url, Some(&other_token())).await;
+        assert_refused(&state, &url, Some("not-a-token")).await;
+        assert_refused(&state, &with_key(&url, ""), None).await;
+        assert_refused(&state, &with_key(&url, &key_of_another_asset), None).await;
+        assert_refused(&state, &format!("{}0", with_key(&url, &key)), None).await;
+        assert_refused(
+            &state,
+            &with_key(&url, &key).replace("tile_key", "access_token"),
+            None,
+        )
+        .await;
+        let missing_url = url.replace(&id.to_string(), &missing.to_string());
+        assert_refused(&state, &missing_url, Some(&admin_token())).await;
+
+        assert_readable(&state, &with_key(&url, &key), None).await;
+        assert_readable(&state, &with_key(&url, &key), Some("")).await;
+        assert_readable(&state, &url, Some(&owner_token())).await;
+        assert_readable(&state, &url, Some(&admin_token())).await;
+    }
+}
+
+#[tokio::test]
+async fn a_percent_encoded_or_unhyphenated_asset_id_does_not_skip_the_check() {
+    let state = test_state().await;
     let (terrain, _) = seed_asset(&state, Some(OWNER), AssetType::Terrain).await;
     seed_bundle(&state, &terrain.to_string());
-
-    for uri in [
-        format!("/api/v1/assets/{tiled}/tileset.json"),
-        format!("/api/v1/assets/{tiled}/tiles/0.pnts"),
-        format!("/api/v1/assets/{tiled}/data/RC0000.glb"),
-        format!("/api/v1/assets/{imagery}/imagery/tilejson.json"),
-        format!("/api/v1/assets/{imagery}/imagery/0/0/0.png"),
-        format!("/api/v1/assets/{imagery}/imagery/wmts?SERVICE=WMTS&REQUEST=GetCapabilities"),
-        format!("/api/v1/assets/{imagery}/imagery/wmts/1.0.0/WMTSCapabilities.xml"),
-        format!("/api/v1/assets/{imagery}/imagery/tms/tilemapresource.xml"),
-        format!("/api/v1/assets/{imagery}/imagery/tms/0/0/0.png"),
-        format!("/api/v1/assets/{czml}/czml"),
-        format!("/api/v1/terrain/bundles/{terrain}/layer.json"),
-        format!("/api/v1/terrain/bundles/{terrain}/0/0/0.terrain"),
-        "/api/v1/terrain/layer.json".to_string(),
+    let name = terrain.to_string();
+    let encoded: String = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    for spelling in [
+        encoded,
+        name.to_uppercase(),
+        terrain.simple().to_string(),
+        name.replace('-', "%2D"),
     ] {
-        let answer = get(&state, &uri, None).await;
+        for file in ["layer.json", "0/0/0.terrain"] {
+            assert_refused(
+                &state,
+                &format!("/api/v1/terrain/bundles/{spelling}/{file}"),
+                None,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unscoped_tool_token_reads_no_tiles() {
+    use jsonwebtoken::{EncodingKey, Header, encode};
+
+    let state = test_state().await;
+    let assets = seed_tile_assets(&state).await;
+    let url = format!("/api/v1/assets/{}/tileset.json", assets.tiled);
+    let tool_token = |scope: &str| {
+        encode(
+            &Header::default(),
+            &json!({
+                "sub": OWNER,
+                "exp": jiff::Timestamp::now().as_second() + 300,
+                "token_use": "tool",
+                "scope": [scope],
+            }),
+            &EncodingKey::from_secret(common::signing_secret().as_bytes()).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_refused(&state, &url, Some(&tool_token("ptolemy:read"))).await;
+    assert_readable(&state, &url, Some(&tool_token("tiletopia:read"))).await;
+}
+
+#[tokio::test]
+async fn an_api_key_reads_the_tiles_of_the_assets_it_covers() {
+    let state = test_state().await;
+    let (covered, covered_ion_id) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
+    let (uncovered, _) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
+    for id in [covered, uncovered] {
+        let dir = state.data_dir.join(id.to_string());
+        write_file(dir.join("tileset.json"), TILESET.as_bytes());
+    }
+    let api_key = assets_key(&state, ADMIN, Some(&[covered_ion_id])).await;
+    let status = |id: Uuid, api_key: String| {
+        let state = Arc::clone(&state);
+        async move {
+            let request = Request::builder()
+                .uri(format!("/api/v1/assets/{id}/tileset.json"))
+                .header("X-Api-Key", api_key)
+                .body(Body::empty())
+                .unwrap();
+            router(state).oneshot(request).await.unwrap().status()
+        }
+    };
+    assert_eq!(status(covered, api_key.clone()).await, StatusCode::OK);
+    for id in [uncovered, Uuid::new_v4()] {
+        assert_eq!(status(id, api_key.clone()).await, StatusCode::NOT_FOUND);
         assert_eq!(
-            answer.status,
-            StatusCode::OK,
-            "{uri}: {}",
-            String::from_utf8_lossy(&answer.bytes)
+            status(id, "ttk_unknown".to_string()).await,
+            StatusCode::UNAUTHORIZED
         );
     }
 }
 
 #[tokio::test]
-async fn child_tilesets_of_a_split_model_answer_with_no_header() {
+async fn replacing_the_key_cuts_off_the_old_links() {
     let state = test_state().await;
-    let (tiled, _) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
-    let asset_dir = state.data_dir.join(tiled.to_string());
-    let children = [
-        "ifc-pieces/0/tileset.json",
-        "ifc-pieces/0/tiles/037.glb",
-        "ifc-pieces/1/mesh-batches/0/tileset.json",
-        "ifc-pieces/1/mesh-batches/0/tiles/0.glb",
-        "mesh-batches/2/tiles/01.glb",
-    ];
-    for child in children {
-        write_file(asset_dir.join(child), child.as_bytes());
+    let assets = seed_tile_assets(&state).await;
+    for (id, url) in assets.urls() {
+        let old_key = tile_key(&state, id).await;
+        let replace_uri = format!("/api/v1/assets/{id}/tile-key");
+        for (bearer, status) in [
+            (other_token(), StatusCode::NOT_FOUND),
+            (token(OWNER, "viewer"), StatusCode::FORBIDDEN),
+        ] {
+            let refusal = change_tile_access(&state, "POST", &replace_uri, &bearer, "").await;
+            assert_eq!(refusal.status, status);
+        }
+        assert_readable(&state, &with_key(&url, &old_key), None).await;
+
+        let replaced = change_tile_access(&state, "POST", &replace_uri, &owner_token(), "").await;
+        assert_eq!(replaced.status, StatusCode::OK);
+        let new_key = replaced.json()["tile_key"].as_str().unwrap().to_string();
+        assert_ne!(new_key, old_key);
+        assert_refused(&state, &with_key(&url, &old_key), None).await;
+        assert_readable(&state, &with_key(&url, &new_key), None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_public_asset_reads_anonymously_until_it_is_private_again() {
+    let state = test_state().await;
+    let assets = seed_tile_assets(&state).await;
+    for (id, url) in assets.urls() {
+        let key = tile_key(&state, id).await;
+        let uri = format!("/api/v1/assets/{id}");
+        let body = |public: bool| json!({ "public": public }).to_string();
+        let refusal = change_tile_access(&state, "PATCH", &uri, &other_token(), &body(true)).await;
+        assert_eq!(refusal.status, StatusCode::NOT_FOUND);
+        assert_refused(&state, &url, None).await;
+
+        let opened = change_tile_access(&state, "PATCH", &uri, &owner_token(), &body(true)).await;
+        assert_eq!(opened.json()["public"], true);
+        let answer = assert_readable(&state, &url, None).await;
+        assert!(
+            !String::from_utf8_lossy(&answer.bytes).contains(&key),
+            "{url}"
+        );
+
+        change_tile_access(&state, "PATCH", &uri, &owner_token(), &body(false)).await;
+        assert_refused(&state, &url, None).await;
+        assert_readable(&state, &with_key(&url, &key), None).await;
+    }
+}
+
+#[tokio::test]
+async fn the_tile_key_stays_out_of_the_audit_trail() {
+    let state = test_state().await;
+    let (id, _) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
+    let old_key = tile_key(&state, id).await;
+    let uri = with_key(&format!("/api/v1/assets/{id}/tile-key"), &old_key);
+    change_tile_access(&state, "POST", &uri, &owner_token(), "").await;
+    let new_key = tile_key(&state, id).await;
+
+    let trail = get(&state, "/api/v1/audit", Some(&admin_token())).await;
+    let text = String::from_utf8(trail.bytes).unwrap();
+    assert!(text.contains("tile-key"), "{text}");
+    assert!(
+        !text.contains(&old_key) && !text.contains(&new_key),
+        "{text}"
+    );
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let after = &text[text
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start} in {text}"))
+        + start.len()..];
+    &after[..after.find(end).unwrap()]
+}
+
+fn path_and_query(url: &str) -> String {
+    let uri: axum::http::Uri = url.replace("&amp;", "&").parse().unwrap();
+    uri.path_and_query().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_links_of_every_document_open_with_no_header() {
+    let state = test_state().await;
+    let TileAssets {
+        tiled,
+        imagery,
+        czml,
+        terrain,
+    } = seed_tile_assets(&state).await;
+
+    for bearer in [None, Some(owner_token())] {
+        let document = |id: Uuid, url: String| {
+            let state = Arc::clone(&state);
+            let bearer = bearer.clone();
+            async move {
+                let url = match bearer {
+                    Some(_) => url,
+                    None => with_key(&url, &tile_key(&state, id).await),
+                };
+                let answer = assert_readable(&state, &url, bearer.as_deref()).await;
+                String::from_utf8(answer.bytes).unwrap()
+            }
+        };
+
+        let base = format!("/api/v1/assets/{tiled}/");
+        let tileset: Value =
+            serde_json::from_str(&document(tiled, format!("{base}tileset.json")).await).unwrap();
+        let link = |pointer: &str| tileset.pointer(pointer).unwrap().as_str().unwrap();
+        assert_readable(
+            &state,
+            &format!("{base}{}", link("/root/content/uri")),
+            None,
+        )
+        .await;
+        let data = link("/root/children/0/content/uri");
+        assert_readable(&state, &format!("{base}{data}"), None).await;
+        let child = link("/root/children/1/content/uri");
+        let child_tileset = assert_readable(&state, &format!("{base}{child}"), None).await;
+        let grandchild = child_tileset.json()["root"]["content"]["uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_readable(&state, &format!("{base}ifc-pieces/0/{grandchild}"), None).await;
+
+        let base = format!("/api/v1/assets/{imagery}/imagery");
+        let zero = |template: &str| {
+            [
+                "{z}",
+                "{x}",
+                "{y}",
+                "{TileMatrix}",
+                "{TileCol}",
+                "{TileRow}",
+            ]
+            .iter()
+            .fold(template.to_string(), |url, name| url.replace(name, "0"))
+        };
+        let tilejson: Value =
+            serde_json::from_str(&document(imagery, format!("{base}/tilejson.json")).await)
+                .unwrap();
+        assert_readable(&state, &zero(tilejson["tiles"][0].as_str().unwrap()), None).await;
+
+        let capabilities =
+            document(imagery, format!("{base}/wmts/1.0.0/WMTSCapabilities.xml")).await;
+        let template = zero(between(&capabilities, "template=\"", "\""));
+        assert_readable(&state, &path_and_query(&template), None).await;
+        let metadata = between(&capabilities, "<ServiceMetadataURL xlink:href=\"", "\"");
+        assert_readable(&state, &path_and_query(metadata), None).await;
+        let endpoint = between(&capabilities, "<ows:Get xlink:href=\"", "\"");
+        let get_tile = format!(
+            "{endpoint}SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile&LAYER={imagery}&STYLE=default&FORMAT=image/png&TILEMATRIXSET=GoogleMapsCompatible&TILEMATRIX=0&TILEROW=0&TILECOL=0"
+        );
+        assert_readable(&state, &path_and_query(&get_tile), None).await;
+
+        let tile_map = document(imagery, format!("{base}/tms/tilemapresource.xml")).await;
+        let level_zero = between(&tile_map, "<TileSet href=\"", "\"");
+        assert_readable(
+            &state,
+            &path_and_query(&format!("{level_zero}/0/0.png")),
+            None,
+        )
+        .await;
+
+        let base = format!("/api/v1/terrain/bundles/{terrain}/");
+        let layer: Value =
+            serde_json::from_str(&document(terrain, format!("{base}layer.json")).await).unwrap();
+        let tile = zero(layer["tiles"][0].as_str().unwrap()).replace("{version}", "1.0.0");
+        assert_readable(&state, &format!("{base}{tile}"), None).await;
     }
 
-    for child in children {
-        let answer = get(&state, &format!("/api/v1/assets/{tiled}/{child}"), None).await;
-        assert_eq!(answer.status, StatusCode::OK, "{child}");
-        assert_eq!(answer.bytes, child.as_bytes(), "{child}");
+    for (id, layer_json) in [
+        (tiled, false),
+        (imagery, false),
+        (czml, false),
+        (terrain, true),
+    ] {
+        let endpoint = get(
+            &state,
+            &format!("/v1/assets/{id}/endpoint"),
+            Some(&owner_token()),
+        )
+        .await
+        .json();
+        let mut url = ["{z}", "{x}", "{y}"].iter().fold(
+            endpoint["url"].as_str().unwrap().to_string(),
+            |url, name| url.replace(name, "0"),
+        );
+        if layer_json {
+            url = url.replace("/?", "/layer.json?");
+        }
+        assert_readable(&state, &path_and_query(&url), None).await;
     }
-    let escape = get(
-        &state,
-        &format!("/api/v1/assets/{tiled}/ifc-pieces/..%2F..%2Fsecret"),
-        None,
-    )
-    .await;
-    assert_eq!(escape.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_shared_terrain_bundle_stays_anonymous_and_publicly_cached() {
+    let state = test_state().await;
+    seed_bundle(&state, "alps");
+    for file in ["layer.json", "0/0/0.terrain"] {
+        let answer = get(
+            &state,
+            &format!("/api/v1/terrain/bundles/alps/{file}"),
+            None,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{file}");
+        assert!(answer.cache_control.unwrap().contains("public"), "{file}");
+        assert!(!String::from_utf8_lossy(&answer.bytes).contains("tile_key"));
+    }
+}
+
+#[tokio::test]
+async fn a_child_path_cannot_leave_the_asset() {
+    let state = test_state().await;
+    let (tiled, _) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
+    let uri = format!("/api/v1/assets/{tiled}/ifc-pieces/..%2F..%2Fsecret");
+    let answer = get(&state, &uri, Some(&owner_token())).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
 }
 
 fn bundle_names(answer: &Answer) -> Vec<String> {

@@ -767,6 +767,7 @@ async fn only_an_uploading_asset_nothing_can_finish_is_failed() {
         description: String::new(),
         tags: Vec::new(),
         owner_id: None,
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&stranded).await.unwrap();
     let awaiting_files = created(&state, "3DTILES", "POINT_CLOUD").await;

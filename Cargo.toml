@@ -98,6 +98,7 @@ rand = "0.9"
 # HMAC signatures (webhooks)
 hmac = "0.12"
 sha2 = "0.10"
+subtle = "2.6"
 
 # Password hashing (argon2id), matching collecta
 argon2 = "0.6"

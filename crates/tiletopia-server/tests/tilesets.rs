@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tiletopia_server::db::{TilesetRecord, TilesetStatus};
 use tiletopia_server::map_tiles::martin_backend::MartinTileBackend;
 use tiletopia_server::tilesets::{
@@ -212,9 +212,9 @@ async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_delete
     // the TileJSON a client can actually use: this server's tile URL, the layer
     // list, the uploaded name, and none of the build's paths
     let tilejson = json(&state, &format!("/martin/{id}"), &editor).await;
-    assert_eq!(
-        tilejson["tiles"],
-        serde_json::json!([format!("/martin/{id}/{{z}}/{{x}}/{{y}}")]),
+    let tile_url = tilejson["tiles"][0].as_str().unwrap();
+    assert!(
+        tile_url.starts_with(&format!("/martin/{id}/{{z}}/{{x}}/{{y}}?tile_key=")),
         "{tilejson}"
     );
     assert_eq!(tilejson["name"], "city roads.geojson", "{tilejson}");
@@ -224,7 +224,7 @@ async fn a_geojson_upload_builds_an_archive_that_serves_tiles_until_it_is_delete
     );
     for text in strings_in(&tilejson) {
         assert!(
-            !text.starts_with('/') || text == format!("/martin/{id}/{{z}}/{{x}}/{{y}}"),
+            !text.starts_with('/') || text == tile_url,
             "an absolute path reached the client: {text}"
         );
     }
@@ -547,6 +547,7 @@ async fn register_tileset(state: &Arc<AppState>, owner: &str, name: &str) -> Str
         built_at: Some(jiff::Timestamp::now()),
         error: None,
         owner_id: owner.to_string(),
+        tile_key: tiletopia_server::asset_tiles::TileKey::generate(),
         started_at: None,
     };
     state.db.create_tileset(&record).await.unwrap();
@@ -648,6 +649,7 @@ async fn a_failed_build_leaves_no_half_written_archive() {
         built_at: None,
         error: None,
         owner_id: "tileset-editor".to_string(),
+        tile_key: tiletopia_server::asset_tiles::TileKey::generate(),
         started_at: None,
     };
     state.db.create_tileset(&record).await.unwrap();
@@ -738,12 +740,53 @@ async fn the_catalog_shows_an_operator_archive_to_everyone_and_a_tileset_to_its_
         sorted(&["basemap", &owned, &others])
     );
 
-    // the tile and TileJSON routes stay open to any signed-in caller: a shared
-    // viewer reads another member's tileset by id
-    let (status, _) = request(&state, "GET", &format!("/martin/{owned}"), &stranger).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = request(&state, "GET", &format!("/martin/{owned}/0/0/0"), &stranger).await;
-    assert_eq!(status, StatusCode::OK);
+    for path in ["/martin/basemap", "/martin/basemap/0/0/0"] {
+        assert_eq!(
+            request(&state, "GET", path, &stranger).await.0,
+            StatusCode::OK
+        );
+    }
+    for path in [
+        format!("/martin/{owned}"),
+        format!("/martin/{owned}/0/0/0"),
+        format!("/martin/{}", uuid::Uuid::new_v4()),
+    ] {
+        let (status, body) = request(&state, "GET", &path, &stranger).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.is_empty(), "{path}");
+    }
+
+    let read_without_a_token = |uri: String| {
+        let state = Arc::clone(&state);
+        async move {
+            router(state)
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let tilejson = json(&state, &format!("/martin/{owned}"), &owner).await;
+    let tile = tilejson["tiles"][0]
+        .as_str()
+        .unwrap()
+        .replace("{z}", "0")
+        .replace("{x}", "0")
+        .replace("{y}", "0");
+    let answer = read_without_a_token(tile.clone()).await;
+    assert_eq!(answer.status(), StatusCode::OK, "{tile}");
+    assert_eq!(answer.headers()[header::CACHE_CONTROL], "private");
+
+    let (_, query) = tile.split_once('?').unwrap();
+    for refused in [
+        format!("/martin/{owned}/0/0/0"),
+        format!("{tile}0"),
+        format!("/martin/{others}/0/0/0?{query}"),
+        format!("/martin/basemap/0/0/0?{query}"),
+        format!("/martin/catalog?{query}"),
+    ] {
+        let status = read_without_a_token(refused.clone()).await.status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+    }
 }
 
 /// How long a build a delete has cancelled would otherwise sleep for, far
@@ -778,6 +821,7 @@ async fn queue_build(
         built_at: None,
         error: None,
         owner_id: owner.to_string(),
+        tile_key: tiletopia_server::asset_tiles::TileKey::generate(),
         started_at: None,
     };
     state.db.create_tileset(&record).await.unwrap();

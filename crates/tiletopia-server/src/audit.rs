@@ -279,6 +279,18 @@ struct AuditedRoute {
 /// not audit until it is added here.
 static AUDITED_ROUTES: &[AuditedRoute] = &[
     AuditedRoute {
+        method: "PATCH",
+        template: "/api/v1/assets/{id}",
+        action: AuditAction::PermissionChange,
+        resource_type: "asset",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/assets/{id}/tile-key",
+        action: AuditAction::PermissionChange,
+        resource_type: "asset",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/api/v1/assets",
         action: AuditAction::Create,

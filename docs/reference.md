@@ -149,7 +149,7 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, annotation writes, export start, tileset create and delete, plugin install, uninstall, config and enable/disable, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, portal item create and delete, adding a catalog dataset, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, plugin install, uninstall, config and enable/disable, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, portal item create and delete, adding a catalog dataset, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
 - `GET /api/v1/audit` reads the rows back newest first, instance-admin only, filtered by `user_id`, `action`, `resource_type`, `from`, `to` and `limit` (100 by default, 1000 at most)
@@ -367,7 +367,7 @@ upload=$(curl -fsS "$api/assets" -H "Authorization: Bearer $token" \
   -F 'file=@demo.ply' -F 'crs=EPSG:32632')
 asset_id=$(printf '%s\n' "$upload" | jq -er '.id')
 curl -fsS --retry 8 --retry-all-errors --retry-delay 1 \
-  "$api/assets/$asset_id/tileset.json"
+  -H "Authorization: Bearer $token" "$api/assets/$asset_id/tileset.json"
 ```
 
 The final request returns the 3D Tiles descriptor once the job finishes.
@@ -383,12 +383,12 @@ its TileJSON.
 asset_id=$(curl -fsS "$api/assets" -H "Authorization: Bearer $token" \
   -F 'file=@crates/tiletopia-server/tests/fixtures/imagery_rgb_gdal_cog.tif' \
   -F 'asset_type=imagery' | jq -er '.id')
-curl -fsS "$api/assets/$asset_id/imagery/tilejson.json"
+curl -fsS -H "Authorization: Bearer $token" "$api/assets/$asset_id/imagery/tilejson.json"
 ```
 
 ### Vector tilesets
 
-`POST /api/v1/tilesets` takes a `.geojson`, `.geojson.gz`, `.fgb` or `.csv` file, answers 202, and builds it into one PMTiles archive with [manby](https://github.com/birkskyum/manby), which takes tippecanoe's options and makes the same tiles. The archive is served as a martin source named after the tileset id, so a ready tileset answers at `/martin/{id}/{z}/{x}/{y}` with its TileJSON at `/martin/{id}`. The `job_id` in the 202 is the tileset id, and a client polls `GET /api/v1/tilesets/{id}` until `status` leaves `building`. A failed build puts the tail of manby's stderr in `error`. Nothing rebuilds on its own, so re-uploading makes a new archive. These routes and `/martin` need the `martin` feature.
+`POST /api/v1/tilesets` takes a `.geojson`, `.geojson.gz`, `.fgb` or `.csv` file, answers 202, and builds it into one PMTiles archive with [manby](https://github.com/birkskyum/manby), which takes tippecanoe's options and makes the same tiles. The archive is served as a martin source named after the tileset id, so a ready tileset answers at `/martin/{id}/{z}/{x}/{y}` with its TileJSON at `/martin/{id}`. The tile URL in the TileJSON has the tileset's `tile_key`, which opens those tiles with no token. The `job_id` in the 202 is the tileset id, and a client polls `GET /api/v1/tilesets/{id}` until `status` leaves `building`. A failed build puts the tail of manby's stderr in `error`. Nothing rebuilds on its own, so re-uploading makes a new archive. These routes and `/martin` need the `martin` feature.
 
 The build runs `manby -o {id}.pmtiles -l {stem} -zg --drop-densest-as-needed --threads=8 --memory-budget=1G`, with the layer name taken from the uploaded filename, and the row records the argv it ran. The upload streams to disk and takes a body up to 4 GiB, so a reverse proxy in front needs its own limit raised to match.
 
@@ -415,7 +415,7 @@ cargo install --locked manby@0.2.20
 
 The WMTS and TMS documents carry absolute URLs built from `TILETOPIA_ION_BASE_URL` too. A WMTS `GetTile` outside the limits answers 400 with an OWS `TileOutOfRange` exception report, and a TMS tile outside them answers 404 with a `TileMapServerError`. The XYZ route still answers a transparent tile there.
 
-All of these are anonymous, like every other tile read. A tiling request on one of these assets still fails, since it asks for 3D Tiles.
+All of these need the asset's key or its owner's token, see [Access](#access). A tiling request on one of these assets still fails, since it asks for 3D Tiles.
 
 A TIFF is placed by its GeoTIFF tags, and any CRS with an EPSG code that projicio knows is reprojected. A JPEG or PNG carries no georeferencing, so the upload is refused unless it has a `crs` field such as `EPSG:32632` and one of these:
 
@@ -563,7 +563,7 @@ viewer.scene.primitives.add(buildings)
 ```javascript
 const viewer = new Cesium.Viewer('cesiumContainer')
 const tileset = await Cesium.Cesium3DTileset.fromUrl(
-    'http://localhost:3000/api/v1/assets/{id}/tileset.json'
+    'http://localhost:3000/api/v1/assets/{id}/tileset.json?tile_key={tile_key}'
 )
 viewer.scene.primitives.add(tileset)
 ```
@@ -626,6 +626,8 @@ tiletopia/
 | `POST` | `/api/v1/assets` | Upload an asset (multipart) |
 | `GET` | `/api/v1/assets/{id}` | Asset details |
 | `DELETE` | `/api/v1/assets/{id}` | Delete an asset |
+| `PATCH` | `/api/v1/assets/{id}` | `{"public": true}` or `false`, who may read its tiles |
+| `POST` | `/api/v1/assets/{id}/tile-key` | Replace the asset's tile key |
 | `POST` | `/api/v1/assets/{id}/tile` | Start a tiling job. A job's `input_path` is relative to the asset's directory, so a re-tile survives moving the data directory |
 | `GET` | `/api/v1/assets/{id}/jobs` | The asset's tiling jobs, newest first |
 | `GET` | `/api/v1/jobs/{id}` | One tiling job, used to poll the `job_id` from an upload |
@@ -637,6 +639,7 @@ tiletopia/
 | `GET` | `/api/v1/assets/{id}/imagery/wmts/1.0.0/WMTSCapabilities.xml` | WMTS 1.0.0 RESTful capabilities |
 | `GET` | `/api/v1/assets/{id}/imagery/tms/tilemapresource.xml` | TMS 1.0 TileMap |
 | `GET` | `/api/v1/assets/{id}/imagery/tms/{z}/{x}/{y}.png` | One imagery tile, rows from the south |
+| `GET` | `/api/v1/assets/{id}/imagery/tms?tile=/{z}/{x}/{y}.png` | The same tile, for a client that appends to the URL |
 | `GET` | `/api/v1/assets/{id}/czml` | A CZML asset's document, as uploaded |
 | `GET` | `/api/v1/photogrammetry/presets` | Photo set presets, with the ODM options each one sets |
 | `GET` | `/api/v1/tilesets` | Built vector tilesets |
@@ -663,12 +666,44 @@ Other routes that do real work on request input: STAC search proxies `TILETOPIA_
 
 ### Access
 
-Tile data reads are anonymous, since a map library cannot send a header with them: `tileset.json`, `tiles/{path}`, `data/{path}`, the child tilesets and tiles of a split or batched model under `ifc-pieces/` and `mesh-batches/`, `imagery/`, `czml`, everything under `/api/v1/terrain/` (generated quantized-mesh, prebuilt bundles and their listing, terrain-RGB), the global buildings tileset, subtrees and tiles under `/api/v1/buildings/osm/`, and the `/api/v1/analysis/xyz/` tiles. The rest of `/api/v1/analysis/` stays gated.
+An asset is private when it is created, and has a random 128 bit key in `tile_key`. A read of its tile data passes with any one of these, and otherwise answers the 404 a missing asset gets:
 
-Also anonymous, which matters before this goes on the internet:
+- `?tile_key=<key>` on the URL, for a map library that cannot send a header with each tile
+- `Authorization: Bearer <jwt>` of the owner or an admin
+- `X-Api-Key` with the `assets` permission, when the key covers the asset. A key that is unknown, expired or over its limit answers as on every other route
+
+`GET /api/v1/assets` and `GET /api/v1/assets/{id}` give the key to the owner and admins. `POST /api/v1/assets/{id}/tile-key` replaces it, and every link with the old one answers 404. `PATCH /api/v1/assets/{id}` with `{"public": true}` lets anyone who has the uuid read the tiles, and `{"public": false}` ends that.
+
+These are all the `GET` routes that take no token:
+
+| Route | Rule |
+|---|---|
+| `/api/v1/assets/{id}/tileset.json`, `/tiles/{path}`, `/data/{path}` | the asset's key, or its owner |
+| `/api/v1/assets/{id}/ifc-pieces/...`, `/mesh-batches/...` | the asset's key, or its owner |
+| `/api/v1/assets/{id}/imagery/...`: XYZ tiles, TileJSON, WMTS and TMS | the asset's key, or its owner |
+| `/api/v1/assets/{id}/czml` | the asset's key, or its owner |
+| `/api/v1/terrain/bundles/{name}/...`, where the name is a uuid | the asset's key, or its owner |
+| `/martin/{source}` and its tiles, for a tileset from `POST /api/v1/tilesets` | the key in the tile URL of its TileJSON, or its owner |
+| `/api/v1/terrain/bundles/{name}/...`, any other name | anyone |
+| `/api/v1/terrain/bundles` | anyone. No token lists the bundles not named after an asset |
+| `/api/v1/terrain/layer.json`, `/{z}/{x}/{y}`, `/rgb/...`, `/global/...` | anyone |
+| `/api/v1/buildings/osm/tileset.json`, `/subtrees/...`, `/content/...` | anyone |
+| `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | anyone. The rest of `/api/v1/analysis/` needs a token |
+| `/v1/assets/{id}/endpoint` for world terrain, imagery and buildings | anyone, for the ids below and no other |
+| `/api/v1/health` | anyone |
+| `/api/v1/stories/share/{token}` | whoever has the story's token |
+
+"Its owner" includes admins and, for an asset, an API key that covers it.
+
+Every document of a private asset has the key in its links: `tileset.json` and child tilesets, TileJSON, WMTS capabilities, the TMS TileMap, a bundle's `layer.json`, and the URL that `/v1/assets/{id}/endpoint` answers. CesiumJS also copies the query of a tileset or terrain URL to the tiles under it (`Resource.getDerivedResource`), and MapLibre uses the tile URLs of a TileJSON as they are written (`loadTileJson`). GDAL and other TMS clients append `/{x}/{y}.png` to the TileMap's `href`, so for a private asset that is `imagery/tms?tile_key=...&tile=/{z}`. The links inside an uploaded CZML document are served as uploaded.
+
+Imagery and terrain tiles of an asset answer `Cache-Control: private` and everything else of it answers `no-store`, public assets included, so a shared cache keeps none of it. A browser that already loaded an imagery or terrain tile can show it for up to a day after the key is replaced.
+
+The key is a secret in a URL. The audit trail records paths without their query, and a proxy in front of the server has to leave the query out of its log. ViewTopia's nginx config does.
+
+More routes that take no token:
 
 - `/api/v1/auth/signup` and `/api/v1/auth/login`
-- `/api/v1/stories/share/{token}`, a story shared by its token
 - `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, for 2, 3 and 4 when [World imagery](#world-imagery) is set, and no other id
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.
@@ -682,6 +717,7 @@ On top of the role tier:
 | Route | Rule |
 |---|---|
 | `DELETE /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile` | editor and owner of the asset, or admin |
+| `PATCH /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile-key` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/scheduler/jobs` with `retile_asset` | editor and owner of the asset, or admin, otherwise 404. The run checks again when it fires, against the creator's stored role, and fails if the check no longer passes |
 | webhook deliveries | an event goes only to subscriptions whose creator may view the asset, by the asset's owner when the event is emitted and the creator's stored role. An event for an asset whose row is gone goes to admins only |
@@ -699,7 +735,7 @@ On top of the role tier:
 | `PUT`/`DELETE /api/v1/stories/{id}` | editor and author of the story, or admin |
 | `GET /api/v1/stories`, `GET /api/v1/stories/{id}` | a public story with any valid token, a private one for its author or an admin. Anyone else gets a 404 |
 
-Assets created before ownership existed have no owner, and only admins can read or modify them. To give one an owner, set `owner_id` on its row in SQLite. Hiding an asset from the list does not hide its tiles, since tile URLs are public, and `imagery/tilejson.json`, WMTS capabilities and the TMS TileMap state the asset's name to anyone who has its uuid. The `/martin` routes need a token but not ownership, so any signed-in caller who knows a source id can read it. `/martin/catalog` lists only the archives from `TILETOPIA_PMTILES_DIR` plus the caller's own tilesets, so nobody can list another owner's source ids. Admins see every source.
+Assets created before ownership existed have no owner, and only admins can read or modify them. To give one an owner, set `owner_id` on its row in SQLite. `/martin` serves the archives from `TILETOPIA_PMTILES_DIR` to any signed-in caller, and a built tileset to its owner, admins and anyone with its key. Another caller gets the 404 a missing source gets. Deleting the tileset is the only way to end its key. `/martin/catalog` lists the archives plus the caller's own tilesets, and admins see every source.
 
 #### Keys for web pages
 
@@ -714,7 +750,7 @@ curl -X POST https://tiles.example.com/api/v1/api-keys \
 - `asset_ids` is the list of Ion ids the key reads, whoever owns them. Without it the key reads the assets its creator owns, not every asset the admin may see
 - The key reaches `GET` on `/v1/assets`, `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`. No other route reads `access_token`, and those routes take the key in `X-Api-Key` too
 - A login JWT in `access_token` answers 401
-- The tier's limit counts every visitor of the page together: `free` is 10 requests a second and 10,000 a day, `pro` 100 and 500,000, `enterprise` 1,000 with no daily limit. Tiles are anonymous and do not count
+- The tier's limit counts every visitor of the page together: `free` is 10 requests a second and 10,000 a day, `pro` 100 and 500,000, `enterprise` 1,000 with no daily limit. The tile URLs that `/endpoint` answers have the asset's `tile_key`, and reads with it do not count
 
 The realtime websocket needs any valid JWT. Browsers cannot set the Authorization header on a websocket handshake, so the token goes in as a subprotocol:
 

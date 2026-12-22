@@ -1,5 +1,5 @@
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Json},
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tiletopia_terrain::global_dem::{TerrainTileCoord, sampled_terrain_tile};
 use uuid::Uuid;
 
+use crate::asset_tiles::LinkKey;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::terrain_api::{
     AvailableRange, TERRAIN_TILE_VERSION, TerrainLayerInfo, encode_quantized_mesh,
@@ -46,9 +47,12 @@ const TILE_TEMPLATE: &str = "{z}/{x}/{y}.terrain";
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+pub fn terrain_bundle_list_routes() -> Router<Arc<AppState>> {
+    Router::new().route("/api/v1/terrain/bundles", get(list_bundles))
+}
+
 pub fn terrain_bundle_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/terrain/bundles", get(list_bundles))
         .route(
             "/api/v1/terrain/bundles/{bundle}/layer.json",
             get(bundle_layer_json),
@@ -133,6 +137,7 @@ async fn bundle_names(root: &std::path::Path) -> std::io::Result<Vec<String>> {
 
 async fn bundle_layer_json(
     State(state): State<Arc<AppState>>,
+    link_key: Option<Extension<LinkKey>>,
     Path(bundle): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let dir = bundle_dir(&state, &bundle)?;
@@ -144,7 +149,8 @@ async fn bundle_layer_json(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    normalize_layer_json(&mut layer).map_err(|reason| {
+    let link_key = link_key.map(|Extension(link_key)| link_key);
+    normalize_layer_json(&mut layer, link_key.as_ref()).map_err(|reason| {
         tracing::warn!("terrain bundle {bundle}: {reason}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -152,11 +158,16 @@ async fn bundle_layer_json(
         layer["available"] = derive_availability(&dir).await;
     }
 
-    Ok((cache_headers(CachePolicy::metadata()), Json(layer)))
+    let policy = match link_key {
+        Some(_) => CachePolicy::no_cache(),
+        None => CachePolicy::metadata(),
+    };
+    Ok((cache_headers(policy), Json(layer)))
 }
 
 async fn bundle_tile(
     State(state): State<Arc<AppState>>,
+    link_key: Option<Extension<LinkKey>>,
     Path((bundle, z, x, y)): Path<(String, u32, u32, String)>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let dir = bundle_dir(&state, &bundle)?;
@@ -170,7 +181,11 @@ async fn bundle_tile(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
-    let mut headers = cache_headers(CachePolicy::tile());
+    let policy = match link_key {
+        Some(_) => CachePolicy::asset_tile(),
+        None => CachePolicy::tile(),
+    };
+    let mut headers = cache_headers(policy);
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(QUANTIZED_MESH_CONTENT_TYPE),
@@ -225,7 +240,7 @@ fn is_bundle_name(bundle: &str) -> bool {
 
 /// Rewrite the fields Cesium reads that a bundle must not be trusted with, and
 /// refuse a bundle this route cannot serve.
-fn normalize_layer_json(layer: &mut Value) -> Result<(), String> {
+fn normalize_layer_json(layer: &mut Value, link_key: Option<&LinkKey>) -> Result<(), String> {
     let object = layer
         .as_object_mut()
         .ok_or_else(|| "layer.json is not an object".to_string())?;
@@ -252,6 +267,7 @@ fn normalize_layer_json(layer: &mut Value) -> Result<(), String> {
         Some(_) => format!("{TILE_TEMPLATE}?v={{version}}"),
         None => TILE_TEMPLATE.to_string(),
     };
+    let tile_url = link_key.map_or(tile_url.clone(), |link_key| link_key.append_to(&tile_url));
     object.insert("tiles".to_string(), json!([tile_url]));
     Ok(())
 }
@@ -495,14 +511,14 @@ mod tests {
             "version": "1.1.0",
             "tiles": ["https://elsewhere.example/{z}/{x}/{y}.terrain"],
         });
-        normalize_layer_json(&mut layer).unwrap();
+        normalize_layer_json(&mut layer, None).unwrap();
         assert_eq!(layer["tiles"][0], "{z}/{x}/{y}.terrain?v={version}");
     }
 
     #[test]
     fn versionless_bundles_lose_the_cache_buster() {
         let mut layer = json!({ "format": "quantized-mesh-1.0" });
-        normalize_layer_json(&mut layer).unwrap();
+        normalize_layer_json(&mut layer, None).unwrap();
         assert_eq!(layer["tiles"][0], "{z}/{x}/{y}.terrain");
     }
 
@@ -511,13 +527,13 @@ mod tests {
         // cesium takes any quantized-mesh-1.x, so a bundle from a newer tiler
         // is not turned away here
         let mut newer = json!({ "format": "quantized-mesh-1.1" });
-        assert!(normalize_layer_json(&mut newer).is_ok());
+        assert!(normalize_layer_json(&mut newer, None).is_ok());
 
         let mut heightmap = json!({ "format": "heightmap-1.0" });
-        assert!(normalize_layer_json(&mut heightmap).is_err());
+        assert!(normalize_layer_json(&mut heightmap, None).is_err());
 
         let mut nameless = json!({ "version": "1.0.0" });
-        assert!(normalize_layer_json(&mut nameless).is_err());
+        assert!(normalize_layer_json(&mut nameless, None).is_err());
     }
 
     #[test]
@@ -527,18 +543,18 @@ mod tests {
             "scheme": "tms",
             "projection": "EPSG:4326",
         });
-        assert!(normalize_layer_json(&mut good.clone()).is_ok());
+        assert!(normalize_layer_json(&mut good.clone(), None).is_ok());
 
         let mut xyz = good.clone();
         xyz["scheme"] = json!("xyz");
-        assert!(normalize_layer_json(&mut xyz).is_err());
+        assert!(normalize_layer_json(&mut xyz, None).is_err());
 
         let mut projected = good.clone();
         projected["projection"] = json!("EPSG:2193");
-        assert!(normalize_layer_json(&mut projected).is_err());
+        assert!(normalize_layer_json(&mut projected, None).is_err());
 
         // both are optional, and cesium defaults them to tms and EPSG:4326
         let mut bare = json!({ "format": "quantized-mesh-1.0" });
-        assert!(normalize_layer_json(&mut bare).is_ok());
+        assert!(normalize_layer_json(&mut bare, None).is_ok());
     }
 }

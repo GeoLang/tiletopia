@@ -8,6 +8,7 @@ pub mod alignment;
 pub mod analysis;
 pub mod analysis_tiles;
 pub mod api_keys;
+pub mod asset_tiles;
 pub mod audit;
 pub mod auth;
 pub mod bcf;
@@ -69,6 +70,7 @@ pub mod webhooks;
 pub mod world_imagery;
 pub(crate) mod zip_unpack;
 
+use asset_tiles::{LinkKey, TileAccess, TileKey};
 use audit::AuditedResource;
 use axum::{
     Extension, Router,
@@ -169,6 +171,8 @@ pub struct Asset {
     /// user ids to every reader of the asset list.
     #[serde(default, skip_serializing)]
     pub owner_id: Option<String>,
+    #[serde(flatten)]
+    pub tile_access: TileAccess,
 }
 
 pub fn may_modify_asset(claims: &auth::Claims, owner_id: Option<&str>) -> bool {
@@ -261,7 +265,14 @@ pub fn router(state: Arc<AppState>) -> Router {
                     upload::MAX_UPLOAD_BYTES,
                 )),
         )
-        .route("/api/v1/assets/{id}", axum::routing::delete(delete_asset))
+        .route(
+            "/api/v1/assets/{id}",
+            axum::routing::delete(delete_asset).patch(set_asset_public),
+        )
+        .route(
+            "/api/v1/assets/{id}/tile-key",
+            axum::routing::post(replace_tile_key),
+        )
         .route(
             "/api/v1/assets/{id}/tile",
             axum::routing::post(start_tiling),
@@ -299,14 +310,14 @@ pub fn router(state: Arc<AppState>) -> Router {
                 "/api/v1/assets/{{id}}/{}/{{*path}}",
                 job_queue::IFC_PIECE_DIRECTORY
             ),
-            get(|state, Path((id, path))| {
-                get_child_tileset_file(state, id, job_queue::IFC_PIECE_DIRECTORY, path)
+            get(|state, link_key, Path((id, path))| {
+                get_child_tileset_file(state, link_key, id, job_queue::IFC_PIECE_DIRECTORY, path)
             }),
         )
         .route(
             &format!("/api/v1/assets/{{id}}/{MESH_BATCH_DIRECTORY}/{{*path}}"),
-            get(|state, Path((id, path))| {
-                get_child_tileset_file(state, id, MESH_BATCH_DIRECTORY, path)
+            get(|state, link_key, Path((id, path))| {
+                get_child_tileset_file(state, link_key, id, MESH_BATCH_DIRECTORY, path)
             }),
         )
         // brotli quality 5 saved 40% on balconies-a2 tiles at 36 MB/s a core, quality 9 saved 41% at 9 MB/s
@@ -315,10 +326,20 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .quality(tower_http::CompressionLevel::Precise(5)),
         );
 
+    let asset_tile_routes = tileset_read_routes
+        .merge(imagery::imagery_routes())
+        .merge(imagery_services::imagery_service_routes())
+        .merge(czml::czml_routes())
+        .merge(terrain_bundle::terrain_bundle_routes())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            asset_tiles::require_tile_access,
+        ));
+
     let app = Router::new()
         .route("/api/v1/assets", get(list_assets))
         .route("/api/v1/assets/{id}", get(get_asset))
-        .merge(tileset_read_routes)
+        .merge(asset_tile_routes)
         .route("/api/v1/assets/{id}/annotations", get(list_annotations))
         .route("/api/v1/assets/{id}/jobs", get(list_asset_jobs))
         .route("/api/v1/jobs/{id}", get(get_job_status))
@@ -332,7 +353,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(audit::audit_routes())
         .merge(catalog::catalog_routes())
         .merge(terrain_api::terrain_routes())
-        .merge(terrain_bundle::terrain_bundle_routes())
+        .merge(terrain_bundle::terrain_bundle_list_routes())
         .merge(global_terrain::global_terrain_routes())
         .merge(osm_buildings::osm_buildings_routes())
         .merge(terrain_rgb::terrain_rgb_routes())
@@ -349,9 +370,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(premium_routes::static_map_routes())
         .merge(analysis::analysis_routes())
         .merge(analysis_tiles::analysis_tile_routes())
-        .merge(imagery::imagery_routes())
-        .merge(imagery_services::imagery_service_routes())
-        .merge(czml::czml_routes())
         .merge(premium_routes::geostatistics_routes())
         .merge(stories_api::story_routes())
         .merge(portal::portal_routes())
@@ -531,76 +549,105 @@ async fn delete_asset(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The stored bytes, not a parsed tileset: the external tiler writes region
-/// bounding volumes and nested children that `tiletopia_core::Tileset` cannot
-/// represent, and a re-serialised tileset would drop them.
-async fn get_tileset(
+#[derive(Debug, Deserialize)]
+struct AssetPublicity {
+    public: bool,
+}
+
+async fn set_asset_public(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), StatusCode> {
-    let key = format!("{}/tileset.json", id);
+    headers: axum::http::HeaderMap,
+    Json(publicity): Json<AssetPublicity>,
+) -> Result<Json<Asset>, StatusCode> {
+    let claims = users::claims_from_headers(&headers)?;
+    viewable_asset(&state, id, &claims).await?;
+    state
+        .db
+        .set_asset_public(id, publicity.public)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    viewable_asset(&state, id, &claims).await.map(Json)
+}
+
+async fn replace_tile_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Asset>, StatusCode> {
+    let claims = users::claims_from_headers(&headers)?;
+    viewable_asset(&state, id, &claims).await?;
+    state
+        .db
+        .set_tile_key(id, &TileKey::generate())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    viewable_asset(&state, id, &claims).await.map(Json)
+}
+
+async fn asset_file(
+    state: &AppState,
+    link_key: &LinkKey,
+    id: Uuid,
+    path: &str,
+) -> Result<Vec<u8>, StatusCode> {
+    if path.contains("..") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let data = state
         .store
-        .get(&key)
+        .get(&format!("{id}/{path}"))
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(|_| StatusCode::NOT_FOUND)?
+        .to_vec();
+    if !path.ends_with(".json") {
+        return Ok(data);
+    }
+    // tiletopia_core::Tileset cannot represent the external tiler's region bounding volumes
+    link_key.add_to_tileset(data).map_err(|error| {
+        tracing::error!("{path} of asset {id} is not JSON: {error}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+async fn get_tileset(
+    State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
+    Path(id): Path<Uuid>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), StatusCode> {
+    let tileset = asset_file(&state, &link_key, id, "tileset.json").await?;
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        data.to_vec(),
+        tileset,
     ))
 }
 
 async fn get_tile(
     State(state): State<Arc<AppState>>,
-    Path((id, tile_path)): Path<(Uuid, String)>,
+    Extension(link_key): Extension<LinkKey>,
+    Path((id, path)): Path<(Uuid, String)>,
 ) -> Result<Vec<u8>, StatusCode> {
-    // Sanitize tile path to prevent directory traversal
-    if tile_path.contains("..") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let key = format!("{}/tiles/{}", id, tile_path);
-    let data = state
-        .store
-        .get(&key)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(data.to_vec())
+    asset_file(&state, &link_key, id, &format!("tiles/{path}")).await
 }
 
 async fn get_child_tileset_file(
     State(state): State<Arc<AppState>>,
+    Extension(link_key): Extension<LinkKey>,
     id: Uuid,
     directory: &str,
     path: String,
 ) -> Result<Vec<u8>, StatusCode> {
-    if path.contains("..") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let key = format!("{id}/{directory}/{path}");
-    let data = state
-        .store
-        .get(&key)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(data.to_vec())
+    asset_file(&state, &link_key, id, &format!("{directory}/{path}")).await
 }
 
 /// Tile content the external tiler wrote, which it references from tileset.json
 /// as `data/RC0000.glb` rather than under `tiles/`.
 async fn get_data_file(
     State(state): State<Arc<AppState>>,
-    Path((id, data_path)): Path<(Uuid, String)>,
+    Extension(link_key): Extension<LinkKey>,
+    Path((id, path)): Path<(Uuid, String)>,
 ) -> Result<Vec<u8>, StatusCode> {
-    if data_path.contains("..") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let key = format!("{}/data/{}", id, data_path);
-    let data = state
-        .store
-        .get(&key)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(data.to_vec())
+    asset_file(&state, &link_key, id, &format!("data/{path}")).await
 }
 
 /// Start a tiling job for an uploaded asset.

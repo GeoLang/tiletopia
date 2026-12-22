@@ -132,7 +132,8 @@ async function loadAssets() {
     `).join('');
 
     list.querySelectorAll('.asset-item').forEach(el => {
-      el.addEventListener('click', () => loadTileset(el.dataset.id));
+      const asset = assets.find(a => a.id === el.dataset.id);
+      el.addEventListener('click', () => loadTileset(asset));
     });
   } catch {
     list.innerHTML = '<p style="color:var(--muted);font-size:0.8rem">No assets</p>';
@@ -140,14 +141,14 @@ async function loadAssets() {
 }
 
 // Load a 3D Tileset into the viewer
-async function loadTileset(assetId) {
+async function loadTileset({ id: assetId, tile_key: tileKey }) {
   if (loadedTilesets.has(assetId)) {
     viewer.flyTo(loadedTilesets.get(assetId));
     return;
   }
   try {
     const tileset = await Cesium.Cesium3DTileset.fromUrl(
-      `${API}/assets/${assetId}/tileset.json`
+      `${API}/assets/${assetId}/tileset.json?tile_key=${tileKey}`
     );
     viewer.scene.primitives.add(tileset);
     loadedTilesets.set(assetId, tileset);

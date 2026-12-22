@@ -138,6 +138,7 @@ async fn staged_asset(state: &Arc<AppState>, owner: &str) -> Uuid {
         description: String::new(),
         tags: Vec::new(),
         owner_id: Some(owner.to_string()),
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&asset).await.unwrap();
 

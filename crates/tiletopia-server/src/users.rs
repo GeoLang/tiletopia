@@ -6,7 +6,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::{
     Extension,
     extract::{ConnectInfo, Request, State},
-    http::{Extensions, HeaderMap, StatusCode},
+    http::{Extensions, HeaderMap, Method, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
@@ -373,6 +373,13 @@ pub fn claims_from_headers(headers: &axum::http::HeaderMap) -> Result<Claims, St
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
     claims_from_token(token)
+}
+
+pub(crate) fn tile_reader_claims(headers: &HeaderMap, uri: &Uri) -> Option<Claims> {
+    let token = crate::auth::request_token(headers, uri)?;
+    crate::auth::authorize_request(token, &jwt_secret(), &Method::GET, uri.path())
+        .ok()
+        .map(|authenticated| authenticated.claims)
 }
 
 /// Validate a bare JWT, for callers that receive the token somewhere other than

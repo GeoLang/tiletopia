@@ -153,7 +153,7 @@ async fn terrain_root(state: &Arc<AppState>, asset_id: Uuid) -> String {
     assert_eq!(endpoint["type"], "TERRAIN");
     let url = endpoint["url"].as_str().unwrap();
     assert!(
-        url.ends_with(&format!("/api/v1/terrain/bundles/{asset_id}/")),
+        url.contains(&format!("/api/v1/terrain/bundles/{asset_id}/?tile_key=")),
         "{url}"
     );
     format!(
@@ -162,8 +162,12 @@ async fn terrain_root(state: &Arc<AppState>, asset_id: Uuid) -> String {
     )
 }
 
+fn bundle_file(root: &str, file: &str) -> String {
+    root.replace("/?", &format!("/{file}?"))
+}
+
 async fn layer_json(state: &Arc<AppState>, root: &str) -> serde_json::Value {
-    let response = anonymous_get(state, &format!("{root}layer.json")).await;
+    let response = anonymous_get(state, &bundle_file(root, "layer.json")).await;
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&response_bytes(response).await).unwrap()
 }
@@ -179,10 +183,8 @@ fn deepest_tile_at(layer: &serde_json::Value, longitude: f64, latitude: f64) -> 
 }
 
 async fn fetch_tile(state: &Arc<AppState>, root: &str, coord: &TerrainTileCoord) -> DecodedTile {
-    let uri = format!(
-        "{root}{}/{}/{}.terrain?v=1.0.0",
-        coord.zoom, coord.x, coord.y
-    );
+    let file = format!("{}/{}/{}.terrain", coord.zoom, coord.x, coord.y);
+    let uri = format!("{}&v=1.0.0", bundle_file(root, &file));
     let response = anonymous_get(state, &uri).await;
     assert_eq!(response.status(), StatusCode::OK, "{uri}");
     assert_eq!(
@@ -263,7 +265,13 @@ async fn an_hgt_upload_serves_cesium_terrain_with_no_extra_step() {
     assert_eq!(layer["format"], "quantized-mesh-1.0");
     assert_eq!(layer["scheme"], "tms");
     assert_eq!(layer["projection"], "EPSG:4326");
-    assert_eq!(layer["tiles"][0], "{z}/{x}/{y}.terrain?v={version}");
+    assert!(
+        layer["tiles"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("{z}/{x}/{y}.terrain?v={version}&tile_key="),
+        "{layer}"
+    );
     assert_eq!(layer["bounds"], serde_json::json!([11.0, 47.0, 12.0, 48.0]));
     // cesium fails on a root tile it cannot load
     assert_eq!(
@@ -754,6 +762,7 @@ async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
             description: String::new(),
             tags: vec![],
             owner_id: None,
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();
@@ -842,7 +851,7 @@ async fn deleting_the_asset_takes_its_bundle_with_it() {
     let response = editor_request(&state, "DELETE", &format!("/api/v1/assets/{asset_id}")).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-    let layer = anonymous_get(&state, &format!("{root}layer.json")).await;
+    let layer = anonymous_get(&state, &bundle_file(&root, "layer.json")).await;
     assert_eq!(layer.status(), StatusCode::NOT_FOUND);
     assert!(
         !state

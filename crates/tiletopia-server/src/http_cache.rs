@@ -52,6 +52,14 @@ impl CachePolicy {
         }
     }
 
+    pub fn asset_tile() -> Self {
+        Self {
+            s_maxage: None,
+            public: false,
+            ..Self::tile()
+        }
+    }
+
     /// Metadata/capabilities: shorter cache, revalidatable.
     pub fn metadata() -> Self {
         Self {

@@ -15,6 +15,7 @@ use tiletopia_ingest::crs_detect::parse_epsg_code;
 use tiletopia_ingest::dxf_reader::drawing_unit;
 use uuid::Uuid;
 
+use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::db::{Database, ModelPlacement};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
@@ -375,7 +376,7 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
     })
 }
 
-fn random_hex(byte_count: usize) -> String {
+pub(crate) fn random_hex(byte_count: usize) -> String {
     use rand::TryRngCore;
 
     let mut bytes = vec![0u8; byte_count];
@@ -450,6 +451,7 @@ pub(crate) async fn create_asset(
         description: request.description,
         tags: Vec::new(),
         owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
+        tile_access: TileAccess::private(),
     };
     let ion_id = state.db.create_asset(&asset).await.map_err(|_| {
         ion_error(

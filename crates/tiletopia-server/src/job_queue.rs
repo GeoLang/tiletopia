@@ -1636,6 +1636,7 @@ pub(crate) mod tests {
             description: String::new(),
             tags: Vec::new(),
             owner_id: None,
+            tile_access: crate::asset_tiles::TileAccess::private(),
         };
         queue.db.create_asset(&asset).await.unwrap();
         let input_dir = data_dir.join(asset.id.to_string()).join("input");

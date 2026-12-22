@@ -300,16 +300,13 @@ pub mod martin_backend {
     /// operator dropped in the PMTiles directory.
     fn public_tilejson(
         mut tilejson: serde_json::Value,
-        source_id: &str,
+        tile_url: &str,
         name: &str,
     ) -> serde_json::Value {
         let Some(object) = tilejson.as_object_mut() else {
             return tilejson;
         };
-        object.insert(
-            "tiles".to_string(),
-            serde_json::json!([tile_template(source_id)]),
-        );
+        object.insert("tiles".to_string(), serde_json::json!([tile_url]));
         object.insert("name".to_string(), serde_json::json!(name));
         for field in PATH_BEARING_TILEJSON_FIELDS {
             object.remove(field);
@@ -325,25 +322,50 @@ pub mod martin_backend {
     /// - `GET  /martin/:source_id/:z/:x/:y`    — fetch a tile
     pub fn martin_routes(backend: MartinTileBackend, db: Arc<crate::db::Database>) -> axum::Router {
         use axum::extract::{Path, State};
-        use axum::http::{HeaderMap, StatusCode};
-        use axum::response::IntoResponse;
+        use axum::http::header::CACHE_CONTROL;
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
         use axum::routing::get;
 
-        /// The built tilesets this caller does not own, which the catalog
-        /// leaves out. Empty for an admin and for a run with authentication
-        /// turned off.
+        use crate::db::TilesetRecord;
+        use crate::http_cache::CachePolicy;
+        use crate::terrain_bundle::cache_headers;
+
+        fn owner_or_admin(headers: &HeaderMap, tileset: &TilesetRecord) -> bool {
+            crate::users::claims_from_headers(headers)
+                .is_ok_and(|claims| claims.can_admin() || claims.sub == tileset.owner_id)
+        }
+
+        fn no_such_source() -> Response {
+            (
+                StatusCode::NOT_FOUND,
+                cache_headers(CachePolicy::no_cache()),
+            )
+                .into_response()
+        }
+
+        async fn readable_tileset(
+            state: &MartinRoutesState,
+            source_id: &str,
+            headers: &HeaderMap,
+            uri: &Uri,
+        ) -> Result<Option<TilesetRecord>, Response> {
+            let Some(tileset) = state
+                .db
+                .tileset_of_source(source_id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            else {
+                return Ok(None);
+            };
+            let readable = tileset.tile_key.is_in_query(uri) || owner_or_admin(headers, &tileset);
+            readable.then_some(Some(tileset)).ok_or_else(no_such_source)
+        }
+
         async fn hidden_source_ids(
             state: &MartinRoutesState,
             headers: &HeaderMap,
         ) -> Result<Vec<String>, StatusCode> {
-            // the auth layer already refused a tokenless request unless this run
-            // has authentication off, and then there is nobody to filter for
-            let Ok(claims) = crate::users::claims_from_headers(headers) else {
-                return Ok(Vec::new());
-            };
-            if claims.can_admin() {
-                return Ok(Vec::new());
-            }
             let tilesets = state
                 .db
                 .list_tilesets()
@@ -351,7 +373,7 @@ pub mod martin_backend {
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(tilesets
                 .into_iter()
-                .filter(|tileset| tileset.owner_id != claims.sub)
+                .filter(|tileset| !owner_or_admin(headers, tileset))
                 .map(|tileset| tileset.source_id)
                 .collect())
         }
@@ -374,34 +396,40 @@ pub mod martin_backend {
         async fn tilejson_handler(
             State(state): State<MartinRoutesState>,
             Path(source_id): Path<String>,
-        ) -> impl IntoResponse {
-            let Some(tilejson) = state.backend.tilejson(&source_id).await else {
-                return StatusCode::NOT_FOUND.into_response();
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Result<Response, Response> {
+            let tileset = readable_tileset(&state, &source_id, &headers, &uri).await?;
+            let tilejson = state
+                .backend
+                .tilejson(&source_id)
+                .await
+                .ok_or_else(no_such_source)?;
+            let template = tile_template(&source_id);
+            let (name, tile_url) = match &tileset {
+                Some(tileset) => (tileset.name.as_str(), tileset.tile_key.append_to(&template)),
+                None => (source_id.as_str(), template),
             };
-            // a built tileset's source id is its row id, and the row carries the
-            // name the uploader gave it
-            let stored_name = match uuid::Uuid::parse_str(&source_id) {
-                Ok(id) => state
-                    .db
-                    .get_tileset(id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|tileset| tileset.name),
-                Err(_) => None,
-            };
-            let name = stored_name.unwrap_or_else(|| source_id.clone());
-            axum::Json(public_tilejson(tilejson, &source_id, &name)).into_response()
+            Ok((
+                cache_headers(CachePolicy::no_cache()),
+                axum::Json(public_tilejson(tilejson, &tile_url, name)),
+            )
+                .into_response())
         }
 
         async fn tile_handler(
             State(state): State<MartinRoutesState>,
             Path((source_id, z, x, y)): Path<(String, u8, u32, u32)>,
-        ) -> impl IntoResponse {
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Response {
+            if let Err(refusal) = readable_tileset(&state, &source_id, &headers, &uri).await {
+                return refusal;
+            }
             let b = &state.backend;
             // get_tile reports an unregistered source as an ordinary error string
             if !b.contains(&source_id).await {
-                return StatusCode::NOT_FOUND.into_response();
+                return no_such_source();
             }
             // a coordinate outside the zoom's grid is a request for a tile that
             // cannot exist, not a fault of this server
@@ -418,7 +446,10 @@ pub mod martin_backend {
                         .unwrap_or_else(|| "application/octet-stream".to_string());
                     let mut response = (
                         StatusCode::OK,
-                        [(axum::http::header::CONTENT_TYPE, content_type)],
+                        [
+                            (axum::http::header::CONTENT_TYPE, content_type),
+                            (CACHE_CONTROL, "private".to_string()),
+                        ],
                         data,
                     )
                         .into_response();
@@ -606,7 +637,7 @@ pub mod martin_backend {
                 "vector_layers": [{"id": "roads"}],
             });
 
-            let public = public_tilejson(archive, "abc", "city roads");
+            let public = public_tilejson(archive, &tile_template("abc"), "city roads");
 
             assert_eq!(
                 public["tiles"],

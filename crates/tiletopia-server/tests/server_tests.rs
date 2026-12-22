@@ -452,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn asset_tiles_arrive_brotli_encoded_when_asked_and_plain_otherwise() {
         let state = test_state().await;
-        let token = bootstrap_editor(&state, "brotli-reader@example.com").await;
+        let token = bootstrap_admin(&state, "brotli-reader@example.com").await;
         let asset_id = seed_asset(&state, tiletopia_server::AssetType::Model).await;
         let tile: Vec<u8> = b"glTF".iter().copied().cycle().take(4096).collect();
         state
@@ -2495,6 +2495,7 @@ mod tests {
                 description: String::new(),
                 tags: vec![],
                 owner_id: None,
+                tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
             })
             .await
             .unwrap();
@@ -2544,20 +2545,21 @@ mod tests {
 
         let url = body["url"].as_str().unwrap();
         assert!(
-            url.ends_with(&format!("/api/v1/terrain/bundles/{id}/")),
+            url.contains(&format!("/api/v1/terrain/bundles/{id}/?tile_key=")),
             "{url} is not a terrain directory"
         );
 
-        // what CesiumTerrainProvider.fromUrl does with that url: append a
-        // forward slash and fetch layer.json off it
+        // what CesiumTerrainProvider.fromUrl does with that url: fetch
+        // layer.json off its path and keep its query
         let path = url_path(url);
-        let resp = get(&state, &format!("{path}layer.json")).await;
+        let (directory, query) = path.split_once('?').unwrap();
+        let resp = get(&state, &format!("{directory}layer.json?{query}")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let layer: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(layer["format"], "quantized-mesh-1.0");
 
         // and the tile template that layer.json advertises, resolved against it
-        let tile = get(&state, &format!("{path}0/0/0.terrain?v=1.1.0")).await;
+        let tile = get(&state, &format!("{directory}0/0/0.terrain?v=1.1.0&{query}")).await;
         assert_eq!(tile.status(), StatusCode::OK);
     }
 
@@ -2578,7 +2580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ion_endpoint_for_a_tileset_asset_is_unchanged() {
+    async fn ion_endpoint_for_a_tileset_asset_names_its_tileset() {
         let state = test_state().await;
         let id = seed_asset(&state, tiletopia_server::AssetType::PointCloud).await;
 
@@ -2590,7 +2592,7 @@ mod tests {
             body["url"]
                 .as_str()
                 .unwrap()
-                .ends_with(&format!("/api/v1/assets/{id}/tileset.json")),
+                .contains(&format!("/api/v1/assets/{id}/tileset.json?tile_key=")),
             "{}",
             body["url"]
         );
@@ -2604,9 +2606,12 @@ mod tests {
 
         let (status, body) = ion_endpoint(&state, id).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["url"],
-            format!("https://tiles.example.com/api/v1/assets/{id}/tileset.json")
+        assert!(
+            body["url"].as_str().unwrap().starts_with(&format!(
+                "https://tiles.example.com/api/v1/assets/{id}/tileset.json?tile_key="
+            )),
+            "{}",
+            body["url"]
         );
     }
 
@@ -2657,7 +2662,7 @@ mod tests {
             body["url"]
                 .as_str()
                 .unwrap()
-                .ends_with(&format!("/api/v1/assets/{uuid}/tileset.json")),
+                .contains(&format!("/api/v1/assets/{uuid}/tileset.json?tile_key=")),
             "{} is not the asset the number stands for",
             body["url"]
         );
@@ -2755,7 +2760,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(endpoint["type"], "CZML");
         let document_uri = url_path(endpoint["url"].as_str().unwrap());
-        assert_eq!(document_uri, format!("/api/v1/assets/{id}/czml"));
+        let key = asset["tile_key"].as_str().unwrap();
+        assert_eq!(
+            document_uri,
+            format!("/api/v1/assets/{id}/czml?tile_key={key}")
+        );
 
         let response = get(&state, &document_uri).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -3943,6 +3952,7 @@ mod tests {
             description: String::new(),
             tags: vec![],
             owner_id: None,
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         };
         state.db.create_asset(&asset).await.unwrap();
 
@@ -4049,6 +4059,7 @@ mod tests {
             description: String::new(),
             tags: vec![],
             owner_id: None,
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         };
         state.db.create_asset(&legacy).await.unwrap();
         let legacy_id = legacy.id.to_string();
@@ -4634,6 +4645,7 @@ mod tests {
             description: "reopen me".into(),
             tags: vec!["survey".into(), "2026".into()],
             owner_id: Some("user-a".into()),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         };
         let job = JobRecord {
             id: uuid::Uuid::new_v4(),
@@ -4726,6 +4738,7 @@ mod tests {
             description: String::new(),
             tags: vec![],
             owner_id: Some("user-a".into()),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         };
         state.db.create_asset(&asset).await.unwrap();
 
@@ -6510,6 +6523,7 @@ f 1 2 4\nf 1 3 2\n";
                 description: String::new(),
                 tags: vec![],
                 owner_id: Some(uid),
+                tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
             })
             .await
             .unwrap();
@@ -6642,12 +6656,15 @@ f 1 2 4\nf 1 3 2\n";
             let (status, served) =
                 get_with_token(&state, &format!("/api/v1/assets/{asset_id}/{name}"), &token).await;
             assert_eq!(status, StatusCode::OK, "{name}");
-            assert_eq!(exported, served, "{name}");
             if name == "tiles/root.pnts" {
+                assert_eq!(exported, served);
                 assert_eq!(&exported[..4], b"pnts");
             } else {
                 let tileset: serde_json::Value = serde_json::from_slice(&exported).unwrap();
                 assert_eq!(tileset["root"]["content"]["uri"], "tiles/root.pnts");
+                let mut served: serde_json::Value = serde_json::from_slice(&served).unwrap();
+                served["root"]["content"]["uri"] = "tiles/root.pnts".into();
+                assert_eq!(served, tileset);
             }
         }
     }

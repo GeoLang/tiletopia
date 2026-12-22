@@ -106,7 +106,7 @@ fn required_tool_scope(method: &Method, path: &str) -> &'static str {
     }
 }
 
-fn authorize_request(
+pub(crate) fn authorize_request(
     token: &str,
     secret: &str,
     method: &Method,
@@ -197,74 +197,23 @@ pub fn check_secret(secret: Option<&str>, auth_disabled: bool) -> Result<(), Str
 /// Path prefix of the realtime collaboration WebSocket.
 pub const REALTIME_PREFIX: &str = "/api/v1/realtime/";
 
-/// Whether this request is an anonymous tile-DATA read. CesiumJS and deck.gl
-/// fetch these with no Authorization header, so they stay open.
+/// Whether this request reads data the server shares with everyone. Map
+/// libraries fetch these with no Authorization header, so they stay open.
 ///
 /// Every arm matches whole path segments anchored at the root, and each one is a
-/// route that exists. This used to be substring matching, where any path holding
-/// `/tiles/` or `tileset.json` anywhere went public, so `/api/v1/users/me/tiles/`
-/// or the whole API mounted under a second `/tiles/v1` prefix would have skipped
-/// auth for every GET. Adding a public route is now a deliberate edit here
-/// rather than a side effect of what the route is called.
-///
-/// GET only, so the mutating `POST /v1/assets` stays behind auth. Anything not
-/// listed here is protected by default.
+/// route that exists. GET only. Anything not listed here is protected by default.
 pub fn is_public_read(method: &Method, path: &str) -> bool {
     if *method != Method::GET {
         return false;
     }
-    // axum never matches a route with an empty segment, so dropping them keeps a
-    // doubled slash from shifting the positions the patterns below rely on
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-
-    match segments.as_slice() {
-        // 3D Tiles: the tileset and the tile payloads it references
-        ["api", "v1", "assets", _, "tileset.json"] => true,
-        ["api", "v1", "assets", _, "tiles", _] => true,
-        [
-            "api",
-            "v1",
-            "assets",
-            _,
-            crate::job_queue::IFC_PIECE_DIRECTORY | MESH_BATCH_DIRECTORY,
-            _,
-            ..,
-        ] => true,
-        // the external tiler references its tile content as "data/RC0000.glb",
-        // one trailing segment the same way
-        ["api", "v1", "assets", _, "data", _] => true,
-
-        // map libraries fetch imagery tiles and their TileJSON with no Authorization header
-        ["api", "v1", "assets", _, "imagery", "tilejson.json"] => true,
-        ["api", "v1", "assets", _, "imagery", _, _, _] => true,
-        // desktop GIS clients send WMTS and TMS requests with no Authorization header
-        ["api", "v1", "assets", _, "imagery", "wmts"] => true,
-        [
-            "api",
-            "v1",
-            "assets",
-            _,
-            "imagery",
-            "tms",
-            "tilemapresource.xml",
-        ] => true,
-        ["api", "v1", "assets", _, "imagery", "tms", _, _, _] => true,
-
-        // CzmlDataSource fetches the document like a tileset, with no token from this server
-        ["api", "v1", "assets", _, "czml"] => true,
-
-        // quantized-mesh terrain: layer.json, the {z}/{x}/{y} tiles it
-        // advertises, the terrain-rgb variant, and the same two under
-        // /bundles/{name}/ for a prebuilt bundle. A terrain provider is a tile
-        // layer like any other and cannot send a header. The bundle listing is
-        // read-open too, and terrain_bundle::list_bundles scopes its answer to
-        // who is asking.
+    match path_segments(path).as_slice() {
+        // generated and prebuilt quantized-mesh terrain and terrain-rgb.
+        // terrain_bundle::list_bundles scopes its answer to who is asking, and
+        // asset_tiles::require_tile_access checks a bundle named after an asset
         ["api", "v1", "terrain", rest @ ..] => !rest.is_empty(),
 
-        // On-demand terrain-analysis tiles. A map library fetches these with no
-        // Authorization header like any other tile layer. The op, z, x and y
-        // segments are all matched, so the POST compute routes under
-        // /api/v1/analysis/ stay gated.
+        // the op, z, x and y segments are all matched, so the POST compute
+        // routes under /api/v1/analysis/ stay gated
         ["api", "v1", "analysis", "xyz", _, _, _, _] => true,
 
         ["api", "v1", "buildings", "osm", "tileset.json"] => true,
@@ -281,6 +230,38 @@ pub fn is_public_read(method: &Method, path: &str) -> bool {
 
         _ => false,
     }
+}
+
+pub fn is_asset_tile_read(method: &Method, path: &str) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let segments = path_segments(path);
+    let ["api", "v1", "assets", _, rest @ ..] = segments.as_slice() else {
+        return false;
+    };
+    match rest {
+        ["tileset.json" | "czml"] => true,
+        // the external tiler references its tile content as "data/RC0000.glb"
+        ["tiles" | "data", _] => true,
+        [
+            crate::job_queue::IFC_PIECE_DIRECTORY | MESH_BATCH_DIRECTORY,
+            _,
+            ..,
+        ] => true,
+        ["imagery", "tilejson.json" | "wmts" | "tms"] => true,
+        ["imagery", "tms", "tilemapresource.xml"] => true,
+        ["imagery", "tms", _, _, _] => true,
+        // an XYZ tile, and wmts/1.0.0/WMTSCapabilities.xml
+        ["imagery", _, _, _] => true,
+        _ => false,
+    }
+}
+
+// axum never matches a route with an empty segment, so dropping them keeps a
+// doubled slash from shifting the positions the patterns above rely on
+fn path_segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
 /// Header an API key is presented in.
@@ -310,7 +291,7 @@ pub enum RouteAccess {
 ///   key has no platform user behind it, so those would 401 inside the handler
 ///   anyway.
 pub fn route_access(method: &Method, path: &str) -> RouteAccess {
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let segments = path_segments(path);
     let read_only = matches!(*method, Method::GET | Method::HEAD);
     let computes = matches!(*method, Method::GET | Method::POST);
 
@@ -356,7 +337,7 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
 }
 
 /// The API key a request presents, if any.
-fn presented_api_key(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn presented_api_key(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(API_KEY_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -386,16 +367,15 @@ fn key_refusal(status: StatusCode, reason: &str) -> Box<Response> {
 }
 
 /// Authorize a request that presented an API key: resolve the digest, check
-/// revocation and expiry, match the route against [`route_access`], then spend a
+/// revocation and expiry, match its permissions against `access`, then spend a
 /// token from the rate limiter.
 ///
 /// Every failure is a refusal, so a bad or over-budget key never falls back to
 /// the JWT path.
-async fn authorize_api_key(
+pub(crate) async fn authorize_api_key(
     state: &AppState,
     presented: &str,
-    method: &Method,
-    path: &str,
+    access: RouteAccess,
 ) -> Result<ApiKey, Box<Response>> {
     let hash = hash_presented_key(presented)
         .ok_or_else(|| key_refusal(StatusCode::UNAUTHORIZED, "malformed api key"))?;
@@ -417,7 +397,7 @@ async fn authorize_api_key(
         return Err(key_refusal(StatusCode::UNAUTHORIZED, "expired api key"));
     }
 
-    let allowed = match route_access(method, path) {
+    let allowed = match access {
         RouteAccess::None => false,
         RouteAccess::AnyKey => true,
         RouteAccess::Needs(permission) => key.allows(permission),
@@ -457,7 +437,38 @@ async fn authorize_api_key(
         }
     }
 
+    // last use is a convenience for the key listing, so it runs off the
+    // request path and a failed write only logs
+    let db = Arc::clone(&state.db);
+    let key_id = key.id;
+    tokio::spawn(async move {
+        if let Err(error) = db.touch_api_key(key_id, jiff::Timestamp::now()).await {
+            tracing::warn!("recording api key use failed: {error}");
+        }
+    });
+
     Ok(key)
+}
+
+#[cfg(feature = "martin")]
+async fn is_keyed_tileset_read(
+    state: &AppState,
+    method: &Method,
+    uri: &Uri,
+) -> Result<bool, StatusCode> {
+    let segments = path_segments(uri.path());
+    let ["martin", source_id, ..] = segments.as_slice() else {
+        return Ok(false);
+    };
+    if *method != Method::GET {
+        return Ok(false);
+    }
+    let tileset = state
+        .db
+        .tileset_of_source(source_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(tileset.is_some_and(|tileset| tileset.tile_key.is_in_query(uri)))
 }
 
 /// Bearer token for a request: the `Authorization` header, or on the realtime
@@ -484,7 +495,7 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
     if *method != Method::GET {
         return false;
     }
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let segments = path_segments(path);
     // createWorldTerrainAsync, createOsmBuildingsAsync and createWorldImageryAsync take no token option and ask for fixed asset ids
     matches!(
         segments.as_slice(),
@@ -534,8 +545,14 @@ pub async fn auth_middleware(
     }
 
     if is_public_read(request.method(), request.uri().path())
+        || is_asset_tile_read(request.method(), request.uri().path())
         || is_global_layer_endpoint(&state, request.method(), request.uri().path())
     {
+        return Ok(next.run(request).await);
+    }
+
+    #[cfg(feature = "martin")]
+    if is_keyed_tileset_read(&state, request.method(), request.uri()).await? {
         return Ok(next.run(request).await);
     }
 
@@ -545,22 +562,11 @@ pub async fn auth_middleware(
         .map(str::to_owned)
         .or_else(|| ion_query_key(request.headers(), request.method(), request.uri()));
     if let Some(presented) = presented {
-        let method = request.method().clone();
-        let path = request.uri().path().to_owned();
-        let key = match authorize_api_key(&state, &presented, &method, &path).await {
+        let access = route_access(request.method(), request.uri().path());
+        let key = match authorize_api_key(&state, &presented, access).await {
             Ok(key) => key,
             Err(refusal) => return Ok(*refusal),
         };
-
-        // last use is a convenience for the key listing, so it runs off the
-        // request path and a failed write only logs
-        let db = Arc::clone(&state.db);
-        let key_id = key.id;
-        tokio::spawn(async move {
-            if let Err(error) = db.touch_api_key(key_id, jiff::Timestamp::now()).await {
-                tracing::warn!("recording api key use failed: {error}");
-            }
-        });
 
         // the resolved key, so the usage handler knows who asked without
         // hashing and looking it up a second time
@@ -731,32 +737,19 @@ mod tests {
     }
 
     #[test]
-    fn tile_data_reads_are_public() {
-        assert!(is_public_read(
-            &Method::GET,
-            "/api/v1/assets/abc/tileset.json"
-        ));
-        // one segment, because the tilers flatten octree depth into the filename
-        assert!(is_public_read(
-            &Method::GET,
-            "/api/v1/assets/abc/tiles/037.glb"
-        ));
-    }
-
-    #[test]
-    fn nested_child_tileset_reads_are_public() {
+    fn nested_child_tileset_reads_are_asset_tile_reads() {
         for path in [
             "/api/v1/assets/abc/ifc-pieces/3/tileset.json",
             "/api/v1/assets/abc/ifc-pieces/3/mesh-batches/0/tiles/037.glb",
             "/api/v1/assets/abc/mesh-batches/1/tiles/037.glb",
         ] {
-            assert!(is_public_read(&Method::GET, path), "GET {path}");
+            assert!(is_asset_tile_read(&Method::GET, path), "GET {path}");
         }
-        assert!(!is_public_read(
+        assert!(!is_asset_tile_read(
             &Method::GET,
             "/api/v1/assets/abc/ifc-pieces"
         ));
-        assert!(!is_public_read(
+        assert!(!is_asset_tile_read(
             &Method::GET,
             "/api/v1/assets/abc/elements/3/volume"
         ));
@@ -828,31 +821,33 @@ mod tests {
         ));
     }
 
-    /// Every GET the router serves anonymously, so a tightening of the matcher
-    /// that would break the viewer's golden path fails here first.
     #[test]
-    fn every_public_route_still_classifies_public() {
+    fn asset_tile_routes_are_checked_per_asset_and_never_public() {
         for path in [
-            // lib.rs:234-243
             "/api/v1/assets/8d1f/tileset.json",
             "/api/v1/assets/8d1f/tiles/root.glb",
             "/api/v1/assets/8d1f/tiles/037.glb",
             "/api/v1/assets/8d1f/tiles/0.b3dm",
-            // imagery::imagery_routes
             "/api/v1/assets/8d1f/imagery/tilejson.json",
             "/api/v1/assets/8d1f/imagery/12/2132/1493.png",
-            // imagery_services::imagery_service_routes
             "/api/v1/assets/8d1f/imagery/wmts",
             "/api/v1/assets/8d1f/imagery/wmts/1.0.0/WMTSCapabilities.xml",
             "/api/v1/assets/8d1f/imagery/tms/tilemapresource.xml",
+            "/api/v1/assets/8d1f/imagery/tms",
             "/api/v1/assets/8d1f/imagery/tms/12/2132/2602.png",
-            // czml::czml_routes
             "/api/v1/assets/8d1f/czml",
-            // terrain_api.rs:55-56, terrain_rgb.rs:29
+        ] {
+            assert!(is_asset_tile_read(&Method::GET, path), "GET {path}");
+            assert!(!is_public_read(&Method::GET, path), "GET {path}");
+        }
+    }
+
+    #[test]
+    fn shared_reads_classify_public() {
+        for path in [
             "/api/v1/terrain/layer.json",
             "/api/v1/terrain/12/2200/1400",
             "/api/v1/terrain/rgb/12/2200/1400",
-            // analysis_tiles::analysis_tile_routes
             "/api/v1/analysis/xyz/hillshade/12/2132/1493.png",
             "/api/v1/analysis/xyz/slope/12/2132/1493.png",
         ] {
@@ -890,7 +885,6 @@ mod tests {
             "/api/v1/assets/8d1f/annotations",
             "/api/v1/assets/8d1f/imagery",
             "/api/v1/assets/8d1f/imagery/12/2132",
-            "/api/v1/assets/8d1f/imagery/tms",
             "/api/v1/assets/8d1f/imagery/tms/12",
             "/api/v1/terrain",
             "/api/v1/terrain-rgb/12/2200/1400",
@@ -902,6 +896,7 @@ mod tests {
             "/proxy/api/v1/assets/8d1f/tileset.json",
         ] {
             assert!(!is_public_read(&Method::GET, path), "GET {path}");
+            assert!(!is_asset_tile_read(&Method::GET, path), "GET {path}");
         }
     }
 
@@ -1015,6 +1010,7 @@ mod tests {
                 Method::OPTIONS,
             ] {
                 assert!(!is_public_read(&method, path), "{method} {path}");
+                assert!(!is_asset_tile_read(&method, path), "{method} {path}");
             }
         }
     }
@@ -1170,17 +1166,9 @@ mod tests {
     /// no class of their own.
     #[test]
     fn public_reads_need_no_key_class() {
-        for path in [
-            "/api/v1/terrain/layer.json",
-            "/api/v1/assets/8d1f/tileset.json",
-        ] {
-            assert!(is_public_read(&Method::GET, path), "{path}");
-            assert_eq!(
-                route_access(&Method::GET, path),
-                RouteAccess::None,
-                "GET {path}"
-            );
-        }
+        let path = "/api/v1/terrain/layer.json";
+        assert!(is_public_read(&Method::GET, path));
+        assert_eq!(route_access(&Method::GET, path), RouteAccess::None);
     }
 
     #[test]

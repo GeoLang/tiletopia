@@ -10,6 +10,7 @@ use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::api_keys::{ApiKey, Permission, RateLimitTier};
+use crate::asset_tiles::{TileAccess, TileKey};
 use crate::audit::{AuditAction, AuditEntry, AuditQuery};
 use crate::ion_upload::{IonUpload, MOST_ASSETS_AWAITING_FILES_PER_OWNER};
 use crate::photogrammetry::PhotogrammetryPreset;
@@ -97,6 +98,8 @@ pub struct TilesetRecord {
     /// would leak user ids to every reader of the tileset list.
     #[serde(skip_serializing)]
     pub owner_id: String,
+    #[serde(skip_serializing)]
+    pub tile_key: TileKey,
     /// When the builder claimed this row. Set means a build already started,
     /// which is what keeps the worker from picking one row up twice.
     #[serde(skip_serializing)]
@@ -143,12 +146,11 @@ pub enum SignupOutcome {
     AddressRateLimited { signups_per_address_per_hour: u64 },
 }
 
-const ASSET_COLUMNS: &str =
-    "id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id";
+const ASSET_COLUMNS: &str = "id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id, public, tile_key";
 
 const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_format, created_at, started_at, completed_at, error, points_processed, tiles_written, longitude, latitude, crs, mesh_compression, texture_compression, units, photogrammetry_preset";
 
-const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original_filename, layer_name, argv, size_bytes, created_at, started_at, built_at, error, owner_id";
+const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original_filename, layer_name, argv, size_bytes, created_at, started_at, built_at, error, owner_id, tile_key";
 
 // cesiumjs asks for world terrain as asset 1 and for world imagery as 2, 3 and 4
 const LAST_CESIUM_DEFAULT_LAYER_ION_ID: i64 = 4;
@@ -202,7 +204,9 @@ impl Database {
                 size_bytes INTEGER DEFAULT 0,
                 description TEXT DEFAULT '',
                 tags TEXT DEFAULT '[]',
-                owner_id TEXT
+                owner_id TEXT,
+                public INTEGER NOT NULL CHECK (public IN (0, 1)),
+                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32)
             )",
         )
         .execute(&self.pool)
@@ -346,7 +350,8 @@ impl Database {
                 started_at TEXT,
                 built_at TEXT,
                 error TEXT,
-                owner_id TEXT NOT NULL
+                owner_id TEXT NOT NULL,
+                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32)
             )",
         )
         .execute(&self.pool)
@@ -709,8 +714,8 @@ impl Database {
         .await?;
 
         sqlx::query(
-            "INSERT INTO assets (id, ion_id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO assets (id, ion_id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id, public, tile_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(ion_id)
@@ -723,10 +728,30 @@ impl Database {
         .bind(&asset.description)
         .bind(&tags)
         .bind(&asset.owner_id)
+        .bind(asset.tile_access.public)
+        .bind(asset.tile_access.tile_key.as_str())
         .execute(&self.pool)
         .await?;
 
         Ok(ion_id)
+    }
+
+    pub async fn set_asset_public(&self, id: Uuid, public: bool) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE assets SET public = ? WHERE id = ?")
+            .bind(public)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_tile_key(&self, id: Uuid, tile_key: &TileKey) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE assets SET tile_key = ? WHERE id = ?")
+            .bind(tile_key.as_str())
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_reserved_ion_ids(&self, ion_ids: &[i64]) -> Result<(), sqlx::Error> {
@@ -997,7 +1022,7 @@ impl Database {
     pub async fn create_tileset(&self, tileset: &TilesetRecord) -> Result<(), sqlx::Error> {
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO tilesets ({TILESET_COLUMNS})
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(tileset.id.to_string())
         .bind(&tileset.name)
@@ -1013,6 +1038,7 @@ impl Database {
         .bind(tileset.built_at.map(rfc3339::format))
         .bind(&tileset.error)
         .bind(&tileset.owner_id)
+        .bind(tileset.tile_key.as_str())
         .execute(&self.pool)
         .await?;
 
@@ -1024,6 +1050,20 @@ impl Database {
             "SELECT {TILESET_COLUMNS} FROM tilesets WHERE id = ?"
         )))
         .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| row_to_tileset(&r)))
+    }
+
+    pub async fn tileset_of_source(
+        &self,
+        source_id: &str,
+    ) -> Result<Option<TilesetRecord>, sqlx::Error> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {TILESET_COLUMNS} FROM tilesets WHERE source_id = ?"
+        )))
+        .bind(source_id)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -1959,9 +1999,9 @@ impl Database {
     }
 
     pub async fn recent_assets(&self, limit: u32) -> Result<Vec<Asset>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id FROM assets ORDER BY created_at DESC LIMIT ?",
-        )
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {ASSET_COLUMNS} FROM assets ORDER BY created_at DESC LIMIT ?"
+        )))
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -2369,6 +2409,10 @@ fn row_to_asset(row: &sqlx::sqlite::SqliteRow) -> Asset {
         description: row.get("description"),
         tags: serde_json::from_str(&tags_str).unwrap_or_default(),
         owner_id: row.get("owner_id"),
+        tile_access: TileAccess {
+            public: row.get("public"),
+            tile_key: TileKey::stored(row.get("tile_key")),
+        },
     }
 }
 
@@ -2598,6 +2642,7 @@ fn row_to_tileset(row: &sqlx::sqlite::SqliteRow) -> TilesetRecord {
         built_at: parse_optional_datetime(row.get("built_at")),
         error: row.get("error"),
         owner_id: row.get("owner_id"),
+        tile_key: TileKey::stored(row.get("tile_key")),
     }
 }
 

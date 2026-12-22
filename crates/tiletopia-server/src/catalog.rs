@@ -484,6 +484,7 @@ async fn add_dataset(
         ),
         tags: vec!["catalog".into(), dataset.category_str()],
         owner_id: Some(owner_id),
+        tile_access: crate::asset_tiles::TileAccess::private(),
     };
 
     state.db.create_asset(&asset).await.map_err(|_| {

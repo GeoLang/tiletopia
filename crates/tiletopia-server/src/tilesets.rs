@@ -18,6 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::asset_tiles::TileKey;
 use crate::audit::AuditedResource;
 use crate::db::{Database, TilesetRecord, TilesetStatus};
 use crate::map_tiles::martin_backend::MartinTileBackend;
@@ -639,6 +640,7 @@ pub async fn upload_tileset(
         built_at: None,
         error: None,
         owner_id,
+        tile_key: TileKey::generate(),
     };
 
     let tileset = run_past_disconnect(queue_build(state, upload_dir, tileset)).await?;

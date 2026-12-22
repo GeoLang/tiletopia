@@ -338,6 +338,7 @@ async fn an_asset_that_is_not_a_tiled_ifc_answers_404() {
             description: String::new(),
             tags: Vec::new(),
             owner_id: Some(OWNER.to_string()),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();

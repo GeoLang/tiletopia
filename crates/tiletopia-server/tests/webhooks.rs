@@ -167,6 +167,7 @@ async fn staged_asset(state: &Arc<AppState>, owner: &str, contents: &str) -> (Uu
         description: String::new(),
         tags: Vec::new(),
         owner_id: Some(owner.to_string()),
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&asset).await.unwrap();
 
@@ -730,6 +731,7 @@ async fn an_event_for_an_ownerless_asset_reaches_admins_alone() {
         description: String::new(),
         tags: Vec::new(),
         owner_id: None,
+        tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
     };
     state.db.create_asset(&asset).await.unwrap();
     let deleted = send(

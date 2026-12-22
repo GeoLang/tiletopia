@@ -1197,6 +1197,7 @@ async fn model_row(state: &Arc<AppState>, status: AssetStatus) -> Uuid {
             description: String::new(),
             tags: Vec::new(),
             owner_id: Some(OWNER.to_string()),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();
@@ -1392,6 +1393,7 @@ async fn a_version_of_an_ownerless_model_has_no_owner() {
             description: String::new(),
             tags: Vec::new(),
             owner_id: None,
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();

@@ -114,6 +114,7 @@ async fn a_bundle_built_with_a_cesium_dir_set_carries_the_library() {
             description: String::new(),
             tags: Vec::new(),
             owner_id: Some(editor_id),
+            tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
         })
         .await
         .unwrap();
