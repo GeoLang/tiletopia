@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-22: a coarse read of a multi-page GeoTIFF returns its first page, where it returned the pixels of another page. A JPEG or WebP block whose header size is not its tile's is refused before it is decoded.
 - 2026-12-22: an Ion upload takes object keys with subdirectories, such as `textures/wall.png`, where they answered 403.
 - 2026-12-22: the Docker image builds Grok with its mercury codec, as the CI `jp2` job does, where the image was built without it.
 - 2026-12-21: the section, drawing, DXF, alignment, element volume and edit routes read an IFC past the memory budget in batches, where they answered 422 `MODEL_TOO_LARGE`. That answer is left for a section, drawing, DXF or element past its limit.
