@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Fixed
 
 - 2026-12-22: a coarse read of a multi-page GeoTIFF returns its first page, where it returned the pixels of another page. A JPEG or WebP block whose header size is not its tile's is refused before it is decoded.
