@@ -113,8 +113,8 @@ tilejson = "0.4"
 # must be the object_store martin-core hands to pmtiles, or PmtilesSource::new rejects our store
 object_store = { version = "0.14", features = ["fs"] }
 
-# JPEG 2000 uploads (jp2 feature). The tag matches GROK_TAG in the Dockerfile and ci.yml
-grokj2k-sys = { git = "https://github.com/GrokImageCompression/grok.git", tag = "v21.3.2" }
+# JPEG 2000 uploads
+primejpeg = { git = "https://github.com/GeoLang/PrimeJPEG.git", branch = "main" }
 
 # GeoLang ecosystem crates
 terrano-core = { git = "https://github.com/GeoLang/terrano.git", branch = "master", features = ["turbojpeg"] }

@@ -41,7 +41,6 @@ use crate::analysis_tiles::{
 use crate::asset_tiles::LinkKey;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::http_cache::CachePolicy;
-#[cfg(feature = "jp2")]
 use crate::jp2;
 use crate::terrain_api::Refusal;
 use crate::users::to_hex;
@@ -1012,22 +1011,13 @@ fn decode_whole_picture(
     Ok((decoded, color.has_alpha()))
 }
 
-#[cfg(not(feature = "jp2"))]
-fn prepare_jp2(_: &FilePath, _: &FilePath, _: &ImageryForm) -> Result<(), String> {
-    Err(
-        "this server was built without the jp2 feature, so it cannot decode JPEG 2000: \
-         convert the file to a GeoTIFF"
-            .into(),
-    )
-}
-
-#[cfg(feature = "jp2")]
 fn prepare_jp2(
     input_path: &FilePath,
     asset_dir: &FilePath,
     form: &ImageryForm,
 ) -> Result<(), String> {
-    let layout = jp2::read_layout(input_path)?;
+    let file = jp2::Jp2File::open(input_path)?;
+    let layout = &file.layout;
     let geotiff_tags = layout
         .geotiff
         .as_deref()
@@ -1058,18 +1048,17 @@ fn prepare_jp2(
     if !layout.signed {
         bands.opaque_alpha = f64::from((1u32 << layout.precision) - 1);
     }
-    let decoded = decode_jp2(input_path, asset_dir, &layout, format, declared_nodata)?;
+    let decoded = decode_jp2(&file, asset_dir, format, declared_nodata)?;
     write_source_cog(asset_dir, decoded, georeference, bands)
 }
 
-#[cfg(feature = "jp2")]
 fn decode_jp2(
-    input_path: &FilePath,
+    file: &jp2::Jp2File,
     asset_dir: &FilePath,
-    layout: &jp2::Jp2Layout,
     format: SampleFormat,
     declared_nodata: Option<f64>,
 ) -> Result<DecodedRaster, String> {
+    let layout = &file.layout;
     let pixel_bytes = layout.samples * format.bytes() as usize;
     check_decoded_size(layout.cols, layout.rows, pixel_bytes)?;
     let rows_per_window = jp2::rows_per_window(layout.cols, layout.samples, layout.tile_height)?;
@@ -1082,7 +1071,7 @@ fn decode_jp2(
     )?;
     for first_row in (0..layout.rows).step_by(rows_per_window) {
         let last_row = (first_row + rows_per_window).min(layout.rows);
-        let pixels = jp2::decode_rows(input_path, layout, first_row..last_row, format)?;
+        let pixels = file.decode_rows(first_row..last_row, format)?;
         scratch
             .write_pixels(first_row, 0, &pixels)
             .map_err(|e| e.to_string())?;
@@ -2332,7 +2321,17 @@ mod tests {
         footprint_reproject
             .configure(
                 &caps(Crs::from_epsg(32632).unwrap()),
-                InputArea::default(),
+                InputArea {
+                    grid: GridSpec {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        base_resolution: 10_000.0,
+                        chunk_px: 256,
+                        chunk_px_halving_levels: 0,
+                    },
+                    extent: None,
+                    data_bounds: None,
+                },
                 &caps(Crs::web_mercator()),
             )
             .unwrap();

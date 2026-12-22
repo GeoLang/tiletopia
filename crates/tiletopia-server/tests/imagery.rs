@@ -1292,33 +1292,11 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
     assert_eq!(by_number, endpoint);
 }
 
-#[cfg(not(feature = "jp2"))]
-#[tokio::test]
-async fn a_jp2_upload_without_the_jp2_feature_is_refused_and_leaves_no_asset() {
-    let state = test_state().await;
-    for name in ["scan.jp2", "scan.j2k"] {
-        let reason = upload_refused(&state, &[("file", Some(name), b"jp2-bytes".to_vec())]).await;
-        assert!(reason.contains("jp2 feature"), "{reason}");
-    }
-    assert!(state.db.list_assets().await.unwrap().is_empty());
-}
-
-#[cfg(feature = "jp2")]
 mod jp2 {
-    use std::ffi::c_char;
-    use std::path::Path;
-    use std::ptr;
+    use primejpeg::api::{EncodeSettings, encode_image, image_from_samples};
+    use primejpeg::jp2::{SIGNATURE, association_box, label_box, xml_box};
 
     use super::*;
-    use grokj2k_sys::{
-        _GRK_CHANNEL_ASSOC_GRK_CHANNEL_ASSOC_WHOLE_IMAGE,
-        _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_OPACITY, _GRK_COLOR_SPACE_GRK_CLRSPC_GRAY,
-        _GRK_COLOR_SPACE_GRK_CLRSPC_SRGB, GRK_COLOR_SPACE, GRK_FMT_J2K, GRK_FMT_JP2, grk_asoc,
-        grk_compress, grk_compress_init, grk_compress_set_default_params, grk_cparameters,
-        grk_image_comp, grk_image_meta, grk_image_meta_new, grk_image_meta_set_asocs,
-        grk_image_meta_set_field, grk_image_new, grk_initialize, grk_object_unref,
-        grk_stream_params,
-    };
 
     struct Jp2Picture<'a> {
         cols: u32,
@@ -1335,95 +1313,47 @@ mod jp2 {
         gml: Option<&'a str>,
     }
 
-    fn attached_meta(boxes: &Jp2Boxes) -> *mut grk_image_meta {
-        unsafe {
-            let meta = grk_image_meta_new();
-            assert!(!meta.is_null());
-            if let Some(geotiff) = boxes.geotiff {
-                let field = c"geotiff".as_ptr();
-                assert!(grk_image_meta_set_field(
-                    meta,
-                    field,
-                    geotiff.as_ptr(),
-                    geotiff.len()
-                ));
-            }
-            if let Some(gml) = boxes.gml {
-                let mut asocs: [grk_asoc; 2] = std::mem::zeroed();
-                asocs[0].level = 0;
-                asocs[0].label = c"gml.data".as_ptr();
-                asocs[1].level = 1;
-                asocs[1].label = c"gml.root-instance".as_ptr();
-                asocs[1].xml = gml.as_ptr().cast_mut();
-                asocs[1].xml_len = gml.len() as u32;
-                assert!(grk_image_meta_set_asocs(meta, asocs.as_ptr(), 2));
-            }
-            meta
-        }
+    fn jp2_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let length = (payload.len() + 8) as u32;
+        [&length.to_be_bytes()[..], kind, payload].concat()
     }
 
-    fn write_codestream(
-        path: &Path,
-        picture: &Jp2Picture,
-        parameters: &mut grk_cparameters,
-        meta: *mut grk_image_meta,
-    ) {
-        let colour_space: GRK_COLOR_SPACE = if picture.bands >= 3 {
-            _GRK_COLOR_SPACE_GRK_CLRSPC_SRGB
-        } else {
-            _GRK_COLOR_SPACE_GRK_CLRSPC_GRAY
-        };
-        unsafe {
-            grk_initialize(ptr::null(), 0, ptr::null_mut());
-            let mut component: grk_image_comp = std::mem::zeroed();
-            component.dx = 1;
-            component.dy = 1;
-            component.w = picture.cols;
-            component.h = picture.rows;
-            component.prec = picture.precision;
-            let mut components = vec![component; usize::from(picture.bands)];
-            let image = grk_image_new(picture.bands, components.as_mut_ptr(), colour_space, true);
-            assert!(!image.is_null());
-            if let Some(band) = picture.opacity_band {
-                let component = &mut *(*image).comps.add(usize::from(band));
-                component.type_ = _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_OPACITY;
-                component.association = _GRK_CHANNEL_ASSOC_GRK_CHANNEL_ASSOC_WHOLE_IMAGE;
-            }
+    fn big_endian_bytes(values: &[u16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+
+    fn jp2_header(picture: &Jp2Picture) -> Vec<u8> {
+        const COMPRESSION_TYPE: u8 = 7;
+        const SRGB: u8 = 16;
+        const GREYSCALE: u8 = 17;
+        let image_header = [
+            &picture.rows.to_be_bytes()[..],
+            &picture.cols.to_be_bytes(),
+            &picture.bands.to_be_bytes(),
+            &[picture.precision - 1, COMPRESSION_TYPE, 0, 0],
+        ]
+        .concat();
+        let colour_space = if picture.bands >= 3 { SRGB } else { GREYSCALE };
+        let mut boxes = [
+            jp2_box(b"ihdr", &image_header),
+            jp2_box(b"colr", &[1, 0, 0, 0, 0, 0, colour_space]),
+        ]
+        .concat();
+        if let Some(opacity_band) = picture.opacity_band {
+            let mut definitions = vec![picture.bands];
             for band in 0..picture.bands {
-                let component = &*(*image).comps.add(usize::from(band));
-                let samples = component.data.cast::<i32>();
-                for row in 0..picture.rows {
-                    for col in 0..picture.cols {
-                        let at = row as usize * component.stride as usize + col as usize;
-                        *samples.add(at) = (picture.sample)(col, row, band);
-                    }
-                }
+                definitions.extend(if band == opacity_band {
+                    [band, 1, 0]
+                } else {
+                    [band, 0, band + 1]
+                });
             }
-            (*image).meta = meta;
-
-            let mut stream: grk_stream_params = std::mem::zeroed();
-            let path = path.to_str().unwrap();
-            for (slot, byte) in stream.file.iter_mut().zip(path.bytes()) {
-                *slot = byte as c_char;
-            }
-            let codec = grk_compress_init(&mut stream, parameters, image);
-            assert!(!codec.is_null());
-            assert!(grk_compress(codec, ptr::null_mut()) > 0);
-            (*image).meta = ptr::null_mut();
-            grk_object_unref(codec);
-            grk_object_unref(&mut (*image).obj);
+            boxes.extend(jp2_box(b"cdef", &big_endian_bytes(&definitions)));
         }
-    }
-
-    fn lossless_parameters() -> grk_cparameters {
-        unsafe {
-            let mut parameters: grk_cparameters = std::mem::zeroed();
-            grk_compress_set_default_params(&mut parameters);
-            parameters.irreversible = false;
-            parameters.numlayers = 1;
-            parameters.layer_rate[0] = 0.0;
-            parameters
-        }
+        jp2_box(b"jp2h", &boxes)
     }
 
     fn encoded(
@@ -1432,26 +1362,45 @@ mod jp2 {
         tile_side: Option<u32>,
         is_jp2: bool,
     ) -> Vec<u8> {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("fixture");
-        let mut parameters = lossless_parameters();
-        parameters.cod_format = if is_jp2 { GRK_FMT_JP2 } else { GRK_FMT_J2K };
-        parameters.jpx_branding = boxes.gml.is_some();
-        if let Some(tile_side) = tile_side {
-            parameters.tile_size_on = true;
-            parameters.t_width = tile_side;
-            parameters.t_height = tile_side;
+        const GEOTIFF_UUID: &[u8] =
+            b"\xb1\x4b\xf8\xbd\x08\x3d\x4b\x43\xa5\xae\x8c\xd7\xd5\xa6\xce\x03";
+        let mut samples = Vec::new();
+        for row in 0..picture.rows {
+            for col in 0..picture.cols {
+                samples.extend((0..picture.bands).map(|band| (picture.sample)(col, row, band)));
+            }
         }
-        let meta = if is_jp2 {
-            attached_meta(boxes)
-        } else {
-            ptr::null_mut()
+        let image = image_from_samples(
+            picture.cols,
+            picture.rows,
+            usize::from(picture.bands),
+            picture.precision,
+            false,
+            true,
+            &samples,
+        )
+        .unwrap();
+        let settings = EncodeSettings {
+            lossless: true,
+            tiles: tile_side.map(|side| (side, side)),
+            ..EncodeSettings::default()
         };
-        write_codestream(&path, picture, &mut parameters, meta);
-        if !meta.is_null() {
-            unsafe { grk_object_unref(&mut (*meta).obj) };
+        let codestream = encode_image(&image, &settings).unwrap();
+        if !is_jp2 {
+            return codestream;
         }
-        std::fs::read(&path).unwrap()
+        let mut file = SIGNATURE.to_vec();
+        file.extend(jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+        file.extend(jp2_header(picture));
+        if let Some(geotiff) = boxes.geotiff {
+            file.extend(jp2_box(b"uuid", &[GEOTIFF_UUID, geotiff].concat()));
+        }
+        if let Some(gml) = boxes.gml {
+            let root_instance = association_box(&[label_box("gml.root-instance"), xml_box(gml)]);
+            file.extend(association_box(&[label_box("gml.data"), root_instance]));
+        }
+        file.extend(jp2_box(b"jp2c", &codestream));
+        file
     }
 
     fn quadrant_sample(col: u32, row: u32, band: u16) -> i32 {
@@ -1599,6 +1548,16 @@ mod jp2 {
         )
         .await;
         assert!(reason.contains("not a readable JPEG 2000 file"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_jpeg_2000_upload_is_refused_and_leaves_no_asset() {
+        let state = test_state().await;
+        let jp2 = include_bytes!("fixtures/imagery_rgb_gdal_gmljp2_v1.jp2");
+        let cut = jp2[..jp2.len() * 3 / 4].to_vec();
+        let reason = upload_refused(&state, &[("file", Some("map.jp2"), cut)]).await;
+        assert!(reason.contains("cut short"), "{reason}");
+        assert!(state.db.list_assets().await.unwrap().is_empty());
     }
 
     #[tokio::test]

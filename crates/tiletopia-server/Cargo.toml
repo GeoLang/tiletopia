@@ -46,6 +46,7 @@ percent-encoding = { workspace = true }
 argon2 = { workspace = true }
 tiff = { workspace = true }
 png = { workspace = true }
+primejpeg = { workspace = true }
 quick-xml = { workspace = true }
 sqlx = { workspace = true }
 cron = { workspace = true }
@@ -60,7 +61,6 @@ martin-core = { workspace = true, optional = true }
 martin-tile-utils = { workspace = true, optional = true }
 tilejson = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
-grokj2k-sys = { workspace = true, optional = true }
 
 # the tileset builder caps what manby may map and write, between fork
 # and exec
@@ -70,7 +70,6 @@ libc = { workspace = true }
 [features]
 default = []
 martin = ["martin-core", "martin-tile-utils", "tilejson", "object_store"]
-jp2 = ["grokj2k-sys"]
 
 [dev-dependencies]
 terrano-core = { workspace = true }

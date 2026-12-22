@@ -5,8 +5,6 @@ ARG MANBY_VERSION=0.2.20
 ARG MANBY_SHA256=9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
 ARG CESIUM_VERSION=1.119
 ARG CESIUM_SHA256=b171f3397eb8ee58dd1f07f99d4dfd75aecb7a8aaeec18e7baf2f4c18e301705
-# matches the grokj2k-sys tag in Cargo.toml
-ARG GROK_TAG=v21.3.2
 
 # CesiumJS for the offline viewer export, the version the exported page falls
 # back to on the CDN
@@ -37,45 +35,18 @@ RUN curl -fsSL -o /tmp/manby.tar.gz \
     mkdir /opt/manby && \
     tar -xzf /tmp/manby.tar.gz -C /opt/manby --strip-components=1
 
-# Grok decodes JPEG 2000 uploads. bookworm's libgrokj2k is older than the API the
-# jp2 feature binds, so it is built from the pinned tag
-FROM rust:bookworm AS grok
-ARG GROK_TAG
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git cmake g++ make \
-    && rm -rf /var/lib/apt/lists/*
-RUN git init /usr/src/grok && \
-    git -C /usr/src/grok remote add origin https://github.com/GrokImageCompression/grok.git && \
-    git -C /usr/src/grok fetch --depth 1 origin "${GROK_TAG}" && \
-    git -C /usr/src/grok checkout FETCH_HEAD && \
-    git -C /usr/src/grok submodule update --init --recursive
-# grok's cmake builds its mercury crate with cargo
-RUN cmake -S /usr/src/grok -B /usr/src/grok/build \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX=/opt/grok \
-      -DCMAKE_INSTALL_LIBDIR=lib \
-      -DGRK_BUILD_CODEC=OFF \
-      -DGRK_BUILD_CORE_EXAMPLES=OFF \
-      -DGRK_BUILD_CORE_SWIG_BINDINGS=OFF \
-      -DGRK_BUILD_JPEG=OFF && \
-    cmake --build /usr/src/grok/build -j"$(nproc)" && \
-    cmake --install /usr/src/grok/build
-
 FROM rust:bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake g++ make libclang-dev nasm pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=grok /opt/grok /opt/grok
-ENV PKG_CONFIG_PATH=/opt/grok/lib/pkgconfig
-
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
 # Build release binary
-RUN cargo build --release --bin tiletopia --features martin,jp2
+RUN cargo build --release --bin tiletopia --features martin
 
 # Minimal runtime image
 FROM debian:bookworm-slim
@@ -86,8 +57,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=manby /opt/manby/manby /usr/local/bin/manby
 COPY --from=manby /opt/manby/LICENSE.md /opt/manby/NOTICE.md /usr/share/doc/manby/
-COPY --from=grok /opt/grok/lib/ /usr/local/lib/
-RUN ldconfig
 
 # Non-root user for security
 RUN useradd -r -s /bin/false tiletopia && \

@@ -1,23 +1,32 @@
+use std::fs::File;
+use std::ops::Range;
+use std::path::Path;
+
+use memmap2::Mmap;
+use primejpeg::Codestream;
+use primejpeg::codestream::{ComponentSiz, TilePart};
+use primejpeg::decode::geom::Rect;
+use primejpeg::decode::image;
+use primejpeg::jp2::{SIGNATURE, is_jp2};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use terrano_core::SampleFormat;
 
 use crate::imagery::PixelGrid;
 
-#[cfg(feature = "jp2")]
-pub(crate) use grok::{Jp2Layout, decode_rows, read_layout};
-
 const MAX_WINDOW_BYTES: u64 = 64 << 20;
 
-// grok decodes every sample into 32 bits at most
-const GROK_SAMPLE_BYTES: u64 = 4;
+const DECODED_SAMPLE_BYTES: u64 = size_of::<i32>() as u64;
+
+// primejpeg counts 160 bytes a code-block, 112 MB for 2 GiB of samples in 64 pixel blocks
+const MAX_DECODER_ALLOCATION_BYTES: u64 = 256 << 20;
 
 pub(crate) fn rows_per_window(
     cols: usize,
     samples: usize,
     tile_height: usize,
 ) -> Result<usize, String> {
-    let row_bytes = cols as u64 * samples as u64 * GROK_SAMPLE_BYTES;
+    let row_bytes = cols as u64 * samples as u64 * DECODED_SAMPLE_BYTES;
     let rows_in_budget = (MAX_WINDOW_BYTES / row_bytes) as usize;
     if rows_in_budget == 0 {
         return Err(format!(
@@ -163,253 +172,309 @@ pub(crate) fn gml_placement(xml: &[u8]) -> Option<GmlPlacement> {
     })
 }
 
-#[cfg(feature = "jp2")]
-mod grok {
-    use std::ffi::{CStr, c_char, c_void};
-    use std::ops::Range;
-    use std::path::Path;
-    use std::ptr;
-    use std::sync::Once;
+pub(crate) struct Jp2Layout {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) samples: usize,
+    pub(crate) precision: u8,
+    pub(crate) signed: bool,
+    pub(crate) tile_height: usize,
+    pub(crate) first_opacity_band: Option<usize>,
+    pub(crate) geotiff: Option<Vec<u8>>,
+    pub(crate) gml_documents: Vec<Vec<u8>>,
+}
 
-    use grokj2k_sys::{
-        _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_OPACITY,
-        _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_PREMULTIPLIED_OPACITY, _GRK_COLOR_SPACE_GRK_CLRSPC_CMYK,
-        _GRK_COLOR_SPACE_GRK_CLRSPC_CUSTOM_CIE, _GRK_COLOR_SPACE_GRK_CLRSPC_DEFAULT_CIE,
-        _GRK_COLOR_SPACE_GRK_CLRSPC_EYCC, _GRK_COLOR_SPACE_GRK_CLRSPC_SYCC,
-        _grk_data_type_GRK_INT_16, _grk_data_type_GRK_INT_32, GRK_COLOR_SPACE, grk_decompress,
-        grk_decompress_get_image, grk_decompress_init, grk_decompress_parameters,
-        grk_decompress_read_header, grk_header_info, grk_image, grk_image_comp, grk_initialize,
-        grk_msg_handlers, grk_object, grk_object_unref, grk_set_msg_handlers, grk_stream_params,
+struct Jp2Box {
+    kind: [u8; 4],
+    payload: Range<usize>,
+}
+
+fn box_at(file: &[u8], start: usize) -> Result<Jp2Box, String> {
+    let cut_short = || format!("the box at byte {start} is cut short");
+    let header = file.get(start..start + 8).ok_or_else(cut_short)?;
+    let kind = [header[4], header[5], header[6], header[7]];
+    let short_length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let (header_bytes, box_bytes) = match short_length {
+        0 => (8, (file.len() - start) as u64),
+        1 => {
+            let long_length = file.get(start + 8..start + 16).ok_or_else(cut_short)?;
+            let long_length = long_length
+                .iter()
+                .fold(0, |length, byte| length << 8 | u64::from(*byte));
+            (16, long_length)
+        }
+        length => (8, u64::from(length)),
     };
-    use terrano_core::SampleFormat;
-
-    pub(crate) struct Jp2Layout {
-        pub(crate) cols: usize,
-        pub(crate) rows: usize,
-        pub(crate) samples: usize,
-        pub(crate) precision: u8,
-        pub(crate) signed: bool,
-        pub(crate) tile_height: usize,
-        pub(crate) first_opacity_band: Option<usize>,
-        pub(crate) geotiff: Option<Vec<u8>>,
-        pub(crate) gml_documents: Vec<Vec<u8>>,
+    let payload_start = start + header_bytes;
+    let bytes_left = (file.len() - payload_start) as u64;
+    let payload_bytes = box_bytes
+        .checked_sub(header_bytes as u64)
+        .ok_or_else(cut_short)?;
+    let is_codestream = &kind == b"jp2c";
+    if payload_bytes > bytes_left && !is_codestream {
+        return Err(cut_short());
     }
+    Ok(Jp2Box {
+        kind,
+        payload: payload_start..payload_start + payload_bytes.min(bytes_left) as usize,
+    })
+}
 
-    unsafe extern "C" fn log_grok_error(message: *const c_char, _client_data: *mut c_void) {
-        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-        tracing::warn!("grok: {message}");
-    }
+#[derive(Default)]
+struct Jp2Boxes<'a> {
+    colour_specification: Option<&'a [u8]>,
+    has_palette: bool,
+    channel_definitions: &'a [u8],
+    geotiff: Option<&'a [u8]>,
+    gml_documents: Vec<&'a [u8]>,
+    codestream: Range<usize>,
+}
 
-    static INITIALIZE_GROK: Once = Once::new();
-
-    fn initialize_grok() {
-        INITIALIZE_GROK.call_once(|| unsafe {
-            grk_initialize(ptr::null(), 0, ptr::null_mut());
-            // grk_initialize overwrites handlers set before it
-            let mut handlers: grk_msg_handlers = std::mem::zeroed();
-            handlers.error_callback = Some(log_grok_error);
-            grk_set_msg_handlers(handlers);
-        });
-    }
-
-    struct Codec(*mut grk_object);
-
-    impl Drop for Codec {
-        fn drop(&mut self) {
-            unsafe { grk_object_unref(self.0) };
-        }
-    }
-
-    fn open_codec(
-        path: &Path,
-        parameters: &mut grk_decompress_parameters,
-        header: &mut grk_header_info,
-    ) -> Result<Codec, String> {
-        initialize_grok();
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| format!("{}: the path is not UTF-8", path.display()))?;
-        let mut stream: grk_stream_params = unsafe { std::mem::zeroed() };
-        if path_text.len() >= stream.file.len() {
-            return Err(format!(
-                "{path_text}: the path is past Grok's limit of {} bytes",
-                stream.file.len() - 1
-            ));
-        }
-        for (slot, byte) in stream.file.iter_mut().zip(path_text.bytes()) {
-            *slot = byte as c_char;
-        }
-        let codec = unsafe { grk_decompress_init(&mut stream, parameters) };
-        if codec.is_null() {
-            return Err("not a readable JPEG 2000 file".into());
-        }
-        let codec = Codec(codec);
-        if !unsafe { grk_decompress_read_header(codec.0, header) } {
-            return Err("not a readable JPEG 2000 file: its header cannot be read".into());
-        }
-        Ok(codec)
-    }
-
-    fn codec_image(codec: &Codec) -> Result<&grk_image, String> {
-        let image = unsafe { grk_decompress_get_image(codec.0) };
-        // grok's composite image lasts until the codec is released
-        unsafe { image.as_ref() }.ok_or_else(|| "Grok returned no image".to_string())
-    }
-
-    fn image_components(image: &grk_image) -> Result<&[grk_image_comp], String> {
-        if image.comps.is_null() || image.numcomps == 0 {
-            return Err("this JPEG 2000 image has no components".into());
-        }
-        Ok(unsafe { std::slice::from_raw_parts(image.comps, usize::from(image.numcomps)) })
-    }
-
-    fn unserved_colour_space(colour_space: GRK_COLOR_SPACE) -> Option<&'static str> {
-        match colour_space {
-            _GRK_COLOR_SPACE_GRK_CLRSPC_SYCC => Some("sYCC"),
-            _GRK_COLOR_SPACE_GRK_CLRSPC_EYCC => Some("eYCC"),
-            _GRK_COLOR_SPACE_GRK_CLRSPC_CMYK => Some("CMYK"),
-            _GRK_COLOR_SPACE_GRK_CLRSPC_DEFAULT_CIE | _GRK_COLOR_SPACE_GRK_CLRSPC_CUSTOM_CIE => {
-                Some("CIE Lab")
+fn read_boxes(file: &[u8]) -> Result<Jp2Boxes<'_>, String> {
+    const GEOTIFF_UUID: [u8; 16] = [
+        0xb1, 0x4b, 0xf8, 0xbd, 0x08, 0x3d, 0x4b, 0x43, 0xa5, 0xae, 0x8c, 0xd7, 0xd5, 0xa6, 0xce,
+        0x03,
+    ];
+    let mut boxes = Jp2Boxes::default();
+    let mut association_end = 0;
+    let mut start = SIGNATURE.len();
+    while start < file.len() {
+        let Jp2Box { kind, payload } = box_at(file, start)?;
+        let is_associated = start < association_end;
+        let bytes = &file[payload.clone()];
+        start = payload.end;
+        match &kind {
+            b"jp2h" => start = payload.start,
+            b"asoc" => {
+                association_end = association_end.max(payload.end);
+                start = payload.start;
             }
-            _ => None,
+            b"xml " if is_associated => boxes.gml_documents.push(bytes),
+            b"uuid" => {
+                boxes.geotiff = boxes.geotiff.or(bytes.strip_prefix(&GEOTIFF_UUID));
+            }
+            b"colr" => {
+                boxes.colour_specification = boxes.colour_specification.or(Some(bytes));
+            }
+            b"pclr" => boxes.has_palette = true,
+            b"cdef" => boxes.channel_definitions = bytes,
+            b"jp2c" => {
+                boxes.codestream = payload;
+                return Ok(boxes);
+            }
+            _ => {}
         }
     }
+    Err("it has no codestream box".into())
+}
 
-    fn check_decodes_to_bands(
-        image: &grk_image,
-        components: &[grk_image_comp],
-    ) -> Result<(), String> {
-        const CONVERT: &str = "convert it with gdal_translate -of COG -co COMPRESS=DEFLATE";
-        if let Some(name) = unserved_colour_space(image.color_space) {
-            return Err(format!(
-                "the {name} colour space of this JPEG 2000 file is not served: {CONVERT}"
-            ));
-        }
-        let meta = unsafe { image.meta.as_ref() };
-        if meta.is_some_and(|meta| !meta.color.palette.is_null()) {
-            return Err(format!(
-                "JPEG 2000 palettes are not served: {CONVERT} -expand rgb"
-            ));
-        }
-        if components.iter().any(|c| c.dx != 1 || c.dy != 1) {
-            return Err(format!(
-                "subsampled JPEG 2000 components are not served: {CONVERT}"
-            ));
-        }
-        let first = &components[0];
-        let is_uniform = components
-            .iter()
-            .all(|c| c.prec == first.prec && c.sgnd == first.sgnd);
-        if !is_uniform {
-            return Err(format!(
-                "JPEG 2000 components of different sample types are not served: {CONVERT}"
-            ));
-        }
-        Ok(())
+fn unserved_colour_space(colour_specification: &[u8]) -> Option<&'static str> {
+    const ENUMERATED: u8 = 1;
+    let [ENUMERATED, _, _, space @ ..] = colour_specification else {
+        return None;
+    };
+    match space.first_chunk().map(|bytes| u32::from_be_bytes(*bytes)) {
+        Some(12) => Some("CMYK"),
+        Some(14) => Some("CIE Lab"),
+        Some(18) => Some("sYCC"),
+        Some(24) => Some("eYCC"),
+        _ => None,
     }
+}
 
-    pub(crate) fn read_layout(path: &Path) -> Result<Jp2Layout, String> {
-        let mut parameters: grk_decompress_parameters = unsafe { std::mem::zeroed() };
-        let mut header: grk_header_info = unsafe { std::mem::zeroed() };
-        let codec = open_codec(path, &mut parameters, &mut header)?;
-        let image = codec_image(&codec)?;
-        let components = image_components(image)?;
-        check_decodes_to_bands(image, components)?;
+fn check_decodes_to_bands(boxes: &Jp2Boxes, components: &[ComponentSiz]) -> Result<(), String> {
+    const CONVERT: &str = "convert it with gdal_translate -of COG -co COMPRESS=DEFLATE";
+    if let Some(name) = boxes.colour_specification.and_then(unserved_colour_space) {
+        return Err(format!(
+            "the {name} colour space of this JPEG 2000 file is not served: {CONVERT}"
+        ));
+    }
+    if boxes.has_palette {
+        return Err(format!(
+            "JPEG 2000 palettes are not served: {CONVERT} -expand rgb"
+        ));
+    }
+    if components.iter().any(|c| c.dx != 1 || c.dy != 1) {
+        return Err(format!(
+            "subsampled JPEG 2000 components are not served: {CONVERT}"
+        ));
+    }
+    let first = &components[0];
+    let is_uniform = components
+        .iter()
+        .all(|c| c.precision == first.precision && c.signed == first.signed);
+    if !is_uniform {
+        return Err(format!(
+            "JPEG 2000 components of different sample types are not served: {CONVERT}"
+        ));
+    }
+    Ok(())
+}
 
-        let cols = (image.x1 - image.x0) as usize;
-        let rows = (image.y1 - image.y0) as usize;
-        if cols == 0 || rows == 0 || header.t_height == 0 {
-            return Err(format!(
-                "this JPEG 2000 file has {cols} x {rows} pixels in tiles {} rows tall",
-                header.t_height
-            ));
-        }
-        let first_opacity_band = components.iter().position(|c| {
-            matches!(
-                c.type_,
-                _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_OPACITY
-                    | _GRK_CHANNEL_TYPE_GRK_CHANNEL_TYPE_PREMULTIPLIED_OPACITY
-            )
-        });
-        let geotiff = unsafe { image.meta.as_ref() }
-            .filter(|meta| !meta.geotiff_buf.is_null() && meta.geotiff_len > 0)
-            .map(|meta| {
-                unsafe { std::slice::from_raw_parts(meta.geotiff_buf, meta.geotiff_len) }.to_vec()
-            });
-        let gml_documents = header.asocs[..header.num_asocs as usize]
+struct BandChannel {
+    component: usize,
+    is_opacity: bool,
+}
+
+fn band_channels(
+    channel_definitions: &[u8],
+    component_count: usize,
+) -> Result<Vec<BandChannel>, String> {
+    const COLOUR: u16 = 0;
+    const OPACITY: u16 = 1;
+    const PREMULTIPLIED_OPACITY: u16 = 2;
+    let mut channels: Vec<BandChannel> = (0..component_count)
+        .map(|component| BandChannel {
+            component,
+            is_opacity: false,
+        })
+        .collect();
+    let (entry_count, entries) = match channel_definitions {
+        [high, low, entries @ ..] => (u16::from_be_bytes([*high, *low]), entries),
+        _ => (0, channel_definitions),
+    };
+    let (entries, _) = entries.as_chunks::<6>();
+    for entry in entries.iter().take(usize::from(entry_count)) {
+        let component = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
+        let channel_type = u16::from_be_bytes([entry[2], entry[3]]);
+        let colour_number = usize::from(u16::from_be_bytes([entry[4], entry[5]]));
+        let band = channels
             .iter()
-            .filter(|asoc| !asoc.xml.is_null() && asoc.xml_len > 0)
-            .map(|asoc| {
-                unsafe { std::slice::from_raw_parts(asoc.xml, asoc.xml_len as usize) }.to_vec()
-            })
-            .collect();
-        Ok(Jp2Layout {
-            cols,
-            rows,
-            samples: components.len(),
-            precision: components[0].prec,
-            signed: components[0].sgnd,
-            tile_height: header.t_height as usize,
-            first_opacity_band,
-            geotiff,
-            gml_documents,
+            .position(|channel| channel.component == component)
+            .ok_or_else(|| {
+                format!(
+                    "the channel definition box of this JPEG 2000 file describes component \
+                     {component} of {component_count}"
+                )
+            })?;
+        channels[band].is_opacity = matches!(channel_type, OPACITY | PREMULTIPLIED_OPACITY);
+        if channel_type == COLOUR && (1..=component_count).contains(&colour_number) {
+            channels.swap(band, colour_number - 1);
+        }
+    }
+    Ok(channels)
+}
+
+fn has_every_declared_tile_part(codestream: &Codestream, bytes: &[u8]) -> bool {
+    let declares_its_length = |part: &TilePart| bytes[part.offset + 6..part.offset + 10] != [0; 4];
+    (0..codestream.siz.tile_count() as u32).all(|tile| {
+        let parts: Vec<&TilePart> = codestream.parts(tile).collect();
+        let declared_count = parts.iter().map(|part| part.parts).max();
+        declared_count.map(usize::from) == Some(parts.len())
+            && parts.into_iter().all(declares_its_length)
+    })
+}
+
+fn parse_codestream(bytes: &[u8]) -> Result<Codestream, String> {
+    const START_OF_TILE_PART: [u8; 4] = [0xff, 0x90, 0x00, 0x0a];
+    // primejpeg takes about 650 bytes for each tile-part, and empty ones are 14 bytes in the file
+    const MAX_TILE_PARTS: usize = 1 << 18;
+    let tile_part_count = bytes
+        .windows(START_OF_TILE_PART.len())
+        .filter(|window| *window == START_OF_TILE_PART)
+        .count();
+    if tile_part_count > MAX_TILE_PARTS {
+        return Err(format!(
+            "it has {tile_part_count} tile-parts, past the limit of {MAX_TILE_PARTS}"
+        ));
+    }
+    let codestream = Codestream::parse_strict(bytes).map_err(|e| e.to_string())?;
+    // primejpeg decodes missing tiles and tile-parts as zeros, in strict parsing too
+    let has_every_tile = codestream.tiles_seen() as u64 == codestream.siz.tile_count();
+    if !has_every_tile || !codestream.has_eoc && !has_every_declared_tile_part(&codestream, bytes) {
+        return Err("its codestream is cut short".into());
+    }
+    Ok(codestream)
+}
+
+pub(crate) struct Jp2File {
+    pub(crate) layout: Jp2Layout,
+    band_components: Vec<usize>,
+    codestream: Codestream,
+    codestream_range: Range<usize>,
+    bytes: Mmap,
+}
+
+impl Jp2File {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        primejpeg::set_memory_limit(MAX_DECODER_ALLOCATION_BYTES);
+        let unreadable = |reason: String| format!("not a readable JPEG 2000 file: {reason}");
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        // uploads are never rewritten once they are stored
+        let bytes = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+        let boxes = if is_jp2(&bytes) {
+            read_boxes(&bytes).map_err(unreadable)?
+        } else {
+            Jp2Boxes {
+                codestream: 0..bytes.len(),
+                ..Jp2Boxes::default()
+            }
+        };
+        let codestream = parse_codestream(&bytes[boxes.codestream.clone()]).map_err(unreadable)?;
+
+        let size = &codestream.siz;
+        check_decodes_to_bands(&boxes, &size.components)?;
+        let channels = band_channels(boxes.channel_definitions, size.components.len())?;
+        let layout = Jp2Layout {
+            cols: (size.width - size.x0) as usize,
+            rows: (size.height - size.y0) as usize,
+            samples: size.components.len(),
+            precision: size.components[0].precision,
+            signed: size.components[0].signed,
+            tile_height: size.tile_height as usize,
+            first_opacity_band: channels.iter().position(|channel| channel.is_opacity),
+            geotiff: boxes.geotiff.map(<[u8]>::to_vec),
+            gml_documents: boxes.gml_documents.iter().map(|xml| xml.to_vec()).collect(),
+        };
+        let codestream_range = boxes.codestream;
+        Ok(Self {
+            layout,
+            band_components: channels.iter().map(|channel| channel.component).collect(),
+            codestream,
+            codestream_range,
+            bytes,
         })
     }
 
-    unsafe fn sample_at(component: &grk_image_comp, row: usize, col: usize) -> f64 {
-        let at = row * component.stride as usize + col;
-        unsafe {
-            if component.data_type == _grk_data_type_GRK_INT_16 {
-                f64::from(component.data.cast::<i16>().add(at).read())
-            } else {
-                f64::from(component.data.cast::<i32>().add(at).read())
-            }
-        }
-    }
-
     pub(crate) fn decode_rows(
-        path: &Path,
-        layout: &Jp2Layout,
+        &self,
         window_rows: Range<usize>,
         format: SampleFormat,
     ) -> Result<Vec<u8>, String> {
-        let mut parameters: grk_decompress_parameters = unsafe { std::mem::zeroed() };
-        parameters.dw_y0 = window_rows.start as f64;
-        parameters.dw_x1 = layout.cols as f64;
-        parameters.dw_y1 = window_rows.end as f64;
-        let mut header: grk_header_info = unsafe { std::mem::zeroed() };
-        let codec = open_codec(path, &mut parameters, &mut header)?;
-        if !unsafe { grk_decompress(codec.0, ptr::null_mut()) } {
-            return Err(
-                "this JPEG 2000 file cannot be decoded, the server log has Grok's reason".into(),
-            );
-        }
-        let image = codec_image(&codec)?;
-        let components = image_components(image)?;
+        let layout = &self.layout;
+        let size = &self.codestream.siz;
+        let window = Rect {
+            x0: size.x0,
+            x1: size.width,
+            y0: size.y0 + window_rows.start as u32,
+            y1: size.y0 + window_rows.end as u32,
+        };
+        let codestream_bytes = &self.bytes[self.codestream_range.clone()];
+        let (image, _) = image::decode(&self.codestream, codestream_bytes, 0, window)
+            .map_err(|e| format!("this JPEG 2000 file cannot be decoded: {e}"))?;
         let rows = window_rows.len();
-        let has_the_window = components.len() == layout.samples
-            && components.iter().all(|c| {
-                c.w as usize == layout.cols
-                    && c.h as usize == rows
-                    && !c.data.is_null()
-                    && (c.data_type == _grk_data_type_GRK_INT_16
-                        || c.data_type == _grk_data_type_GRK_INT_32)
-            });
+        let has_the_window = image.components.len() == layout.samples
+            && image
+                .components
+                .iter()
+                .all(|c| c.width as usize == layout.cols && c.height as usize == rows);
         if !has_the_window {
             return Err(format!(
-                "Grok decoded rows {window_rows:?} of this JPEG 2000 file to some other shape"
+                "rows {window_rows:?} of this JPEG 2000 file decoded to some other shape"
             ));
         }
+        let bands: Vec<&[i32]> = self
+            .band_components
+            .iter()
+            .map(|component| image.components[*component].data.as_slice())
+            .collect();
         let pixel_bytes = layout.samples * format.bytes() as usize;
         let mut pixels = Vec::with_capacity(rows * layout.cols * pixel_bytes);
-        for row in 0..rows {
-            for col in 0..layout.cols {
-                for component in components {
-                    let sample = unsafe { sample_at(component, row, col) };
-                    format
-                        .encode(sample, &mut pixels)
-                        .map_err(|e| e.to_string())?;
-                }
+        for pixel in 0..rows * layout.cols {
+            for band in &bands {
+                format
+                    .encode(f64::from(band[pixel]), &mut pixels)
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(pixels)
@@ -418,6 +483,8 @@ mod grok {
 
 #[cfg(test)]
 mod tests {
+    use primejpeg::api::{EncodeSettings, encode_image, image_from_samples};
+
     use super::*;
 
     const UTM_GRID: &str = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml">
@@ -487,6 +554,127 @@ mod tests {
     fn srs_names_that_carry_no_epsg_code_name_no_crs() {
         let custom = UTM_GRID.replace("urn:ogc:def:crs:EPSG::32632", "gmljp2://xml/crs.gml#local");
         assert_eq!(gml_placement(custom.as_bytes()).unwrap().epsg, None);
+    }
+
+    fn codestream_of_tiles(tile_side: u32) -> Vec<u8> {
+        let samples: Vec<i32> = (0..64 * 64).map(|i| i * 37 % 251).collect();
+        let picture = image_from_samples(64, 64, 1, 8, false, true, &samples).unwrap();
+        let settings = EncodeSettings {
+            lossless: true,
+            tiles: Some((tile_side, tile_side)),
+            ..EncodeSettings::default()
+        };
+        encode_image(&picture, &settings).unwrap()
+    }
+
+    fn decoded(file: &[u8]) -> Result<Vec<u8>, String> {
+        let stored = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(stored.path(), file).unwrap();
+        let opened = Jp2File::open(stored.path())?;
+        opened.decode_rows(0..opened.layout.rows, SampleFormat::U8)
+    }
+
+    #[test]
+    fn a_file_is_refused_when_it_is_cut_anywhere_before_its_end_marker() {
+        const END_MARKER_BYTES: usize = 2;
+        let codestream = codestream_of_tiles(32);
+        let jp2 = [&SIGNATURE[..], &jp2_box(b"jp2c", &codestream)].concat();
+        for file in [codestream, jp2] {
+            let pixels = decoded(&file).unwrap();
+            let end_of_tiles = file.len() - END_MARKER_BYTES;
+            assert_eq!(decoded(&file[..end_of_tiles]).unwrap(), pixels);
+            for length in 0..end_of_tiles {
+                assert!(decoded(&file[..length]).is_err(), "{length} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_codestream_of_empty_tile_parts_is_refused() {
+        let codestream = codestream_of_tiles(32);
+        let first_tile_part = Codestream::parse_strict(&codestream).unwrap().tile_parts[0].offset;
+        let empty_tile_part = [0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 0, 0xff, 0x93];
+        let mut flood = codestream[..first_tile_part].to_vec();
+        flood.extend(empty_tile_part.repeat(300_000));
+        let reason = decoded(&flood).unwrap_err();
+        assert!(reason.contains("300000 tile-parts"), "{reason}");
+    }
+
+    #[test]
+    fn a_codestream_without_one_of_its_tiles_is_refused() {
+        let codestream = codestream_of_tiles(32);
+        let tile_part = &Codestream::parse_strict(&codestream).unwrap().tile_parts[1];
+        let without_tile = [
+            &codestream[..tile_part.offset],
+            &codestream[tile_part.data.end..],
+        ]
+        .concat();
+        let reason = decoded(&without_tile).unwrap_err();
+        assert!(reason.contains("cut short"), "{reason}");
+    }
+
+    #[test]
+    fn a_small_file_that_declares_vast_code_block_tables_is_refused() {
+        let mut codestream = codestream_of_tiles(64);
+        let mut overwrite = |at: usize, bytes: &[u8]| {
+            codestream[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        // the width, height, tile width and tile height of the SIZ marker segment
+        for at in [8, 24] {
+            overwrite(at, &65535_u32.to_be_bytes());
+            overwrite(at + 4, &32767_u32.to_be_bytes());
+        }
+        let coding_style = codestream
+            .windows(2)
+            .position(|marker| marker == [0xff, 0x52])
+            .unwrap();
+        // code-blocks of 4 by 4 samples
+        codestream[coding_style + 10..coding_style + 12].fill(0);
+        let stored = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(stored.path(), &codestream).unwrap();
+        let file = Jp2File::open(stored.path()).unwrap();
+        let decoded_bytes = file
+            .decode_rows(0..256, SampleFormat::U8)
+            .map(|pixels| pixels.len());
+        let reason = decoded_bytes.unwrap_err();
+        assert!(reason.contains("cannot allocate"), "{reason}");
+    }
+
+    fn jp2_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let length = (payload.len() + 8) as u32;
+        [&length.to_be_bytes()[..], kind, payload].concat()
+    }
+
+    fn jp2_with_header_box(header_box: &[u8]) -> Vec<u8> {
+        [
+            &SIGNATURE[..],
+            &jp2_box(b"jp2h", header_box),
+            &jp2_box(b"jp2c", &codestream_of_tiles(32)),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn colour_spaces_and_palettes_that_are_not_bands_are_refused_by_name() {
+        for (space, name) in [(12, "CMYK"), (14, "CIE Lab"), (18, "sYCC"), (24, "eYCC")] {
+            let specification = [1, 0, 0, 0, 0, 0, space];
+            let reason =
+                decoded(&jp2_with_header_box(&jp2_box(b"colr", &specification))).unwrap_err();
+            assert!(reason.contains(name), "{reason}");
+        }
+        let greyscale = jp2_box(b"colr", &[1, 0, 0, 0, 0, 0, 17]);
+        assert!(decoded(&jp2_with_header_box(&greyscale)).is_ok());
+        let reason = decoded(&jp2_with_header_box(&jp2_box(b"pclr", &[0]))).unwrap_err();
+        assert!(reason.contains("palettes"), "{reason}");
+    }
+
+    #[test]
+    fn channel_definitions_order_the_colour_bands() {
+        let blue_first = [0, 3, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1];
+        let channels = band_channels(&blue_first, 3).unwrap();
+        let components: Vec<usize> = channels.iter().map(|channel| channel.component).collect();
+        assert_eq!(components, [2, 1, 0]);
+        assert!(band_channels(&blue_first, 2).is_err());
     }
 
     #[test]

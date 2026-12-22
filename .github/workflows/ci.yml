@@ -21,8 +21,6 @@ env:
   MAGO_SHA256: d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
   MANBY_VERSION: 0.2.20
   MANBY_SHA256: 9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
-  # matches the grokj2k-sys tag in Cargo.toml
-  GROK_TAG: v21.3.2
 
 jobs:
   check:
@@ -78,49 +76,6 @@ jobs:
           echo "$RUNNER_TEMP/manby" >> "$GITHUB_PATH"
       - name: Test
         run: cargo test --all --no-fail-fast --no-default-features --features plugin-dylib,ml,martin
-
-  jp2:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/grok
-          key: grok-${{ env.GROK_TAG }}-${{ runner.os }}
-      # grok's cmake builds its mercury crate with cargo, under this workflow's RUSTFLAGS
-      - name: Build Grok
-        env:
-          RUSTFLAGS: ""
-        run: |
-          prefix="$RUNNER_TEMP/grok"
-          if [ ! -f "$prefix/lib/pkgconfig/libgrokj2k.pc" ]; then
-            src="$RUNNER_TEMP/grok-src"
-            git init "$src"
-            git -C "$src" remote add origin https://github.com/GrokImageCompression/grok.git
-            git -C "$src" fetch --depth 1 origin "$GROK_TAG"
-            git -C "$src" checkout FETCH_HEAD
-            git -C "$src" submodule update --init --recursive
-            cmake -S "$src" -B "$src/build" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="$prefix" \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DGRK_BUILD_CODEC=OFF \
-              -DGRK_BUILD_CORE_EXAMPLES=OFF \
-              -DGRK_BUILD_CORE_SWIG_BINDINGS=OFF \
-              -DGRK_BUILD_JPEG=OFF
-            cmake --build "$src/build" -j"$(nproc)"
-            cmake --install "$src/build"
-          fi
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
-      - name: Clippy
-        run: cargo clippy -p tiletopia-server --all-targets --features jp2 -- -D warnings
-      - name: Test
-        run: cargo test -p tiletopia-server --features jp2 jp2
 
   validate-tiles:
     runs-on: ubuntu-latest

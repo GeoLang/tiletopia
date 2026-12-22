@@ -38,7 +38,6 @@ pub mod ion_compat;
 pub mod ion_s3_endpoint;
 pub mod ion_upload;
 pub mod job_queue;
-#[cfg(any(feature = "jp2", test))]
 mod jp2;
 pub mod map_tiles;
 pub mod model_versions;
