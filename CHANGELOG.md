@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-22: reqwest is 0.13. Every HTTPS client reads its root certificates from the system, where most used roots built into the binary. Outside the image, install `ca-certificates` or set `SSL_CERT_FILE`.
 - 2026-12-17: projicio-core is 0.8.0, geoplumb is locked to 978ae4e and terrano to ee48bfc, which read 64 bit integer and complex TIFFs. An Int64 or UInt64 imagery upload is still converted to 64 bit floats, and a registered COG of 64 bit integer or complex samples still stops the server, now naming the sample type.
 - 2026-12-17: projicio-core is 0.7.0 and geoplumb is locked to 0d0d3fc, with the topoi, terrano, jung and nubis commits it needs. A registered COG or a global terrain COG without a pixel grid fails with the reason. The projicio changes between 0.2.1 and 0.7.0 and the geoplumb changes between e5ed84e and 0d0d3fc are in their CHANGELOGs.
 - 2026-12-17: an IFC whose map CRS is given only as WKT, with no EPSG code, is placed with the unit in its WKT. Its job failed naming an unknown unit. `CrsDef::metres_per_axis_unit` is gone, `axis_units` gives the same number.

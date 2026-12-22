@@ -36,7 +36,7 @@ jsonwebtoken = { workspace = true }
 bytes = { workspace = true }
 # the COG reader is synchronous, so its range requests go through the blocking
 # client on a blocking thread. multipart carries photos to NodeODM
-reqwest = { workspace = true, features = ["blocking", "multipart"] }
+reqwest = { workspace = true, features = ["blocking", "form", "multipart", "query"] }
 image = { workspace = true }
 memmap2 = { workspace = true }
 rand = { workspace = true }

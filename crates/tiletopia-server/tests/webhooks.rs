@@ -365,6 +365,33 @@ async fn a_failing_receiver_is_retried_with_backoff_and_stops_at_the_bound() {
     );
 }
 
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+#[tokio::test]
+async fn an_https_webhook_starts_a_tls_handshake() {
+    use tokio::io::AsyncReadExt;
+
+    let state = common::test_state().await;
+    let editor = common::token("editor-https", "editor");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/hook", listener.local_addr().unwrap());
+    subscribe(&state, &editor, &url, &[WebhookEvent::AssetDeleted.name()]).await;
+
+    let (asset_id, _) = staged_asset(&state, "editor-https", CUBE_OBJ).await;
+    let deleted = send(
+        &state,
+        empty_request("DELETE", &format!("/api/v1/assets/{asset_id}"), &editor),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
+
+    let first_byte = tokio::select! {
+        byte = async { listener.accept().await.unwrap().0.read_u8().await.unwrap() } => byte,
+        () = state.webhooks.deliver_due() => panic!("delivery ended before a handshake"),
+    };
+    assert_eq!(first_byte, TLS_HANDSHAKE_RECORD);
+}
+
 #[tokio::test]
 async fn a_deleted_or_paused_subscription_and_one_wanting_another_event_receive_nothing() {
     let state = common::test_state().await;

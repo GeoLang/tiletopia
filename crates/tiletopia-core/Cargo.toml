@@ -26,7 +26,7 @@ libloading = { version = "0.8", optional = true }
 image = { workspace = true }
 basisu_c_sys = { workspace = true, optional = true }
 flate2 = "1"
-reqwest = { version = "0.12", features = ["json"], optional = true }
+reqwest = { version = "0.13", features = ["json"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
