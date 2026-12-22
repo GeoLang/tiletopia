@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-21: the section, drawing, DXF, alignment, element volume and edit routes read an IFC past the memory budget in batches, where they answered 422 `MODEL_TOO_LARGE`. That answer is left for a section, drawing, DXF or element past its limit.
 - 2026-12-17: slope and hillshade tiles and exports are measured on the ground at every latitude. A 30 degree slope at 60 degrees north read 16 degrees, and its hillshade was too flat.
 - 2026-12-17: a cell with no staged DEM file beside one that has a file is read from SRTM, where it was sea level in terrain tiles and 404 in a profile. A staged DEM file that cannot be read answers 503 naming it, where it was left out. A server with staged files and no network needs `TILETOPIA_SRTM_BASE_URL` set to an empty string, or requests that reach an unstaged cell answer 503.
 - 2026-12-17: numbers in a cron day of week count from Sunday as 0 or 7, where 1 ran on Sunday and 0 was refused. A stored job moves to the right day after its next run.

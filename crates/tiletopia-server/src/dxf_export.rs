@@ -9,7 +9,9 @@ use axum::{
     response::Response,
     routing::get,
 };
+use memmap2::Mmap;
 use serde::Deserialize;
+use tiletopia_ingest::ifc_reader::{for_each_mesh_batch, mapped_ifc};
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
 
@@ -18,9 +20,11 @@ use crate::drawing::paper;
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
-use crate::job_queue::{Tiler, job_with_input_in_asset_dir, move_into_tileset_frame, tiler_for};
-use crate::section::{not_ifc_section, parsed_axis, parsed_position};
-use crate::upload::lowercase_extension;
+use crate::job_queue::{Tiler, east_north_up_placement, job_with_input_in_asset_dir, tiler_for};
+use crate::section::{
+    MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
+};
+use crate::upload::{MAX_UPLOAD_BYTES, lowercase_extension};
 use crate::{AppState, Asset, AssetStatus, may_view_asset, scratch_files};
 
 const DXF_CONTENT_TYPE: &str = "application/dxf";
@@ -114,31 +118,92 @@ pub(crate) async fn mesh_source(
     })
 }
 
-pub(crate) fn read_meshes_in_tileset_frame(
-    job: &JobRecord,
-    extension: &str,
-) -> Result<Vec<MeshData>, IngestError> {
-    let path = Path::new(&job.input_path);
-    if extension == "dxf" {
-        let upload_unit = job
+pub(crate) struct TilesetMeshes<'a> {
+    job: &'a JobRecord,
+    ifc_source: Option<Mmap>,
+    max_batch_bytes: u64,
+    complete_model: Option<Vec<MeshData>>,
+}
+
+impl<'a> TilesetMeshes<'a> {
+    pub(crate) fn open(
+        job: &'a JobRecord,
+        extension: &str,
+        max_batch_bytes: u64,
+    ) -> Result<Self, IngestError> {
+        let ifc_source = (extension == "ifc")
+            .then(|| mapped_ifc(Path::new(&job.input_path)))
+            .transpose()?;
+        Ok(TilesetMeshes {
+            job,
+            ifc_source,
+            max_batch_bytes,
+            complete_model: None,
+        })
+    }
+
+    pub(crate) fn for_each_batch(
+        &mut self,
+        mut on_batch: impl FnMut(&[MeshData]) -> Result<(), IngestError> + Send,
+    ) -> Result<(), IngestError> {
+        if let Some(meshes) = &self.complete_model {
+            return on_batch(meshes);
+        }
+        // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
+        self.complete_model = ifc_lite_processing::run_on_geometry_pool(|| {
+            let Some(source) = &self.ifc_source else {
+                let meshes = self.read_other_format()?;
+                on_batch(&meshes)?;
+                return Ok(Some(meshes));
+            };
+            self.read_ifc_batches(source, on_batch)
+        })
+        .map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
+    fn read_other_format(&self) -> Result<Vec<MeshData>, IngestError> {
+        let path = Path::new(&self.job.input_path);
+        if lowercase_extension(path) != "dxf" {
+            return tiletopia_ingest::read_mesh(path, self.max_batch_bytes);
+        }
+        let upload_unit = self
+            .job
             .placement
             .units
             .as_deref()
             .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
             .transpose()?;
-        return tiletopia_ingest::dxf_reader::read(path, JOB_BUDGET_BYTES, upload_unit);
+        tiletopia_ingest::dxf_reader::read(path, self.max_batch_bytes, upload_unit)
     }
-    // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
-    ifc_lite_processing::run_on_geometry_pool(|| {
-        let mut meshes = tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES)?;
-        if extension == "ifc" {
-            let source = tiletopia_ingest::ifc_reader::mapped_ifc(path)?;
-            move_into_tileset_frame(&job.placement, &source, &mut meshes)
-                .map_err(IngestError::ParseError)?;
+
+    fn read_ifc_batches(
+        &self,
+        source: &[u8],
+        mut on_batch: impl FnMut(&[MeshData]) -> Result<(), IngestError>,
+    ) -> Result<Option<Vec<MeshData>>, IngestError> {
+        let mut map_conversion = None;
+        let mut is_first_batch = true;
+        let mut complete_model = None;
+        let read = for_each_mesh_batch(source, self.max_batch_bytes, |_scan, mut batch| {
+            if is_first_batch {
+                map_conversion = east_north_up_placement(&self.job.placement, source, &batch)?;
+                is_first_batch = false;
+            }
+            if let Some(map_conversion) = &map_conversion {
+                map_conversion.place_in_east_north_up(&mut batch.meshes)?;
+            }
+            on_batch(&batch.meshes)?;
+            if batch.completes_the_model {
+                complete_model = Some(batch.meshes);
+            }
+            Ok(())
+        })?;
+        if let Some(summary) = read.dropped.summary() {
+            tracing::warn!("{}: {summary}", self.job.input_path);
         }
-        Ok(meshes)
-    })
-    .map_err(std::io::Error::other)?
+        Ok(complete_model)
+    }
 }
 
 pub(crate) fn mesh_read_failure(id: &str, message: &str, error: IngestError) -> IonError {
@@ -146,7 +211,7 @@ pub(crate) fn mesh_read_failure(id: &str, message: &str, error: IngestError) -> 
         IngestError::TooLarge(reason) => element_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "MODEL_TOO_LARGE",
-            format!("asset {id}'s source has more geometry than this route reads: {reason}"),
+            format!("asset {id} has more geometry than this route answers: {reason}"),
         ),
         error => server_failure(message, error),
     }
@@ -347,45 +412,62 @@ fn finish_dxf(mut output: BufWriter<std::fs::File>) -> std::io::Result<()> {
 
 fn write_dxf(
     path: &Path,
-    meshes: &[MeshData],
+    meshes: &mut TilesetMeshes,
     source_is_z_up: bool,
     cut_height: Option<f64>,
-) -> std::io::Result<WrittenDxf> {
-    let triangles: u64 = meshes
-        .iter()
-        .map(|mesh| mesh.indices.len() as u64 / 3)
-        .sum();
-    let mut output = begin_dxf(path, triangles)?;
+    max_face_bytes: u64,
+) -> Result<WrittenDxf, IngestError> {
+    let faces_path = path.with_extension("faces");
+    let mut faces_file = BufWriter::new(std::fs::File::create(&faces_path)?);
+    let mut face_text = Vec::new();
+    let mut face_bytes = 0u64;
+    let mut triangles = 0u64;
     let mut faces = WrittenDxf {
         written: 0,
         skipped_not_finite: 0,
         open_chains_dropped: 0,
     };
-    for mesh in meshes {
-        for triangle in mesh.indices.as_chunks::<3>().0 {
-            let corners = [
-                z_up(mesh.positions[triangle[0] as usize], source_is_z_up),
-                z_up(mesh.positions[triangle[1] as usize], source_is_z_up),
-                z_up(mesh.positions[triangle[2] as usize], source_is_z_up),
-            ];
-            let all_finite = corners
-                .iter()
-                .all(|corner| corner.iter().all(|coordinate| coordinate.is_finite()));
-            if !all_finite {
-                faces.skipped_not_finite += 1;
-                continue;
+    meshes.for_each_batch(|batch| {
+        for mesh in batch {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                triangles += 1;
+                let corners = [
+                    z_up(mesh.positions[triangle[0] as usize], source_is_z_up),
+                    z_up(mesh.positions[triangle[1] as usize], source_is_z_up),
+                    z_up(mesh.positions[triangle[2] as usize], source_is_z_up),
+                ];
+                let all_finite = corners
+                    .iter()
+                    .all(|corner| corner.iter().all(|coordinate| coordinate.is_finite()));
+                if !all_finite {
+                    faces.skipped_not_finite += 1;
+                    continue;
+                }
+                let face = match cut_height {
+                    Some(height) => at_or_below(corners, height),
+                    None => corners.to_vec(),
+                };
+                if face.len() < 3 {
+                    continue;
+                }
+                face_text.clear();
+                write_face(&mut face_text, FIRST_FACE_HANDLE + faces.written, &face)?;
+                face_bytes += face_text.len() as u64;
+                if face_bytes > max_face_bytes {
+                    return Err(IngestError::TooLarge(format!(
+                        "the DXF is larger than {max_face_bytes} bytes"
+                    )));
+                }
+                faces_file.write_all(&face_text)?;
+                faces.written += 1;
             }
-            let face = match cut_height {
-                Some(height) => at_or_below(corners, height),
-                None => corners.to_vec(),
-            };
-            if face.len() < 3 {
-                continue;
-            }
-            write_face(&mut output, FIRST_FACE_HANDLE + faces.written, &face)?;
-            faces.written += 1;
         }
-    }
+        Ok(())
+    })?;
+    faces_file.flush()?;
+    let mut output = begin_dxf(path, triangles)?;
+    std::io::copy(&mut std::fs::File::open(&faces_path)?, &mut output)?;
+    std::fs::remove_file(&faces_path)?;
     finish_dxf(output)?;
     Ok(faces)
 }
@@ -488,18 +570,24 @@ async fn export_dxf(
     let file_name = format!("model-{ion_id}.dxf");
     let output_path: PathBuf = scratch.join(&file_name);
 
-    // the mesh readers hold the whole model in memory, the same load an upload's preparation budgets for
     let build_slot = state.elevation_store.build_slot().await;
     let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        let meshes = read_meshes_in_tileset_frame(&job, &extension)?;
+        let mut meshes = TilesetMeshes::open(&job, &extension, JOB_BUDGET_BYTES)?;
         match section {
             Some(plane) => {
-                let cut = section_of(&meshes, plane.axis, plane.position);
+                let cut = section_of_batches(&mut meshes, MAX_SECTION_POINTS, |batch| {
+                    section_of(batch, plane.axis, plane.position)
+                })?;
                 write_section_dxf(&output_path, &cut).map_err(IngestError::Io)
             }
-            None => write_dxf(&output_path, &meshes, source_is_z_up, cut_height)
-                .map_err(IngestError::Io),
+            None => write_dxf(
+                &output_path,
+                &mut meshes,
+                source_is_z_up,
+                cut_height,
+                MAX_UPLOAD_BYTES as u64,
+            ),
         }
     })
     .await
@@ -568,8 +656,122 @@ async fn remove_scratch(scratch: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const BATCH_COUNT: usize = 3;
+
+    // two boxes side by side share a face, and a wider one is above them
+    const STACKED_BOXES_IFC: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('boxes.ifc','2024-01-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0001',$,'Boxes',$,$,$,$,$,$);
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#12=IFCLOCALPLACEMENT($,#11);
+#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,#11,2.0,1.0);
+#21=IFCDIRECTION((0.,0.,1.));
+#22=IFCEXTRUDEDAREASOLID(#20,#11,#21,3.0);
+#30=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#22));
+#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
+#40=IFCWALL('0002',$,'Left',$,$,#12,#31,$,$);
+#50=IFCCARTESIANPOINT((2.,0.,0.));
+#51=IFCAXIS2PLACEMENT3D(#50,$,$);
+#52=IFCLOCALPLACEMENT($,#51);
+#53=IFCWALL('0003',$,'Right',$,$,#52,#31,$,$);
+#60=IFCCARTESIANPOINT((1.,0.,5.));
+#61=IFCAXIS2PLACEMENT3D(#60,$,$);
+#62=IFCLOCALPLACEMENT($,#61);
+#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,#11,3.0,3.0);
+#64=IFCEXTRUDEDAREASOLID(#63,#11,#21,1.0);
+#65=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#64));
+#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));
+#67=IFCSLAB('0004',$,'Above',$,$,#62,#66,$,$);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    pub(crate) fn job_reading(input_path: &Path) -> JobRecord {
+        JobRecord {
+            id: uuid::Uuid::new_v4(),
+            asset_id: uuid::Uuid::new_v4(),
+            status: crate::db::JobStatus::Done,
+            progress: 1.0,
+            input_path: input_path.to_string_lossy().into_owned(),
+            output_format: "3dtiles".to_string(),
+            created_at: jiff::Timestamp::now(),
+            started_at: None,
+            completed_at: None,
+            error: None,
+            points_processed: 0,
+            tiles_written: 0,
+            placement: crate::db::ModelPlacement::default(),
+            mesh_compression: Default::default(),
+            texture_compression: Default::default(),
+            photogrammetry_preset: Default::default(),
+        }
+    }
+
+    pub(crate) fn stacked_boxes_job(input_path: &Path) -> JobRecord {
+        std::fs::write(input_path, STACKED_BOXES_IFC).unwrap();
+        job_reading(input_path)
+    }
+
+    pub(crate) fn one_element_bytes(job: &JobRecord) -> u64 {
+        let mut largest = 0;
+        TilesetMeshes::open(job, "ifc", u64::MAX)
+            .unwrap()
+            .for_each_batch(|meshes| {
+                largest = meshes
+                    .iter()
+                    .map(tiletopia_ingest::ifc_reader::bytes_held_by_mesh)
+                    .max()
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        largest
+    }
+
+    impl<'a> TilesetMeshes<'a> {
+        pub(crate) fn of_complete_model(job: &'a JobRecord, meshes: Vec<MeshData>) -> Self {
+            TilesetMeshes {
+                job,
+                ifc_source: None,
+                max_batch_bytes: u64::MAX,
+                complete_model: Some(meshes),
+            }
+        }
+    }
+
+    #[test]
+    fn a_dxf_read_in_batches_is_byte_for_byte_the_dxf_of_one_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = stacked_boxes_job(&directory.path().join("boxes.ifc"));
+        let batch_bytes = one_element_bytes(&job);
+        for cut_height in [None, Some(5.5)] {
+            let [one_read, batches] = [u64::MAX, batch_bytes].map(|max_batch_bytes| {
+                let path = directory.path().join("model.dxf");
+                let mut meshes = TilesetMeshes::open(&job, "ifc", max_batch_bytes).unwrap();
+                let faces = write_dxf(&path, &mut meshes, true, cut_height, u64::MAX).unwrap();
+                assert!(faces.written > 0);
+                std::fs::read(&path).unwrap()
+            });
+            assert!(one_read == batches, "cut at {cut_height:?}");
+        }
+
+        let mut meshes = TilesetMeshes::open(&job, "ifc", batch_bytes).unwrap();
+        let path = directory.path().join("refused.dxf");
+        let error = write_dxf(&path, &mut meshes, true, None, 2000)
+            .err()
+            .expect("a refusal");
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+    }
 
     #[test]
     fn a_cut_keeps_only_what_lies_at_or_below_the_height() {
@@ -594,36 +796,26 @@ mod tests {
     fn an_ifc_is_read_on_the_geometry_pool_and_not_on_the_calling_threads_stack() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tiletopia-ingest/tests/fixtures/bath_csg_solid.ifc");
-        let job = JobRecord {
-            id: uuid::Uuid::new_v4(),
-            asset_id: uuid::Uuid::new_v4(),
-            status: crate::db::JobStatus::Done,
-            progress: 1.0,
-            input_path: fixture.to_string_lossy().into_owned(),
-            output_format: "3dtiles".to_string(),
-            created_at: jiff::Timestamp::now(),
-            started_at: None,
-            completed_at: None,
-            error: None,
-            points_processed: 0,
-            tiles_written: 0,
-            placement: crate::db::ModelPlacement::default(),
-            mesh_compression: Default::default(),
-            texture_compression: Default::default(),
-            photogrammetry_preset: Default::default(),
-        };
+        let job = job_reading(&fixture);
         // ifc_lite_processing::geometry_pool spawns its threads on first use
         ifc_lite_processing::geometry_pool().unwrap();
 
-        let meshes = std::thread::Builder::new()
+        let has_triangles = std::thread::Builder::new()
             .stack_size(CALLING_THREAD_STACK_BYTES)
-            .spawn(move || read_meshes_in_tileset_frame(&job, "ifc"))
+            .spawn(move || {
+                let mut has_triangles = false;
+                TilesetMeshes::open(&job, "ifc", JOB_BUDGET_BYTES)?.for_each_batch(|meshes| {
+                    has_triangles |= meshes.iter().any(|mesh| !mesh.indices.is_empty());
+                    Ok(())
+                })?;
+                Ok::<bool, IngestError>(has_triangles)
+            })
             .unwrap()
             .join()
             .unwrap()
             .unwrap();
 
-        assert!(meshes.iter().any(|mesh| !mesh.indices.is_empty()));
+        assert!(has_triangles);
     }
 
     #[test]
@@ -683,7 +875,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("model.dxf");
 
-        let faces = write_dxf(&path, &[mesh], true, None).unwrap();
+        let job = job_reading(&path);
+        let mut meshes = TilesetMeshes::of_complete_model(&job, vec![mesh]);
+        let faces = write_dxf(&path, &mut meshes, true, None, u64::MAX).unwrap();
         assert_eq!(faces.written, 2);
         assert_eq!(faces.skipped_not_finite, 1);
 

@@ -9,12 +9,13 @@ use axum::{
     routing::get,
 };
 use serde::Deserialize;
-use tiletopia_ingest::IngestError;
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of, section_on_plane, unit};
+use tiletopia_ingest::{IngestError, MeshData};
 
-use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::element_store::{classes_by_global_id, open_store};
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
+use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
 use crate::{AppState, may_view_asset};
 
@@ -100,6 +101,40 @@ fn parsed_plane(parameters: &SectionParameters) -> Result<Option<([f64; 3], f64)
     Ok(Some((normal, offset)))
 }
 
+// a point is 24 bytes in memory and near 60 in the JSON answer
+pub(crate) const MAX_SECTION_POINTS: usize = 4_000_000;
+
+pub(crate) fn append_section(
+    section: &mut Section,
+    part: Section,
+    max_points: usize,
+) -> Result<(), IngestError> {
+    section.open_chains_dropped += part.open_chains_dropped;
+    section.polygons.extend(part.polygons);
+    let points: usize = section
+        .polygons
+        .iter()
+        .flat_map(|polygon| &polygon.rings)
+        .map(Vec::len)
+        .sum();
+    if points > max_points {
+        return Err(IngestError::TooLarge(format!(
+            "the section has more than {max_points} points"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn section_of_batches(
+    meshes: &mut TilesetMeshes,
+    max_points: usize,
+    cut: impl Fn(&[MeshData]) -> Section + Sync,
+) -> Result<Section, IngestError> {
+    let mut section = cut(&[]);
+    meshes.for_each_batch(|batch| append_section(&mut section, cut(batch), max_points))?;
+    Ok(section)
+}
+
 async fn get_section(
     State(state): State<Arc<AppState>>,
     RoutePath(id): RoutePath<String>,
@@ -130,20 +165,21 @@ async fn get_section(
         None => HashMap::new(),
     };
 
-    // the mesh readers hold the whole model in memory, the same load an upload's preparation budgets for
     let build_slot = state.elevation_store.build_slot().await;
     let section = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        let mut meshes = read_meshes_in_tileset_frame(&source.job, &source.extension)?;
-        for mesh in &mut meshes {
-            let class = mesh.asset_id.as_deref().and_then(|id| classes.get(id));
-            mesh.class = class.cloned();
+        let mut meshes = TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?;
+        let mut section = section_of_batches(&mut meshes, MAX_SECTION_POINTS, |batch| {
+            match (plane, axis_cut) {
+                (Some((normal, offset)), _) => section_on_plane(batch, normal, offset),
+                (None, Some((axis, position))) => section_of(batch, axis, position),
+                (None, None) => unreachable!("a missing plane asks for an axis"),
+            }
+        })?;
+        for polygon in &mut section.polygons {
+            polygon.ifc_class = classes.get(&polygon.element_id).cloned();
         }
-        Ok::<_, IngestError>(match (plane, axis_cut) {
-            (Some((normal, offset)), _) => section_on_plane(&meshes, normal, offset),
-            (None, Some((axis, position))) => section_of(&meshes, axis, position),
-            (None, None) => unreachable!("a missing plane asks for an axis"),
-        })
+        Ok::<_, IngestError>(section)
     })
     .await
     .map_err(|error| server_failure("the section could not be computed", error))?
@@ -154,6 +190,39 @@ async fn get_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dxf_export::tests::{one_element_bytes, stacked_boxes_job};
+
+    #[test]
+    fn a_section_read_in_batches_is_the_section_of_one_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = stacked_boxes_job(&directory.path().join("boxes.ifc"));
+        let batch_bytes = one_element_bytes(&job);
+        let across_all = |batch: &[MeshData]| section_of(batch, Axis::Y, 0.1);
+        let tilted = |batch: &[MeshData]| section_on_plane(batch, [0.2, 1.0, 0.1], 0.3);
+        let cut_with = |max_batch_bytes: u64, max_points: usize, is_tilted: bool| {
+            let mut meshes = TilesetMeshes::open(&job, "ifc", max_batch_bytes).unwrap();
+            section_of_batches(&mut meshes, max_points, |batch| {
+                if is_tilted {
+                    tilted(batch)
+                } else {
+                    across_all(batch)
+                }
+            })
+        };
+        for is_tilted in [false, true] {
+            let one_read = cut_with(u64::MAX, usize::MAX, is_tilted).unwrap();
+            let batches = cut_with(batch_bytes, usize::MAX, is_tilted).unwrap();
+            assert_eq!(one_read.polygons.len(), 3);
+            assert_eq!(
+                serde_json::to_value(&batches).unwrap(),
+                serde_json::to_value(&one_read).unwrap()
+            );
+        }
+
+        let one_polygon_of_points = 8;
+        let error = cut_with(batch_bytes, one_polygon_of_points, false).unwrap_err();
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+    }
 
     #[test]
     fn a_plane_with_an_axis_or_a_position_is_refused() {

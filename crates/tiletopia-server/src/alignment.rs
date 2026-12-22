@@ -12,11 +12,12 @@ use ifc_lite_geometry::{
 };
 use serde::Serialize;
 use tiletopia_ingest::IngestError;
-use tiletopia_ingest::ifc_reader::{map_conversion_placement, mapped_ifc};
+use tiletopia_ingest::ifc_reader::{first_mesh_batch, mapped_ifc};
 
 use crate::dxf_export::{mesh_read_failure, mesh_source};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
+use crate::job_queue::map_conversion_of_unplaced_upload;
 use crate::{AppState, may_view_asset};
 
 pub fn alignment_routes() -> Router<Arc<AppState>> {
@@ -90,7 +91,7 @@ fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, Ing
         ..
     } = sample_alignment_axes(&bytes, AlignmentSamplingOptions::default())
         .map_err(|error| IngestError::ParseError(error.to_string()))?;
-    place_axes(job, &bytes, &mut axes)?;
+    place_axes(job, &bytes, &mut axes, JOB_BUDGET_BYTES)?;
     // ifc-lite also reports the axes it samples coarsely or approximately
     let unreadable = diagnostics
         .into_iter()
@@ -130,17 +131,12 @@ fn place_axes(
     job: &crate::db::JobRecord,
     source: &[u8],
     axes: &mut [SampledAlignmentAxis],
+    max_batch_bytes: u64,
 ) -> Result<(), IngestError> {
-    let upload_places = job.placement.longitude.is_some() && job.placement.latitude.is_some();
-    if upload_places {
-        return Ok(());
-    }
-    let Some(placement) = map_conversion_placement(source)? else {
+    let Some(placement) = map_conversion_of_unplaced_upload(&job.placement, source)? else {
         return Ok(());
     };
-    let path = std::path::Path::new(&job.input_path);
-    let meshes = tiletopia_ingest::read_mesh(path, JOB_BUDGET_BYTES)?;
-    if placement.flat_frame_is_within_tolerance(&meshes)? {
+    if placement.flat_frame_places(&first_mesh_batch(source, max_batch_bytes)?)? {
         return Ok(());
     }
     for sample in axes.iter_mut().flat_map(|axis| &mut axis.samples) {
@@ -163,6 +159,7 @@ mod tests {
     use super::place_axes;
     use crate::db::{JobRecord, JobStatus, ModelPlacement};
     use ifc_lite_geometry::{AlignmentSample, SampledAlignmentAxis};
+    use tiletopia_ingest::ifc_reader::map_conversion_placement;
 
     fn job(longitude: Option<f64>, latitude: Option<f64>) -> JobRecord {
         JobRecord {
@@ -203,12 +200,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stations_turn_with_a_model_read_in_batches_and_stay_in_the_flat_frame_of_one_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("boxes.ifc");
+        let source = crate::job_queue::tests::two_boxes_ifc(20.0);
+        std::fs::write(&path, &source).unwrap();
+        let mut placed_by_the_file = job(None, None);
+        placed_by_the_file.input_path = path.to_string_lossy().into_owned();
+        let batch_bytes = crate::dxf_export::tests::one_element_bytes(&placed_by_the_file);
+
+        let mut one_read = vec![axis()];
+        place_axes(
+            &placed_by_the_file,
+            source.as_bytes(),
+            &mut one_read,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(one_read[0].samples[0].point, [1.0, 2.0, 3.0]);
+
+        let mut batches = vec![axis()];
+        place_axes(
+            &placed_by_the_file,
+            source.as_bytes(),
+            &mut batches,
+            batch_bytes,
+        )
+        .unwrap();
+        let expected = map_conversion_placement(source.as_bytes())
+            .unwrap()
+            .expect("a map conversion")
+            .east_north_up_of([1.0, 2.0, 3.0])
+            .unwrap();
+        assert_eq!(batches[0].samples[0].point, expected);
+        assert!((expected[0] - 1.0).abs() > 0.1, "{expected:?}");
+    }
+
     const BARE_IFC: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4X3'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
     fn an_upload_that_placed_the_model_keeps_the_file_stations() {
         let mut axes = vec![axis()];
-        place_axes(&job(Some(-71.0), Some(42.0)), b"", &mut axes).unwrap();
+        place_axes(&job(Some(-71.0), Some(42.0)), b"", &mut axes, u64::MAX).unwrap();
         assert_eq!(axes[0].samples[0].point, [1.0, 2.0, 3.0]);
         assert_eq!(axes[0].samples[0].tangent, [1.0, 0.0, 0.0]);
     }
@@ -216,14 +250,14 @@ mod tests {
     #[test]
     fn a_file_with_no_map_conversion_keeps_the_file_stations() {
         let mut axes = vec![axis()];
-        place_axes(&job(None, None), BARE_IFC, &mut axes).unwrap();
+        place_axes(&job(None, None), BARE_IFC, &mut axes, u64::MAX).unwrap();
         assert_eq!(axes[0].samples[0].point, [1.0, 2.0, 3.0]);
     }
 
     #[test]
     fn one_coordinate_is_not_an_upload_placement() {
         let mut axes = vec![axis()];
-        place_axes(&job(Some(-71.0), None), BARE_IFC, &mut axes).unwrap();
+        place_axes(&job(Some(-71.0), None), BARE_IFC, &mut axes, u64::MAX).unwrap();
         assert_eq!(axes[0].samples[0].point, [1.0, 2.0, 3.0]);
         assert_eq!(axes[0].samples[0].tangent, [1.0, 0.0, 0.0]);
     }

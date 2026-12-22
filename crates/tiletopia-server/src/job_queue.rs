@@ -19,7 +19,8 @@ use crate::terrain_bundle;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
-use tiletopia_ingest::ifc_reader::{MapConversionPlacement, SitePlacement};
+use tiletopia_ingest::IngestError;
+use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 use tiletopia_store::TileStore;
@@ -718,29 +719,28 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
     }
 }
 
-pub(crate) fn move_into_tileset_frame(
+pub(crate) fn map_conversion_of_unplaced_upload(
     placement: &ModelPlacement,
     ifc_source: &[u8],
-    meshes: &mut [tiletopia_ingest::MeshData],
-) -> Result<Option<MapConversionPlacement>, String> {
+) -> Result<Option<MapConversionPlacement>, IngestError> {
     let upload_places_the_model = placement.longitude.is_some() && placement.latitude.is_some();
     if upload_places_the_model {
         return Ok(None);
     }
-    let Some(map_conversion) = tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source)
-        .map_err(|e| e.to_string())?
-    else {
+    tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source)
+}
+
+pub(crate) fn east_north_up_placement(
+    placement: &ModelPlacement,
+    ifc_source: &[u8],
+    first_batch: &IfcMeshBatch,
+) -> Result<Option<MapConversionPlacement>, IngestError> {
+    let Some(map_conversion) = map_conversion_of_unplaced_upload(placement, ifc_source)? else {
         return Ok(None);
     };
-    if map_conversion
-        .flat_frame_is_within_tolerance(meshes)
-        .map_err(|e| e.to_string())?
-    {
+    if map_conversion.flat_frame_places(first_batch)? {
         return Ok(None);
     }
-    map_conversion
-        .place_in_east_north_up(meshes)
-        .map_err(|e| e.to_string())?;
     Ok(Some(map_conversion))
 }
 
@@ -845,9 +845,7 @@ fn tile_ifc(
     max_bytes_held: u64,
 ) -> Result<TiledAsset, String> {
     let mut origin = mesh_origin(Some(source), &job.placement)?;
-    let upload_places_the_model =
-        job.placement.longitude.is_some() && job.placement.latitude.is_some();
-    let mut complete_meshes = None;
+    let mut complete_batch = None;
     let mut labels = None;
     let mut bounds = HashMap::new();
     let mut hashes = element_store::MeshHashes::default();
@@ -858,7 +856,7 @@ fn tile_ifc(
     let read =
         tiletopia_ingest::ifc_reader::for_each_mesh_batch(source, max_bytes_held, |scan, batch| {
             if batch.completes_the_model {
-                complete_meshes = Some(batch.meshes);
+                complete_batch = Some(batch);
                 return Ok(());
             }
             if batch.meshes.is_empty() {
@@ -866,10 +864,7 @@ fn tile_ifc(
             }
             saw_mesh = true;
             if batch_tiles.is_none() {
-                if !upload_places_the_model {
-                    map_conversion =
-                        tiletopia_ingest::ifc_reader::map_conversion_placement(source)?;
-                }
+                map_conversion = east_north_up_placement(&job.placement, source, &batch)?;
                 if let Some(placement) = &map_conversion {
                     origin = SitePlacement {
                         x_axis_from_east_radians: 0.0,
@@ -902,24 +897,26 @@ fn tile_ifc(
         })
         .map_err(|error| error.to_string())?;
 
-    if let Some(mut meshes) = complete_meshes {
-        if meshes.is_empty() {
+    if let Some(batch) = complete_batch {
+        if batch.meshes.is_empty() {
             return Err(no_geometry("ifc", read.dropped.summary()));
         }
-        hashes.add(&meshes)?;
-        let east_north_up_placement = move_into_tileset_frame(&job.placement, source, &mut meshes)?;
-        if let Some(placement) = &east_north_up_placement {
+        hashes.add(&batch.meshes)?;
+        let map_conversion = east_north_up_placement(&job.placement, source, &batch)
+            .map_err(|error| error.to_string())?;
+        let meshes = place_ifc_batch(map_conversion.as_ref(), batch.meshes)
+            .map_err(|error| error.to_string())?;
+        if let Some(placement) = &map_conversion {
             origin = SitePlacement {
                 x_axis_from_east_radians: 0.0,
                 ..placement.origin
             };
         }
-        let meshes: Vec<TiledMesh> = meshes.into_iter().map(Into::into).collect();
         let meshes = element_store::build_store_and_label_meshes(
             source,
             asset_dir,
             model_origin(&origin),
-            east_north_up_placement.as_ref(),
+            map_conversion.as_ref(),
             meshes,
             hashes.finish(),
             Some(&read.scan),
@@ -1035,14 +1032,8 @@ fn tile_split_pieces(
     let first = tiletopia_ingest::ifc_reader::mapped_ifc(&pieces[0].path)
         .map_err(|error| format!("could not read {}: {error}", pieces[0].path.display()))?;
     let mut origin = mesh_origin(Some(&first), &job.placement)?;
-    let upload_places_the_model =
-        job.placement.longitude.is_some() && job.placement.latitude.is_some();
-    let map_conversion = if upload_places_the_model {
-        None
-    } else {
-        tiletopia_ingest::ifc_reader::map_conversion_placement(&first)
-            .map_err(|error| error.to_string())?
-    };
+    let map_conversion = map_conversion_of_unplaced_upload(&job.placement, &first)
+        .map_err(|error| error.to_string())?;
     if let Some(placement) = &map_conversion {
         origin = SitePlacement {
             x_axis_from_east_radians: 0.0,
@@ -1618,7 +1609,7 @@ mod tiler_overlap {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsStr;
 
@@ -1938,7 +1929,7 @@ mod tests {
     const PLACEMENT_TOLERANCE_SHARE_OF_DISTANCE: f64 = 0.001;
     const CONTENT_TOLERANCE_METRES: f64 = 1e-3;
 
-    fn two_boxes_ifc(far_box_x_metres: f64) -> String {
+    pub(crate) fn two_boxes_ifc(far_box_x_metres: f64) -> String {
         format!(
             "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n\
              FILE_NAME('boxes.ifc','2024-01-01',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\n\
@@ -2155,12 +2146,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let job = unplaced_job_reading(dir.path(), &two_boxes_ifc(far_box_x_metres));
 
-        let meshes = crate::dxf_export::read_meshes_in_tileset_frame(&job, "ifc").unwrap();
-        let section = tiletopia_ingest::mesh_section::section_of(
-            &meshes,
-            tiletopia_ingest::mesh_section::Axis::Z,
-            tiled_far_box[2],
-        );
+        let mut meshes =
+            crate::dxf_export::TilesetMeshes::open(&job, "ifc", JOB_BUDGET_BYTES).unwrap();
+        let section = crate::section::section_of_batches(&mut meshes, usize::MAX, |batch| {
+            tiletopia_ingest::mesh_section::section_of(
+                batch,
+                tiletopia_ingest::mesh_section::Axis::Z,
+                tiled_far_box[2],
+            )
+        })
+        .unwrap();
 
         let far_box_rings: Vec<&tiletopia_ingest::mesh_section::Ring> = section
             .polygons
@@ -2179,6 +2174,53 @@ mod tests {
                 (cut_center[axis] - tiled_far_box[axis]).abs() < LEAST_PLACEMENT_TOLERANCE_METRES,
                 "the cut is centred on {cut_center:?} and the tiled box on {tiled_far_box:?}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_section_read_in_batches_is_in_the_frame_the_batches_were_tiled_in() {
+        let far_box_x_metres = 20.0;
+        let dir = tempfile::tempdir().unwrap();
+        let job = unplaced_job_reading(dir.path(), &two_boxes_ifc(far_box_x_metres));
+        let batch_bytes = crate::dxf_export::tests::one_element_bytes(&job);
+        let asset_dir = dir.path().join("asset");
+        let tiled_dir = asset_dir.clone();
+        let tiled_job = job.clone();
+        // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
+        tokio::task::spawn_blocking(move || {
+            let source = std::fs::read(&tiled_job.input_path).unwrap();
+            tile_ifc(&tiled_job, &tiled_dir, &source, true, batch_bytes)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let tileset: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(asset_dir.join("tileset.json")).unwrap())
+                .unwrap();
+        let root: [f64; 16] =
+            std::array::from_fn(|index| tileset["root"]["transform"][index].as_f64().unwrap());
+
+        let mut meshes = crate::dxf_export::TilesetMeshes::open(&job, "ifc", batch_bytes).unwrap();
+        let section = crate::section::section_of_batches(&mut meshes, usize::MAX, |batch| {
+            tiletopia_ingest::mesh_section::section_of(
+                batch,
+                tiletopia_ingest::mesh_section::Axis::Z,
+                BOX_HALF_HEIGHT_METRES,
+            )
+        })
+        .unwrap();
+
+        assert_eq!(section.polygons.len(), 2);
+        for (polygon, local) in section
+            .polygons
+            .iter()
+            .zip(box_local_centers(far_box_x_metres))
+        {
+            let mut bounds = tiletopia_core::bounding_volume::Aabb::empty();
+            for point in &polygon.rings[0] {
+                bounds.expand_point(*point);
+            }
+            assert_within_placement_tolerance(bounds.center(), &root, local);
         }
     }
 

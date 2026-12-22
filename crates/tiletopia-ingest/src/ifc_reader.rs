@@ -25,6 +25,7 @@ use ifc_lite_processing::style::{
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use tiletopia_core::bounding_volume::Aabb;
@@ -95,7 +96,7 @@ pub struct IfcMeshRead {
 pub fn for_each_mesh_batch(
     source: &[u8],
     max_bytes_held: u64,
-    on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
+    mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
     stream_ifc_meshes(
         source,
@@ -103,8 +104,24 @@ pub fn for_each_mesh_batch(
         Rooms::LeftOut,
         true,
         |_fraction_meshed| {},
-        on_batch,
+        |scan, batch| on_batch(scan, batch).map(ControlFlow::Continue),
     )
+}
+
+pub fn first_mesh_batch(source: &[u8], max_bytes_held: u64) -> Result<IfcMeshBatch, IngestError> {
+    let mut first = None;
+    stream_ifc_meshes(
+        source,
+        max_bytes_held,
+        Rooms::LeftOut,
+        true,
+        |_fraction_meshed| {},
+        |_scan, batch| {
+            first = Some(batch);
+            Ok(ControlFlow::Break(()))
+        },
+    )?;
+    Ok(first.expect("a model with no meshes is one empty batch"))
 }
 
 // UTM's central scale of 0.9996 is below this, and it moves a vertex 40 cm per km
@@ -581,7 +598,7 @@ pub fn read_elements_with_progress(
         on_progress,
         |_scan, batch| {
             meshes = batch.meshes;
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         },
     )?;
     Ok(IfcElements {
@@ -606,7 +623,7 @@ fn stream_ifc_meshes(
     rooms: Rooms,
     hand_off_full_batches: bool,
     mut on_progress: impl FnMut(f64),
-    mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
+    mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<ControlFlow<()>, IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
     let scanned = scan_ifc(source);
     let index = Arc::clone(&scanned.scan.index);
@@ -738,13 +755,16 @@ fn stream_ifc_meshes(
                 if accumulator_bytes.saturating_add(element_bytes) > max_bytes_held
                     && !accumulator.is_empty()
                 {
-                    on_batch(
+                    let after_batch = on_batch(
                         &scan,
                         IfcMeshBatch {
                             meshes: std::mem::take(&mut accumulator),
                             completes_the_model: false,
                         },
                     )?;
+                    if after_batch.is_break() {
+                        return Ok(IfcMeshRead { dropped, scan });
+                    }
                     accumulator_bytes = 0;
                     handed_off = true;
                 }
@@ -777,13 +797,16 @@ fn stream_ifc_meshes(
     }
 
     if !handed_off || !accumulator.is_empty() {
-        on_batch(
+        let after_batch = on_batch(
             &scan,
             IfcMeshBatch {
                 meshes: accumulator,
                 completes_the_model: !handed_off,
             },
         )?;
+        if after_batch.is_break() {
+            return Ok(IfcMeshRead { dropped, scan });
+        }
     }
 
     tracing::info!(
@@ -1121,8 +1144,12 @@ impl MapConversionPlacement {
         }))
     }
 
-    pub fn flat_frame_is_within_tolerance(&self, meshes: &[MeshData]) -> Result<bool, IngestError> {
-        let Some(bounds) = bounds_of(meshes.iter().flat_map(|mesh| &mesh.positions)) else {
+    pub fn flat_frame_places(&self, first_batch: &IfcMeshBatch) -> Result<bool, IngestError> {
+        if !first_batch.completes_the_model {
+            return Ok(false);
+        }
+        let Some(bounds) = bounds_of(first_batch.meshes.iter().flat_map(|mesh| &mesh.positions))
+        else {
             return Ok(true);
         };
         let (sine, cosine) = self.origin.x_axis_from_east_radians.sin_cos();

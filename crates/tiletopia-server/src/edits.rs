@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::db::JobRecord;
-use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::element_store::{
     PropertyStoreError, StoredElementId, delete_stored_element, insert_stored_proxy, open_store,
     store_parent, stored_element_id,
@@ -30,6 +30,7 @@ use crate::element_store::{
 use crate::elements::{
     element_error, invalid_parameter, no_element_store, permitted_asset, server_failure,
 };
+use crate::elevation::JOB_BUDGET_BYTES;
 use crate::past_disconnect::run_past_disconnect;
 use crate::{AppState, may_modify_asset, may_view_asset, users};
 
@@ -212,9 +213,9 @@ async fn get_volume(
     let job = source.job;
     let build_slot = state.elevation_store.build_slot().await;
     let asked_for = element_id.clone();
-    let (positions, indices) = tokio::task::spawn_blocking(move || {
+    let ElementTriangles { positions, indices } = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        element_triangles(&job, &asked_for)
+        element_triangles(&job, &asked_for, JOB_BUDGET_BYTES, JOB_BUDGET_BYTES)
     })
     .await
     .map_err(|error| server_failure("the volume could not be read", error))?
@@ -255,14 +256,14 @@ async fn post_edit(
     let job = source.job.clone();
     let source_path = path.clone();
     let build_slot = state.elevation_store.build_slot().await;
-    let (previous, applied) = tokio::task::spawn_blocking(move || {
+    let (previous, mut applied) = tokio::task::spawn_blocking(move || {
         let previous = std::fs::read(&source_path).map_err(EditFailure::Io)?;
         let applied = apply_edit(
             &previous,
             &body,
             identity.as_ref().map(|item| item.express_id),
         )?;
-        Ok::<_, EditFailure>((previous, applied))
+        Ok::<_, EditFailure>((Arc::new(previous), applied))
     })
     .await
     .map_err(|error| server_failure("the edit could not be written", error))?
@@ -270,7 +271,7 @@ async fn post_edit(
 
     run_past_disconnect(async move {
         let _held = (writes, build_slot);
-        replace_file(&path, &applied.bytes)
+        replace_file(&path, &std::mem::take(&mut applied.bytes))
             .await
             .map_err(|error| server_failure("the edit could not be written", error))?;
         let preview = match read_preview(&job, &previous, &applied).await {
@@ -324,7 +325,7 @@ async fn load_identity(
 
 async fn read_preview(
     job: &JobRecord,
-    previous: &[u8],
+    previous: &Arc<Vec<u8>>,
     applied: &Applied,
 ) -> Result<Option<Preview>, IngestError> {
     if !applied.read_back {
@@ -333,11 +334,11 @@ async fn read_preview(
     let job = job.clone();
     let element_id = applied.element_id.clone();
     let fallback = applied.fallback.clone();
-    let previous = previous.to_vec();
+    let previous = Arc::clone(previous);
     tokio::task::spawn_blocking(move || {
-        let (positions, indices) = element_triangles(&job, &element_id)?;
-        if !positions.is_empty() {
-            return Ok(capped_preview(positions, indices));
+        let triangles = element_triangles(&job, &element_id, JOB_BUDGET_BYTES, JOB_BUDGET_BYTES)?;
+        if !triangles.positions.is_empty() {
+            return Ok(capped_preview(triangles));
         }
         let local = map_conversion_placement(&previous)?.is_none();
         Ok(local.then_some(fallback).flatten())
@@ -501,32 +502,52 @@ fn box_preview(positions: &[[f64; 3]], indices: &[u32]) -> Preview {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct ElementTriangles {
+    positions: Vec<f64>,
+    indices: Vec<u32>,
+}
+
 fn element_triangles(
     job: &JobRecord,
     element_id: &str,
-) -> Result<(Vec<f64>, Vec<u32>), IngestError> {
-    let meshes = read_meshes_in_tileset_frame(job, "ifc")?;
-    Ok(triangles_of(&meshes, element_id))
+    max_batch_bytes: u64,
+    max_element_bytes: u64,
+) -> Result<ElementTriangles, IngestError> {
+    let mut triangles = ElementTriangles::default();
+    TilesetMeshes::open(job, "ifc", max_batch_bytes)?.for_each_batch(|batch| {
+        triangles.append(batch, element_id);
+        let bytes =
+            size_of_val(triangles.positions.as_slice()) + size_of_val(triangles.indices.as_slice());
+        if bytes as u64 > max_element_bytes {
+            return Err(IngestError::TooLarge(format!(
+                "the triangles of element {element_id} are larger than {max_element_bytes} bytes"
+            )));
+        }
+        Ok(())
+    })?;
+    Ok(triangles)
 }
 
-fn capped_preview(positions: Vec<f64>, indices: Vec<u32>) -> Option<Preview> {
+fn capped_preview(triangles: ElementTriangles) -> Option<Preview> {
+    let ElementTriangles { positions, indices } = triangles;
     (positions.len() / 3 <= MAX_PREVIEW_VERTICES).then_some(Preview { positions, indices })
 }
 
-fn triangles_of(meshes: &[MeshData], global_id: &str) -> (Vec<f64>, Vec<u32>) {
-    let mut positions = Vec::new();
-    let mut indices = Vec::new();
-    for mesh in meshes {
-        if mesh.asset_id.as_deref() != Some(global_id) {
-            continue;
+impl ElementTriangles {
+    fn append(&mut self, meshes: &[MeshData], global_id: &str) {
+        for mesh in meshes {
+            if mesh.asset_id.as_deref() != Some(global_id) {
+                continue;
+            }
+            let base = (self.positions.len() / 3) as u32;
+            for point in &mesh.positions {
+                self.positions.extend(point);
+            }
+            self.indices
+                .extend(mesh.indices.iter().map(|index| base + index));
         }
-        let base = (positions.len() / 3) as u32;
-        for point in &mesh.positions {
-            positions.extend(point);
-        }
-        indices.extend(mesh.indices.iter().map(|index| base + index));
     }
-    (positions, indices)
 }
 
 fn points_of(positions: &[f64]) -> Vec<[f64; 3]> {
@@ -670,6 +691,24 @@ impl EditBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dxf_export::tests::{one_element_bytes, stacked_boxes_job};
+
+    #[test]
+    fn an_element_read_in_batches_has_the_triangles_and_volume_of_one_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = stacked_boxes_job(&directory.path().join("boxes.ifc"));
+        let batch_bytes = one_element_bytes(&job);
+        for (element_id, expected_volume) in [("0002", 6.0), ("0003", 6.0), ("0004", 9.0)] {
+            let one_read = element_triangles(&job, element_id, u64::MAX, u64::MAX).unwrap();
+            let batches = element_triangles(&job, element_id, batch_bytes, u64::MAX).unwrap();
+            assert_eq!(batches, one_read);
+            let volume = mesh_volume(&points_of(&batches.positions), &batches.indices).unwrap();
+            assert!((volume - expected_volume).abs() < 1.0e-6, "{volume}");
+        }
+
+        let error = element_triangles(&job, "0004", batch_bytes, 100).unwrap_err();
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+    }
 
     #[test]
     fn a_box_volume_is_the_absolute_tetrahedron_sum() {
@@ -697,6 +736,12 @@ mod tests {
         assert_eq!(body.0["code"], "UNSUPPORTED_SCHEMA");
     }
 
+    fn triangles_of(meshes: &[MeshData], global_id: &str) -> ElementTriangles {
+        let mut triangles = ElementTriangles::default();
+        triangles.append(meshes, global_id);
+        triangles
+    }
+
     #[test]
     fn triangles_keep_only_the_named_element() {
         let mesh = MeshData {
@@ -711,7 +756,7 @@ mod tests {
             storey: None,
             element_color: None,
         };
-        let (positions, indices) = triangles_of(&[mesh], "wall");
+        let ElementTriangles { positions, indices } = triangles_of(&[mesh], "wall");
         assert_eq!(positions.len(), 9);
         assert_eq!(indices, vec![0, 1, 2]);
     }
@@ -750,7 +795,7 @@ mod tests {
 
     #[test]
     fn triangles_join_every_part_of_one_element_and_skip_the_rest() {
-        let (positions, indices) = triangles_of(
+        let ElementTriangles { positions, indices } = triangles_of(
             &[part("wall", 0.0), part("door", 5.0), part("wall", 2.0)],
             "wall",
         );
@@ -763,15 +808,14 @@ mod tests {
     fn an_element_past_the_vertex_cap_keeps_its_triangles_and_draws_no_preview() {
         let mut first = part("wall", 0.0);
         first.positions = vec![[0.0, 0.0, 0.0]; MAX_PREVIEW_VERTICES];
-        let (positions, indices) = triangles_of(&[first], "wall");
-        assert!(capped_preview(positions, indices).is_some());
+        assert!(capped_preview(triangles_of(&[first], "wall")).is_some());
 
         let mut over = part("wall", 0.0);
         over.positions = vec![[0.0, 0.0, 0.0]; MAX_PREVIEW_VERTICES + 1];
-        let (positions, indices) = triangles_of(&[over, part("wall", 1.0)], "wall");
-        assert_eq!(positions.len(), (MAX_PREVIEW_VERTICES + 4) * 3);
-        assert_eq!(indices.len(), 6);
-        assert!(capped_preview(positions, indices).is_none());
+        let triangles = triangles_of(&[over, part("wall", 1.0)], "wall");
+        assert_eq!(triangles.positions.len(), (MAX_PREVIEW_VERTICES + 4) * 3);
+        assert_eq!(triangles.indices.len(), 6);
+        assert!(capped_preview(triangles).is_none());
     }
 
     #[test]

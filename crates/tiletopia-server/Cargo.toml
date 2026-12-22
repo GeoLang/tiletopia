@@ -38,6 +38,7 @@ bytes = { workspace = true }
 # client on a blocking thread. multipart carries photos to NodeODM
 reqwest = { workspace = true, features = ["blocking", "multipart"] }
 image = { workspace = true }
+memmap2 = { workspace = true }
 rand = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }

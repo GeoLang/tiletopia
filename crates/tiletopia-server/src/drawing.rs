@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use axum::{
@@ -12,14 +13,17 @@ use serde::{Deserialize, Serialize};
 use tiletopia_ingest::mesh_section::{Axis, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
 
-use crate::dxf_export::{mesh_read_failure, mesh_source, read_meshes_in_tileset_frame};
+use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
-use crate::section::{not_ifc_section, parsed_axis, parsed_position};
+use crate::elevation::JOB_BUDGET_BYTES;
+use crate::section::{append_section, not_ifc_section, parsed_axis, parsed_position};
 use crate::{AppState, may_view_asset};
 
 const SHARP_DOT: f64 = 0.93969262078; // cos(20 degrees)
 const OCCLUSION_METRES: f64 = 0.01;
 const GRID: usize = 128;
+// a hash map of 3 million edges is 205 MB, with up to 96 bytes more for each edge that is drawn
+const MAX_DRAWING_EDGES: usize = 3_000_000;
 
 pub fn drawing_routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/assets/{id}/drawing", get(get_drawing))
@@ -109,11 +113,12 @@ fn edge_key(first: [f64; 3], second: [f64; 3]) -> EdgeKey {
     }
 }
 
-struct EdgeRecord {
+struct DrawnEdge {
     start: [f64; 3],
     end: [f64; 3],
-    element_id: String,
-    normals: Vec<[f64; 3]>,
+    element_id: Arc<str>,
+    first_normal: [f64; 3],
+    has_second_normal: bool,
 }
 
 fn unit(vector: [f64; 3]) -> Option<[f64; 3]> {
@@ -131,12 +136,9 @@ fn facing_camera(normal: [f64; 3], view: [f64; 3]) -> bool {
     dot(normal, view) < 0.0
 }
 
-fn worth_drawing(normals: &[[f64; 3]], view: [f64; 3]) -> bool {
-    if normals.len() < 2 {
-        return true;
-    }
-    let sharp = dot(normals[0], normals[1]) < SHARP_DOT;
-    let silhouette = facing_camera(normals[0], view) != facing_camera(normals[1], view);
+fn worth_drawing(normal: [f64; 3], other: [f64; 3], view: [f64; 3]) -> bool {
+    let sharp = dot(normal, other) < SHARP_DOT;
+    let silhouette = facing_camera(normal, view) != facing_camera(other, view);
     sharp || silhouette
 }
 
@@ -146,20 +148,31 @@ struct DepthGrid {
     depth: Vec<f64>,
 }
 
+impl DepthGrid {
+    fn over((min, max): ([f64; 2], [f64; 2])) -> Self {
+        let span = [(max[0] - min[0]).max(1.0e-6), (max[1] - min[1]).max(1.0e-6)];
+        DepthGrid {
+            origin: min,
+            cell: span[0].max(span[1]) / GRID as f64,
+            depth: vec![f64::NEG_INFINITY; GRID * GRID],
+        }
+    }
+}
+
 fn raster_depth(
+    grid: &mut DepthGrid,
     mesh: &MeshData,
     axis_index: usize,
     view: [f64; 3],
-    bounds: ([f64; 2], [f64; 2]),
     cut_nearness: Option<f64>,
-) -> DepthGrid {
-    let span = [
-        (bounds.1[0] - bounds.0[0]).max(1.0e-6),
-        (bounds.1[1] - bounds.0[1]).max(1.0e-6),
-    ];
-    let cell = span[0].max(span[1]) / GRID as f64;
+) {
+    let DepthGrid {
+        origin,
+        cell,
+        depth,
+    } = grid;
+    let (origin, cell) = (*origin, *cell);
     let toward_camera = -view[axis_index];
-    let mut depth = vec![f64::NEG_INFINITY; GRID * GRID];
     let axis = match axis_index {
         0 => Axis::X,
         1 => Axis::Y,
@@ -205,18 +218,18 @@ fn raster_depth(
         let cell_of =
             |coordinate: f64, origin: f64| ((coordinate - origin) / cell).floor() as isize;
         let start = [
-            cell_of(min[0], bounds.0[0]).clamp(0, GRID as isize - 1),
-            cell_of(min[1], bounds.0[1]).clamp(0, GRID as isize - 1),
+            cell_of(min[0], origin[0]).clamp(0, GRID as isize - 1),
+            cell_of(min[1], origin[1]).clamp(0, GRID as isize - 1),
         ];
         let end = [
-            cell_of(max[0], bounds.0[0]).clamp(0, GRID as isize - 1),
-            cell_of(max[1], bounds.0[1]).clamp(0, GRID as isize - 1),
+            cell_of(max[0], origin[0]).clamp(0, GRID as isize - 1),
+            cell_of(max[1], origin[1]).clamp(0, GRID as isize - 1),
         ];
         for row in start[1]..=end[1] {
             for column in start[0]..=end[0] {
                 let sample = [
-                    bounds.0[0] + (column as f64 + 0.5) * cell,
-                    bounds.0[1] + (row as f64 + 0.5) * cell,
+                    origin[0] + (column as f64 + 0.5) * cell,
+                    origin[1] + (row as f64 + 0.5) * cell,
                 ];
                 let Some(weight) = barycentric(flat, sample) else {
                     continue;
@@ -234,11 +247,6 @@ fn raster_depth(
                 }
             }
         }
-    }
-    DepthGrid {
-        origin: bounds.0,
-        cell,
-        depth,
     }
 }
 
@@ -269,96 +277,111 @@ fn depth_at(grid: &DepthGrid, point: [f64; 2]) -> Option<f64> {
     depth.is_finite().then_some(depth)
 }
 
-pub(crate) fn project_drawing(
-    meshes: &[MeshData],
+fn too_many_edges(max_edges: usize) -> IngestError {
+    IngestError::TooLarge(format!("the drawing has more than {max_edges} edges"))
+}
+
+fn project_drawing(
+    meshes: &mut TilesetMeshes,
     axis: Axis,
     position: Option<f64>,
     flip: bool,
-) -> Drawing {
+    max_edges: usize,
+) -> Result<Drawing, IngestError> {
     let axis_index = axis.index();
     let view = view_direction(axis_index, flip);
     let toward_camera = -view[axis_index];
-    let mut edges: HashMap<EdgeKey, EdgeRecord> = HashMap::new();
+    let mut edges: HashMap<EdgeKey, Option<Box<DrawnEdge>>> = HashMap::new();
     let mut paper_bounds: Option<([f64; 2], [f64; 2])> = None;
     let include = |point: [f64; 3]| match position {
         Some(position) => kept(point, axis_index, position, flip),
         None => true,
     };
-    for mesh in meshes {
-        let Some(element_id) = &mesh.asset_id else {
-            continue;
-        };
-        for triangle in mesh.indices.as_chunks::<3>().0 {
-            let corners: [[f64; 3]; 3] =
-                std::array::from_fn(|corner| mesh.positions[triangle[corner] as usize]);
-            if corners
-                .iter()
-                .flatten()
-                .any(|coordinate| !coordinate.is_finite())
-            {
-                continue;
-            }
-            if corners.iter().all(|corner| !include(*corner)) {
-                continue;
-            }
-            let Some(normal) = unit(cross(
-                sub(corners[1], corners[0]),
-                sub(corners[2], corners[0]),
-            )) else {
+    meshes.for_each_batch(|batch| {
+        for mesh in batch {
+            let Some(element_id) = &mesh.asset_id else {
                 continue;
             };
-            for index in 0..3 {
-                let start = corners[index];
-                let end = corners[(index + 1) % 3];
-                let record = edges
-                    .entry(edge_key(start, end))
-                    .or_insert_with(|| EdgeRecord {
-                        start,
-                        end,
-                        element_id: element_id.clone(),
-                        normals: Vec::new(),
-                    });
-                if record.normals.len() < 2 {
-                    record.normals.push(normal);
+            let element_id: Arc<str> = Arc::from(element_id.as_str());
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let corners: [[f64; 3]; 3] =
+                    std::array::from_fn(|corner| mesh.positions[triangle[corner] as usize]);
+                if corners
+                    .iter()
+                    .flatten()
+                    .any(|coordinate| !coordinate.is_finite())
+                {
+                    continue;
                 }
-                for point in [paper(axis, start), paper(axis, end)] {
-                    paper_bounds = Some(match paper_bounds {
-                        None => (point, point),
-                        Some((min, max)) => (
-                            [min[0].min(point[0]), min[1].min(point[1])],
-                            [max[0].max(point[0]), max[1].max(point[1])],
-                        ),
-                    });
+                if corners.iter().all(|corner| !include(*corner)) {
+                    continue;
+                }
+                let Some(normal) = unit(cross(
+                    sub(corners[1], corners[0]),
+                    sub(corners[2], corners[0]),
+                )) else {
+                    continue;
+                };
+                for index in 0..3 {
+                    let start = corners[index];
+                    let end = corners[(index + 1) % 3];
+                    match edges.entry(edge_key(start, end)) {
+                        Entry::Vacant(vacant) => {
+                            vacant.insert(Some(Box::new(DrawnEdge {
+                                start,
+                                end,
+                                element_id: Arc::clone(&element_id),
+                                first_normal: normal,
+                                has_second_normal: false,
+                            })));
+                        }
+                        Entry::Occupied(mut occupied) => {
+                            let edge = occupied.get_mut();
+                            if let Some(drawn) = edge
+                                && !drawn.has_second_normal
+                            {
+                                drawn.has_second_normal = true;
+                                if !worth_drawing(drawn.first_normal, normal, view) {
+                                    *edge = None;
+                                }
+                            }
+                        }
+                    }
+                    for point in [paper(axis, start), paper(axis, end)] {
+                        paper_bounds = Some(match paper_bounds {
+                            None => (point, point),
+                            Some((min, max)) => (
+                                [min[0].min(point[0]), min[1].min(point[1])],
+                                [max[0].max(point[0]), max[1].max(point[1])],
+                            ),
+                        });
+                    }
                 }
             }
+            if edges.len() > max_edges {
+                return Err(too_many_edges(max_edges));
+            }
         }
-    }
+        Ok(())
+    })?;
     let cut_nearness = position.map(|position| position * toward_camera);
-    let grid = paper_bounds.map(|bounds| {
-        let mut grid = DepthGrid {
-            origin: bounds.0,
-            cell: 1.0,
-            depth: Vec::new(),
-        };
-        for mesh in meshes {
-            let raster = raster_depth(mesh, axis_index, view, bounds, cut_nearness);
-            if grid.depth.is_empty() {
-                grid = raster;
-                continue;
-            }
-            for (slot, depth) in raster.depth.iter().enumerate() {
-                if *depth > grid.depth[slot] {
-                    grid.depth[slot] = *depth;
-                }
+    let mut grid = paper_bounds.map(DepthGrid::over);
+    let mut section = section_of(&[] as &[MeshData], axis, position.unwrap_or_default());
+    meshes.for_each_batch(|batch| {
+        if let Some(grid) = &mut grid {
+            for mesh in batch {
+                raster_depth(grid, mesh, axis_index, view, cut_nearness);
             }
         }
-        grid
-    });
+        match position {
+            Some(position) => {
+                append_section(&mut section, section_of(batch, axis, position), max_edges)
+            }
+            None => Ok(()),
+        }
+    })?;
     let mut lines = Vec::new();
-    for edge in edges.into_values() {
-        if !worth_drawing(&edge.normals, view) {
-            continue;
-        }
+    for edge in edges.into_values().flatten() {
         let (start, end) = clip_segment(edge.start, edge.end, axis_index, position, flip);
         let Some((start, end)) = start.zip(end) else {
             continue;
@@ -373,7 +396,7 @@ pub(crate) fn project_drawing(
                 .is_some_and(|near| near > midpoint[axis_index] * toward_camera + OCCLUSION_METRES)
         });
         lines.push(DrawingLine {
-            element_id: edge.element_id,
+            element_id: edge.element_id.to_string(),
             hidden,
             start,
             end,
@@ -381,23 +404,24 @@ pub(crate) fn project_drawing(
             paper_end: paper(axis, end),
         });
     }
-    if let Some(position) = position {
-        for polygon in section_of(meshes, axis, position).polygons {
-            for ring in polygon.rings {
-                for pair in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                    lines.push(DrawingLine {
-                        element_id: polygon.element_id.clone(),
-                        hidden: false,
-                        start: *pair.0,
-                        end: *pair.1,
-                        paper_start: paper(axis, *pair.0),
-                        paper_end: paper(axis, *pair.1),
-                    });
-                }
+    for polygon in section.polygons {
+        for ring in polygon.rings {
+            if lines.len() + ring.len() > max_edges {
+                return Err(too_many_edges(max_edges));
+            }
+            for pair in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                lines.push(DrawingLine {
+                    element_id: polygon.element_id.clone(),
+                    hidden: false,
+                    start: *pair.0,
+                    end: *pair.1,
+                    paper_start: paper(axis, *pair.0),
+                    paper_end: paper(axis, *pair.1),
+                });
             }
         }
     }
-    Drawing { axis, lines }
+    Ok(Drawing { axis, lines })
 }
 
 fn clip_segment(
@@ -457,8 +481,8 @@ async fn get_drawing(
     let build_slot = state.elevation_store.build_slot().await;
     let drawing = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        let meshes = read_meshes_in_tileset_frame(&source.job, &source.extension)?;
-        Ok::<_, IngestError>(project_drawing(&meshes, axis, position, flip))
+        let mut meshes = TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?;
+        project_drawing(&mut meshes, axis, position, flip, MAX_DRAWING_EDGES)
     })
     .await
     .map_err(|error| server_failure("the drawing could not be projected", error))?
@@ -469,6 +493,67 @@ async fn get_drawing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dxf_export::tests::{
+        BATCH_COUNT, job_reading, one_element_bytes, stacked_boxes_job,
+    };
+
+    fn drawing_of(meshes: Vec<MeshData>, axis: Axis, position: Option<f64>, flip: bool) -> Drawing {
+        let job = job_reading(std::path::Path::new("unread.ifc"));
+        let mut meshes = TilesetMeshes::of_complete_model(&job, meshes);
+        project_drawing(&mut meshes, axis, position, flip, usize::MAX).unwrap()
+    }
+
+    fn sorted_lines(drawing: &Drawing) -> Vec<String> {
+        let mut lines: Vec<String> = drawing
+            .lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    #[test]
+    fn a_drawing_read_in_batches_has_the_lines_of_one_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = stacked_boxes_job(&directory.path().join("boxes.ifc"));
+        let batch_bytes = one_element_bytes(&job);
+        for (axis, position, flip) in [
+            (Axis::Z, None, false),
+            (Axis::Z, Some(1.0), false),
+            (Axis::X, Some(1.0), true),
+        ] {
+            let drawn_with = |max_batch_bytes: u64| {
+                let mut meshes = TilesetMeshes::open(&job, "ifc", max_batch_bytes).unwrap();
+                project_drawing(&mut meshes, axis, position, flip, usize::MAX).unwrap()
+            };
+
+            let one_read = sorted_lines(&drawn_with(u64::MAX));
+            let batches = sorted_lines(&drawn_with(batch_bytes));
+
+            assert!(!one_read.is_empty());
+            assert_eq!(batches, one_read, "{axis:?} {position:?}");
+        }
+        let mut batch_count = 0;
+        TilesetMeshes::open(&job, "ifc", batch_bytes)
+            .unwrap()
+            .for_each_batch(|_| {
+                batch_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(batch_count, BATCH_COUNT);
+    }
+
+    #[test]
+    fn a_drawing_past_its_edge_limit_is_refused_across_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let job = stacked_boxes_job(&directory.path().join("boxes.ifc"));
+        // a triangulated box has 18 edges
+        let mut meshes = TilesetMeshes::open(&job, "ifc", one_element_bytes(&job)).unwrap();
+        let error = project_drawing(&mut meshes, Axis::Z, None, false, 18).unwrap_err();
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+    }
 
     fn box_mesh(minimum: [f64; 3], maximum: [f64; 3], id: &str) -> MeshData {
         let corner = |index: usize| -> [f64; 3] {
@@ -510,7 +595,7 @@ mod tests {
     fn an_edge_behind_another_box_is_hidden_and_the_near_edge_is_visible() {
         let far = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], "far");
         let near = box_mesh([0.0, 0.0, 2.0], [1.0, 1.0, 3.0], "near");
-        let drawing = project_drawing(&[far, near], Axis::Z, None, false);
+        let drawing = drawing_of(vec![far, near], Axis::Z, None, false);
         let hidden = drawing
             .lines
             .iter()
@@ -564,7 +649,7 @@ mod tests {
             storey: None,
             element_color: None,
         };
-        let drawing = project_drawing(&[slab], Axis::Z, None, false);
+        let drawing = drawing_of(vec![slab], Axis::Z, None, false);
         assert!(
             drawing
                 .lines
@@ -582,7 +667,7 @@ mod tests {
             named_triangle([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "gone");
         unnamed.asset_id = None;
         assert!(
-            project_drawing(&[unnamed], Axis::Z, None, false)
+            drawing_of(vec![unnamed], Axis::Z, None, false)
                 .lines
                 .is_empty()
         );
@@ -591,7 +676,7 @@ mod tests {
     #[test]
     fn a_cut_keeps_only_the_kept_side_and_draws_the_section_as_visible_lines() {
         let mesh = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], "box");
-        let below = project_drawing(std::slice::from_ref(&mesh), Axis::Z, Some(0.5), false);
+        let below = drawing_of(vec![mesh.clone()], Axis::Z, Some(0.5), false);
         assert!(
             below
                 .lines
@@ -609,7 +694,7 @@ mod tests {
             .count();
         assert!(cuts >= 4, "the cut has {cuts} lines");
 
-        let above = project_drawing(&[mesh], Axis::Z, Some(0.5), true);
+        let above = drawing_of(vec![mesh], Axis::Z, Some(0.5), true);
         assert!(
             above
                 .lines
@@ -622,7 +707,7 @@ mod tests {
     fn a_flipped_cut_looks_up_so_the_lower_box_hides_the_upper_one() {
         let low = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], "low");
         let high = box_mesh([0.0, 0.0, 2.0], [1.0, 1.0, 3.0], "high");
-        let drawing = project_drawing(&[low, high], Axis::Z, Some(-1.0), true);
+        let drawing = drawing_of(vec![low, high], Axis::Z, Some(-1.0), true);
         let line = |start: [f64; 3], end: [f64; 3]| {
             drawing
                 .lines
@@ -641,7 +726,7 @@ mod tests {
             box_mesh([0.0, 0.0, 2.0], [1.0, 1.0, 2.2], "high"),
         ];
         for (flip, near_height) in [(false, 1.0), (true, 2.0)] {
-            let drawing = project_drawing(&meshes, Axis::Z, Some(1.5), flip);
+            let drawing = drawing_of(meshes.to_vec(), Axis::Z, Some(1.5), flip);
             let edge = drawing
                 .lines
                 .iter()
@@ -661,7 +746,7 @@ mod tests {
             "bad",
         );
         assert!(
-            project_drawing(&[mesh], Axis::Z, None, false)
+            drawing_of(vec![mesh], Axis::Z, None, false)
                 .lines
                 .is_empty()
         );

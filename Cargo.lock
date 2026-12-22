@@ -7394,6 +7394,7 @@ dependencies = [
  "libc",
  "martin-core",
  "martin-tile-utils",
+ "memmap2 0.9.11",
  "nubis-core",
  "object_store",
  "percent-encoding",
