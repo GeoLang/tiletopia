@@ -17,21 +17,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
             use_cross: false
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
             use_cross: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            use_cross: false
-            # macos-latest is arm64 and manifold-csg-sys runs cmake itself, which builds for the host
-            osx_architectures: x86_64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            use_cross: false
-    runs-on: ${{ matrix.os }}
-    steps:
+    runs-on: ubuntu-latest
+    steps: &build_steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -55,10 +45,16 @@ jobs:
           cd target/${{ matrix.target }}/release
           tar czf ../../../tiletopia-${{ matrix.target }}.tar.gz tiletopia
       - name: Upload artifact
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tiletopia-${{ matrix.target }}
           path: tiletopia-${{ matrix.target }}.tar.gz
+      - name: Add to the GitHub Release
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" tiletopia-${{ matrix.target }}.tar.gz --clobber
 
   docker:
     runs-on: ubuntu-latest
@@ -108,3 +104,19 @@ jobs:
         with:
           files: "*.tar.gz"
           generate_release_notes: true
+
+  # github can leave macos jobs without a runner for hours
+  macos:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            use_cross: false
+            # macos-latest is arm64 and manifold-csg-sys runs cmake itself, which builds for the host
+            osx_architectures: x86_64
+          - target: aarch64-apple-darwin
+            use_cross: false
+    runs-on: macos-latest
+    steps: *build_steps
