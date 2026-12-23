@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- 2026-12-22: the npm packages with open advisories are updated: dompurify, zod, fast-xml-parser, fflate, source-map-js and parse5 in the viewer, sharp and dompurify in the tiles validator. The viewer no longer installs `texture-compressor` and its `image-size`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Removed

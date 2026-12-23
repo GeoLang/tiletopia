@@ -6,3 +6,9 @@
 allowBuilds:
   esbuild: true
   protobufjs: true
+
+overrides:
+  # @loaders.gl/compression pins fflate to 0.7.4
+  fflate: "^0.7.5"
+  # @loaders.gl/textures runs texture-compressor through npx, and only to encode textures in node
+  texture-compressor: "-"
