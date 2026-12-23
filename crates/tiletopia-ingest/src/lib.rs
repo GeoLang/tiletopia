@@ -25,8 +25,9 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
-use tiletopia_core::crs::PointCloudRoute;
+use tiletopia_core::crs::{CrsDef, PointCloudRoute};
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
+use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 
 // MeshData and the tiler's material group each have 24 + 12 + 8 bytes of position, normal and texcoord a vertex, and the tiler holds 12 more for simplification and 4 for colour
 // TODO: measure peak bytes per vertex on a large public model before changing this or JOB_BUDGET_BYTES
@@ -55,6 +56,12 @@ pub enum IngestError {
     ElementRefused(String),
     #[error("{0}")]
     TooLarge(String),
+}
+
+impl From<TilingStopped> for IngestError {
+    fn from(stopped: TilingStopped) -> Self {
+        Self::Io(stopped.into())
+    }
 }
 
 /// A 3D point with optional colour and classification.
@@ -225,18 +232,20 @@ struct PointBudget {
     advice: &'static str,
 }
 
-fn point_count_within(path: &std::path::Path, budget: PointBudget) -> Result<u64, IngestError> {
+fn stored_point_count(path: &std::path::Path) -> Result<u64, IngestError> {
     // the las, e57 and ply readers stop at the count in the header, however many points follow
-    let point_count = match lowercase_extension(path).as_deref() {
-        Some("las" | "laz") => las_reader::open(path)?.header().number_of_points(),
-        Some("e57") => e57_reader::point_count(path)?,
-        Some("ply") => ply_reader::point_count(path)?,
-        other => {
-            return Err(IngestError::UnsupportedFormat(
-                other.unwrap_or("unknown").to_string(),
-            ));
-        }
-    };
+    match lowercase_extension(path).as_deref() {
+        Some("las" | "laz") => Ok(las_reader::open(path)?.header().number_of_points()),
+        Some("e57") => e57_reader::point_count(path),
+        Some("ply") => Ok(ply_reader::point_count(path)?),
+        other => Err(IngestError::UnsupportedFormat(
+            other.unwrap_or("unknown").to_string(),
+        )),
+    }
+}
+
+fn point_count_within(path: &std::path::Path, budget: PointBudget) -> Result<u64, IngestError> {
+    let point_count = stored_point_count(path)?;
     let most_points = budget.max_bytes_held / budget.bytes_per_point;
     if point_count > most_points {
         let file_name = path.file_name().unwrap_or_default().display();
@@ -252,7 +261,7 @@ fn point_count_within(path: &std::path::Path, budget: PointBudget) -> Result<u64
 pub fn check_export_point_count(
     path: &std::path::Path,
     max_bytes_held: u64,
-) -> Result<(), IngestError> {
+) -> Result<u64, IngestError> {
     point_count_within(
         path,
         PointBudget {
@@ -261,8 +270,7 @@ pub fn check_export_point_count(
             job: "an export",
             advice: "Thin or split the file, and upload and export the result",
         },
-    )?;
-    Ok(())
+    )
 }
 
 /// Read a point cloud file and reproject to WGS84 if needed.
@@ -299,39 +307,118 @@ const BYTES_HELD_PER_TILED_POINT: u64 = 26;
 const BYTES_HELD_PER_READ_AND_TILED_POINT: u64 =
     BYTES_HELD_PER_TILED_POINT + std::mem::size_of::<Point3D>() as u64;
 
+fn is_las(path: &std::path::Path) -> bool {
+    matches!(lowercase_extension(path).as_deref(), Some("las" | "laz"))
+}
+
+fn bytes_per_tiled_point_while_reading(path: &std::path::Path) -> u64 {
+    if is_las(path) {
+        BYTES_HELD_PER_TILED_POINT
+    } else {
+        BYTES_HELD_PER_READ_AND_TILED_POINT
+    }
+}
+
+pub fn bytes_held_by_point_cloud_tiling(paths: &[std::path::PathBuf]) -> Result<u64, IngestError> {
+    let mut points_before = 0u64;
+    let mut most_bytes = 0;
+    for path in paths {
+        let points = stored_point_count(path)?;
+        let bytes = u64::saturating_mul(points_before, BYTES_HELD_PER_TILED_POINT)
+            .saturating_add(points.saturating_mul(bytes_per_tiled_point_while_reading(path)));
+        most_bytes = most_bytes.max(bytes);
+        points_before = points_before.saturating_add(points);
+    }
+    Ok(most_bytes)
+}
+
 pub fn read_located_point_cloud(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
     max_bytes_held: u64,
 ) -> Result<LocatedPointCloud, IngestError> {
-    let is_las = matches!(lowercase_extension(path).as_deref(), Some("las" | "laz"));
-    let point_count = point_count_within(
-        path,
-        PointBudget {
-            max_bytes_held,
-            bytes_per_point: match is_las {
-                true => BYTES_HELD_PER_TILED_POINT,
-                false => BYTES_HELD_PER_READ_AND_TILED_POINT,
-            },
-            job: "a tiling job",
-            advice: "Thin or split the file, or tile it with the tiletopia command, which has no limit",
-        },
-    )?;
+    read_merged_point_cloud(
+        &[path.to_path_buf()],
+        fallback_source_epsg,
+        max_bytes_held,
+        &TilingProgress::unreported(),
+    )
+}
 
-    let to_earth = route_to_ecef(path, fallback_source_epsg)?;
+const POINTS_PER_PROGRESS_REPORT: usize = 65_536;
+
+pub fn read_merged_point_cloud(
+    paths: &[std::path::PathBuf],
+    fallback_source_epsg: Option<u32>,
+    max_bytes_held: u64,
+    progress: &TilingProgress<'_>,
+) -> Result<LocatedPointCloud, IngestError> {
+    let mut point_count = 0u64;
+    for path in paths {
+        let bytes_before = point_count.saturating_mul(BYTES_HELD_PER_TILED_POINT);
+        point_count += point_count_within(
+            path,
+            PointBudget {
+                max_bytes_held: max_bytes_held.saturating_sub(bytes_before),
+                bytes_per_point: bytes_per_tiled_point_while_reading(path),
+                job: match point_count {
+                    0 => "a tiling job",
+                    _ => "a tiling job that merges it with the files before it",
+                },
+                advice: "Thin or split the file, or tile it with the tiletopia command, which has no limit",
+            },
+        )?;
+    }
+
+    let systems: Vec<crs_detect::DetectedCrs> = paths
+        .iter()
+        .map(|path| source_crs(path, fallback_source_epsg))
+        .collect();
+    let routes = paths
+        .iter()
+        .zip(&systems)
+        .map(|(path, system)| route_to_ecef(path, system))
+        .collect::<Result<Vec<PointCloudRoute>, IngestError>>()?;
+    let share_a_system = systems.windows(2).all(|pair| pair[0] == pair[1]);
+
     let mut cloud = PointCloud::default();
     cloud
         .try_reserve_exact(point_count as usize)
         .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
-    if is_las {
-        for point in las_reader::points(&mut las_reader::open(path)?)? {
-            point?.push_to(&mut cloud);
-        }
-    } else {
-        for point in read_point_cloud(path)? {
+    let read_points = progress.steps(point_count.max(1) as usize);
+    for (path, route) in paths.iter().zip(&routes) {
+        let mut points_in_file = 0;
+        let mut keep = |mut point: Point3D| -> Result<(), IngestError> {
+            if !share_a_system {
+                [point.x, point.y, point.z] = route.apply([point.x, point.y, point.z])?;
+            }
             point.push_to(&mut cloud);
+            points_in_file += 1;
+            if points_in_file % POINTS_PER_PROGRESS_REPORT == 0 {
+                read_points.finish(POINTS_PER_PROGRESS_REPORT)?;
+            }
+            Ok(())
+        };
+        if is_las(path) {
+            for point in las_reader::points(&mut las_reader::open(path)?)? {
+                keep(point?)?;
+            }
+        } else {
+            for point in read_point_cloud(path)? {
+                keep(point)?;
+            }
         }
     }
+    let to_earth = if share_a_system {
+        routes
+            .into_iter()
+            .next()
+            .ok_or_else(|| IngestError::ParseError("no point cloud file to read".to_string()))?
+    } else {
+        crs_detect::point_cloud_route_to_ecef(CrsDef::Epsg(
+            crs_detect::EARTH_CENTERED_EARTH_FIXED_EPSG,
+        ))?
+    };
     Ok(LocatedPointCloud { cloud, to_earth })
 }
 
@@ -358,17 +445,15 @@ fn source_crs(
 
 fn route_to_ecef(
     path: &std::path::Path,
-    fallback_source_epsg: Option<u32>,
+    system: &crs_detect::DetectedCrs,
 ) -> Result<PointCloudRoute, IngestError> {
-    let source = source_crs(path, fallback_source_epsg)
-        .definition()
-        .ok_or_else(|| {
-            IngestError::PointCloudRefused(format!(
-                "{} names no coordinate reference system, so its place on the earth is unknown: \
+    let source = system.definition().ok_or_else(|| {
+        IngestError::PointCloudRefused(format!(
+            "{} names no coordinate reference system, so its place on the earth is unknown: \
              upload it with crs, or run tiletopia tile with --crs, such as EPSG:32632",
-                path.display()
-            ))
-        })?;
+            path.display()
+        ))
+    })?;
     Ok(crs_detect::point_cloud_route_to_ecef(source)?)
 }
 

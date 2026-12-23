@@ -31,6 +31,7 @@ use std::sync::Arc;
 use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::crs::{Coord3D, CrsDef, Route, Transformer};
 use tiletopia_core::spatial::{enu_to_ecef_matrix, geodetic_to_ecef};
+use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 
 /// 0-based attribute positions every IfcRoot subtype shares.
 const GLOBAL_ID_INDEX: usize = 0;
@@ -96,6 +97,7 @@ pub struct IfcMeshRead {
 pub fn for_each_mesh_batch(
     source: &[u8],
     max_bytes_held: u64,
+    progress: &TilingProgress<'_>,
     mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<(), IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
     stream_ifc_meshes(
@@ -103,7 +105,7 @@ pub fn for_each_mesh_batch(
         max_bytes_held,
         Rooms::LeftOut,
         true,
-        |_fraction_meshed| {},
+        |fraction_meshed| progress.reach(fraction_meshed),
         |scan, batch| on_batch(scan, batch).map(ControlFlow::Continue),
     )
 }
@@ -115,7 +117,7 @@ pub fn first_mesh_batch(source: &[u8], max_bytes_held: u64) -> Result<IfcMeshBat
         max_bytes_held,
         Rooms::LeftOut,
         true,
-        |_fraction_meshed| {},
+        |_fraction_meshed| Ok(()),
         |_scan, batch| {
             first = Some(batch);
             Ok(ControlFlow::Break(()))
@@ -593,7 +595,7 @@ pub fn read_elements_with_progress(
     source: &[u8],
     max_bytes_held: u64,
     rooms: Rooms,
-    on_progress: impl FnMut(f64),
+    mut on_progress: impl FnMut(f64),
 ) -> Result<IfcElements, IngestError> {
     let mut meshes = Vec::new();
     let read = stream_ifc_meshes(
@@ -601,7 +603,10 @@ pub fn read_elements_with_progress(
         max_bytes_held,
         rooms,
         false,
-        on_progress,
+        |fraction_meshed| {
+            on_progress(fraction_meshed);
+            Ok(())
+        },
         |_scan, batch| {
             meshes = batch.meshes;
             Ok(ControlFlow::Continue(()))
@@ -628,7 +633,7 @@ fn stream_ifc_meshes(
     max_bytes_held: u64,
     rooms: Rooms,
     hand_off_full_batches: bool,
-    mut on_progress: impl FnMut(f64),
+    mut on_progress: impl FnMut(f64) -> Result<(), TilingStopped>,
     mut on_batch: impl FnMut(&IfcScan, IfcMeshBatch) -> Result<ControlFlow<()>, IngestError>,
 ) -> Result<IfcMeshRead, IngestError> {
     let scanned = scan_ifc(source);
@@ -732,7 +737,7 @@ fn stream_ifc_meshes(
             })?
         };
         cursor = end;
-        on_progress(cursor as f64 / jobs.len() as f64);
+        on_progress(cursor as f64 / jobs.len() as f64)?;
 
         for mut outcome in outcomes {
             if let Some(reason) = outcome.dropped.take() {

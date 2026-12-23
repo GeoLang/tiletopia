@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use tiletopia_core::splat_tiler::{MAXIMUM_SPLATS_PER_TILE, tile_splats};
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::splat_ply_reader;
 
 const GRID: [usize; 3] = [40, 40, 25];
@@ -293,10 +294,17 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
     assert_eq!(input_by_cell.len(), inputs.len());
 
     assert!(splat_ply_reader::is_splat_ply(&ply).unwrap());
-    let cloud = splat_ply_reader::read(&ply, READ_BUDGET_BYTES).unwrap();
+    let cloud =
+        splat_ply_reader::read(&ply, READ_BUDGET_BYTES, &TilingProgress::unreported()).unwrap();
     let output = dir.path().join("tiles");
     let root_transform = tiletopia_core::spatial::enu_to_ecef_matrix(0.5, 0.2, 0.0);
-    tile_splats(&cloud, &output, root_transform).unwrap();
+    tile_splats(
+        &cloud,
+        &output,
+        root_transform,
+        &TilingProgress::unreported(),
+    )
+    .unwrap();
 
     let tileset: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output.join("tileset.json")).unwrap())
@@ -452,7 +460,8 @@ fn a_splat_ply_missing_a_property_fails_naming_it() {
     write_binary_ply(&ply, &properties, &[vec![0.5; properties.len()]]);
 
     assert!(splat_ply_reader::is_splat_ply(&ply).unwrap());
-    let error = match splat_ply_reader::read(&ply, READ_BUDGET_BYTES) {
+    let error = match splat_ply_reader::read(&ply, READ_BUDGET_BYTES, &TilingProgress::unreported())
+    {
         Ok(_) => panic!("a splat PLY without rot_2 was read"),
         Err(error) => error.to_string(),
     };

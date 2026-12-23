@@ -20,10 +20,10 @@ use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::db::{Database, ModelPlacement};
-use crate::imagery::{self, ImageryForm, PreparedUpload};
+use crate::imagery::{self, ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
-use crate::job_queue::{MERGED_MODELS_FILE, stored_input_path};
+use crate::job_queue::{MERGED_FILES_LIST, list_merged_files, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
@@ -689,12 +689,11 @@ fn main_source_files<'a>(
     if main_files.len() == 1 {
         return Ok(main_files);
     }
-    if source.asset_type != AssetType::Model {
+    if source.asset_type == AssetType::Imagery && main_files.len() > MOST_MERGED_RASTERS {
         return Err(format!(
-            "{} source files were uploaded ({}): this server merges models only, and {} takes one of {accepted}",
+            "{} source files were uploaded ({}): an imagery asset merges at most {MOST_MERGED_RASTERS}",
             main_files.len(),
-            named_files(&main_files),
-            source.source_type
+            named_files(&main_files)
         ));
     }
     if main_files
@@ -710,26 +709,11 @@ fn main_source_files<'a>(
     Ok(main_files)
 }
 
-fn list_merged_models(directory: &Path, main_files: &[&Path]) -> Result<(), AssetFailure> {
-    let model_files: Vec<String> = main_files
-        .iter()
-        .map(|path| slash_separated(path))
-        .collect();
-    // create_new refuses an uploaded file of the same name
-    std::fs::File::create_new(directory.join(MERGED_MODELS_FILE))
-        .and_then(|file| Ok(serde_json::to_writer(file, &model_files)?))
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                AssetFailure::UploadedData(format!("{MERGED_MODELS_FILE}: {error}"))
-            }
-            _ => AssetFailure::Server(format!("{MERGED_MODELS_FILE}: {error}")),
-        })
-}
-
 fn check_main_file(
     source: &IonSource,
     main_path: &Path,
     placement: &ModelPlacement,
+    is_merged: bool,
 ) -> Result<(), AssetFailure> {
     if lowercase_extension(main_path) == "dxf" {
         drawing_unit(main_path, None).map_err(|error| {
@@ -747,6 +731,11 @@ fn check_main_file(
     }
 
     let is_splat = is_splat_ply(main_path)?;
+    if is_splat && is_merged {
+        return Err(AssetFailure::UploadedData(
+            "a Gaussian splat PLY must be the only source file of its asset".to_string(),
+        ));
+    }
     let has_position = placement.longitude.is_some();
     if is_splat && !has_position {
         return Err(AssetFailure::UploadedData(
@@ -871,6 +860,7 @@ async fn finish_upload(
                 source,
                 &checked_directory.join(main_file),
                 &checked_placement,
+                checked_files.len() > 1,
             )
             .map_err(|failure| failure.prefixed(slash_separated(main_file)))
         })
@@ -884,10 +874,10 @@ async fn finish_upload(
     let main_path = if let [main_file] = main_files[..] {
         sources.directory.join(main_file)
     } else {
-        if let Err(failure) = list_merged_models(&sources.directory, &main_files) {
+        if let Err(failure) = list_merged_files(&sources.directory, &main_files) {
             return Err(refuse_upload(&state, asset, failure).await);
         }
-        sources.directory.join(MERGED_MODELS_FILE)
+        sources.directory.join(MERGED_FILES_LIST)
     };
     // the mesh readers refuse a sidecar path that climbs out of the main file's directory
     let main_dir = main_path
@@ -958,7 +948,7 @@ async fn finish_upload(
         return Err(fail_upload(&state, asset, answer).await);
     }
 
-    if upload::tiles_on_upload(&asset.asset_type) {
+    if !tiles_ready {
         let tiling = upload.tiling;
         let submitted = state
             .job_queue
@@ -1054,5 +1044,24 @@ mod tests {
 
         assert!(error.contains("ortho.j2k"), "{error}");
         assert!(error.contains("jp2"), "{error}");
+    }
+
+    #[test]
+    fn every_source_type_takes_several_main_files_except_ifc() {
+        for (source_type, files) in [
+            ("POINT_CLOUD", ["a.las", "b.laz"]),
+            ("RASTER_IMAGERY", ["a.tif", "b.jp2"]),
+            ("RASTER_TERRAIN", ["a.tif", "n45e007.hgt"]),
+            ("VECTOR_DATA", ["a.geojson", "b.topojson"]),
+        ] {
+            let paths = files.map(PathBuf::from);
+            assert_eq!(
+                main_source_files(source_named(source_type), &paths).unwrap(),
+                files.map(Path::new)
+            );
+        }
+        let models = ["a.ifc", "b.ifc"].map(PathBuf::from);
+        let error = main_source_files(source_named("BIM_CAD"), &models).unwrap_err();
+        assert!(error.contains("IFC"), "{error}");
     }
 }

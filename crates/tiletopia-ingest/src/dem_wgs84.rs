@@ -2,7 +2,7 @@ use crate::crs_detect::{WGS84_GEODETIC_EPSG, detect_crs_from_geotiff};
 use crate::tiff_reader::{self, GridLayout};
 use crate::{Heightmap, IngestError, dted_reader, read_heightmap};
 use std::path::Path;
-use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Transformer};
+use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Route, Transformer};
 
 fn lowercase_extension(path: &Path) -> String {
     path.extension()
@@ -21,7 +21,7 @@ fn is_geotiff(path: &Path) -> bool {
     matches!(lowercase_extension(path).as_str(), "tif" | "tiff")
 }
 
-fn sample_count(path: &Path) -> Result<u64, IngestError> {
+pub fn sample_count(path: &Path) -> Result<u64, IngestError> {
     if is_geotiff(path) {
         let layout = tiff_reader::grid_layout(path)?;
         return Ok(layout.width as u64 * layout.height as u64);
@@ -36,11 +36,17 @@ fn sample_count(path: &Path) -> Result<u64, IngestError> {
     }
 }
 
-pub fn read_dem_wgs84(
+struct SourceDem {
+    // voids are NaN and the bounds run through the outer samples
+    grid: Heightmap,
+    epsg: u32,
+}
+
+fn read_source_dem(
     path: &Path,
     fallback_source_epsg: Option<u32>,
     max_samples: u64,
-) -> Result<Heightmap, IngestError> {
+) -> Result<SourceDem, IngestError> {
     let samples = sample_count(path)?;
     if samples > max_samples {
         return Err(IngestError::DemRefused(format!(
@@ -71,15 +77,8 @@ pub fn read_dem_wgs84(
             file_name(path)
         )));
     }
-    let filled_void_count = fill_voids_from_nearest_samples(&mut dem);
-    if filled_void_count > 0 {
-        tracing::warn!(
-            "{}: filled {filled_void_count} void samples from their nearest valid samples",
-            file_name(path)
-        );
-    }
 
-    let source_epsg = match geotiff {
+    let epsg = match geotiff {
         Some((layout, source_epsg)) => {
             dem.bounds = outer_sample_bounds(dem.bounds, &layout);
             source_epsg
@@ -92,17 +91,138 @@ pub fn read_dem_wgs84(
     if !(west < east && south < north) {
         return Err(bad_bounds(path, dem.bounds));
     }
-    if source_epsg != WGS84_GEODETIC_EPSG {
-        dem = reproject(dem, source_epsg)?;
-    }
+    Ok(SourceDem { grid: dem, epsg })
+}
 
-    let [west, south, east, north] = dem.bounds;
+fn fill_voids(path: &Path, dem: &mut Heightmap) {
+    let filled_void_count = fill_voids_from_nearest_samples(dem);
+    if filled_void_count > 0 {
+        tracing::warn!(
+            "{}: filled {filled_void_count} void samples from their nearest valid samples",
+            file_name(path)
+        );
+    }
+}
+
+fn check_degrees(path: &Path, bounds: [f64; 4]) -> Result<(), IngestError> {
+    let [west, south, east, north] = bounds;
     if !(-180.0 <= west && west < east && east <= 180.0)
         || !(-90.0 <= south && south < north && north <= 90.0)
     {
-        return Err(bad_bounds(path, dem.bounds));
+        return Err(bad_bounds(path, bounds));
     }
+    Ok(())
+}
+
+pub fn read_dem_wgs84(
+    path: &Path,
+    fallback_source_epsg: Option<u32>,
+    max_samples: u64,
+) -> Result<Heightmap, IngestError> {
+    let SourceDem {
+        grid: mut dem,
+        epsg,
+    } = read_source_dem(path, fallback_source_epsg, max_samples)?;
+    fill_voids(path, &mut dem);
+    if epsg != WGS84_GEODETIC_EPSG {
+        dem = reproject(dem, epsg)?;
+    }
+    check_degrees(path, dem.bounds)?;
     Ok(dem)
+}
+
+pub struct DemSample {
+    pub elevation: f64,
+    // 1 between the outer samples, falling to 0 one sample spacing past them
+    pub weight: f64,
+    pub is_measured: bool,
+}
+
+pub struct PlacedDem {
+    grid: Heightmap,
+    is_filled: Vec<bool>,
+    to_source: Option<Route>,
+    pub bounds_degrees: [f64; 4],
+}
+
+impl PlacedDem {
+    pub fn read(
+        path: &Path,
+        fallback_source_epsg: Option<u32>,
+        max_samples: u64,
+    ) -> Result<Self, IngestError> {
+        let SourceDem { mut grid, epsg } =
+            read_source_dem(path, fallback_source_epsg, max_samples)?;
+        let is_void: Vec<bool> = grid.elevations.iter().map(|value| value.is_nan()).collect();
+        fill_voids(path, &mut grid);
+        let (bounds_degrees, to_source) = if epsg == WGS84_GEODETIC_EPSG {
+            (grid.bounds, None)
+        } else {
+            let to_source = Transformer::new(CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(epsg))
+                .route()
+                .map_err(|error| cannot_reproject(epsg, error))?;
+            (bounds_in_degrees(&grid, epsg)?, Some(to_source))
+        };
+        check_degrees(path, bounds_degrees)?;
+        Ok(Self {
+            grid,
+            is_filled: is_void,
+            to_source,
+            bounds_degrees,
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.grid.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.grid.height
+    }
+
+    pub fn sample(&self, longitude: f64, latitude: f64) -> Option<DemSample> {
+        let (x, y) = match &self.to_source {
+            None => (longitude, latitude),
+            Some(route) => {
+                let source = route
+                    .apply(Coord3D {
+                        x: longitude,
+                        y: latitude,
+                        z: 0.0,
+                    })
+                    .ok()?;
+                (source.x, source.y)
+            }
+        };
+        let [west, south, east, north] = self.grid.bounds;
+        let last_column = (self.grid.width - 1) as f64;
+        let last_row = (self.grid.height - 1) as f64;
+        let column = (x - west) / (east - west) * last_column;
+        let row = (north - y) / (north - south) * last_row;
+        let nearest_column = column.clamp(0.0, last_column);
+        let nearest_row = row.clamp(0.0, last_row);
+        let weight = (1.0 - (column - nearest_column).abs()).max(0.0)
+            * (1.0 - (row - nearest_row).abs()).max(0.0);
+        // projections with no answer for the point give NaN
+        if weight.is_nan() || weight == 0.0 {
+            return None;
+        }
+
+        let elevation = self
+            .grid
+            .elevation_at(x.clamp(west, east), y.clamp(south, north))?;
+        let is_measured = [nearest_row.floor(), nearest_row.ceil()]
+            .into_iter()
+            .flat_map(|row| {
+                [nearest_column.floor(), nearest_column.ceil()].map(|column| (row, column))
+            })
+            .all(|(row, column)| !self.is_filled[row as usize * self.grid.width + column as usize]);
+        Some(DemSample {
+            elevation,
+            weight,
+            is_measured,
+        })
+    }
 }
 
 fn bad_bounds(path: &Path, bounds: [f64; 4]) -> IngestError {
@@ -226,12 +346,14 @@ fn axis_positions(start: f64, end: f64, count: usize) -> impl Iterator<Item = f6
     (0..count).map(move |index| start + index as f64 * step)
 }
 
-fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestError> {
-    let refuse = |error: ReprojError| {
-        IngestError::DemRefused(format!(
-            "dem_crs_unsupported: EPSG:{source_epsg} cannot be reprojected to EPSG:{WGS84_GEODETIC_EPSG}: {error}"
-        ))
-    };
+fn cannot_reproject(source_epsg: u32, error: ReprojError) -> IngestError {
+    IngestError::DemRefused(format!(
+        "dem_crs_unsupported: EPSG:{source_epsg} cannot be reprojected to EPSG:{WGS84_GEODETIC_EPSG}: {error}"
+    ))
+}
+
+fn bounds_in_degrees(source: &Heightmap, source_epsg: u32) -> Result<[f64; 4], IngestError> {
+    let refuse = |error: ReprojError| cannot_reproject(source_epsg, error);
     let source_crs = CrsDef::Epsg(source_epsg);
     let wgs84 = CrsDef::Epsg(WGS84_GEODETIC_EPSG);
     let [west, south, east, north] = source.bounds;
@@ -242,7 +364,7 @@ fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestErr
     perimeter.extend(axis_positions(south, north, source.height).map(|y| edge(east, y)));
     perimeter.extend(axis_positions(east, west, source.width).map(|x| edge(x, north)));
     perimeter.extend(axis_positions(north, south, source.height).map(|y| edge(west, y)));
-    let outline = Transformer::new(source_crs.clone(), wgs84.clone())
+    let outline = Transformer::new(source_crs, wgs84)
         .transform_batch(&perimeter)
         .map_err(refuse)?;
     // a grid over the antimeridian or a pole wraps from +180 to -180 between two neighbouring points
@@ -254,7 +376,7 @@ fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestErr
             "dem_crosses_antimeridian: the EPSG:{source_epsg} grid crosses longitude 180 or contains a pole, and bounds run west to east within -180 to 180"
         )));
     }
-    let bounds = outline.iter().fold(
+    Ok(outline.iter().fold(
         [
             f64::INFINITY,
             f64::INFINITY,
@@ -269,9 +391,14 @@ fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestErr
                 max_y.max(point.y),
             ]
         },
-    );
+    ))
+}
 
-    let inverse = Transformer::new(wgs84, source_crs)
+fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestError> {
+    let refuse = |error: ReprojError| cannot_reproject(source_epsg, error);
+    let bounds = bounds_in_degrees(&source, source_epsg)?;
+    let edge = |x: f64, y: f64| Coord3D { x, y, z: 0.0 };
+    let inverse = Transformer::new(CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(source_epsg))
         .route()
         .map_err(refuse)?;
     let mut elevations = Vec::with_capacity(source.elevations.len());

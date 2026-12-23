@@ -1,5 +1,6 @@
 use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::glb_writer::{self, COMPONENT_FLOAT, COMPONENT_UNSIGNED_BYTE};
+use crate::tiling_progress::{TilingProgress, TilingSteps};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -237,6 +238,7 @@ pub fn tile_splats(
     cloud: &SplatCloud,
     output_dir: &Path,
     root_transform: [f64; 16],
+    progress: &TilingProgress<'_>,
 ) -> io::Result<usize> {
     if cloud.is_empty() {
         return Err(io::Error::new(
@@ -259,6 +261,7 @@ pub fn tile_splats(
         0,
         &mut String::new(),
         &tiles_dir,
+        &progress.steps(cloud.len()),
     )?
     .tile;
     root.transform = Some(root_transform);
@@ -302,6 +305,7 @@ fn write_node(
     depth: u32,
     path: &mut String,
     tiles_dir: &Path,
+    tiled_splats: &TilingSteps<'_>,
 ) -> io::Result<WrittenNode> {
     let file_name = if path.is_empty() {
         "root.glb".to_string()
@@ -315,6 +319,7 @@ fn write_node(
 
     if indices.len() <= MAXIMUM_SPLATS_PER_TILE {
         write_tile(cloud, indices, &bounds, &tile_path)?;
+        tiled_splats.finish(indices.len())?;
         let extents = cloud.splat_extents(indices);
         return Ok(WrittenNode {
             tile: Tile {
@@ -362,6 +367,7 @@ fn write_node(
             depth + 1,
             path,
             tiles_dir,
+            tiled_splats,
         )?;
         path.pop();
         children.push(child.tile);

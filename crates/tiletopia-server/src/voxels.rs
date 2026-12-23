@@ -3,6 +3,7 @@ use std::path::Path;
 
 use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_core::voxel_tiler::{VoxelVolume, average_level};
 
 use crate::asset_failure::AssetFailure;
@@ -25,12 +26,15 @@ impl VoxelOptions {
         *self == Self::default()
     }
 
-    pub(crate) fn write(&self, asset_dir: &Path) -> std::io::Result<()> {
-        std::fs::write(asset_dir.join(OPTIONS_FILE), serde_json::to_vec(self)?)
+    pub(crate) fn write_beside(&self, input_path: &Path) -> std::io::Result<()> {
+        std::fs::write(
+            input_path.with_file_name(OPTIONS_FILE),
+            serde_json::to_vec(self)?,
+        )
     }
 
-    fn read(asset_dir: &Path) -> Result<Self, AssetFailure> {
-        match std::fs::read(asset_dir.join(OPTIONS_FILE)) {
+    fn read_beside(input_path: &Path) -> Result<Self, AssetFailure> {
+        match std::fs::read(input_path.with_file_name(OPTIONS_FILE)) {
             Ok(options) => serde_json::from_slice(&options)
                 .map_err(|error| AssetFailure::Server(format!("{OPTIONS_FILE}: {error}"))),
             // ion's upload flow has no such options
@@ -63,16 +67,24 @@ fn mapped_values(directory: &Path, name: &str, value_count: usize) -> std::io::R
 
 pub(crate) fn tile(
     input_path: &Path,
-    asset_dir: &Path,
+    output_dir: &Path,
     placement: &ModelPlacement,
+    progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
-    let grid = NetcdfGrid::open(input_path, &VoxelOptions::read(asset_dir)?, placement)
-        .map_err(AssetFailure::UploadedData)?;
+    let grid = NetcdfGrid::open(
+        input_path,
+        &VoxelOptions::read_beside(input_path)?,
+        placement,
+    )
+    .map_err(AssetFailure::UploadedData)?;
     let (layout, shape) = grid
         .layout(MOST_VALUES)
         .map_err(AssetFailure::UploadedData)?;
 
-    let scratch = tempfile::TempDir::new_in(asset_dir)?;
+    progress.reach(0.1)?;
+
+    std::fs::create_dir_all(output_dir)?;
+    let scratch = tempfile::TempDir::new_in(output_dir)?;
     let mut levels: Vec<Vec<MmapMut>> = (0..layout.level_count)
         .map(|level| {
             let value_count = layout.voxel_counts(level).iter().product();
@@ -92,6 +104,7 @@ pub(crate) fn tile(
         .collect();
     grid.fill(&layout, &shape, &mut finest_values)
         .map_err(AssetFailure::UploadedData)?;
+    progress.reach(0.6)?;
     for level in (1..layout.level_count).rev() {
         let (coarser_levels, finer_levels) = levels.split_at_mut(level as usize);
         let coarser = coarser_levels
@@ -106,10 +119,7 @@ pub(crate) fn tile(
         }
     }
 
-    let tiles_dir = asset_dir.join("tiles");
-    if tiles_dir.exists() {
-        std::fs::remove_dir_all(&tiles_dir)?;
-    }
+    progress.reach(0.7)?;
     let tiles = VoxelVolume {
         layout,
         shape,
@@ -124,6 +134,6 @@ pub(crate) fn tile(
             })
             .collect(),
     }
-    .write(asset_dir)?;
+    .write(output_dir)?;
     Ok(tiles as u64)
 }

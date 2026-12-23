@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tiletopia_server::analysis_tiles::AnalysisEngines;
-use tiletopia_server::db::JobStatus;
+use tiletopia_server::db::{JobRecord, JobStatus};
 use tiletopia_server::{AppState, AssetStatus, router};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -162,9 +162,9 @@ async fn a_topojson_job_hands_the_external_tiler_decoded_geojson() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(received, ["topology.geojson"]);
+    assert_eq!(received, ["0-fields.geojson"]);
     let geojson: Value = serde_json::from_slice(
-        &std::fs::read(asset_dir.join("received/topology.geojson")).unwrap(),
+        &std::fs::read(asset_dir.join("received/0-fields.geojson")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -239,4 +239,161 @@ async fn deleting_the_asset_during_a_tiler_run_removes_what_the_tiler_recreates(
         "{event}"
     );
     assert!(!asset_dir.exists());
+}
+
+fn settles(status: &JobStatus) -> bool {
+    !matches!(status, JobStatus::Queued | JobStatus::Running)
+}
+
+async fn settled_job(state: &Arc<AppState>, job_id: Uuid) -> JobRecord {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
+        let job = state.db.get_job(job_id).await.unwrap().unwrap();
+        if settles(&job.status) {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "job {job_id} never settled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn newest_job(state: &Arc<AppState>, asset_id: Uuid) -> JobRecord {
+    state
+        .db
+        .list_jobs_for_asset(asset_id)
+        .await
+        .unwrap()
+        .remove(0)
+}
+
+async fn cancel(state: &Arc<AppState>, job_id: Uuid, subject: &str, role: &str) -> StatusCode {
+    router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/jobs/{job_id}/cancel"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", common::token(subject, role)),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn wait_for_the_tiler(jar: &Path) {
+    let started = suffixed(jar, ".started");
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the tiler never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(started).unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_re_tile_stops_the_tiler_and_keeps_the_tiles_before_it() {
+    let StubTiler {
+        state,
+        jar,
+        _jar_dir,
+    } = state_with_stub_tiler().await;
+    let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+    let _worker = Arc::clone(&state.job_queue).start().await;
+    let first = settled_job(&state, newest_job(&state, asset_id).await.id).await;
+    assert_eq!(first.status, JobStatus::Done, "{:?}", first.error);
+    wait_for_the_tiler(&jar).await;
+
+    std::fs::write(suffixed(&jar, ".hold"), b"").unwrap();
+    let re_tile = state
+        .job_queue
+        .submit(
+            asset_id,
+            first.input_path.clone(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    wait_for_the_tiler(&jar).await;
+    let status = cancel(&state, re_tile.id, EDITOR, "editor").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let cancelled = settled_job(&state, re_tile.id).await;
+    assert_eq!(
+        cancelled.status,
+        JobStatus::Cancelled,
+        "{:?}",
+        cancelled.error
+    );
+    let asset_dir = state.data_dir.join(asset_id.to_string());
+    assert!(asset_dir.join("tileset.json").exists());
+    assert!(!asset_dir.join("tiling-in-progress").exists());
+    let asset = state.db.get_asset(asset_id).await.unwrap().unwrap();
+    assert!(matches!(asset.status, AssetStatus::Ready), "{asset:?}");
+    let again = cancel(&state, re_tile.id, EDITOR, "editor").await;
+    assert_eq!(again, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_queued_job_is_cancelled_by_its_owner_or_an_admin_only() {
+    let StubTiler {
+        state, _jar_dir, ..
+    } = state_with_stub_tiler().await;
+    let admin = common::stored_admin(&state).await.to_string();
+    for (subject, role) in [(EDITOR, "editor"), (admin.as_str(), "admin")] {
+        let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+        let job_id = newest_job(&state, asset_id).await.id;
+        let stranger = cancel(&state, job_id, "someone-else", "editor").await;
+        assert_eq!(stranger, StatusCode::NOT_FOUND);
+        let viewer = cancel(&state, job_id, EDITOR, "viewer").await;
+        assert_eq!(viewer, StatusCode::FORBIDDEN);
+        assert_eq!(newest_job(&state, asset_id).await.status, JobStatus::Queued);
+
+        let status = cancel(&state, job_id, subject, role).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let job = newest_job(&state, asset_id).await;
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert!(job.completed_at.is_some());
+        let asset = state.db.get_asset(asset_id).await.unwrap().unwrap();
+        assert!(matches!(asset.status, AssetStatus::Error), "{asset:?}");
+    }
+    assert!(state.db.queued_jobs().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_job_that_was_running_at_three_stops_is_not_started_again() {
+    let StubTiler {
+        state, _jar_dir, ..
+    } = state_with_stub_tiler().await;
+    let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+    let job_id = newest_job(&state, asset_id).await.id;
+    let unfinished = state
+        .data_dir
+        .join(asset_id.to_string())
+        .join("tiling-in-progress");
+    let mut recovered = Vec::new();
+    for _ in 0..3 {
+        let started = state
+            .db
+            .start_queued_job(job_id, jiff::Timestamp::now())
+            .await;
+        assert!(started.unwrap().is_some());
+        std::fs::create_dir_all(&unfinished).unwrap();
+        recovered.push(state.job_queue.recover_interrupted_jobs().await.unwrap());
+        assert!(!unfinished.exists());
+    }
+
+    let requeued: Vec<u64> = recovered.iter().map(|jobs| jobs.requeued).collect();
+    assert_eq!(requeued, [1, 1, 0]);
+    let job = newest_job(&state, asset_id).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.unwrap();
+    assert!(error.contains("stopped 3 times"), "{error}");
 }

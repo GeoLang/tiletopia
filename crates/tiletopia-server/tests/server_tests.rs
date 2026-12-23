@@ -4308,10 +4308,7 @@ mod tests {
         assert_eq!(queued.status, JobStatus::Queued);
         assert!(queued.progress.abs() < 1e-9);
         assert!(queued.started_at.is_none());
-        assert_eq!(
-            state.db.next_queued_job(&[]).await.unwrap().unwrap().id,
-            job.id
-        );
+        assert_eq!(state.db.queued_jobs().await.unwrap()[0].job.id, job.id);
 
         let worker = Arc::clone(&state.job_queue).start().await;
 
@@ -4358,7 +4355,7 @@ mod tests {
         assert_eq!(tiled.tile_count, settled.tiles_written);
 
         // and no queued work is left behind
-        assert!(state.db.next_queued_job(&[]).await.unwrap().is_none());
+        assert!(state.db.queued_jobs().await.unwrap().is_empty());
     }
 
     // -- the external tiler --

@@ -16,6 +16,7 @@ pub mod point_cloud_tiler;
 pub mod spatial;
 pub mod spatial_query;
 pub mod splat_tiler;
+pub mod tiling_progress;
 pub mod voxel_tiler;
 
 use serde::{Deserialize, Serialize};

@@ -14,6 +14,7 @@ use common::{texture_png, zip_of};
 use serde_json::{Value, json};
 use tiletopia_core::spatial::WGS84_A;
 use tiletopia_server::db::{JobRecord, JobStatus};
+use tiletopia_server::job_queue::InterruptedJobs;
 use tiletopia_server::photogrammetry::{NODE_ODM_URL_ENV, NodeOdm, TIMEOUT_ENV};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
 use tower::ServiceExt;
@@ -769,7 +770,7 @@ async fn mark_newest_job_running(state: &Arc<AppState>, asset_id: Uuid) -> JobRe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_fails_jobs_left_running_and_a_re_tile_recovers_the_asset() {
+async fn a_restart_queues_a_job_whose_input_is_there_and_fails_one_whose_input_is_gone() {
     let (node_odm, _calls) = start_fake_node(Ending::Complete).await;
     let state = common::state_with_node_odm(node_odm).await;
 
@@ -807,39 +808,16 @@ async fn a_restart_fails_jobs_left_running_and_a_re_tile_recovers_the_asset() {
         .unwrap();
     let stuck_imagery_job = mark_newest_job_running(&state, imagery.id).await;
 
-    let mesh_asset = uploaded_mesh(&state).await;
-
-    assert_eq!(state.job_queue.fail_interrupted_jobs().await.unwrap(), 2);
-
-    let response = router(Arc::clone(&state))
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/jobs/{}", stuck_photo_job.id))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", common::token(EDITOR, "editor")),
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let polled: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(polled["status"], "failed");
-    assert!(
-        polled["error"].as_str().unwrap().contains("restarted"),
-        "{polled}"
+    assert_eq!(
+        state.job_queue.recover_interrupted_jobs().await.unwrap(),
+        InterruptedJobs {
+            requeued: 1,
+            failed: 1
+        }
     );
-    let stored = state.db.get_asset(photo_asset).await.unwrap().unwrap();
-    assert!(
-        matches!(stored.status, AssetStatus::Error),
-        "{:?}",
-        stored.status
-    );
+
+    let requeued = state.db.get_job(stuck_photo_job.id).await.unwrap().unwrap();
+    assert_eq!(requeued.status, JobStatus::Queued, "{:?}", requeued.error);
 
     // record_outcome leaves a ready imagery asset ready when a re-tile fails
     let imagery_job = state
@@ -849,6 +827,8 @@ async fn a_restart_fails_jobs_left_running_and_a_re_tile_recovers_the_asset() {
         .unwrap()
         .unwrap();
     assert_eq!(imagery_job.status, JobStatus::Failed);
+    let error = imagery_job.error.unwrap();
+    assert!(error.contains("input is gone"), "{error}");
     let stored = state.db.get_asset(imagery.id).await.unwrap().unwrap();
     assert!(
         matches!(stored.status, AssetStatus::Ready),
@@ -856,13 +836,10 @@ async fn a_restart_fails_jobs_left_running_and_a_re_tile_recovers_the_asset() {
         stored.status
     );
 
-    let mesh_jobs = state.db.list_jobs_for_asset(mesh_asset).await.unwrap();
-    assert_eq!(mesh_jobs[0].status, JobStatus::Queued);
-
-    post_re_tile(&state, photo_asset).await;
     Arc::clone(&state.job_queue).start().await;
-    let re_tile = wait_for_job(&state, photo_asset, has_ended).await;
-    assert_eq!(re_tile.status, JobStatus::Done, "{:?}", re_tile.error);
+    let finished = wait_for_job(&state, photo_asset, has_ended).await;
+    assert_eq!(finished.id, stuck_photo_job.id);
+    assert_eq!(finished.status, JobStatus::Done, "{:?}", finished.error);
     let stored = state.db.get_asset(photo_asset).await.unwrap().unwrap();
     assert!(
         matches!(stored.status, AssetStatus::Ready),

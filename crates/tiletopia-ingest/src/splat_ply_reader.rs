@@ -6,6 +6,7 @@ use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_core::splat_tiler::{
     GaussianSplat, HIGHER_DEGREE_COEFFICIENT_COUNTS, SplatCloud, tile_splats,
 };
+use tiletopia_core::tiling_progress::TilingProgress;
 
 const POSITION_PROPERTIES: [&str; 3] = ["x", "y", "z"];
 // 3dgs training writes these vertex properties besides position
@@ -153,7 +154,13 @@ fn not_finite(path: &Path, splat_index: usize, name: &str, value: f32) -> Ingest
     parse_error(path, format!("splat {splat_index}: {name} is {value}"))
 }
 
-pub fn read(path: &Path, max_bytes_held: u64) -> Result<SplatCloud, IngestError> {
+const SPLATS_PER_PROGRESS_REPORT: usize = 65_536;
+
+pub fn read(
+    path: &Path,
+    max_bytes_held: u64,
+    progress: &TilingProgress<'_>,
+) -> Result<SplatCloud, IngestError> {
     let (header, mut reader) = open_header(path)?;
     if header.format != "binary_little_endian" {
         return Err(parse_error(
@@ -244,7 +251,11 @@ pub fn read(path: &Path, max_bytes_held: u64) -> Result<SplatCloud, IngestError>
         .map_err(|reason| IngestError::SplatRefused(format!("{}: {reason}", path.display())))?;
     let mut record = vec![0u8; stride];
     let mut required = [0f32; REQUIRED_PROPERTY_COUNT];
+    let read_splats = progress.steps(header.vertex_count);
     for splat_index in 0..header.vertex_count {
+        if splat_index % SPLATS_PER_PROGRESS_REPORT == SPLATS_PER_PROGRESS_REPORT - 1 {
+            read_splats.finish(SPLATS_PER_PROGRESS_REPORT)?;
+        }
         reader
             .read_exact(&mut record)
             .map_err(|error| match error.kind() {
@@ -318,8 +329,14 @@ pub fn tile(
     latitude: f64,
     max_bytes_held: u64,
     output_dir: &Path,
+    progress: &TilingProgress<'_>,
 ) -> Result<usize, IngestError> {
-    let cloud = read(path, max_bytes_held)?;
+    let cloud = read(path, max_bytes_held, &progress.part(0.0..0.3))?;
     let root_transform = enu_to_ecef_matrix(latitude.to_radians(), longitude.to_radians(), 0.0);
-    Ok(tile_splats(&cloud, output_dir, root_transform)?)
+    Ok(tile_splats(
+        &cloud,
+        output_dir,
+        root_transform,
+        &progress.part(0.3..1.0),
+    )?)
 }

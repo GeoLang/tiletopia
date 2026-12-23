@@ -15,7 +15,7 @@ use uuid::Uuid;
 use tiletopia_ingest::{IngestError, PointsForExport};
 
 use crate::elevation::BUILD_BUDGET_BYTES;
-use crate::job_queue::point_cloud_upload_epsg;
+use crate::job_queue::{MERGED_FILES_LIST, main_files, point_cloud_upload_epsg};
 use crate::offline_export::copy_tileset;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
 use crate::upload::slash_separated;
@@ -338,19 +338,27 @@ pub fn exported_file(data_dir: &std::path::Path, job_id: Uuid) -> Option<std::pa
 
 const POINT_CLOUD_EXTENSIONS: &[&str] = &["las", "laz", "e57", "ply"];
 
-fn find_input_point_cloud(
+fn find_input_point_clouds(
     data_dir: &std::path::Path,
     asset_id: Uuid,
-) -> Option<std::path::PathBuf> {
+) -> Result<Vec<std::path::PathBuf>, IngestError> {
     let input_dir = data_dir.join(asset_id.to_string()).join("input");
-    std::fs::read_dir(input_dir)
-        .ok()?
+    let merged = input_dir.join(MERGED_FILES_LIST);
+    if merged.is_file() {
+        return main_files(&merged);
+    }
+    let Ok(entries) = std::fs::read_dir(input_dir) else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .find(|p| {
             let extension = crate::upload::lowercase_extension(p);
             p.is_file() && POINT_CLOUD_EXTENSIONS.contains(&extension.as_str())
         })
+        .into_iter()
+        .collect())
 }
 
 pub fn check_point_cloud_size(
@@ -364,10 +372,12 @@ pub fn check_point_cloud_size(
     ) {
         return Ok(());
     }
-    match find_input_point_cloud(data_dir, asset_id) {
-        Some(input) => tiletopia_ingest::check_export_point_count(&input, BUILD_BUDGET_BYTES),
-        None => Ok(()),
+    let mut bytes_left = BUILD_BUDGET_BYTES;
+    for input in find_input_point_clouds(data_dir, asset_id)? {
+        let points = tiletopia_ingest::check_export_point_count(&input, bytes_left)?;
+        bytes_left -= points * std::mem::size_of::<tiletopia_ingest::Point3D>() as u64;
     }
+    Ok(())
 }
 
 /// Read the asset's point cloud from its original upload, reprojected to WGS84.
@@ -375,11 +385,30 @@ fn read_asset_points(
     data_dir: &std::path::Path,
     job: &ExportJob,
 ) -> Result<PointsForExport, String> {
-    let input = find_input_point_cloud(data_dir, job.asset_id)
-        .ok_or_else(|| format!("no input point cloud on disk for asset {}", job.asset_id))?;
+    let inputs = find_input_point_clouds(data_dir, job.asset_id)
+        .map_err(|e| format!("failed to read the list of point clouds: {e}"))?;
+    if inputs.is_empty() {
+        return Err(format!(
+            "no input point cloud on disk for asset {}",
+            job.asset_id
+        ));
+    }
     let upload_epsg = point_cloud_upload_epsg(job.upload_crs.as_deref())?;
-    let cloud = tiletopia_ingest::read_point_cloud_wgs84(&input, upload_epsg, BUILD_BUDGET_BYTES)
+    let mut cloud = PointsForExport {
+        points: Vec::new(),
+        is_wgs84: true,
+    };
+    for input in &inputs {
+        let bytes_held = std::mem::size_of_val(cloud.points.as_slice()) as u64;
+        let read = tiletopia_ingest::read_point_cloud_wgs84(
+            input,
+            upload_epsg,
+            BUILD_BUDGET_BYTES - bytes_held,
+        )
         .map_err(|e| format!("failed to read point cloud: {e}"))?;
+        cloud.is_wgs84 &= read.is_wgs84;
+        cloud.points.extend(read.points);
+    }
     if cloud.points.is_empty() {
         return Err("point cloud has no points to export".to_string());
     }
@@ -604,8 +633,8 @@ mod tests {
         }
 
         assert_eq!(
-            find_input_point_cloud(data_dir.path(), asset_id),
-            Some(input_dir.join("cloud.las"))
+            find_input_point_clouds(data_dir.path(), asset_id).unwrap(),
+            [input_dir.join("cloud.las")]
         );
     }
 

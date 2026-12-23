@@ -48,19 +48,21 @@ pub const EVENT_HEADER: &str = "X-TileTopia-Event";
 pub const DELIVERY_HEADER: &str = "X-TileTopia-Delivery";
 
 /// What a subscription can ask for. Every variant is emitted by a real code
-/// path: the two job ones from [`crate::job_queue`] when a tiling job settles,
-/// and the third from the asset delete route.
+/// path: the job ones from [`crate::job_queue`] when a tiling job settles, and
+/// `asset.deleted` from the asset delete route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebhookEvent {
     JobCompleted,
     JobFailed,
+    JobCancelled,
     AssetDeleted,
 }
 
 impl WebhookEvent {
-    pub const ALL: [WebhookEvent; 3] = [
+    pub const ALL: [WebhookEvent; 4] = [
         WebhookEvent::JobCompleted,
         WebhookEvent::JobFailed,
+        WebhookEvent::JobCancelled,
         WebhookEvent::AssetDeleted,
     ];
 
@@ -75,6 +77,7 @@ impl WebhookEvent {
         match self {
             WebhookEvent::JobCompleted => "job.completed",
             WebhookEvent::JobFailed => "job.failed",
+            WebhookEvent::JobCancelled => "job.cancelled",
             WebhookEvent::AssetDeleted => "asset.deleted",
         }
     }

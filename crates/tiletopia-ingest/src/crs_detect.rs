@@ -8,7 +8,7 @@ use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, ReprojError, Transfo
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
 pub const WGS84_GEOGRAPHIC_3D_EPSG: u32 = 4979;
-const EARTH_CENTERED_EARTH_FIXED_EPSG: u32 = 4978;
+pub(crate) const EARTH_CENTERED_EARTH_FIXED_EPSG: u32 = 4978;
 
 /// Detected coordinate reference system.
 #[derive(Debug, Clone, PartialEq)]

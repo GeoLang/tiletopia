@@ -31,6 +31,7 @@ pub mod element_store;
 pub mod elements;
 pub mod elevation;
 pub mod export;
+mod external_tiler;
 pub mod geoprocessing;
 pub mod geostatistics;
 pub mod global_terrain;
@@ -44,6 +45,7 @@ pub mod ion_geocode;
 pub mod ion_s3_endpoint;
 pub mod ion_upload;
 pub mod job_queue;
+pub mod job_schedule;
 mod jp2;
 pub mod key_usage;
 pub(crate) mod labels;
@@ -75,10 +77,12 @@ pub mod static_map;
 pub mod stories_api;
 pub mod terrain_api;
 pub mod terrain_bundle;
+mod terrain_mosaic;
 pub mod terrain_rgb;
 mod tile_cache;
 #[cfg(feature = "martin")]
 pub mod tilesets;
+mod tiling_output;
 pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
@@ -326,6 +330,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
             "/api/v1/assets/{id}/tile",
             axum::routing::post(start_tiling),
         )
+        .route("/api/v1/jobs/{id}/cancel", axum::routing::post(cancel_job))
         .layer(middleware::from_fn(users::require_editor));
 
     // Annotations are asset content, so writing one is an asset mutation: same
@@ -588,7 +593,7 @@ pub(crate) async fn remove_asset(
         })?;
 
     state.imagery_layers.forget(id);
-    state.job_queue.cancel_reconstruction(id);
+    state.job_queue.cancel_jobs_of_asset(id);
 
     // Remove asset directory
     let asset_dir = state.data_dir.join(id.to_string());
@@ -761,6 +766,46 @@ async fn list_asset_jobs(
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn cancel_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
+) -> Result<(StatusCode, Json<db::JobRecord>), (StatusCode, String)> {
+    let claims = users::claims_from_headers(&headers).map_err(|status| (status, String::new()))?;
+    let server_error = |error: sqlx::Error| {
+        tracing::error!("cancelling job {id} failed: {error}");
+        (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+    };
+    let no_job = || (StatusCode::NOT_FOUND, format!("no job {id}"));
+    let job = state
+        .db
+        .get_job(id)
+        .await
+        .map_err(server_error)?
+        .ok_or_else(no_job)?;
+    let asset = viewable_asset(&state, job.asset_id, &claims)
+        .await
+        .map_err(|_| no_job())?;
+    if !may_modify_asset(&claims, asset.owner_id.as_deref()) {
+        return Err((StatusCode::FORBIDDEN, String::new()));
+    }
+
+    let cancellation = state.job_queue.cancel(id).await.map_err(server_error)?;
+    let job = state
+        .db
+        .get_job(id)
+        .await
+        .map_err(server_error)?
+        .ok_or_else(no_job)?;
+    match cancellation {
+        job_queue::Cancellation::Cancelled => Ok((StatusCode::OK, Json(job))),
+        job_queue::Cancellation::Stopping => Ok((StatusCode::ACCEPTED, Json(job))),
+        job_queue::Cancellation::AlreadySettled => {
+            Err((StatusCode::CONFLICT, format!("job {id} has already ended")))
+        }
+    }
 }
 
 async fn get_job_status(

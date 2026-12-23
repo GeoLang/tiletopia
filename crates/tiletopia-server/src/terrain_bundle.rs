@@ -8,12 +8,12 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
-use tiletopia_terrain::global_dem::{TerrainTileCoord, sampled_terrain_tile};
+use tiletopia_core::tiling_progress::TilingProgress;
+use tiletopia_terrain::global_dem::{TerrainMesh, TerrainTileCoord, sampled_terrain_tile};
 use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::LinkKey;
-use crate::elevation::JOB_BUDGET_BYTES;
 use crate::terrain_api::{
     AvailableRange, TERRAIN_TILE_VERSION, TerrainLayerInfo, encode_quantized_mesh,
     terrain_grid_size,
@@ -342,18 +342,32 @@ async fn scan_level(level_dir: &std::path::Path) -> Option<[u32; 4]> {
 }
 
 // a decoded TIFF sample of up to 8 bytes beside its f64 copy, or two f64 grids while reprojecting
-const DEM_PEAK_BYTES_PER_SAMPLE: u64 = 16;
-const MAX_DEM_SAMPLES: u64 = JOB_BUDGET_BYTES / DEM_PEAK_BYTES_PER_SAMPLE;
+pub(crate) const DEM_PEAK_BYTES_PER_SAMPLE: u64 = 16;
 
-const WORLD_BOUNDS: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
+pub(crate) const WORLD_BOUNDS: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
 
 pub(crate) fn write_dem_bundle(
     input_path: &std::path::Path,
     staging_dir: &std::path::Path,
     bundle_dir: &std::path::Path,
     upload_crs: Option<&str>,
+    max_bytes_held: u64,
+    progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
-    let fallback_source_epsg = upload_crs
+    let dem = tiletopia_ingest::dem_wgs84::read_dem_wgs84(
+        input_path,
+        dem_upload_epsg(upload_crs)?,
+        max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE,
+    )?;
+    progress.reach(0.2)?;
+    let tiles = write_tile_tree(&dem, staging_dir, &progress.part(0.2..1.0))
+        .map_err(bundle_write_failed)?;
+    replace_bundle(staging_dir, bundle_dir)?;
+    Ok(tiles)
+}
+
+pub(crate) fn dem_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, AssetFailure> {
+    upload_crs
         .map(|crs| {
             tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
                 AssetFailure::UploadedData(format!(
@@ -361,71 +375,40 @@ pub(crate) fn write_dem_bundle(
                 ))
             })
         })
-        .transpose()?;
-    let dem = tiletopia_ingest::dem_wgs84::read_dem_wgs84(
-        input_path,
-        fallback_source_epsg,
-        MAX_DEM_SAMPLES,
-    )?;
-
-    let write_failed =
-        |error: std::io::Error| format!("writing the terrain bundle failed: {error}");
-    let tiles = match write_tile_tree(&dem, staging_dir) {
-        Ok(tiles) => tiles,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(staging_dir);
-            return Err(write_failed(error).into());
-        }
-    };
-
-    // remove_dir_all fails on a directory that does not exist
-    std::fs::create_dir_all(bundle_dir).map_err(write_failed)?;
-    std::fs::remove_dir_all(bundle_dir).map_err(write_failed)?;
-    std::fs::rename(staging_dir, bundle_dir).map_err(write_failed)?;
-    Ok(tiles)
+        .transpose()
 }
 
-const UNCOVERED_GROUND_ELEVATION_METRES: f64 = 0.0;
+pub(crate) fn bundle_write_failed(error: std::io::Error) -> AssetFailure {
+    AssetFailure::Server(format!("writing the terrain bundle failed: {error}"))
+}
 
-fn write_tile_tree(
-    dem: &tiletopia_ingest::Heightmap,
+pub(crate) fn replace_bundle(
+    staging_dir: &std::path::Path,
+    bundle_dir: &std::path::Path,
+) -> Result<(), AssetFailure> {
+    // remove_dir_all fails on a directory that does not exist
+    std::fs::create_dir_all(bundle_dir).map_err(bundle_write_failed)?;
+    std::fs::remove_dir_all(bundle_dir).map_err(bundle_write_failed)?;
+    std::fs::rename(staging_dir, bundle_dir).map_err(bundle_write_failed)
+}
+
+pub(crate) fn write_bundle_tile(
     dir: &std::path::Path,
-) -> std::io::Result<u64> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+    mesh: &TerrainMesh,
+    coord: &TerrainTileCoord,
+) -> std::io::Result<()> {
+    let path = tile_path(dir, coord.zoom, coord.x, coord.y);
+    if let Some(column) = path.parent() {
+        std::fs::create_dir_all(column)?;
     }
-    std::fs::create_dir_all(dir)?;
+    std::fs::write(path, encode_quantized_mesh(mesh, coord))
+}
 
-    let deepest_level = deepest_level(dem);
-    let mut available = Vec::new();
-    let mut tiles = 0;
-    for level in 0..=deepest_level {
-        // cesium fails on a root tile that has no data
-        let covered = if level == 0 { WORLD_BOUNDS } else { dem.bounds };
-        let coords = TerrainTileCoord::tiles_in_bounds(level, covered);
-        let grid_size = terrain_grid_size(level);
-        for coord in &coords {
-            // read_dem_wgs84 fills voids near valid samples, so None is ground with no sample
-            let mesh = sampled_terrain_tile(coord, grid_size, |lat, lon| {
-                dem.elevation_at(lon, lat)
-                    .unwrap_or(UNCOVERED_GROUND_ELEVATION_METRES)
-            });
-            let path = tile_path(dir, coord.zoom, coord.x, coord.y);
-            if let Some(column) = path.parent() {
-                std::fs::create_dir_all(column)?;
-            }
-            std::fs::write(path, encode_quantized_mesh(&mesh, coord))?;
-        }
-        tiles += coords.len() as u64;
-        let (first, last) = (&coords[0], &coords[coords.len() - 1]);
-        available.push(vec![AvailableRange {
-            start_x: first.x,
-            start_y: first.y,
-            end_x: last.x,
-            end_y: last.y,
-        }]);
-    }
-
+pub(crate) fn write_bundle_layer(
+    dir: &std::path::Path,
+    bounds: [f64; 4],
+    available: Vec<Vec<AvailableRange>>,
+) -> std::io::Result<()> {
     let layer = TerrainLayerInfo {
         tilejson: "2.1.0",
         name: "TileTopia uploaded DEM",
@@ -436,18 +419,70 @@ fn write_tile_tree(
         scheme: "tms",
         tiles: vec![format!("{TILE_TEMPLATE}?v={{version}}")],
         minzoom: 0,
-        maxzoom: deepest_level,
-        bounds: dem.bounds,
+        maxzoom: available.len() as u32 - 1,
+        bounds,
         available,
     };
-    std::fs::write(dir.join(LAYER_JSON), serde_json::to_vec(&layer)?)?;
-    Ok(tiles)
+    std::fs::write(dir.join(LAYER_JSON), serde_json::to_vec(&layer)?)
+}
+
+pub(crate) const UNCOVERED_GROUND_ELEVATION_METRES: f64 = 0.0;
+
+fn write_tile_tree(
+    dem: &tiletopia_ingest::Heightmap,
+    dir: &std::path::Path,
+    progress: &TilingProgress<'_>,
+) -> std::io::Result<u64> {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    std::fs::create_dir_all(dir)?;
+
+    let levels: Vec<Vec<TerrainTileCoord>> = (0..=deepest_level(dem))
+        .map(|level| {
+            // cesium fails on a root tile that has no data
+            let covered = if level == 0 { WORLD_BOUNDS } else { dem.bounds };
+            TerrainTileCoord::tiles_in_bounds(level, covered)
+        })
+        .collect();
+    let tiles: usize = levels.iter().map(Vec::len).sum();
+    let written_tiles = progress.steps(tiles);
+    let mut available = Vec::new();
+    for coords in &levels {
+        let level = coords[0].zoom;
+        let grid_size = terrain_grid_size(level);
+        for coord in coords {
+            // read_dem_wgs84 fills voids near valid samples, so None is ground with no sample
+            let mesh = sampled_terrain_tile(coord, grid_size, |lat, lon| {
+                dem.elevation_at(lon, lat)
+                    .unwrap_or(UNCOVERED_GROUND_ELEVATION_METRES)
+            });
+            write_bundle_tile(dir, &mesh, coord)?;
+            written_tiles.finish(1)?;
+        }
+        let (first, last) = (&coords[0], &coords[coords.len() - 1]);
+        available.push(vec![AvailableRange {
+            start_x: first.x,
+            start_y: first.y,
+            end_x: last.x,
+            end_y: last.y,
+        }]);
+    }
+
+    write_bundle_layer(dir, dem.bounds, available)?;
+    Ok(tiles as u64)
+}
+
+pub(crate) fn sample_spacing_degrees(bounds: [f64; 4], width: usize, height: usize) -> f64 {
+    let [west, south, east, north] = bounds;
+    ((east - west) / (width - 1) as f64).max((north - south) / (height - 1) as f64)
 }
 
 fn deepest_level(dem: &tiletopia_ingest::Heightmap) -> u32 {
-    let [west, south, east, north] = dem.bounds;
-    let dem_spacing =
-        ((east - west) / (dem.width - 1) as f64).max((north - south) / (dem.height - 1) as f64);
+    level_of_spacing(sample_spacing_degrees(dem.bounds, dem.width, dem.height))
+}
+
+pub(crate) fn level_of_spacing(dem_spacing: f64) -> u32 {
     (0..MAX_BUNDLE_LEVEL)
         .find(|&level| {
             let tile_span = 180.0 / 2f64.powi(level as i32);

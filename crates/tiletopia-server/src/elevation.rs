@@ -26,8 +26,8 @@ pub const METERS_PER_DEG_LAT: f64 = 111_320.0;
 
 // infrastructure sizes the tiletopia task at 1024 MiB
 pub(crate) const TASK_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
-const CONCURRENT_BUILDS: usize = 2;
-// the job worker tiles one job at a time beside two builds, each budgeted a third of the task
+pub(crate) const CONCURRENT_BUILDS: usize = 2;
+// one job at this budget fits beside two builds, each a third of the task
 pub(crate) const BUILD_BUDGET_BYTES: u64 = TASK_MEMORY_BYTES / 3;
 pub(crate) const JOB_BUDGET_BYTES: u64 = TASK_MEMORY_BYTES / 3;
 const SRTM1_SAMPLES: u64 = 3601 * 3601;

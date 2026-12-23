@@ -1313,9 +1313,10 @@ async fn a_rebuild_replaces_the_store_and_a_failed_tiling_keeps_nothing() {
     let before = owner_get(&state, &format!("/v1/assets/{ion_id}/elements")).await;
     assert!(before["total"].as_u64().unwrap() > 0, "{before}");
 
-    // a file where the tiles folder belongs fails the job after its element store is built
-    std::fs::remove_dir_all(asset_dir.join("tiles")).unwrap();
-    std::fs::write(asset_dir.join("tiles"), b"in the way").unwrap();
+    let newest_job = state.db.list_jobs_for_asset(id).await.unwrap().remove(0);
+    let input_path = asset_dir.join(newest_job.input_path);
+    let ifc = std::fs::read(&input_path).unwrap();
+    std::fs::write(&input_path, b"no longer an IFC").unwrap();
     let failed = retile(&state, id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     assert_eq!(
@@ -1332,7 +1333,7 @@ async fn a_rebuild_replaces_the_store_and_a_failed_tiling_keeps_nothing() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "ASSET_HAS_NO_ELEMENT_STORE");
 
-    std::fs::remove_file(asset_dir.join("tiles")).unwrap();
+    std::fs::write(&input_path, ifc).unwrap();
     let rebuilt = retile(&state, id).await;
     assert_eq!(
         rebuilt.status,

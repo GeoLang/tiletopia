@@ -308,6 +308,12 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
     },
     AuditedRoute {
         method: "POST",
+        template: "/api/v1/jobs/{id}/cancel",
+        action: AuditAction::Update,
+        resource_type: "job",
+    },
+    AuditedRoute {
+        method: "POST",
         template: "/api/v1/assets/{id}/annotations",
         action: AuditAction::Create,
         resource_type: "annotation",

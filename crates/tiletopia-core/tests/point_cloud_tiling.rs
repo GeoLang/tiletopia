@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use tiletopia_core::crs::{CrsDef, PointCloudRoute};
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud, tile_point_cloud};
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_core::{BoundingVolume, Tile, Tileset};
 
 const EARTH_POSITION: [f64; 3] = [4_009_269.671, 260_673.222, 4_937_078.674];
@@ -77,7 +78,12 @@ fn in_earth_coordinates(cloud: PointCloud) -> LocatedPointCloud {
 
 fn write(cloud: PointCloud) -> (tempfile::TempDir, Tileset) {
     let dir = tempfile::tempdir().unwrap();
-    let tiles_written = tile_point_cloud(in_earth_coordinates(cloud), dir.path()).unwrap();
+    let tiles_written = tile_point_cloud(
+        in_earth_coordinates(cloud),
+        dir.path(),
+        &TilingProgress::unreported(),
+    )
+    .unwrap();
     let text = std::fs::read_to_string(dir.path().join("tileset.json")).unwrap();
     let tileset: Tileset = serde_json::from_str(&text).unwrap();
     assert_eq!(with_descendants(&tileset.root).len(), tiles_written);
@@ -166,5 +172,12 @@ fn points_at_one_place_are_all_written() {
 #[test]
 fn a_cloud_with_no_points_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(tile_point_cloud(in_earth_coordinates(PointCloud::default()), dir.path()).is_err());
+    assert!(
+        tile_point_cloud(
+            in_earth_coordinates(PointCloud::default()),
+            dir.path(),
+            &TilingProgress::unreported(),
+        )
+        .is_err()
+    );
 }

@@ -2,37 +2,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
-use tokio_util::sync::CancellationToken;
+use std::time::Duration;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::AssetType;
 use crate::asset_failure::AssetFailure;
-use crate::db::{Database, JobRecord, JobStatus, ModelPlacement};
+use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
-use crate::elevation::{DemStore, JOB_BUDGET_BYTES, TASK_MEMORY_BYTES};
+use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
+use crate::external_tiler;
 use crate::ion_upload::remove_dir_if_present;
+use crate::job_schedule::{Admission, JobPlace, JobSchedule};
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
-use crate::terrain_bundle;
-use crate::upload::lowercase_extension;
+use crate::tiling_output::{self, JobProgress, has_finished_tiles, tiling_dir};
+use crate::upload::{lowercase_extension, slash_separated};
 use crate::webhooks::{WebhookEvent, WebhookQueue};
+use crate::{imagery, terrain_bundle, terrain_mosaic};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
 use tiletopia_ingest::splat_ply_reader;
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 use tiletopia_store::TileStore;
-
-/// 3D Tiles version asked of the external tiler.
-const TILES_VERSION: &str = "1.1";
-
-/// How much of the external tiler's stderr a failed job reports.
-const STDERR_LINES_IN_ERROR: usize = 20;
 
 /// What a native mesh job says when nothing tells it where the model sits.
 const NO_PLACEMENT_ERROR: &str = "the native mesh tiler has no coordinates for this model: \
@@ -41,7 +39,13 @@ const NO_PLACEMENT_ERROR: &str = "the native mesh tiler has no coordinates for t
 const NO_SPLAT_PLACEMENT_ERROR: &str = "the splat tiler has no coordinates for this capture: \
      upload it with longitude and latitude";
 
-const INTERRUPTED_JOB_ERROR: &str = "the server restarted during this job, tile the asset again";
+const INPUT_GONE_ERROR: &str =
+    "the server restarted during this job and its input is gone, upload the asset again";
+
+// deploys that restart the server count as well as jobs that end the process
+const MOST_STARTS: u32 = 3;
+const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_millis(500);
+const QUEUE_READ_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 struct TiledAsset {
@@ -56,8 +60,7 @@ pub struct JobQueue {
     store: Arc<dyn TileStore>,
     external_tiler_jar: Option<PathBuf>,
     node_odm: Option<NodeOdm>,
-    running_reconstructions: Mutex<HashMap<Uuid, CancellationToken>>,
-    tiling_lock: tokio::sync::Mutex<()>,
+    schedule: Arc<JobSchedule>,
     webhooks: Arc<WebhookQueue>,
     elevation_store: Arc<DemStore>,
     ids_check: Option<crate::ids_check::IdsCheckSidecar>,
@@ -98,9 +101,15 @@ fn settled_job(
             (job, WebhookEvent::JobCompleted)
         }
         Err(error) => {
-            job.status = JobStatus::Failed;
+            let is_cancelled = matches!(error, AssetFailure::Cancelled);
             job.error = Some(error.to_string());
-            (job, WebhookEvent::JobFailed)
+            if is_cancelled {
+                job.status = JobStatus::Cancelled;
+                (job, WebhookEvent::JobCancelled)
+            } else {
+                job.status = JobStatus::Failed;
+                (job, WebhookEvent::JobFailed)
+            }
         }
     }
 }
@@ -118,6 +127,28 @@ fn unrecorded_outcome_error(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct InterruptedJobs {
+    pub requeued: u64,
+    pub failed: u64,
+}
+
+pub enum Cancellation {
+    Cancelled,
+    Stopping,
+    AlreadySettled,
+}
+
+struct StartedJob {
+    job: JobRecord,
+    place: JobPlace,
+    memory_bytes: u64,
+}
+
+fn is_photo_set_job(asset_type: &AssetType, job: &JobRecord) -> bool {
+    *asset_type == AssetType::Model && photogrammetry::is_photo_set(Path::new(&job.input_path))
+}
+
 impl JobQueue {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -129,6 +160,7 @@ impl JobQueue {
         webhooks: Arc<WebhookQueue>,
         elevation_store: Arc<DemStore>,
         ids_check: Option<crate::ids_check::IdsCheckSidecar>,
+        tiling_memory_bytes: u64,
     ) -> Self {
         Self {
             db,
@@ -136,8 +168,7 @@ impl JobQueue {
             store,
             external_tiler_jar,
             node_odm,
-            running_reconstructions: Mutex::new(HashMap::new()),
-            tiling_lock: tokio::sync::Mutex::new(()),
+            schedule: JobSchedule::new(tiling_memory_bytes),
             webhooks,
             elevation_store,
             ids_check,
@@ -150,17 +181,39 @@ impl JobQueue {
         self.node_odm.is_some()
     }
 
-    pub fn cancel_reconstruction(&self, asset_id: Uuid) {
-        if let Some(cancellation) = self.running_reconstructions.lock().unwrap().get(&asset_id) {
-            cancellation.cancel();
+    pub fn cancel_jobs_of_asset(&self, asset_id: Uuid) {
+        self.schedule.cancel_jobs_of_asset(asset_id);
+    }
+
+    pub async fn cancel(&self, job_id: Uuid) -> Result<Cancellation, sqlx::Error> {
+        if self.schedule.cancel_job(job_id) {
+            return Ok(Cancellation::Stopping);
         }
+        if let Some(job) = self.db.cancel_queued_job(job_id).await? {
+            let status_follows_job = self.status_follows_job(&job).await?;
+            self.record_outcome(job, status_follows_job, Err(AssetFailure::Cancelled))
+                .await;
+            return Ok(Cancellation::Cancelled);
+        }
+        // the queue can start the job between the two calls above
+        if self.schedule.cancel_job(job_id) {
+            return Ok(Cancellation::Stopping);
+        }
+        Ok(Cancellation::AlreadySettled)
+    }
+
+    async fn status_follows_job(&self, job: &JobRecord) -> Result<bool, sqlx::Error> {
+        Ok(self
+            .db
+            .get_asset(job.asset_id)
+            .await?
+            .is_some_and(|asset| asset_status_follows_job(&asset)))
     }
 
     async fn run_tiler<Tiled: Send + 'static>(
         &self,
         tiler: impl FnOnce() -> Result<Tiled, AssetFailure> + Send + 'static,
     ) -> Result<Tiled, AssetFailure> {
-        let _tiling_lock = self.tiling_lock.lock().await;
         #[cfg(test)]
         let probe = Arc::clone(&self.tiler_overlap_probe);
         tokio::task::spawn_blocking(move || {
@@ -172,12 +225,37 @@ impl JobQueue {
         .map_err(|error| error.to_string())?
     }
 
+    async fn write_progress_during<Outcome>(
+        &self,
+        job_id: Uuid,
+        progress: &JobProgress,
+        work: impl Future<Output = Outcome>,
+    ) -> Outcome {
+        tokio::pin!(work);
+        let mut written = 0.0;
+        loop {
+            tokio::select! {
+                outcome = &mut work => return outcome,
+                () = tokio::time::sleep(PROGRESS_WRITE_INTERVAL) => {}
+            }
+            let fraction = progress.fraction();
+            if fraction == written {
+                continue;
+            }
+            if let Err(error) = self.db.set_running_job_progress(job_id, fraction).await {
+                tracing::warn!("Job {job_id}: progress write failed: {error}");
+            }
+            written = fraction;
+        }
+    }
+
     async fn reconstruct(
         &self,
         job: &JobRecord,
         asset_dir: PathBuf,
-        cancellation: CancellationToken,
-    ) -> Result<u64, AssetFailure> {
+        place: &JobPlace,
+        progress: Arc<JobProgress>,
+    ) -> Result<TiledAsset, AssetFailure> {
         let node = self.node_odm.clone().ok_or_else(|| {
             format!(
                 "{NODE_ODM_URL_ENV} is not set, so there is no NodeODM to reconstruct the photo set"
@@ -186,19 +264,14 @@ impl JobQueue {
         // check_photo_set budgets the in-memory photos of for_each_photo with a build slot too
         let photo_transfer_slot = self.elevation_store.build_slot().await;
 
-        let runtime = tokio::runtime::Handle::current();
-        let db = Arc::clone(&self.db);
-        let download_job = job.clone();
         let job_with_input = job_with_input_in_asset_dir(job, &asset_dir);
         let download_dir = asset_dir.clone();
-        let download_cancellation = cancellation.clone();
+        let download_cancellation = place.cancellation.clone();
+        let download_progress = Arc::clone(&progress);
         tokio::task::spawn_blocking(move || {
-            let report_progress = |progress: f64| {
-                let mut reported = download_job.clone();
-                reported.progress = progress;
-                if let Err(error) = runtime.block_on(db.update_job(&reported)) {
-                    tracing::warn!("Job {}: progress write failed: {}", download_job.id, error);
-                }
+            let report_progress = |fraction: f64| {
+                // the NodeODM session answers a cancellation between its calls
+                let _ = download_progress.report(fraction, &download_cancellation);
             };
             photogrammetry::download_reconstruction(
                 &node,
@@ -212,65 +285,143 @@ impl JobQueue {
         .await
         .map_err(|error| error.to_string())??;
 
+        let memory_bytes = JOB_BUDGET_BYTES.min(self.schedule.tiling_memory_bytes());
+        self.schedule.take_memory(place, memory_bytes).await;
         let job = job.clone();
+        let cancellation = place.cancellation.clone();
         self.run_tiler(move || {
-            photogrammetry::tile_reconstruction(&job, &asset_dir, &cancellation)
-                .map_err(AssetFailure::Server)
+            let report = |fraction: f64| progress.report(fraction, &cancellation);
+            let tiles_written = photogrammetry::tile_reconstruction(
+                &job,
+                &asset_dir,
+                &tiling_dir(&asset_dir),
+                &cancellation,
+                &TilingProgress::new(&report).part(photogrammetry::RECONSTRUCTED_FRACTION..1.0),
+            )
+            .map_err(AssetFailure::Server)?;
+            Ok(TiledAsset {
+                tiles_written,
+                dropped_elements: None,
+            })
         })
         .await
     }
 
-    pub async fn fail_interrupted_jobs(&self) -> Result<u64, sqlx::Error> {
-        let interrupted_jobs = self.db.list_running_jobs().await?;
-        let interrupted_count = interrupted_jobs.len() as u64;
-        for job in interrupted_jobs {
-            let status_follows_job = self
-                .db
-                .get_asset(job.asset_id)
-                .await?
-                .is_some_and(|asset| asset_status_follows_job(&asset));
-            self.record_outcome(
-                job,
-                status_follows_job,
-                Err(AssetFailure::Server(INTERRUPTED_JOB_ERROR.to_string())),
-            )
-            .await;
+    pub async fn recover_interrupted_jobs(&self) -> Result<InterruptedJobs, sqlx::Error> {
+        let mut recovered = InterruptedJobs {
+            requeued: 0,
+            failed: 0,
+        };
+        for QueuedJob { job, starts, .. } in self.db.running_jobs().await? {
+            let asset_dir = self.data_dir.join(job.asset_id.to_string());
+            if let Err(error) = tiling_output::remove_unfinished_tiles(&asset_dir) {
+                tracing::error!("Job {}: {error}", job.id);
+            }
+            let input_path = job_with_input_in_asset_dir(&job, &asset_dir).input_path;
+            let failure = if !Path::new(&input_path).is_file() {
+                Some(INPUT_GONE_ERROR.to_string())
+            } else if starts >= MOST_STARTS {
+                Some(format!(
+                    "the server stopped {starts} times during this job, so it is not started again"
+                ))
+            } else {
+                None
+            };
+            let Some(failure) = failure else {
+                self.db.requeue_running_job(job.id).await?;
+                recovered.requeued += 1;
+                continue;
+            };
+            let status_follows_job = self.status_follows_job(&job).await?;
+            self.record_outcome(job, status_follows_job, Err(AssetFailure::Server(failure)))
+                .await;
+            recovered.failed += 1;
         }
-        Ok(interrupted_count)
+        Ok(recovered)
     }
 
-    /// Start the background worker loop.
+    async fn memory_needed(&self, queued: &QueuedJob, asset_type: AssetType) -> u64 {
+        let tiling_memory = self.schedule.tiling_memory_bytes();
+        // a job that was running when the process ended can be what ended it, so it runs alone
+        if queued.starts > 0 {
+            return tiling_memory;
+        }
+        let asset_dir = self.data_dir.join(queued.job.asset_id.to_string());
+        let job = job_with_input_in_asset_dir(&queued.job, &asset_dir);
+        let needed = tokio::task::spawn_blocking(move || memory_needed(&asset_type, &job))
+            .await
+            .unwrap_or(LEAST_JOB_MEMORY_BYTES);
+        needed.max(LEAST_JOB_MEMORY_BYTES).min(tiling_memory)
+    }
+
+    async fn next_startable_job(&self) -> Result<Option<StartedJob>, sqlx::Error> {
+        let queued = self.db.queued_jobs().await?;
+        for candidate in self.schedule.next_of_each_owner(queued) {
+            let asset_type = self
+                .db
+                .get_asset(candidate.job.asset_id)
+                .await?
+                .map(|asset| asset.asset_type);
+            let memory_bytes = match asset_type {
+                Some(asset_type) if is_photo_set_job(&asset_type, &candidate.job) => 0,
+                Some(asset_type) => self.memory_needed(&candidate, asset_type).await,
+                None => 0,
+            };
+            let place = match self.schedule.admit(&candidate, memory_bytes) {
+                Admission::Started(place) => place,
+                Admission::KeepsMemoryForOtherOwners => continue,
+                Admission::WaitsForMemory => return Ok(None),
+            };
+            let started = self
+                .db
+                .start_queued_job(candidate.job.id, jiff::Timestamp::now())
+                .await?;
+            // none is left to start when the job was cancelled since it was read
+            if let Some(job) = started {
+                return Ok(Some(StartedJob {
+                    job,
+                    place,
+                    memory_bytes,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn start(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut jobs = JoinSet::new();
             loop {
-                let reconstructing_assets: Vec<Uuid> = self
-                    .running_reconstructions
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .copied()
-                    .collect();
-                match self.db.next_queued_job(&reconstructing_assets).await {
-                    Ok(Some(job)) => self.run_job(job).await,
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!("Failed to poll job queue: {}", e);
+                let queue_was_read = match self.next_startable_job().await {
+                    Ok(Some(started)) => {
+                        jobs.spawn(Arc::clone(&self).run_job(started));
+                        continue;
                     }
+                    Ok(None) => true,
+                    Err(error) => {
+                        tracing::error!("Failed to read the job queue: {error}");
+                        false
+                    }
+                };
+                tokio::select! {
+                    () = self.schedule.changed.notified() => {}
+                    Some(finished) = jobs.join_next() => {
+                        if let Err(error) = finished {
+                            tracing::error!("A tiling job task ended early: {error}");
+                        }
+                    }
+                    () = tokio::time::sleep(QUEUE_READ_RETRY), if !queue_was_read => {}
                 }
-
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         })
     }
 
-    async fn run_job(self: &Arc<Self>, mut job: JobRecord) {
-        job.status = JobStatus::Running;
-        job.started_at = Some(jiff::Timestamp::now());
-        if let Err(e) = self.db.update_job(&job).await {
-            tracing::error!("Failed to update job {}: {}", job.id, e);
-            return;
-        }
-
+    async fn run_job(self: Arc<Self>, started: StartedJob) {
+        let StartedJob {
+            job,
+            place,
+            memory_bytes,
+        } = started;
         let asset_id = job.asset_id;
         // edits check that the asset is ready under this lock before they write its source
         let edits_held_off = crate::edits::lock_asset_writes(asset_id).await;
@@ -316,66 +467,61 @@ impl JobQueue {
         drop(edits_held_off);
 
         let asset_dir = self.data_dir.join(asset_id.to_string());
-        if let Err(error) = element_store::remove_store(&asset_dir) {
+        if let Err(error) = tiling_output::remove_unfinished_tiles(&asset_dir) {
             self.record_outcome(job, status_follows_job, Err(AssetFailure::Server(error)))
                 .await;
             return;
         }
-        let reconstructs_photos = asset_type == AssetType::Model
-            && photogrammetry::is_photo_set(Path::new(&job.input_path));
-        if reconstructs_photos {
-            let cancellation = CancellationToken::new();
-            self.running_reconstructions
-                .lock()
-                .unwrap()
-                .insert(asset_id, cancellation.clone());
-            let queue = Arc::clone(self);
-            tokio::spawn(async move {
-                let outcome =
-                    queue
-                        .reconstruct(&job, asset_dir, cancellation)
-                        .await
-                        .map(|tiles_written| TiledAsset {
-                            tiles_written,
-                            dropped_elements: None,
-                        });
-                queue.record_outcome(job, status_follows_job, outcome).await;
-                queue
-                    .running_reconstructions
-                    .lock()
-                    .unwrap()
-                    .remove(&asset_id);
-            });
-            return;
-        }
-
-        let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, asset_id);
-        let tiling_job = job_with_input_in_asset_dir(&job, &asset_dir);
-        let jar = self.external_tiler_jar.clone();
-        let outcome = self
-            .run_tiler(move || {
-                let runtime = tokio::runtime::Handle::current();
-                // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
-                let tiled = ifc_lite_processing::run_on_geometry_pool(|| {
-                    let _runtime_context = runtime.enter();
-                    tile(
-                        &asset_type,
-                        &tiling_job,
-                        &asset_dir,
-                        &bundle_dir,
-                        jar.as_deref(),
-                    )
-                })
-                .map_err(|error| {
-                    AssetFailure::Server(format!("could not start the tiling threads: {error}"))
-                })
-                .and_then(|tiled| tiled);
-                element_store::finish_build(&asset_dir, tiled.is_ok())
-                    .map_err(AssetFailure::Server)
-                    .and(tiled)
-            })
-            .await;
+        let progress = Arc::new(JobProgress::default());
+        let outcome = if is_photo_set_job(&asset_type, &job) {
+            let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
+            self.write_progress_during(job.id, &progress, work).await
+        } else {
+            let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
+            self.write_progress_during(job.id, &progress, work).await
+        };
+        let outcome = settled_tiles(asset_dir, outcome, place.cancellation.is_cancelled()).await;
         self.record_outcome(job, status_follows_job, outcome).await;
+    }
+
+    async fn tile_asset(
+        &self,
+        job: &JobRecord,
+        asset_type: AssetType,
+        place: &JobPlace,
+        memory_bytes: u64,
+        progress: &Arc<JobProgress>,
+    ) -> Result<TiledAsset, AssetFailure> {
+        let asset_dir = self.data_dir.join(job.asset_id.to_string());
+        let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, job.asset_id);
+        let tiling_job = job_with_input_in_asset_dir(job, &asset_dir);
+        let jar = self.external_tiler_jar.clone();
+        let cancellation = place.cancellation.clone();
+        let progress = Arc::clone(progress);
+        self.run_tiler(move || {
+            let runtime = tokio::runtime::Handle::current();
+            // rayon threads that wait in one job run whole tasks of another, so jobs share no pool
+            // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
+            let pool = ifc_lite_processing::geometry_pool_builder()
+                .build()
+                .map_err(|error| format!("could not start the tiling threads: {error}"))?;
+            pool.install(|| {
+                let _runtime_context = runtime.enter();
+                let report = |fraction: f64| progress.report(fraction, &cancellation);
+                tile(
+                    &asset_type,
+                    &tiling_job,
+                    &TilingRun {
+                        output_dir: &tiling_dir(&asset_dir),
+                        bundle_dir: &bundle_dir,
+                        external_tiler_jar: jar.as_deref(),
+                        memory_bytes,
+                        progress: TilingProgress::new(&report),
+                    },
+                )
+            })
+        })
+        .await
     }
 
     async fn record_outcome(
@@ -409,6 +555,21 @@ impl JobQueue {
             )
             .await;
             return;
+        };
+
+        let outcome = match outcome {
+            Err(AssetFailure::Cancelled)
+                if status_follows_job && has_finished_tiles(&self.data_dir, asset_id) =>
+            {
+                let mut asset = asset.clone();
+                asset.status = crate::AssetStatus::Ready;
+                if let Err(error) = self.db.update_asset(&asset).await {
+                    tracing::error!("Asset {asset_id}: status write failed: {error}");
+                }
+                self.finish(job, Err(AssetFailure::Cancelled)).await;
+                return;
+            }
+            outcome => outcome,
         };
 
         // the asset write goes first: a client polling the job
@@ -509,6 +670,7 @@ impl JobQueue {
             (JobStatus::Failed, Some(error)) => {
                 tracing::error!("Job {} failed: {error}", settled.id)
             }
+            (JobStatus::Cancelled, _) => tracing::info!("Job {} was cancelled", settled.id),
             _ => tracing::info!(
                 "Job {} completed: {} tiles",
                 settled.id,
@@ -573,6 +735,7 @@ impl JobQueue {
             photogrammetry_preset,
         };
         self.db.create_job(&job).await?;
+        self.schedule.changed.notify_one();
         Ok(job)
     }
 
@@ -582,64 +745,140 @@ impl JobQueue {
     }
 }
 
+async fn settled_tiles(
+    asset_dir: PathBuf,
+    outcome: Result<TiledAsset, AssetFailure>,
+    is_cancelled: bool,
+) -> Result<TiledAsset, AssetFailure> {
+    let settling = tokio::task::spawn_blocking(move || {
+        let published = outcome.and_then(|tiled| {
+            element_store::finish_build(&tiling_dir(&asset_dir), true)?;
+            tiling_output::publish_tiles(&asset_dir)?;
+            Ok(tiled)
+        });
+        let Err(failure) = published else {
+            return published;
+        };
+        tiling_output::remove_unfinished_tiles(&asset_dir)?;
+        if is_cancelled {
+            return Err(AssetFailure::Cancelled);
+        }
+        element_store::remove_store(&asset_dir)?;
+        Err(failure)
+    });
+    settling.await.map_err(|error| error.to_string())?
+}
+
+const LEAST_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
+// a geometry read peaks near ten times the IFC size
+const MODEL_PEAK_PER_SOURCE_BYTE: u64 = 10;
+const VECTOR_PEAK_PER_SOURCE_BYTE: u64 = 20;
+const SPLAT_TILE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
+fn stored_bytes(files: &[PathBuf]) -> u64 {
+    files
+        .iter()
+        .filter_map(|path| path.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+// 0 for a file the tiler is about to refuse
+fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
+    let Ok(files) = main_files(Path::new(&job.input_path)) else {
+        return 0;
+    };
+    match asset_type {
+        AssetType::PointCloud => {
+            let is_splat = files
+                .first()
+                .is_some_and(|path| splat_ply_reader::is_splat_ply(path).unwrap_or(false));
+            if is_splat {
+                // a packed splat is smaller than its PLY record at every degree
+                return stored_bytes(&files) + SPLAT_TILE_BUFFER_BYTES;
+            }
+            tiletopia_ingest::bytes_held_by_point_cloud_tiling(&files).unwrap_or(0)
+        }
+        AssetType::Terrain => terrain_mosaic::merged_dem_bytes(&files).unwrap_or(0),
+        AssetType::Vector => {
+            JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(VECTOR_PEAK_PER_SOURCE_BYTE))
+        }
+        AssetType::Model => {
+            JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE))
+        }
+        AssetType::Imagery | AssetType::Voxels => JOB_BUDGET_BYTES,
+        AssetType::Czml => 0,
+    }
+}
+
+struct TilingRun<'a> {
+    output_dir: &'a Path,
+    bundle_dir: &'a Path,
+    external_tiler_jar: Option<&'a Path>,
+    memory_bytes: u64,
+    progress: TilingProgress<'a>,
+}
+
 /// Tile one asset and report how many tiles it wrote. Blocking.
 fn tile(
     asset_type: &AssetType,
     job: &JobRecord,
-    asset_dir: &Path,
-    bundle_dir: &Path,
-    external_tiler_jar: Option<&Path>,
+    run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
     let input_path = Path::new(&job.input_path);
     let placement = &job.placement;
     let tiles_written = match asset_type {
-        AssetType::PointCloud => tile_point_cloud_upload(input_path, asset_dir, placement)?,
+        AssetType::PointCloud => tile_point_cloud_upload(input_path, placement, run)?,
         AssetType::Model | AssetType::Vector => {
-            let extension = input_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            match tiler_for(&extension).map_err(AssetFailure::UploadedData)? {
+            match tiler_of_input(input_path).map_err(AssetFailure::UploadedData)? {
                 Tiler::Native { source_is_z_up } => {
-                    return tile_native(job, asset_dir, &extension, source_is_z_up);
+                    let extension = lowercase_extension(input_path);
+                    return tile_native(job, &extension, source_is_z_up, run);
                 }
-                Tiler::External(input_type) => {
-                    let input_dir = if extension == "topojson" {
-                        let decoded_dir = asset_dir.join("topojson_decoded");
-                        std::fs::create_dir_all(&decoded_dir).map_err(|e| {
-                            format!("could not create {}: {e}", decoded_dir.display())
-                        })?;
-                        crate::topojson::write_geojson(
-                            input_path,
-                            &decoded_dir.join("topology.geojson"),
-                        )?;
-                        decoded_dir
-                    } else {
-                        asset_dir.join("input")
-                    };
-                    run_external_tiler(
-                        asset_dir,
-                        &input_dir,
-                        input_type,
-                        placement,
-                        external_tiler_jar,
-                    )?
-                }
+                Tiler::External(_) => external_tiler::tile_vector_files(
+                    &main_files(input_path)?,
+                    run.output_dir,
+                    placement,
+                    run.external_tiler_jar,
+                    run.memory_bytes,
+                    &run.progress,
+                )?,
             }
         }
-        AssetType::Terrain => terrain_bundle::write_dem_bundle(
-            input_path,
-            &asset_dir.join("terrain_staging"),
-            bundle_dir,
-            placement.crs.as_deref(),
-        )?,
+        AssetType::Terrain => {
+            let staging_dir = run.output_dir.join("terrain");
+            let crs = placement.crs.as_deref();
+            match main_files(input_path)?.as_slice() {
+                [dem] => terrain_bundle::write_dem_bundle(
+                    dem,
+                    &staging_dir,
+                    run.bundle_dir,
+                    crs,
+                    run.memory_bytes,
+                    &run.progress,
+                )?,
+                dems => terrain_mosaic::write_merged_dem_bundle(
+                    dems,
+                    &staging_dir,
+                    run.bundle_dir,
+                    crs,
+                    run.memory_bytes,
+                    &run.progress,
+                )?,
+            }
+        }
+        AssetType::Imagery if lowercase_extension(input_path) == MERGED_FILES_EXTENSION => {
+            imagery::merge_rasters(&main_files(input_path)?, run.output_dir, &run.progress)?;
+            0
+        }
         AssetType::Imagery => {
             return Err(AssetFailure::Server(
                 "imagery assets are not tiled".to_string(),
             ));
         }
-        AssetType::Voxels => crate::voxels::tile(input_path, asset_dir, placement)?,
+        AssetType::Voxels => {
+            crate::voxels::tile(input_path, run.output_dir, placement, &run.progress)?
+        }
         AssetType::Czml => {
             return Err(AssetFailure::Server(
                 "CZML assets are served as uploaded, not tiled".to_string(),
@@ -654,19 +893,26 @@ fn tile(
 
 fn tile_point_cloud_upload(
     input_path: &Path,
-    asset_dir: &Path,
     placement: &ModelPlacement,
+    run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
-    if !splat_ply_reader::is_splat_ply(input_path)? {
-        return tile_point_cloud(input_path, asset_dir, placement.crs.as_deref());
+    let is_merged = lowercase_extension(input_path) == MERGED_FILES_EXTENSION;
+    if is_merged || !splat_ply_reader::is_splat_ply(input_path)? {
+        return tile_point_cloud(&main_files(input_path)?, placement.crs.as_deref(), run);
     }
     let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) else {
         return Err(AssetFailure::UploadedData(
             NO_SPLAT_PLACEMENT_ERROR.to_string(),
         ));
     };
-    let tiles =
-        splat_ply_reader::tile(input_path, longitude, latitude, JOB_BUDGET_BYTES, asset_dir)?;
+    let tiles = splat_ply_reader::tile(
+        input_path,
+        longitude,
+        latitude,
+        run.memory_bytes,
+        run.output_dir,
+        &run.progress,
+    )?;
     Ok(tiles as u64)
 }
 
@@ -681,18 +927,23 @@ pub(crate) fn point_cloud_upload_epsg(upload_crs: Option<&str>) -> Result<Option
 }
 
 fn tile_point_cloud(
-    input_path: &Path,
-    asset_dir: &Path,
+    input_files: &[PathBuf],
     upload_crs: Option<&str>,
+    run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
     let fallback_source_epsg =
         point_cloud_upload_epsg(upload_crs).map_err(AssetFailure::UploadedData)?;
-    let scan = tiletopia_ingest::read_located_point_cloud(
-        input_path,
+    let scan = tiletopia_ingest::read_merged_point_cloud(
+        input_files,
         fallback_source_epsg,
-        JOB_BUDGET_BYTES,
+        run.memory_bytes,
+        &run.progress.part(0.0..0.6),
     )?;
-    let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, asset_dir)?;
+    let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
+        scan,
+        run.output_dir,
+        &run.progress.part(0.6..1.0),
+    )?;
     Ok(tiles as u64)
 }
 
@@ -721,7 +972,6 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         // dxf world coordinates are z up
         "dxf" => mesh(true),
         "gml" => mesh(true),
-        MERGED_MODELS_EXTENSION => mesh(true),
         "geojson" => Ok(Tiler::External("geojson")),
         "topojson" => Ok(Tiler::External("geojson")),
         "gpkg" => Ok(Tiler::External("gpkg")),
@@ -729,6 +979,20 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         other => Err(format!(
             "{other}: neither the native tiler nor the external one takes this format"
         )),
+    }
+}
+
+pub(crate) fn tiler_of_input(input_path: &Path) -> Result<Tiler, String> {
+    let files = main_files(input_path).map_err(|error| error.to_string())?;
+    let first = files.first().ok_or("no file to tile")?;
+    match tiler_for(&lowercase_extension(first))? {
+        // read_model turns every merged model z up
+        Tiler::Native { .. } if lowercase_extension(input_path) == MERGED_FILES_EXTENSION => {
+            Ok(Tiler::Native {
+                source_is_z_up: true,
+            })
+        }
+        tiler => Ok(tiler),
     }
 }
 
@@ -757,8 +1021,39 @@ pub(crate) fn east_north_up_placement(
     Ok(Some(map_conversion))
 }
 
-pub(crate) const MERGED_MODELS_FILE: &str = "models.merged";
-const MERGED_MODELS_EXTENSION: &str = "merged";
+pub(crate) const MERGED_FILES_LIST: &str = "files.merged";
+const MERGED_FILES_EXTENSION: &str = "merged";
+
+pub(crate) fn list_merged_files(
+    directory: &Path,
+    main_files: &[&Path],
+) -> Result<(), AssetFailure> {
+    let names: Vec<String> = main_files
+        .iter()
+        .map(|path| slash_separated(path))
+        .collect();
+    // create_new refuses an uploaded file of the same name
+    std::fs::File::create_new(directory.join(MERGED_FILES_LIST))
+        .and_then(|file| Ok(serde_json::to_writer(file, &names)?))
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                AssetFailure::UploadedData(format!("{MERGED_FILES_LIST}: {error}"))
+            }
+            _ => AssetFailure::Server(format!("{MERGED_FILES_LIST}: {error}")),
+        })
+}
+
+pub(crate) fn main_files(input_path: &Path) -> Result<Vec<PathBuf>, IngestError> {
+    if lowercase_extension(input_path) != MERGED_FILES_EXTENSION {
+        return Ok(vec![input_path.to_path_buf()]);
+    }
+    let names: Vec<String> = serde_json::from_slice(&std::fs::read(input_path)?)
+        .map_err(|error| IngestError::ParseError(format!("{}: {error}", input_path.display())))?;
+    Ok(names
+        .iter()
+        .map(|name| input_path.with_file_name(name))
+        .collect())
+}
 
 fn turn_z_up(meshes: &mut [tiletopia_ingest::MeshData], source_is_z_up: bool) {
     for mesh in meshes {
@@ -791,21 +1086,21 @@ pub(crate) fn read_model(
 ) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
     let input_path = Path::new(&job.input_path);
     let upload_unit = job.placement.units.as_deref();
-    if lowercase_extension(input_path) != MERGED_MODELS_EXTENSION {
+    if lowercase_extension(input_path) != MERGED_FILES_EXTENSION {
         return read_model_file(input_path, upload_unit, max_bytes_held);
     }
 
-    let model_files: Vec<String> = serde_json::from_slice(&std::fs::read(input_path)?)
-        .map_err(|error| IngestError::ParseError(format!("{}: {error}", input_path.display())))?;
+    let model_files = main_files(input_path)?;
+    let list_dir = input_path.parent().unwrap_or(input_path);
     let mut merged = Vec::new();
     let mut bytes_held = 0;
-    for model_file in &model_files {
-        let path = input_path.with_file_name(model_file);
-        let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&lowercase_extension(&path)) else {
-            return Err(IngestError::UnsupportedFormat(model_file.clone()));
+    for path in &model_files {
+        let model_file = slash_separated(path.strip_prefix(list_dir).unwrap_or(path));
+        let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&lowercase_extension(path)) else {
+            return Err(IngestError::UnsupportedFormat(model_file));
         };
         let mut meshes =
-            read_model_file(&path, upload_unit, max_bytes_held - bytes_held).map_err(|error| {
+            read_model_file(path, upload_unit, max_bytes_held - bytes_held).map_err(|error| {
                 match error {
                     IngestError::TooLarge(reason) => {
                         IngestError::TooLarge(format!("{model_file}: {reason}"))
@@ -838,15 +1133,13 @@ pub(crate) fn read_model(
     Ok(merged)
 }
 
-// A geometry read peaks near ten times the IFC size.
-const IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE: u64 = 10;
 const MAX_IFC_PIECE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn tile_native(
     job: &JobRecord,
-    asset_dir: &Path,
     extension: &str,
     source_is_z_up: bool,
+    run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
     let input_path = Path::new(&job.input_path);
     if extension == "ifc" {
@@ -856,16 +1149,17 @@ fn tile_native(
         let source_len = u64::try_from(source.len()).unwrap_or(u64::MAX);
         let groups = tiletopia_ingest::ifc_split::group_count(
             source_len,
-            TASK_MEMORY_BYTES / IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE,
+            run.memory_bytes / MODEL_PEAK_PER_SOURCE_BYTE,
             MAX_IFC_PIECE_BYTES,
         )?;
         if let Some(group_count) = groups {
-            return tile_ifc_in_pieces(job, asset_dir, source, group_count, source_is_z_up);
+            return tile_ifc_in_pieces(job, source, group_count, source_is_z_up, run);
         }
-        return tile_ifc(job, asset_dir, &source, source_is_z_up, JOB_BUDGET_BYTES);
+        return tile_ifc(job, &source, source_is_z_up, JOB_BUDGET_BYTES, run);
     }
 
-    let mut read = read_model(job, JOB_BUDGET_BYTES)?;
+    let mut read = read_model(job, run.memory_bytes)?;
+    run.progress.reach(0.3)?;
     if read.is_empty() {
         return Err(AssetFailure::UploadedData(format!(
             "the {extension} holds no geometry"
@@ -909,7 +1203,12 @@ fn tile_native(
             )
         }
     };
-    let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)?;
+    let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+        &meshes,
+        run.output_dir,
+        &config,
+        &run.progress.part(0.3..1.0),
+    )?;
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: None,
@@ -918,11 +1217,13 @@ fn tile_native(
 
 fn tile_ifc(
     job: &JobRecord,
-    asset_dir: &Path,
     source: &[u8],
     source_is_z_up: bool,
     max_bytes_held: u64,
+    run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
+    let output_dir = run.output_dir;
+    let meshing = run.progress.part(0.0..0.6);
     let mut origin = mesh_origin(Some(source), &job.placement)?;
     let mut complete_batch = None;
     let mut labels = None;
@@ -935,6 +1236,7 @@ fn tile_ifc(
     let read = tiletopia_ingest::ifc_reader::for_each_mesh_batch(
         source,
         max_bytes_held,
+        &meshing,
         |scan, batch| {
             if batch.completes_the_model {
                 complete_batch = Some(batch);
@@ -953,7 +1255,7 @@ fn tile_ifc(
                     };
                 }
                 batch_tiles = Some(MeshBatchTiles::new(
-                    asset_dir,
+                    output_dir,
                     mesh_tiling_config(job, &origin, source_is_z_up, "ifc"),
                 ));
             }
@@ -971,7 +1273,7 @@ fn tile_ifc(
             batch_tiles
                 .as_mut()
                 .expect("the batch tileset is opened with the first batch")
-                .write_batch(&meshes)?;
+                .write_batch(&meshes, &meshing.part(0.0..0.0))?;
             drop(meshes);
             Ok(())
         },
@@ -994,7 +1296,7 @@ fn tile_ifc(
         }
         let meshes = element_store::build_store_and_label_meshes(
             source,
-            asset_dir,
+            output_dir,
             model_origin(&origin),
             map_conversion.as_ref(),
             meshes,
@@ -1002,7 +1304,12 @@ fn tile_ifc(
             Some(&read.scan),
         )?;
         let config = mesh_tiling_config(job, &origin, source_is_z_up, "ifc");
-        let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)?;
+        let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+            &meshes,
+            output_dir,
+            &config,
+            &run.progress.part(0.6..1.0),
+        )?;
         return Ok(TiledAsset {
             tiles_written: stats.tile_count as u64,
             dropped_elements: read.dropped.summary(),
@@ -1012,7 +1319,7 @@ fn tile_ifc(
         return Err(no_geometry("ifc", read.dropped.summary()));
     }
     let stats = batch_tiles.expect("a batch was written").finish()?;
-    let mut store = element_store::ElementStoreBuilder::begin(asset_dir)?;
+    let mut store = element_store::ElementStoreBuilder::begin(output_dir)?;
     store.note_mesh_hashes(hashes.finish());
     store.ingest(
         source,
@@ -1032,19 +1339,20 @@ const IFC_SPLIT_DIRECTORY: &str = "ifc-split";
 
 fn tile_ifc_in_pieces(
     job: &JobRecord,
-    asset_dir: &Path,
     source: impl std::ops::Deref<Target = [u8]>,
     group_count: usize,
     source_is_z_up: bool,
+    run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
     // std::env::temp_dir can be RAM-backed, and the pieces together outgrow the source
-    let split_dir = asset_dir.join(IFC_SPLIT_DIRECTORY);
+    let split_dir = run.output_dir.join(IFC_SPLIT_DIRECTORY);
     std::fs::create_dir_all(&split_dir)
         .map_err(|error| format!("could not create {}: {error}", split_dir.display()))?;
     let tiled = (|| {
         let pieces = tiletopia_ingest::ifc_split::split_ifc(&source, &split_dir, group_count)?;
         drop(source);
-        tile_split_pieces(job, asset_dir, &pieces, source_is_z_up)
+        run.progress.reach(0.1)?;
+        tile_split_pieces(job, &pieces, source_is_z_up, run)
     })();
     let _ = std::fs::remove_dir_all(&split_dir);
     tiled
@@ -1060,14 +1368,14 @@ struct PieceWave {
     mesh_bytes_per_piece: u64,
 }
 
-fn piece_waves(piece_bytes: &[u64], parallelism: usize) -> Vec<PieceWave> {
+fn piece_waves(piece_bytes: &[u64], parallelism: usize, memory_bytes: u64) -> Vec<PieceWave> {
     let mut waves = Vec::new();
     let mut start = 0;
     let mut wave_peak = 0u64;
     for (index, bytes) in piece_bytes.iter().enumerate() {
-        let peak = bytes.saturating_mul(IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE);
+        let peak = bytes.saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE);
         let wave_is_full =
-            index - start == parallelism || wave_peak.saturating_add(peak) > TASK_MEMORY_BYTES;
+            index - start == parallelism || wave_peak.saturating_add(peak) > memory_bytes;
         if index > start && wave_is_full {
             waves.push(start..index);
             start = index;
@@ -1097,10 +1405,11 @@ struct SplitTiling {
 
 fn tile_split_pieces(
     job: &JobRecord,
-    asset_dir: &Path,
     pieces: &[tiletopia_ingest::ifc_split::IfcPiece],
     source_is_z_up: bool,
+    run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
+    let output_dir = run.output_dir;
     if pieces.is_empty() {
         return Err(no_geometry("ifc", None));
     }
@@ -1119,13 +1428,13 @@ fn tile_split_pieces(
     let parent_config = mesh_tiling_config(job, &origin, source_is_z_up, "ifc");
     let mut child_config = parent_config.clone();
     child_config.root_transform = None;
-    let mut parent = MeshBatchTiles::new(asset_dir, parent_config);
+    let mut parent = MeshBatchTiles::new(output_dir, parent_config);
     let tiling = SplitTiling {
         origin,
         map_conversion,
         child_config,
         already_tiled: Mutex::new(HashSet::new()),
-        store: Mutex::new(element_store::ElementStoreBuilder::begin(asset_dir)?),
+        store: Mutex::new(element_store::ElementStoreBuilder::begin(output_dir)?),
     };
     let piece_bytes = pieces
         .iter()
@@ -1140,7 +1449,8 @@ fn tile_split_pieces(
         .map(|count| count.get())
         .unwrap_or(1);
     let mut outcomes = Vec::with_capacity(pieces.len());
-    for wave in piece_waves(&piece_bytes, parallelism) {
+    let tiled_pieces = run.progress.part(0.1..1.0).steps(pieces.len());
+    for wave in piece_waves(&piece_bytes, parallelism, run.memory_bytes) {
         std::thread::scope(|scope| {
             let handles: Vec<_> = pieces[wave.pieces.clone()]
                 .iter()
@@ -1148,6 +1458,8 @@ fn tile_split_pieces(
                 .map(|(piece, index)| {
                     let runtime = &runtime;
                     let tiling = &tiling;
+                    let tiled_pieces = &tiled_pieces;
+                    let stops_when_cancelled = run.progress.part(0.0..0.0);
                     let max_bytes_held = wave.mesh_bytes_per_piece;
                     scope.spawn(move || {
                         let _entered = runtime.enter();
@@ -1155,11 +1467,20 @@ fn tile_split_pieces(
                             .map_err(|error| {
                                 format!("could not read {}: {error}", piece.path.display())
                             })?;
-                        let piece_dir = asset_dir.join(IFC_PIECE_DIRECTORY).join(index.to_string());
-                        let outcome = tile_one_piece(&source, &piece_dir, max_bytes_held, tiling);
+                        let piece_dir =
+                            output_dir.join(IFC_PIECE_DIRECTORY).join(index.to_string());
+                        let outcome = tile_one_piece(
+                            &source,
+                            &piece_dir,
+                            max_bytes_held,
+                            tiling,
+                            &stops_when_cancelled,
+                        );
                         drop(source);
                         let _ = std::fs::remove_file(&piece.path);
-                        outcome.map(|tiles| (index, tiles))
+                        let tiles = outcome?;
+                        tiled_pieces.finish(1)?;
+                        Ok((index, tiles))
                     })
                 })
                 .collect();
@@ -1179,7 +1500,7 @@ fn tile_split_pieces(
         }
         if tiles.wrote_tileset {
             saw_tiles = true;
-            let piece_dir = asset_dir.join(IFC_PIECE_DIRECTORY).join(index.to_string());
+            let piece_dir = output_dir.join(IFC_PIECE_DIRECTORY).join(index.to_string());
             parent.adopt_tileset(
                 &piece_dir.join("tileset.json"),
                 format!("{IFC_PIECE_DIRECTORY}/{index}/tileset.json"),
@@ -1206,6 +1527,7 @@ fn tile_one_piece(
     piece_dir: &Path,
     max_bytes_held: u64,
     tiling: &SplitTiling,
+    progress: &TilingProgress<'_>,
 ) -> Result<PieceTiles, AssetFailure> {
     let mut complete_meshes = None;
     let mut labels = None;
@@ -1216,6 +1538,7 @@ fn tile_one_piece(
     let read = tiletopia_ingest::ifc_reader::for_each_mesh_batch(
         source,
         max_bytes_held,
+        progress,
         |scan, batch| {
             if batch.completes_the_model {
                 complete_meshes = Some(batch.meshes);
@@ -1247,7 +1570,7 @@ fn tile_one_piece(
             batch_tiles
                 .as_mut()
                 .expect("the piece tileset opens with the first mesh")
-                .write_batch(&meshes)?;
+                .write_batch(&meshes, progress)?;
             Ok(())
         },
     )?;
@@ -1279,7 +1602,12 @@ fn tile_one_piece(
             });
         }
         label_meshes(&mut meshes, &mesh_labels, &bounds);
-        tiletopia_core::mesh_tiler::tile_meshes(&meshes, piece_dir, &tiling.child_config)?;
+        tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+            &meshes,
+            piece_dir,
+            &tiling.child_config,
+            progress,
+        )?;
         return Ok(PieceTiles {
             wrote_tileset: true,
             dropped: read.dropped.summary(),
@@ -1540,90 +1868,6 @@ fn mesh_origin(
     })
 }
 
-/// The command that turns `input_dir` into 3D Tiles under `output_dir`.
-pub fn mago_command(
-    jar: &Path,
-    input_dir: &Path,
-    output_dir: &Path,
-    input_type: &str,
-    placement: &ModelPlacement,
-) -> Command {
-    let mut command = Command::new("java");
-    command
-        .arg("-jar")
-        .arg(jar)
-        .arg("-i")
-        .arg(input_dir)
-        .arg("-o")
-        .arg(output_dir)
-        .arg("-it")
-        .arg(input_type)
-        .arg("-tv")
-        .arg(TILES_VERSION)
-        .arg("-q");
-    if let Some(crs) = &placement.crs {
-        command.arg("-c").arg(crs);
-    }
-    if let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) {
-        command
-            .arg("-lon")
-            .arg(longitude.to_string())
-            .arg("-lat")
-            .arg(latitude.to_string());
-    }
-    command
-}
-
-fn run_external_tiler(
-    asset_dir: &Path,
-    input_dir: &Path,
-    input_type: &str,
-    placement: &ModelPlacement,
-    external_tiler_jar: Option<&Path>,
-) -> Result<u64, String> {
-    let jar = external_tiler_jar.ok_or_else(|| {
-        "TILETOPIA_MAGO_JAR is not set, so there is no external tiler to run".to_string()
-    })?;
-
-    let output = mago_command(jar, input_dir, asset_dir, input_type, placement)
-        .output()
-        .map_err(|e| format!("could not run the external tiler: {e}"))?;
-
-    // mago writes a scratch directory beside the tiles and usually clears it
-    let _ = std::fs::remove_dir_all(asset_dir.join("temp"));
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr
-            .lines()
-            .rev()
-            .take(STDERR_LINES_IN_ERROR)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return Err(format!(
-            "the external tiler {}: {}",
-            output.status,
-            tail.join("\n")
-        ));
-    }
-
-    if !asset_dir.join("tileset.json").exists() {
-        return Err("tiler exited 0 but wrote no tileset.json".to_string());
-    }
-
-    let tiles = std::fs::read_dir(asset_dir.join("data"))
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .count() as u64
-        })
-        .unwrap_or(0);
-    Ok(tiles)
-}
-
 #[cfg(test)]
 mod tiler_overlap {
     use std::sync::{Condvar, Mutex};
@@ -1677,7 +1921,17 @@ mod tiler_overlap {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::ffi::OsStr;
+    use crate::elevation::TASK_MEMORY_BYTES;
+
+    fn run_into<'a>(output_dir: &'a Path, bundle_dir: &'a Path) -> TilingRun<'a> {
+        TilingRun {
+            output_dir,
+            bundle_dir,
+            external_tiler_jar: None,
+            memory_bytes: JOB_BUDGET_BYTES,
+            progress: TilingProgress::unreported(),
+        }
+    }
 
     const THREE_POINT_PLY: &str = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n\
         property float y\nproperty float z\nproperty uchar red\nproperty uchar green\n\
@@ -1722,8 +1976,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn two_jobs_never_tile_at_once() {
+    async fn most_tilers_at_once(tiling_memory_bytes: u64) -> usize {
         let dir = tempfile::tempdir().unwrap();
         // sqlite shared-cache memory databases answer concurrent writers with table locks
         let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("jobs.db").display());
@@ -1741,19 +1994,35 @@ pub(crate) mod tests {
             )),
             Arc::new(DemStore::new()),
             None,
+            tiling_memory_bytes,
         ));
-        let first = queue_with_point_cloud_job(&queue, dir.path()).await;
-        let second = queue_with_point_cloud_job(&queue, dir.path()).await;
-
-        tokio::join!(queue.run_job(first.clone()), queue.run_job(second.clone()));
-
-        for job in [first, second] {
-            let stored = db.get_job(job.id).await.unwrap().unwrap();
-            assert_eq!(stored.status, JobStatus::Done, "{:?}", stored.error);
+        let jobs = [
+            queue_with_point_cloud_job(&queue, dir.path()).await,
+            queue_with_point_cloud_job(&queue, dir.path()).await,
+        ];
+        let worker = Arc::clone(&queue).start().await;
+        for job in jobs {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let stored = db.get_job(job.id).await.unwrap().unwrap();
+                if stored.status == JobStatus::Done {
+                    break;
+                }
+                assert_ne!(stored.status, JobStatus::Failed, "{:?}", stored.error);
+                assert!(std::time::Instant::now() < deadline, "{:?}", stored.status);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
+        worker.abort();
         let counts = queue.tiler_overlap_probe.counts();
         assert_eq!(counts.entered, 2);
-        assert_eq!(counts.most_running, 1);
+        counts.most_running
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jobs_tile_at_once_only_while_their_memory_fits() {
+        assert_eq!(most_tilers_at_once(LEAST_JOB_MEMORY_BYTES).await, 1);
+        assert_eq!(most_tilers_at_once(4 * LEAST_JOB_MEMORY_BYTES).await, 2);
     }
 
     #[test]
@@ -1767,9 +2036,7 @@ pub(crate) mod tests {
         tile(
             &AssetType::Model,
             &dxf_job(&mesh, None),
-            &mesh_dir,
-            &bundle_dir,
-            None,
+            &run_into(&mesh_dir, &bundle_dir),
         )
         .unwrap();
         assert!(mesh_dir.join("tileset.json").exists());
@@ -1781,9 +2048,7 @@ pub(crate) mod tests {
             let error = tile(
                 &AssetType::Vector,
                 &dxf_job(&vector, None),
-                &vector_dir,
-                &bundle_dir,
-                None,
+                &run_into(&vector_dir, &bundle_dir),
             )
             .unwrap_err();
             assert!(matches!(error, AssetFailure::Server(_)), "{error:?}");
@@ -1791,79 +2056,6 @@ pub(crate) mod tests {
             assert!(error.contains("TILETOPIA_MAGO_JAR"), "{extension}: {error}");
             assert!(!vector_dir.join("tileset.json").exists(), "{extension}");
         }
-    }
-
-    fn argv(command: &Command) -> Vec<&OsStr> {
-        command.get_args().collect()
-    }
-
-    #[test]
-    fn mago_command_carries_crs_and_placement() {
-        let placement = ModelPlacement {
-            longitude: Some(10.0),
-            latitude: Some(20.0),
-            crs: Some("3857".to_string()),
-            units: None,
-        };
-        let command = mago_command(
-            Path::new("/opt/mago/mago-3d-tiler.jar"),
-            Path::new("/data/asset/input"),
-            Path::new("/data/asset"),
-            "obj",
-            &placement,
-        );
-
-        assert_eq!(command.get_program(), OsStr::new("java"));
-        assert_eq!(
-            argv(&command),
-            [
-                "-jar",
-                "/opt/mago/mago-3d-tiler.jar",
-                "-i",
-                "/data/asset/input",
-                "-o",
-                "/data/asset",
-                "-it",
-                "obj",
-                "-tv",
-                "1.1",
-                "-q",
-                "-c",
-                "3857",
-                "-lon",
-                "10",
-                "-lat",
-                "20",
-            ]
-        );
-    }
-
-    #[test]
-    fn mago_command_without_crs_or_placement_stops_after_quiet() {
-        let command = mago_command(
-            Path::new("/opt/mago/mago-3d-tiler.jar"),
-            Path::new("/data/asset/input"),
-            Path::new("/data/asset"),
-            "glb",
-            &ModelPlacement::default(),
-        );
-
-        assert_eq!(
-            argv(&command),
-            [
-                "-jar",
-                "/opt/mago/mago-3d-tiler.jar",
-                "-i",
-                "/data/asset/input",
-                "-o",
-                "/data/asset",
-                "-it",
-                "glb",
-                "-tv",
-                "1.1",
-                "-q",
-            ]
-        );
     }
 
     const Z_UP: Tiler = Tiler::Native {
@@ -1932,9 +2124,7 @@ pub(crate) mod tests {
         let error = tile(
             &AssetType::Model,
             &dxf_job(&input, None),
-            &asset_dir,
-            &bundle_dir,
-            None,
+            &run_into(&asset_dir, &bundle_dir),
         )
         .unwrap_err()
         .to_string();
@@ -1943,9 +2133,7 @@ pub(crate) mod tests {
         tile(
             &AssetType::Model,
             &dxf_job(&input, Some("millimetres")),
-            &asset_dir,
-            &bundle_dir,
-            None,
+            &run_into(&asset_dir, &bundle_dir),
         )
         .unwrap();
         let json = std::fs::read_to_string(asset_dir.join("tileset.json")).unwrap();
@@ -2147,7 +2335,7 @@ pub(crate) mod tests {
         let bundle_dir = dir.path().join("bundle");
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
-            tile(&AssetType::Model, &job, &tiled_dir, &bundle_dir, None)
+            tile(&AssetType::Model, &job, &run_into(&tiled_dir, &bundle_dir))
         })
         .await
         .unwrap()
@@ -2226,7 +2414,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let list = dir.path().join(MERGED_MODELS_FILE);
+        let list = dir.path().join(MERGED_FILES_LIST);
         std::fs::write(&list, r#"["first.obj", "second.obj"]"#).unwrap();
         let job = dxf_job(&list, None);
         let texture_bytes = texture.metadata().unwrap().len();
@@ -2297,7 +2485,13 @@ pub(crate) mod tests {
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
             let source = std::fs::read(&tiled_job.input_path).unwrap();
-            tile_ifc(&tiled_job, &tiled_dir, &source, true, batch_bytes)
+            tile_ifc(
+                &tiled_job,
+                &source,
+                true,
+                batch_bytes,
+                &run_into(&tiled_dir, &tiled_dir),
+            )
         })
         .await
         .unwrap()
@@ -2348,7 +2542,7 @@ pub(crate) mod tests {
         let bundle_dir = dir.path().join("bundle");
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
-            tile(&AssetType::Model, &job, &tiled_dir, &bundle_dir, None)
+            tile(&AssetType::Model, &job, &run_into(&tiled_dir, &bundle_dir))
                 .and_then(|_| Ok(element_store::finish_build(&tiled_dir, true)?))
         })
         .await
@@ -2400,9 +2594,10 @@ pub(crate) mod tests {
         let tiled_dirs = asset_dirs.clone();
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
-            tile_ifc(&job, &tiled_dirs[0], &source, true, JOB_BUDGET_BYTES)?;
-            tile_ifc(&job, &tiled_dirs[1], &source, true, one_element_bytes)?;
-            tile_ifc_in_pieces(&job, &tiled_dirs[2], source, 2, true)?;
+            let [one_read, batches, pieces] = tiled_dirs.each_ref().map(|dir| run_into(dir, dir));
+            tile_ifc(&job, &source, true, JOB_BUDGET_BYTES, &one_read)?;
+            tile_ifc(&job, &source, true, one_element_bytes, &batches)?;
+            tile_ifc_in_pieces(&job, source, 2, true, &pieces)?;
             for asset_dir in &tiled_dirs {
                 element_store::finish_build(asset_dir, true)?;
             }
@@ -2448,14 +2643,14 @@ pub(crate) mod tests {
             (&[200 * MEBIBYTE, MEBIBYTE], vec![0..1, 1..2]),
         ];
         for (piece_bytes, expected) in cases {
-            let waves = piece_waves(piece_bytes, 4);
+            let waves = piece_waves(piece_bytes, 4, TASK_MEMORY_BYTES);
             let ranges: Vec<std::ops::Range<usize>> =
                 waves.iter().map(|wave| wave.pieces.clone()).collect();
             assert_eq!(ranges, expected, "{piece_bytes:?}");
             for wave in &waves {
                 let peak: u64 = piece_bytes[wave.pieces.clone()]
                     .iter()
-                    .map(|bytes| bytes * IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE)
+                    .map(|bytes| bytes * MODEL_PEAK_PER_SOURCE_BYTE)
                     .sum();
                 assert!(
                     peak <= TASK_MEMORY_BYTES || wave.pieces.len() == 1,
@@ -2540,7 +2735,7 @@ pub(crate) mod tests {
         let input = dir.join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, epsg);
         let asset_dir = dir.join("asset");
-        tile_point_cloud(&input, &asset_dir, upload_crs).unwrap();
+        tile_point_cloud(&[input], upload_crs, &run_into(&asset_dir, &asset_dir)).unwrap();
         asset_dir
     }
 
@@ -2599,7 +2794,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, None);
-        let error = tile_point_cloud(&input, &dir.path().join("asset"), Some("utm32"))
+        let error = tile_point_cloud(&[input], Some("utm32"), &run_into(dir.path(), dir.path()))
             .unwrap_err()
             .to_string();
         assert!(error.contains("utm32"), "{error}");
@@ -2675,7 +2870,7 @@ pub(crate) mod tests {
         write_fixture_las(&input, None);
         let asset_dir = dir.path().join("asset");
 
-        let error = tile_point_cloud(&input, &asset_dir, None)
+        let error = tile_point_cloud(&[input], None, &run_into(&asset_dir, &asset_dir))
             .unwrap_err()
             .to_string();
 
@@ -2696,9 +2891,9 @@ pub(crate) mod tests {
         .unwrap();
 
         let error = tile_point_cloud(
-            &input,
-            &dir.path().join("asset"),
+            &[input],
             Some(UTM_32_NORTH_UPLOAD_CRS),
+            &run_into(dir.path(), dir.path()),
         )
         .unwrap_err()
         .to_string();
@@ -2758,7 +2953,12 @@ pub(crate) mod tests {
         .unwrap();
         let asset_dir = dir.path().join("asset");
 
-        tile_point_cloud_upload(&input, &asset_dir, &geocentric_placement()).unwrap();
+        tile_point_cloud_upload(
+            &input,
+            &geocentric_placement(),
+            &run_into(&asset_dir, &asset_dir),
+        )
+        .unwrap();
 
         assert!(asset_dir.join("tiles/root.pnts").exists());
         assert!(!asset_dir.join("tiles/root.glb").exists());
@@ -2777,7 +2977,7 @@ pub(crate) mod tests {
             units: None,
         };
 
-        tile_point_cloud_upload(&input, &asset_dir, &placement).unwrap();
+        tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir, &asset_dir)).unwrap();
 
         assert!(asset_dir.join("tiles/root.glb").exists());
         assert!(!asset_dir.join("tiles/root.pnts").exists());
@@ -2811,7 +3011,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let error = tile_point_cloud_upload(&input, &dir.path().join("asset"), &placement)
+        let error = tile_point_cloud_upload(&input, &placement, &run_into(dir.path(), dir.path()))
             .unwrap_err()
             .to_string();
 

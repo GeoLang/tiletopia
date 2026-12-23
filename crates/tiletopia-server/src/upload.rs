@@ -339,7 +339,7 @@ async fn store_upload(
     };
     if is_voxels {
         voxel_options
-            .write(upload_dir.path())
+            .write_beside(&input_path)
             .map_err(|_| server_error("could not store the voxel options"))?;
         let (netcdf_path, placement) = (input_path.clone(), placement.clone());
         tokio::task::spawn_blocking(move || {
@@ -401,7 +401,7 @@ async fn store_upload(
         return Err(discard(&asset_dir, server_error("could not record the new version")).await);
     }
 
-    let job_id = if tiles_on_upload(&asset.asset_type) {
+    let job_id = if !tiles_ready {
         let job = state
             .job_queue
             .submit(
@@ -765,17 +765,6 @@ async fn read_degrees(
         .map_err(|_| bad_request(format!("{name} is not a number: {text}")))
 }
 
-pub(crate) fn tiles_on_upload(asset_type: &AssetType) -> bool {
-    matches!(
-        asset_type,
-        AssetType::PointCloud
-            | AssetType::Model
-            | AssetType::Vector
-            | AssetType::Terrain
-            | AssetType::Voxels
-    )
-}
-
 pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
     let ext = lowercase_extension(Path::new(name));
     match ext.as_str() {
@@ -1089,16 +1078,5 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
-    }
-
-    #[test]
-    fn everything_but_imagery_and_czml_tiles_on_upload() {
-        assert!(tiles_on_upload(&AssetType::PointCloud));
-        assert!(tiles_on_upload(&AssetType::Model));
-        assert!(tiles_on_upload(&AssetType::Vector));
-        assert!(tiles_on_upload(&AssetType::Terrain));
-        assert!(tiles_on_upload(&AssetType::Voxels));
-        assert!(!tiles_on_upload(&AssetType::Imagery));
-        assert!(!tiles_on_upload(&AssetType::Czml));
     }
 }

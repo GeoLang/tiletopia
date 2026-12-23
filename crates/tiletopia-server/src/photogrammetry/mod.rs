@@ -8,6 +8,7 @@ use std::path::Path;
 
 use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
+use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +16,7 @@ use crate::db::JobRecord;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::upload::MAX_UPLOAD_BYTES;
 
+pub(crate) use node_odm::RECONSTRUCTED_FRACTION;
 pub use node_odm::{NODE_ODM_URL_ENV, NodeOdm, TIMEOUT_ENV};
 pub(crate) use photo_set::check_photo_set;
 
@@ -109,9 +111,9 @@ pub fn is_photo_set(input_path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(PHOTO_SET_EXTENSION))
 }
 
-fn stop_if_deleted(cancellation: &CancellationToken) -> Result<(), String> {
+fn stop_if_cancelled(cancellation: &CancellationToken) -> Result<(), String> {
     if cancellation.is_cancelled() {
-        return Err(DELETED_ASSET_ERROR.to_string());
+        return Err(TilingStopped.to_string());
     }
     Ok(())
 }
@@ -124,7 +126,7 @@ pub(crate) fn download_reconstruction(
     photo_transfer_slot: OwnedSemaphorePermit,
     report_progress: &dyn Fn(f64),
 ) -> Result<(), String> {
-    stop_if_deleted(cancellation)?;
+    stop_if_cancelled(cancellation)?;
     let work_dir = asset_dir.join(RECONSTRUCTION_DIR);
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir)
@@ -146,31 +148,34 @@ pub(crate) fn download_reconstruction(
 pub(crate) fn tile_reconstruction(
     job: &JobRecord,
     asset_dir: &Path,
+    output_dir: &Path,
     cancellation: &CancellationToken,
+    progress: &TilingProgress<'_>,
 ) -> Result<u64, String> {
     let work_dir = asset_dir.join(RECONSTRUCTION_DIR);
-    let outcome = stop_if_deleted(cancellation)
-        .and_then(|()| tile_downloaded_result(job, asset_dir, &work_dir, cancellation));
+    let outcome = stop_if_cancelled(cancellation)
+        .and_then(|()| tile_downloaded_result(job, output_dir, &work_dir, cancellation, progress));
     let _ = std::fs::remove_dir_all(&work_dir);
     outcome
 }
 
 fn tile_downloaded_result(
     job: &JobRecord,
-    asset_dir: &Path,
+    output_dir: &Path,
     work_dir: &Path,
     cancellation: &CancellationToken,
+    progress: &TilingProgress<'_>,
 ) -> Result<u64, String> {
     let result_zip = work_dir.join(RESULT_ZIP);
     extract_reconstruction(&result_zip, work_dir, cancellation)?;
     std::fs::remove_file(&result_zip)
         .map_err(|e| format!("could not remove {}: {e}", result_zip.display()))?;
 
-    stop_if_deleted(cancellation)?;
+    stop_if_cancelled(cancellation)?;
     let texturing_dir = work_dir.join(TEXTURING_DIR);
     shrink_texture_pages(&texturing_dir)?;
 
-    stop_if_deleted(cancellation)?;
+    stop_if_cancelled(cancellation)?;
     let coords_path = work_dir.join(COORDS_FILE);
     let coords = std::fs::read_to_string(coords_path)
         .map_err(|e| format!("ODM wrote no {COORDS_FILE}, so the model has no placement: {e}"))?;
@@ -205,9 +210,11 @@ fn tile_downloaded_result(
         texture_compression: job.texture_compression,
         ..Default::default()
     };
-    stop_if_deleted(cancellation)?;
-    let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)
-        .map_err(|e| e.to_string())?;
+    stop_if_cancelled(cancellation)?;
+    let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+        &meshes, output_dir, &config, progress,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(stats.tile_count as u64)
 }
 
@@ -243,7 +250,7 @@ fn extract_reconstruction(
         if !is_kept_result(&path) {
             continue;
         }
-        stop_if_deleted(cancellation)?;
+        stop_if_cancelled(cancellation)?;
         let target = work_dir.join(&path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -352,7 +359,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error, DELETED_ASSET_ERROR);
+        assert_eq!(error, TilingStopped.to_string());
         assert!(!asset_dir.exists());
     }
 

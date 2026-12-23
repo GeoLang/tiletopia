@@ -45,6 +45,8 @@ resources:
 
 env:
   RUST_LOG: "info,tiletopia=debug"
+  # tiletopia sizes its tiling jobs by this, set it with resources.limits.memory
+  TILETOPIA_MEMORY_LIMIT_MIB: "2048"
 
 nodeSelector: {}
 tolerations: []

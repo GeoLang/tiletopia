@@ -8,6 +8,7 @@ use crate::glb_writer::{
     self, EdgeVisibility, GlbMesh, InstancedMesh, MeshCompression, MetadataProperty,
     MetadataValues, TextureData, TileMetadata,
 };
+use crate::tiling_progress::{TilingProgress, TilingSteps};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use image::GenericImageView;
 use serde::{Deserialize, Serialize};
@@ -221,6 +222,15 @@ pub fn tile_meshes(
     output_dir: &Path,
     config: &MeshTilingConfig,
 ) -> io::Result<MeshTilingStats> {
+    tile_meshes_with_progress(meshes, output_dir, config, &TilingProgress::unreported())
+}
+
+pub fn tile_meshes_with_progress(
+    meshes: &[MeshData],
+    output_dir: &Path,
+    config: &MeshTilingConfig,
+    progress: &TilingProgress<'_>,
+) -> io::Result<MeshTilingStats> {
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
     let write_tile = |filename: &str, mesh: &GlbMesh| {
@@ -230,7 +240,7 @@ pub fn tile_meshes(
             &tiles_dir.join(filename),
         )
     };
-    let root = write_mesh_tiles(meshes, &write_tile, config)?;
+    let root = write_mesh_tiles(meshes, &write_tile, config, progress)?;
 
     let tileset = generate_mesh_tileset(&root, config);
     let mut tileset_file =
@@ -263,7 +273,7 @@ pub fn tile_meshes_in_memory(
         glb_by_uri.borrow_mut().insert(tile_uri(filename), glb);
         Ok(())
     };
-    let root = write_mesh_tiles(meshes, &write_tile, config)?;
+    let root = write_mesh_tiles(meshes, &write_tile, config, &TilingProgress::unreported())?;
     Ok(MeshTilesInMemory {
         tileset: generate_mesh_tileset(&root, config),
         glb_by_uri: glb_by_uri.into_inner(),
@@ -299,7 +309,11 @@ impl MeshBatchTiles {
         }
     }
 
-    pub fn write_batch(&mut self, meshes: &[MeshData]) -> io::Result<()> {
+    pub fn write_batch(
+        &mut self,
+        meshes: &[MeshData],
+        progress: &TilingProgress<'_>,
+    ) -> io::Result<()> {
         let index = self.children.len();
         let batch_dir = self
             .output_dir
@@ -307,7 +321,7 @@ impl MeshBatchTiles {
             .join(index.to_string());
         let mut child_config = self.config.clone();
         child_config.root_transform = None;
-        let stats = tile_meshes(meshes, &batch_dir, &child_config)?;
+        let stats = tile_meshes_with_progress(meshes, &batch_dir, &child_config, progress)?;
         let tileset_path = batch_dir.join("tileset.json");
         let tileset: Tileset =
             serde_json::from_reader(io::BufReader::new(std::fs::File::open(&tileset_path)?))
@@ -454,8 +468,11 @@ fn write_mesh_tiles(
     meshes: &[MeshData],
     write_tile: &WriteTile<'_>,
     config: &MeshTilingConfig,
+    progress: &TilingProgress<'_>,
 ) -> io::Result<WrittenMeshTile> {
     let groups = material_groups(meshes, config);
+    let triangle_count: usize = groups.iter().map(|group| group.indices.len() / 3).sum();
+    let tiled_triangles = progress.steps(triangle_count.max(1));
     let tilers: Vec<GroupTiler> = groups
         .iter()
         .map(|group| {
@@ -475,6 +492,7 @@ fn write_mesh_tiles(
                     .collect(),
                 write_tile,
                 config,
+                tiled_triangles: &tiled_triangles,
             }
         })
         .collect();
@@ -978,6 +996,7 @@ struct GroupTiler<'a> {
     simplification_positions: Vec<[f32; 3]>,
     write_tile: &'a WriteTile<'a>,
     config: &'a MeshTilingConfig,
+    tiled_triangles: &'a TilingSteps<'a>,
 }
 
 #[derive(Clone)]
@@ -1237,6 +1256,7 @@ impl<'a> GroupTiler<'a> {
             .count();
         let rest = content.split_off(content_count);
         let content_uri = self.write_content(&content, path)?;
+        self.tiled_triangles.finish(total_triangles(&content))?;
         // cesium leaves the children unloaded while this tile's error is small on screen, and the largest element they hold is what goes missing
         let geometric_error = geometric_error_for(&rest[0].bounds);
 
@@ -1435,10 +1455,12 @@ impl<'a> GroupTiler<'a> {
         bounds: Aabb,
         path: &NodePath,
     ) -> io::Result<WrittenMeshTile> {
+        let content_uri = self.write_content(parts, path)?;
+        self.tiled_triangles.finish(total_triangles(parts))?;
         Ok(WrittenMeshTile {
             bounds,
             geometric_error: 0.0,
-            content_uri: self.write_content(parts, path)?,
+            content_uri,
             content_triangle_count: total_triangles(parts),
             children: Vec::new(),
             refine: Refine::Replace,

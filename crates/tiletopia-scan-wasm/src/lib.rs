@@ -11,6 +11,7 @@ use tiletopia_core::crs::{
 };
 use tiletopia_core::point_cloud_tiler::{CloudPoint, PlacedTile, PointCloud, TiledPointCloud};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::crs_detect::{
     DetectedCrs, detect_crs_from_las_header, point_cloud_route_to_ecef,
 };
@@ -298,7 +299,8 @@ impl Scan {
             None => (None, None),
         };
 
-        let tiled = TiledPointCloud::new(cloud);
+        let tiled = TiledPointCloud::new(cloud, &TilingProgress::unreported())
+            .expect("unreported progress never stops the tiling");
         let mut points_by_class = BTreeMap::new();
         for point in tiled.cloud().points() {
             *points_by_class.entry(point.classification).or_default() += 1;
@@ -504,7 +506,11 @@ impl Preview {
     }
 
     fn take_placed(&mut self) -> Option<PlacedPreview> {
-        let tiled = TiledPointCloud::new(std::mem::take(&mut self.points));
+        let tiled = TiledPointCloud::new(
+            std::mem::take(&mut self.points),
+            &TilingProgress::unreported(),
+        )
+        .expect("unreported progress never stops the tiling");
         let placement = self.placement.get_or_insert_with(|| {
             let ground = ground_of(&tiled);
             self.source

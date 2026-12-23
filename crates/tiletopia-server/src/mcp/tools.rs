@@ -668,7 +668,7 @@ impl TiletopiaTools {
     }
 
     #[tool(
-        description = "Read one tiling job: status (queued, running, done or failed), progress from 0 to 1, tiles written and error.",
+        description = "Read one tiling job: status (queued, running, done, failed or cancelled), progress from 0 to 1, tiles written and error.",
         annotations(title = "Get job", read_only_hint = true, open_world_hint = false)
     )]
     async fn get_job(

@@ -343,6 +343,9 @@ pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::Global
     )
 }
 
+// what a server in a 1 GiB container has for its tiling jobs
+const TILING_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 / 3;
+
 async fn build_state_with_account_limits(
     analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines,
     external_tiler_jar: Option<std::path::PathBuf>,
@@ -399,6 +402,7 @@ async fn build_state_with_account_limits(
         Arc::clone(&webhooks),
         Arc::clone(&elevation_store),
         ids_check.clone(),
+        TILING_MEMORY_BYTES,
     ));
 
     let export_engine = Arc::new(tiletopia_server::export::ExportEngine::new());

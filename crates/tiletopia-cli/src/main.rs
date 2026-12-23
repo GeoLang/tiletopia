@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tiletopia_core::tiling_progress::TilingProgress;
 
 #[derive(Parser)]
 #[command(
@@ -155,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
                     latitude,
                     u64::MAX,
                     &output,
+                    &TilingProgress::unreported(),
                 )?;
                 tracing::info!("Done! {tiles} tiles");
                 return Ok(());
@@ -177,7 +179,11 @@ async fn main() -> anyhow::Result<()> {
             let scan =
                 tiletopia_ingest::read_located_point_cloud(&input, fallback_source_epsg, u64::MAX)?;
             tracing::info!("Read {} points", scan.cloud.points().len());
-            let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, &output)?;
+            let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
+                scan,
+                &output,
+                &TilingProgress::unreported(),
+            )?;
             tracing::info!("Done! {tiles} tiles");
         }
 
@@ -245,6 +251,9 @@ async fn main() -> anyhow::Result<()> {
             ));
             Arc::clone(&webhooks).start();
 
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            tiletopia_server::job_schedule::return_large_buffers_when_freed();
+
             let elevation_store = Arc::new(tiletopia_server::elevation::DemStore::new());
 
             let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
@@ -256,14 +265,18 @@ async fn main() -> anyhow::Result<()> {
                 Arc::clone(&webhooks),
                 Arc::clone(&elevation_store),
                 ids_check.clone(),
+                tiletopia_server::job_schedule::tiling_memory_from_env()
+                    .map_err(anyhow::Error::msg)?,
             ));
             let interrupted_jobs = job_queue
-                .fail_interrupted_jobs()
+                .recover_interrupted_jobs()
                 .await
-                .expect("failed to fail the interrupted jobs");
-            if interrupted_jobs > 0 {
+                .expect("failed to recover the interrupted jobs");
+            if interrupted_jobs.requeued + interrupted_jobs.failed > 0 {
                 tracing::warn!(
-                    "{interrupted_jobs} jobs were running when the server stopped, they are now failed"
+                    "of the jobs that were running when the server stopped, {} are queued again and {} failed",
+                    interrupted_jobs.requeued,
+                    interrupted_jobs.failed
                 );
             }
             let interrupted_reports =

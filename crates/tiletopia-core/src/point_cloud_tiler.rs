@@ -1,5 +1,6 @@
 use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::crs::{PointCloudRoute, ReprojError};
+use crate::tiling_progress::{TilingProgress, TilingSteps, TilingStopped};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use rayon::prelude::*;
 use std::collections::TryReserveError;
@@ -133,15 +134,19 @@ fn point_tile_geometric_error(bounds: &Aabb) -> f64 {
 }
 
 impl TiledPointCloud {
-    pub fn new(mut cloud: PointCloud) -> TiledPointCloud {
+    pub fn new(
+        mut cloud: PointCloud,
+        progress: &TilingProgress<'_>,
+    ) -> Result<TiledPointCloud, TilingStopped> {
         let has_color = cloud.points.iter().any(|point| point.color != [0; 3]);
         let bounds = OffsetBox::around(&cloud.points);
-        let root = sort_into_tiles(&mut cloud.points, 0, bounds, String::new());
-        TiledPointCloud {
+        let sorted_points = progress.steps(cloud.points.len().max(1));
+        let root = sort_into_tiles(&mut cloud.points, 0, bounds, String::new(), &sorted_points)?;
+        Ok(TiledPointCloud {
             cloud,
             has_color,
             root,
-        }
+        })
     }
 
     pub fn cloud(&self) -> &PointCloud {
@@ -307,22 +312,25 @@ fn sort_into_tiles(
     start: usize,
     bounds: OffsetBox,
     octant_path: String,
-) -> PointTile {
+    sorted_points: &TilingSteps<'_>,
+) -> Result<PointTile, TilingStopped> {
     const POINTS_PER_TILE: usize = 20_000;
     const LEAST_STRIDE: usize = 8;
     const DEEPEST_LEVEL: usize = 20;
 
     let is_leaf = points.len() <= POINTS_PER_TILE || octant_path.len() == DEEPEST_LEVEL;
     if is_leaf {
-        return PointTile {
+        sorted_points.finish(points.len())?;
+        return Ok(PointTile {
             octant_path,
             points: start..start + points.len(),
             children: Vec::new(),
-        };
+        });
     }
 
     let stride = LEAST_STRIDE.max(points.len() / POINTS_PER_TILE);
     let shown_here = points.len().div_ceil(stride);
+    sorted_points.finish(shown_here)?;
     for index in 0..shown_here {
         points.swap(index, index * stride);
     }
@@ -355,15 +363,21 @@ fn sort_into_tiles(
         .into_par_iter()
         .map(|(octant, part_start, part)| {
             let child_path = format!("{octant_path}{octant}");
-            sort_into_tiles(part, part_start, bounds.octant(octant), child_path)
+            sort_into_tiles(
+                part,
+                part_start,
+                bounds.octant(octant),
+                child_path,
+                sorted_points,
+            )
         })
-        .collect();
+        .collect::<Result<Vec<PointTile>, TilingStopped>>()?;
 
-    PointTile {
+    Ok(PointTile {
         octant_path,
         points: start..start + shown_here,
         children,
-    }
+    })
 }
 
 fn move_below_to_front(points: &mut [CloudPoint], axis: usize, middle: f32) -> usize {
@@ -377,7 +391,11 @@ fn move_below_to_front(points: &mut [CloudPoint], axis: usize, middle: f32) -> u
     below
 }
 
-pub fn tile_point_cloud(located: LocatedPointCloud, output_dir: &Path) -> io::Result<usize> {
+pub fn tile_point_cloud(
+    located: LocatedPointCloud,
+    output_dir: &Path,
+    progress: &TilingProgress<'_>,
+) -> io::Result<usize> {
     let LocatedPointCloud { cloud, to_earth } = located;
     if cloud.points.is_empty() {
         return Err(io::Error::new(
@@ -385,10 +403,11 @@ pub fn tile_point_cloud(located: LocatedPointCloud, output_dir: &Path) -> io::Re
             "the point cloud has no points",
         ));
     }
-    let tiled = TiledPointCloud::new(cloud);
+    let tiled = TiledPointCloud::new(cloud, &progress.part(0.0..0.3))?;
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
     let tiles = tiled.tiles();
+    let written_tiles = progress.part(0.3..1.0).steps(tiles.len());
     let bounds = tiles
         .par_iter()
         .map(|tile| {
@@ -396,6 +415,7 @@ pub fn tile_point_cloud(located: LocatedPointCloud, output_dir: &Path) -> io::Re
                 .placed(tile, |position| to_earth.apply(position), Aabb::center)
                 .map_err(io::Error::other)?;
             std::fs::write(tiles_dir.join(tile.file_name()), content)?;
+            written_tiles.finish(1)?;
             Ok(bounds)
         })
         .collect::<io::Result<Vec<Aabb>>>()?;

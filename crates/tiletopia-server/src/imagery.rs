@@ -35,6 +35,9 @@ use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
 use tiletopia_ingest::crs_detect::{geo_key, geo_keys_epsg, parse_epsg_code};
 use uuid::Uuid;
 
+mod mosaic;
+pub(crate) use mosaic::{MOST_MERGED_RASTERS, merge_rasters};
+
 use crate::analysis_tiles::{
     CHUNK_BUDGET_BYTES, MAX_ZOOM, MERCATOR_MAX_LAT, WEB_MERCATOR_EXTENT, mercator_x, mercator_y,
 };
@@ -126,18 +129,36 @@ struct BandLayout {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ImageryManifest {
+struct PlacedCog {
     cog_file: String,
     epsg: u32,
     origin_x: f64,
     origin_y: f64,
     resolution: f64,
+    bounds_degrees: [f64; 4],
+    mercator_resolution: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ImageryManifest {
+    // the first file that covers a pixel paints it
+    cogs: Vec<PlacedCog>,
+    sample_format: String,
     bands: BandLayout,
     value_low: f64,
     value_high: f64,
     pub(crate) bounds_degrees: [f64; 4],
-    mercator_resolution: f64,
     pub(crate) max_zoom: u8,
+}
+
+fn mercator_footprint(bounds_degrees: [f64; 4]) -> Bbox {
+    let [west, south, east, north] = bounds_degrees;
+    Bbox::new(
+        mercator_x(west),
+        mercator_y(south.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)),
+        mercator_x(east),
+        mercator_y(north.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)),
+    )
 }
 
 impl ImageryManifest {
@@ -147,13 +168,7 @@ impl ImageryManifest {
     }
 
     pub(crate) fn mercator_footprint(&self) -> Bbox {
-        let [west, south, east, north] = self.bounds_degrees;
-        Bbox::new(
-            mercator_x(west),
-            mercator_y(south.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)),
-            mercator_x(east),
-            mercator_y(north.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)),
-        )
+        mercator_footprint(self.bounds_degrees)
     }
 }
 
@@ -1322,22 +1337,30 @@ fn write_manifest(
     let (value_low, value_high) = value_range(&reader, format, &bands.color_bands)?;
     let extent = mercator_extent(georeference, cols, rows)?;
     let manifest = ImageryManifest {
-        cog_file,
-        epsg: georeference.epsg,
-        origin_x: georeference.grid.origin_x,
-        origin_y: georeference.grid.origin_y,
-        resolution,
+        cogs: vec![PlacedCog {
+            cog_file,
+            epsg: georeference.epsg,
+            origin_x: georeference.grid.origin_x,
+            origin_y: georeference.grid.origin_y,
+            resolution,
+            bounds_degrees: extent.bounds_degrees,
+            mercator_resolution: extent.resolution,
+        }],
+        sample_format: format!("{format:?}"),
         bands,
         value_low,
         value_high,
         bounds_degrees: extent.bounds_degrees,
-        mercator_resolution: extent.resolution,
         max_zoom: max_zoom(extent.resolution),
     };
     open_layer(asset_dir, manifest.clone())
         .map_err(|e| format!("EPSG:{} cannot be tiled: {e}", georeference.epsg))?;
+    store_manifest(asset_dir, &manifest)
+}
+
+fn store_manifest(asset_dir: &FilePath, manifest: &ImageryManifest) -> Result<(), String> {
     std::fs::create_dir_all(asset_dir.join("imagery")).map_err(|e| e.to_string())?;
-    let json = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
     std::fs::write(asset_dir.join(MANIFEST_FILE), json).map_err(|e| e.to_string())
 }
 
@@ -1547,14 +1570,119 @@ fn level_for(levels: &[LevelScale], resolution: f64) -> LevelScale {
         .unwrap_or(levels[0])
 }
 
-struct ImageryCogSource {
-    reader: Arc<CogReader<File>>,
+struct OpenCog {
+    reader: CogReader<File>,
     levels: Vec<LevelScale>,
-    bands: u16,
     origin_x: f64,
     origin_y: f64,
     resolution: f64,
+}
+
+impl OpenCog {
+    fn open(asset_dir: &FilePath, placed: &PlacedCog) -> geoplumb::Result<Self> {
+        let path = asset_dir.join(&placed.cog_file);
+        let file = File::open(&path)
+            .map_err(|e| geoplumb::Error::Source(format!("{}: {e}", path.display())))?;
+        let reader = CogReader::open(file)?;
+        Ok(Self {
+            levels: level_scales(&reader, placed.resolution),
+            reader,
+            origin_x: placed.origin_x,
+            origin_y: placed.origin_y,
+            resolution: placed.resolution,
+        })
+    }
+
+    fn extent(&self) -> Bbox {
+        let base = &self.reader.levels()[0];
+        Bbox::new(
+            self.origin_x,
+            self.origin_y - base.height as f64 * self.resolution,
+            self.origin_x + base.width as f64 * self.resolution,
+            self.origin_y,
+        )
+    }
+}
+
+struct ImageryCogSource {
+    // every file has this CRS and these bands
+    cogs: Arc<Vec<OpenCog>>,
+    bands: BandLayout,
+    band_count: u16,
+    extent: Bbox,
+    resolution: f64,
     crs: Crs,
+}
+
+fn read_first_cover(
+    cogs: &[OpenCog],
+    bands: &BandLayout,
+    req: &WindowReq,
+    crs: &Crs,
+) -> geoplumb::Result<RasterChunk> {
+    let mut covering = cogs
+        .iter()
+        .filter(|cog| cog.extent().intersects(&req.bbox))
+        .peekable();
+    // geoplumb asks for windows past every file too, and any file answers those with NaN
+    let first = covering.next().unwrap_or(&cogs[0]);
+    let read = |cog: &OpenCog| {
+        let level = level_for(&cog.levels, req.resolution);
+        let origin = (cog.origin_x, cog.origin_y);
+        read_cog_chunk(&cog.reader, level, origin, req, crs.clone())
+    };
+    let merged = read(first)?;
+    if covering.peek().is_none() {
+        return Ok(merged);
+    }
+
+    let planes_of = |chunk: &RasterChunk| -> geoplumb::Result<Vec<Vec<f64>>> {
+        chunk
+            .bands
+            .bands()
+            .iter()
+            .map(|band| Ok(band.to_raster()?.data().to_vec()))
+            .collect()
+    };
+    let is_missing = |planes: &[Vec<f64>], pixel: usize| {
+        let has_no_color = bands
+            .color_bands
+            .iter()
+            .all(|&band| planes[band][pixel].is_nan());
+        has_no_color
+            || bands
+                .alpha_band
+                .is_some_and(|band| planes[band][pixel] == 0.0)
+    };
+    let mut planes = planes_of(&merged)?;
+    let mut missing: Vec<usize> = (0..planes[0].len())
+        .filter(|&pixel| is_missing(&planes, pixel))
+        .collect();
+    for cog in covering {
+        if missing.is_empty() {
+            break;
+        }
+        let below = planes_of(&read(cog)?)?;
+        missing.retain(|&pixel| {
+            if is_missing(&below, pixel) {
+                return true;
+            }
+            for (plane, below) in planes.iter_mut().zip(&below) {
+                plane[pixel] = below[pixel];
+            }
+            false
+        });
+    }
+    let cols = (req.bbox.width() / req.resolution).round() as usize;
+    let rows = (req.bbox.height() / req.resolution).round() as usize;
+    let rasters = planes
+        .into_iter()
+        .map(|plane| Raster::from_vec(cols, rows, plane, req.resolution, f64::NAN))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RasterChunk {
+        bands: RasterBands::from_rasters(rasters)?,
+        ..merged
+    })
 }
 
 fn read_cog_chunk(
@@ -1636,12 +1764,22 @@ fn read_cog_chunk(
 impl Source for ImageryCogSource {
     fn identity(&self) -> String {
         let mut digest = Sha256::new();
-        digest.update(format!("{:?}", self.reader.levels()).as_bytes());
+        for cog in self.cogs.iter() {
+            digest.update(
+                format!(
+                    "{:?} {:?} {:?} {:?}",
+                    cog.origin_x,
+                    cog.origin_y,
+                    cog.resolution,
+                    cog.reader.levels()
+                )
+                .as_bytes(),
+            );
+        }
         format!(
-            "ImageryCogSource crs={} origin_x={:?} origin_y={:?} resolution={:?} layout={}",
+            "ImageryCogSource crs={} extent={:?} resolution={:?} layout={}",
             self.crs,
-            self.origin_x,
-            self.origin_y,
+            self.extent,
             self.resolution,
             to_hex(&digest.finalize())
         )
@@ -1650,7 +1788,7 @@ impl Source for ImageryCogSource {
     fn constraint(&self) -> Constraint {
         Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
             dtypes: SetField::one(BandDtypes::from(Dtype::F64)),
-            bands: SetField::one(self.bands),
+            bands: SetField::one(self.band_count),
             crs: SetField::one(self.crs.clone()),
             resolution: ResRange::at_least(self.resolution),
             chunk_px: SetField::Any,
@@ -1661,8 +1799,8 @@ impl Source for ImageryCogSource {
 
     fn grid(&self) -> GridSpec {
         GridSpec {
-            origin_x: self.origin_x,
-            origin_y: self.origin_y,
+            origin_x: self.extent.min_x,
+            origin_y: self.extent.max_y,
             base_resolution: self.resolution,
             chunk_px: 256,
             chunk_px_halving_levels: 0,
@@ -1670,24 +1808,17 @@ impl Source for ImageryCogSource {
     }
 
     fn extent(&self) -> Option<Bbox> {
-        let base = &self.reader.levels()[0];
-        Some(Bbox::new(
-            self.origin_x,
-            self.origin_y - base.height as f64 * self.resolution,
-            self.origin_x + base.width as f64 * self.resolution,
-            self.origin_y,
-        ))
+        Some(self.extent)
     }
 
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
-        let reader = Arc::clone(&self.reader);
-        let level = level_for(&self.levels, req.resolution);
-        let origin = (self.origin_x, self.origin_y);
+        let cogs = Arc::clone(&self.cogs);
+        let bands = self.bands.clone();
         let crs = self.crs.clone();
         let req = *req;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                read_cog_chunk(&reader, level, origin, &req, crs).map(Chunk::Raster)
+                read_first_cover(&cogs, &bands, &req, &crs).map(Chunk::Raster)
             })
             .await
             .expect("imagery read task panicked")
@@ -1823,43 +1954,64 @@ impl Transform for FootprintReproject {
     }
 }
 
+struct LayerOfOneCrs {
+    node: NodeId,
+    footprint: Bbox,
+}
+
 struct ImageryLayer {
     engine: Engine,
-    node: NodeId,
+    layers: Vec<LayerOfOneCrs>,
     manifest: ImageryManifest,
 }
 
 fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Result<ImageryLayer> {
-    let path = asset_dir.join(&manifest.cog_file);
-    let file = File::open(&path)
-        .map_err(|e| geoplumb::Error::Source(format!("{}: {e}", path.display())))?;
-    let reader = CogReader::open(file)?;
-    let levels = level_scales(&reader, manifest.resolution);
-    let samples = reader.levels()[0].samples;
-    let bands = u16::try_from(samples)
-        .map_err(|_| geoplumb::Error::Source(format!("{samples} bands is too many")))?;
-    let source = ImageryCogSource {
-        reader: Arc::new(reader),
-        levels,
-        bands,
-        origin_x: manifest.origin_x,
-        origin_y: manifest.origin_y,
-        resolution: manifest.resolution,
-        crs: Crs::from_epsg(manifest.epsg)?,
-    };
     let mut graph = Graph::new();
-    let cog = graph.add_source(Box::new(source));
-    let node = graph.add_transform(
-        cog,
-        Box::new(FootprintReproject {
-            reproject: Reproject::new(Crs::web_mercator()),
-            footprint: manifest.mercator_footprint(),
-            mercator_resolution: manifest.mercator_resolution,
-        }),
-    );
+    let mut layers = Vec::new();
+    for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
+        let open = cogs
+            .iter()
+            .map(|placed| OpenCog::open(asset_dir, placed))
+            .collect::<geoplumb::Result<Vec<_>>>()?;
+        let samples = open[0].reader.levels()[0].samples;
+        let band_count = u16::try_from(samples)
+            .map_err(|_| geoplumb::Error::Source(format!("{samples} bands is too many")))?;
+        let extent = open
+            .iter()
+            .map(OpenCog::extent)
+            .reduce(|left, right| left.union(&right))
+            .expect("every CRS has a file");
+        let footprint = cogs
+            .iter()
+            .map(|placed| mercator_footprint(placed.bounds_degrees))
+            .reduce(|left, right| left.union(&right))
+            .expect("every CRS has a file");
+        let finest = |of: fn(&PlacedCog) -> f64| {
+            cogs.iter()
+                .map(|placed| of(placed))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let source = graph.add_source(Box::new(ImageryCogSource {
+            cogs: Arc::new(open),
+            bands: manifest.bands.clone(),
+            band_count,
+            extent,
+            resolution: finest(|placed| placed.resolution),
+            crs: Crs::from_epsg(cogs[0].epsg)?,
+        }));
+        let node = graph.add_transform(
+            source,
+            Box::new(FootprintReproject {
+                reproject: Reproject::new(Crs::web_mercator()),
+                footprint,
+                mercator_resolution: finest(|placed| placed.mercator_resolution),
+            }),
+        );
+        layers.push(LayerOfOneCrs { node, footprint });
+    }
     Ok(ImageryLayer {
         engine: Engine::new(graph, CHUNK_BUDGET_BYTES)?,
-        node,
+        layers,
         manifest,
     })
 }
@@ -1932,7 +2084,7 @@ fn encode_png(image: &RgbaImage) -> Vec<u8> {
     buffer.into_inner()
 }
 
-fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Result<Vec<u8>> {
+fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Result<RgbaImage> {
     let bands = &manifest.bands;
     let raster = |band: usize| {
         let missing = geoplumb::Error::Kind("raster with the manifest's bands");
@@ -1961,16 +2113,20 @@ fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Resu
             _ => Rgba([first, first, first, opacity]),
         };
     }
-    Ok(encode_png(&image))
+    Ok(image)
 }
 
-async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Vec<u8>> {
+async fn render_layer(
+    layer: &ImageryLayer,
+    of_one_crs: &LayerOfOneCrs,
+    tile: XyzTile,
+) -> geoplumb::Result<Option<RgbaImage>> {
     let tile_bbox = tile.bbox();
     let resolution = tile.resolution();
     // bilinear resampling reads one pixel past the footprint edge
-    let footprint = layer.manifest.mercator_footprint().expand(resolution);
+    let footprint = of_one_crs.footprint.expand(resolution);
     if !tile_bbox.intersects(&footprint) {
-        return Ok(encode_png(&RgbaImage::new(TILE_PX as u32, TILE_PX as u32)));
+        return Ok(None);
     }
     let clipped = Bbox::new(
         tile_bbox.min_x.max(footprint.min_x),
@@ -1981,7 +2137,7 @@ async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Resul
     let pulled = layer
         .engine
         .pull(
-            layer.node,
+            of_one_crs.node,
             WindowReq {
                 bbox: clipped,
                 resolution,
@@ -1989,9 +2145,24 @@ async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Resul
             },
         )
         .await?;
-    let value_kinds = &layer.engine.caps(layer.node).raster().value_kinds;
+    let value_kinds = &layer.engine.caps(of_one_crs.node).raster().value_kinds;
     let chunk = resample_to_grid(pulled.raster()?, &tile_bbox, TILE_PX, TILE_PX, value_kinds)?;
-    paint_tile(&chunk, &layer.manifest)
+    paint_tile(&chunk, &layer.manifest).map(Some)
+}
+
+async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Vec<u8>> {
+    let mut image = RgbaImage::new(TILE_PX as u32, TILE_PX as u32);
+    for of_one_crs in &layer.layers {
+        let Some(below) = render_layer(layer, of_one_crs, tile).await? else {
+            continue;
+        };
+        for (pixel, below) in image.pixels_mut().zip(below.pixels()) {
+            if pixel.0[3] == 0 {
+                *pixel = *below;
+            }
+        }
+    }
+    Ok(encode_png(&image))
 }
 
 pub(crate) fn no_imagery(id: Uuid) -> Response {
@@ -2275,21 +2446,24 @@ mod tests {
 
     #[test]
     fn the_cog_source_extent_is_its_base_level_in_the_source_crs() {
-        let reader = CogReader::open(File::open(gdal_fixture()).unwrap()).unwrap();
-        let levels = level_scales(&reader, 0.001);
-        let source = ImageryCogSource {
-            reader: Arc::new(reader),
-            levels,
-            bands: 3,
-            origin_x: 7.0,
-            origin_y: 47.0,
-            resolution: 0.001,
-            crs: Crs::wgs84(),
-        };
+        let fixture = gdal_fixture();
+        let cog = OpenCog::open(
+            fixture.parent().unwrap(),
+            &PlacedCog {
+                cog_file: fixture.file_name().unwrap().to_string_lossy().into_owned(),
+                epsg: 4326,
+                origin_x: 7.0,
+                origin_y: 47.0,
+                resolution: 0.001,
+                bounds_degrees: [7.0, 46.488, 7.512, 47.0],
+                mercator_resolution: 100.0,
+            },
+        )
+        .unwrap();
         // gdalinfo gives the fixture 512 by 512 pixels of 0.001 degrees from 7 east, 47 north
         assert_eq!(
-            source.extent(),
-            Some(Bbox::new(7.0, 47.0 - 0.512, 7.0 + 0.512, 47.0))
+            cog.extent(),
+            Bbox::new(7.0, 47.0 - 0.512, 7.0 + 0.512, 47.0)
         );
     }
 

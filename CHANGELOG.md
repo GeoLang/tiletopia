@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: every tiling job reports progress, and `percentComplete` follows it.
+- 2026-12-23: `POST /api/v1/jobs/{id}/cancel` cancels a tiling job, with the job status `cancelled` and the webhook event `job.cancelled`.
+- 2026-12-23: several point clouds, rasters, DEMs or vector files of one format in one Ion upload become one asset.
+- 2026-12-23: `TILETOPIA_MEMORY_LIMIT_MIB`, the container's memory limit. Tiling jobs run in parallel within it, and one user's jobs do not hold back another's.
 - 2026-12-23: global buildings read a local `.osm.pbf` with `TILETOPIA_OSM_BUILDINGS_EXTRACT`, indexed on disk once, and draw large buildings from coarser levels. They have courtyards, `building:part`, `min_height`, six roof shapes, wall and roof colours, and the property names of Cesium OSM Buildings. A tile waits out a short Overpass failure.
 - 2026-12-23: netCDF uploads (`.nc`, `.nc4`) become 3D Tiles voxel tilesets, with `voxel_variables` and `time_step` fields, and `sourceType` `NETCDF` in the Ion upload flow. CesiumJS draws them with `VoxelPrimitive`.
 - 2026-12-23: single sign-on through OpenID Connect, with email domains, role and organization claims, and `TILETOPIA_SSO_ONLY`.
@@ -30,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: a job interrupted by a restart is queued again, up to three starts, where it failed.
+- 2026-12-23: a re-tile serves the old tiles until the new ones are done.
+- 2026-12-23: mago's heap is three quarters of its job's memory, 256 MiB by default, where it was a quarter of the machine's.
 - 2026-12-23: a global building with no height or level tag is one level of 3 m, it was three of 3.2 m.
 - 2026-12-23: email addresses match whatever their case.
 - 2026-12-23: breaking: the users, organizations, assets and tilesets tables changed, a database from before has to be deleted.
@@ -46,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: memory freed by a tiling job goes back to the system. Fifty small jobs could end a 1 GiB container.
 - 2026-12-23: `tiletopia tile` tiles a Gaussian splat PLY as splats, placed by `--longitude` and `--latitude`. It wrote the centres as black points.
 - 2026-12-23: docs: a splat re-tile keeps its longitude and latitude, the reference said it did not.
 - 2026-12-22: `uploadComplete` carries on when its client disconnects, where the asset stayed in `AWAITING_FILES` for good.

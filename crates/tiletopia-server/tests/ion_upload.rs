@@ -715,11 +715,11 @@ async fn a_file_the_source_type_does_not_take_fails_the_asset() {
 }
 
 #[tokio::test]
-async fn two_source_files_fail_the_asset_naming_both() {
+async fn two_ifc_files_fail_the_asset_naming_both() {
     let state = test_state().await;
-    let created = created(&state, "3DTILES", "POINT_CLOUD").await;
-    for file_name in ["east.ply", "west.ply"] {
-        let (status, _) = put_file(&state, &created, file_name, PLY_FIXTURE.as_bytes()).await;
+    let created = created_placed_bim_model(&state).await;
+    for file_name in ["east.ifc", "west.ifc"] {
+        let (status, _) = put_file(&state, &created, file_name, b"ISO-10303-21;").await;
         assert_eq!(status, StatusCode::OK);
     }
 
@@ -727,7 +727,7 @@ async fn two_source_files_fail_the_asset_naming_both() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let message = body["message"].as_str().unwrap();
     assert!(
-        message.contains("east.ply") && message.contains("west.ply"),
+        message.contains("east.ifc") && message.contains("west.ifc"),
         "{message}"
     );
     assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
@@ -1070,9 +1070,9 @@ async fn an_owner_at_the_cap_of_assets_awaiting_files_is_refused_until_one_expir
 #[tokio::test]
 async fn the_refusal_of_many_source_files_names_some_and_counts_the_rest() {
     let state = test_state().await;
-    let created = created(&state, "3DTILES", "POINT_CLOUD").await;
+    let created = created_placed_bim_model(&state).await;
     for index in 0..25 {
-        let (status, _) = put_file(&state, &created, &format!("{index:02}.ply"), b"").await;
+        let (status, _) = put_file(&state, &created, &format!("{index:02}.ifc"), b"").await;
         assert_eq!(status, StatusCode::OK);
     }
 
@@ -1081,8 +1081,8 @@ async fn the_refusal_of_many_source_files_names_some_and_counts_the_rest() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("25 source files"), "{message}");
-    assert!(message.contains("19.ply, and 5 more"), "{message}");
-    assert!(!message.contains("20.ply"), "{message}");
+    assert!(message.contains("19.ifc, and 5 more"), "{message}");
+    assert!(!message.contains("20.ifc"), "{message}");
 }
 
 const TEXTURED_OBJ: &str = "mtllib statue.mtl\nusemtl wall\n\
@@ -1925,4 +1925,320 @@ async fn a_re_tile_of_a_zip_upload_finds_its_main_file_after_the_data_directory_
     assert_eq!(status, StatusCode::ACCEPTED);
     let re_tile: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(re_tile["input_path"], "input/statue.obj");
+}
+
+async fn completed_merge(
+    state: &Arc<AppState>,
+    ion_type: &str,
+    source_type: &str,
+    files: &[(&str, Vec<u8>)],
+) -> Value {
+    let created = created(state, ion_type, source_type).await;
+    for (name, contents) in files {
+        let (status, _) = put_file(state, &created, name, contents).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+    }
+    let (status, body) = upload_complete(state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    assert_eq!(settled["percentComplete"], 100);
+    created
+}
+
+const SCAN_LONGITUDE: f64 = 9.0;
+const SCAN_LATITUDE: f64 = 45.0;
+const SCAN_POINTS: usize = 9;
+
+// nine points on a one metre grid of the given UTM zone, all at the same place on the earth
+fn utm_scan(epsg: u16) -> Vec<u8> {
+    use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
+
+    let origin = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(u32::from(epsg)))
+        .transform(Coord3D {
+            x: SCAN_LONGITUDE,
+            y: SCAN_LATITUDE,
+            z: 0.0,
+        })
+        .unwrap();
+    let mut builder = las::Builder::from((1, 2));
+    let millimetres = |offset: f64| las::Transform {
+        scale: 0.001,
+        offset,
+    };
+    builder.transforms = las::Vector {
+        x: millimetres(origin.x.floor()),
+        y: millimetres(origin.y.floor()),
+        z: millimetres(0.0),
+    };
+    // GeoKeyDirectoryTag with a ProjectedCRSGeoKey
+    builder.vlrs.push(las::Vlr {
+        user_id: "LASF_Projection".to_string(),
+        record_id: 34735,
+        description: String::new(),
+        data: [1, 1, 0, 1, 3072, 0, 1, epsg]
+            .iter()
+            .flat_map(|value: &u16| value.to_le_bytes())
+            .collect(),
+    });
+    let bytes = std::io::Cursor::new(Vec::new());
+    let mut writer = las::Writer::new(bytes, builder.into_header().unwrap()).unwrap();
+    for index in 0..SCAN_POINTS {
+        writer
+            .write_point(las::Point {
+                x: origin.x + (index % 3) as f64,
+                y: origin.y + (index / 3) as f64,
+                z: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    writer.into_inner().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn point_clouds_of_two_utm_zones_tile_into_one_cloud_at_one_place() {
+    let state = test_state().await;
+    let created = completed_merge(
+        &state,
+        "3DTILES",
+        "POINT_CLOUD",
+        &[
+            ("zone32.las", utm_scan(32632)),
+            ("zone33.las", utm_scan(32633)),
+        ],
+    )
+    .await;
+
+    let tile = std::fs::read(asset_dir(&state, &created).join("tiles/root.pnts")).unwrap();
+    let json_length = u32::from_le_bytes(tile[12..16].try_into().unwrap()) as usize;
+    let table: Value = serde_json::from_slice(&tile[28..28 + json_length]).unwrap();
+    assert_eq!(table["POINTS_LENGTH"], 2 * SCAN_POINTS);
+
+    let root_box = root_box(&state, &created).await;
+    let expected = tiletopia_core::spatial::geodetic_to_ecef(
+        SCAN_LATITUDE.to_radians(),
+        SCAN_LONGITUDE.to_radians(),
+        1.0,
+    );
+    for axis in 0..3 {
+        assert!(
+            (root_box[axis] - expected[axis]).abs() < 4.0,
+            "{root_box:?}"
+        );
+        assert!(root_box[3 + 4 * axis].abs() < 4.0, "{root_box:?}");
+    }
+}
+
+const RASTER_SIDE: u32 = 64;
+const RASTER_WEST: f64 = 500_000.0;
+const RASTER_NORTH: f64 = 5_000_000.0;
+const RASTER_PIXEL_METRES: f64 = 10.0;
+
+fn utm_tags(west: f64) -> ([f64; 3], [f64; 6], [u16; 12]) {
+    (
+        [RASTER_PIXEL_METRES, RASTER_PIXEL_METRES, 0.0],
+        [0.0, 0.0, 0.0, west, RASTER_NORTH, 0.0],
+        // GTRasterTypeGeoKey area, ProjectedCRSGeoKey EPSG:32632
+        [1, 1, 0, 2, 1025, 0, 1, 1, 3072, 0, 1, 32632],
+    )
+}
+
+fn utm_raster<Color: tiff::encoder::colortype::ColorType>(
+    west: f64,
+    samples: &[Color::Inner],
+) -> Vec<u8>
+where
+    [Color::Inner]: tiff::encoder::TiffValue,
+{
+    use tiff::tags::Tag;
+
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut bytes).unwrap();
+    let mut image = encoder
+        .new_image::<Color>(RASTER_SIDE, RASTER_SIDE)
+        .unwrap();
+    let (scale, tiepoint, geo_keys) = utm_tags(west);
+    let tags = image.encoder();
+    tags.write_tag(Tag::ModelPixelScaleTag, &scale[..]).unwrap();
+    tags.write_tag(Tag::ModelTiepointTag, &tiepoint[..])
+        .unwrap();
+    tags.write_tag(Tag::GeoKeyDirectoryTag, &geo_keys[..])
+        .unwrap();
+    image.write_data(samples).unwrap();
+    bytes.into_inner()
+}
+
+#[tokio::test]
+async fn two_abutting_rasters_paint_one_layer_with_no_gap_between_them() {
+    let state = test_state().await;
+    let width = f64::from(RASTER_SIDE) * RASTER_PIXEL_METRES;
+    let colored = |red: u8| {
+        std::iter::repeat_n([red, 90, 90], (RASTER_SIDE * RASTER_SIDE) as usize)
+            .flatten()
+            .collect::<Vec<u8>>()
+    };
+    let created = completed_merge(
+        &state,
+        "IMAGERY",
+        "RASTER_IMAGERY",
+        &[
+            (
+                "west.tif",
+                utm_raster::<tiff::encoder::colortype::RGB8>(RASTER_WEST, &colored(10)),
+            ),
+            (
+                "east.tif",
+                utm_raster::<tiff::encoder::colortype::RGB8>(RASTER_WEST + width, &colored(240)),
+            ),
+        ],
+    )
+    .await;
+
+    let on_the_seam = tiletopia_core::crs::Transformer::new(
+        tiletopia_core::crs::CrsDef::Epsg(32632),
+        tiletopia_core::crs::CrsDef::Epsg(3857),
+    )
+    .transform(tiletopia_core::crs::Coord3D {
+        x: RASTER_WEST + width,
+        y: RASTER_NORTH - width / 2.0,
+        z: 0.0,
+    })
+    .unwrap();
+    const ZOOM: u32 = 16;
+    let half_world = 20_037_508.342789244;
+    let tile_metres = 2.0 * half_world / f64::from(1 << ZOOM);
+    let column = ((on_the_seam.x + half_world) / tile_metres) as u32;
+    let row = ((half_world - on_the_seam.y) / tile_metres) as u32;
+    let request = Request::builder()
+        .uri(format!(
+            "/api/v1/assets/{}/imagery/{ZOOM}/{column}/{row}.png",
+            created_asset_id(&created)
+        ))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, png) = send(&state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let tile = image::load_from_memory(&png).unwrap().into_rgba8();
+
+    let middle_row = tile.height() / 2;
+    let reds: Vec<u8> = (0..tile.width())
+        .map(|column| tile.get_pixel(column, middle_row))
+        .inspect(|pixel| assert_eq!(pixel.0[3], 255, "a transparent pixel on the seam"))
+        .map(|pixel| pixel.0[0])
+        .collect();
+    // bilinear sampling blends across one source pixel, 10 m wide in tiles of 1.7 m pixels
+    const SOURCE_PIXEL_IN_TILE_PIXELS: usize = 6;
+    let seam_offset = (on_the_seam.x + half_world) / tile_metres - f64::from(column);
+    let seam_pixel = (seam_offset * 256.0) as usize;
+    assert!(
+        reds[..seam_pixel - SOURCE_PIXEL_IN_TILE_PIXELS]
+            .iter()
+            .all(|red| *red == 10)
+            && reds[seam_pixel + SOURCE_PIXEL_IN_TILE_PIXELS..]
+                .iter()
+                .all(|red| *red == 240),
+        "seam at {seam_pixel}: {reds:?}"
+    );
+}
+
+#[tokio::test]
+async fn rasters_with_different_bands_are_refused_naming_the_odd_one() {
+    let state = test_state().await;
+    let created = created(&state, "IMAGERY", "RASTER_IMAGERY").await;
+    let pixels = (RASTER_SIDE * RASTER_SIDE) as usize;
+    let color = utm_raster::<tiff::encoder::colortype::RGB8>(RASTER_WEST, &vec![9; 3 * pixels]);
+    let deep = utm_raster::<tiff::encoder::colortype::RGB16>(RASTER_WEST, &vec![9; 3 * pixels]);
+    for (name, contents) in [("a.tif", &color), ("deep.tif", &deep)] {
+        assert_eq!(
+            put_file(&state, &created, name, contents).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        upload_complete(&state, &created).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
+    let error = only_job(&state, &created).await.error.unwrap();
+    assert!(error.contains("deep.tif"), "{error}");
+}
+
+#[tokio::test]
+async fn two_abutting_dems_make_one_terrain_with_no_drop_between_them() {
+    let state = test_state().await;
+    const HEIGHT_METRES: f32 = 750.0;
+    let width = f64::from(RASTER_SIDE) * RASTER_PIXEL_METRES;
+    let flat = vec![HEIGHT_METRES; (RASTER_SIDE * RASTER_SIDE) as usize];
+    let created = completed_merge(
+        &state,
+        "TERRAIN",
+        "RASTER_TERRAIN",
+        &[
+            (
+                "west.tif",
+                utm_raster::<tiff::encoder::colortype::Gray32Float>(RASTER_WEST, &flat),
+            ),
+            (
+                "east.tif",
+                utm_raster::<tiff::encoder::colortype::Gray32Float>(RASTER_WEST + width, &flat),
+            ),
+        ],
+    )
+    .await;
+
+    let bundle = state
+        .data_dir
+        .join("terrain_bundles")
+        .join(created_asset_id(&created).to_string());
+    let layer: Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap();
+    let to_degrees = tiletopia_core::crs::Transformer::new(
+        tiletopia_core::crs::CrsDef::Epsg(32632),
+        tiletopia_core::crs::CrsDef::Epsg(4326),
+    );
+    let place = |x: f64| {
+        to_degrees
+            .transform(tiletopia_core::crs::Coord3D {
+                x,
+                y: RASTER_NORTH - width / 2.0,
+                z: 0.0,
+            })
+            .unwrap()
+    };
+    let level = layer["maxzoom"].as_u64().unwrap() as u32;
+    let seam = place(RASTER_WEST + width);
+    let coord = tiletopia_terrain::global_dem::TerrainTileCoord::tiles_in_bounds(
+        level,
+        [seam.x, seam.y, seam.x + 1e-9, seam.y + 1e-9],
+    )
+    .remove(0);
+    let tile = common::decode_tile(
+        &std::fs::read(bundle.join(format!("{level}/{}/{}.terrain", coord.x, coord.y))).unwrap(),
+    );
+    let (west, east) = (
+        place(RASTER_WEST + 50.0).x,
+        place(RASTER_WEST + 2.0 * width - 50.0).x,
+    );
+    let near_the_seam_line: Vec<[f64; 3]> = tile
+        .vertices(&coord)
+        .into_iter()
+        .filter(|[longitude, latitude, _]| {
+            (west..east).contains(longitude) && (latitude - seam.y).abs() < 0.001
+        })
+        .collect();
+    assert!(
+        near_the_seam_line.len() > 20,
+        "{}",
+        near_the_seam_line.len()
+    );
+    for [longitude, latitude, height] in near_the_seam_line {
+        assert!(
+            (height - f64::from(HEIGHT_METRES)).abs() < 0.1,
+            "{height} at {longitude}, {latitude}"
+        );
+    }
 }

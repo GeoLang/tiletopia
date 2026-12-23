@@ -70,6 +70,14 @@ pub enum JobStatus {
     Running,
     Done,
     Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedJob {
+    pub job: JobRecord,
+    pub owner_id: Option<String>,
+    pub starts: u32,
 }
 
 /// Registry row for one vector tileset: the PMTiles archive manby built,
@@ -307,7 +315,8 @@ impl Database {
                     CHECK (texture_compression IN ('none', 'ktx2')),
                 units TEXT,
                 photogrammetry_preset TEXT NOT NULL DEFAULT 'default'
-                    CHECK (photogrammetry_preset IN ('fast', 'default', 'high_quality'))
+                    CHECK (photogrammetry_preset IN ('fast', 'default', 'high_quality')),
+                starts INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&self.pool)
@@ -975,20 +984,87 @@ impl Database {
         Ok(())
     }
 
-    pub async fn next_queued_job(
+    pub async fn queued_jobs(&self) -> Result<Vec<QueuedJob>, sqlx::Error> {
+        self.jobs_with_owners(JobStatus::Queued).await
+    }
+
+    pub async fn running_jobs(&self) -> Result<Vec<QueuedJob>, sqlx::Error> {
+        self.jobs_with_owners(JobStatus::Running).await
+    }
+
+    async fn jobs_with_owners(&self, status: JobStatus) -> Result<Vec<QueuedJob>, sqlx::Error> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS}, starts, \
+             (SELECT owner_id FROM assets WHERE assets.id = jobs.asset_id) AS owner_id \
+             FROM jobs WHERE status = ? ORDER BY created_at, rowid"
+        )))
+        .bind(enum_to_str(&status))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| QueuedJob {
+                job: row_to_job(row),
+                owner_id: row.get("owner_id"),
+                starts: row.get("starts"),
+            })
+            .collect())
+    }
+
+    pub async fn start_queued_job(
         &self,
-        excluded_asset_ids: &[Uuid],
+        id: Uuid,
+        started_at: Timestamp,
     ) -> Result<Option<JobRecord>, sqlx::Error> {
         let row = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {JOB_COLUMNS} FROM jobs
-             WHERE status = 'queued' AND asset_id NOT IN (SELECT value FROM json_each(?))
-             ORDER BY created_at ASC LIMIT 1"
+            "UPDATE jobs SET status = 'running', progress = 0, started_at = ?, starts = starts + 1 \
+             WHERE id = ? AND status = 'queued' RETURNING {JOB_COLUMNS}"
         )))
-        .bind(serde_json::json!(excluded_asset_ids).to_string())
+        .bind(rfc3339::format(started_at))
+        .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.map(|r| row_to_job(&r)))
+    }
+
+    pub async fn requeue_running_job(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', progress = 0, started_at = NULL \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn cancel_queued_job(&self, id: Uuid) -> Result<Option<JobRecord>, sqlx::Error> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE jobs SET status = 'cancelled' \
+             WHERE id = ? AND status = 'queued' RETURNING {JOB_COLUMNS}"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| row_to_job(&r)))
+    }
+
+    pub async fn set_running_job_progress(
+        &self,
+        id: Uuid,
+        progress: f64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE jobs SET progress = ? WHERE id = ? AND status = 'running'")
+            .bind(progress)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
     }
 
     // -- Tileset registry --
@@ -1443,7 +1519,7 @@ impl Database {
     pub async fn delete_finished_jobs_before(&self, cutoff: Timestamp) -> Result<u64, sqlx::Error> {
         // an asset's placement is stored only in its newest job
         let result = sqlx::query(
-            "DELETE FROM jobs WHERE status IN ('done', 'failed') \
+            "DELETE FROM jobs WHERE status IN ('done', 'failed', 'cancelled') \
              AND completed_at IS NOT NULL AND completed_at < ? \
              AND EXISTS (SELECT 1 FROM jobs AS newer WHERE newer.asset_id = jobs.asset_id \
                          AND (newer.created_at, newer.rowid) > (jobs.created_at, jobs.rowid))",
@@ -2042,16 +2118,6 @@ impl Database {
         .await?;
 
         Ok(rows.iter().map(row_to_asset).collect())
-    }
-
-    pub async fn list_running_jobs(&self) -> Result<Vec<JobRecord>, sqlx::Error> {
-        let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE status = 'running'"
-        )))
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.iter().map(row_to_job).collect())
     }
 
     pub async fn list_recent_jobs(&self, limit: u32) -> Result<Vec<JobRecord>, sqlx::Error> {

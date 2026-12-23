@@ -11,6 +11,7 @@ use axum::{
 };
 use memmap2::Mmap;
 use serde::Deserialize;
+use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::ifc_reader::{for_each_mesh_batch, mapped_ifc};
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
@@ -21,7 +22,7 @@ use crate::elements::{element_error, invalid_parameter, permitted_asset, server_
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
 use crate::job_queue::{
-    Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_for,
+    Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_of_input,
 };
 use crate::section::{
     MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
@@ -99,7 +100,7 @@ pub(crate) async fn mesh_source(
         })?;
     let job = job_with_input_in_asset_dir(&job, &state.data_dir.join(asset.id.to_string()));
     let extension = lowercase_extension(Path::new(&job.input_path));
-    let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&extension) else {
+    let Ok(Tiler::Native { source_is_z_up }) = tiler_of_input(Path::new(&job.input_path)) else {
         return Err(element_error(
             StatusCode::NOT_FOUND,
             "ASSET_HAS_NO_MESH_SOURCE",
@@ -172,20 +173,26 @@ impl<'a> TilesetMeshes<'a> {
         let mut map_conversion = None;
         let mut is_first_batch = true;
         let mut complete_model = None;
-        let read = for_each_mesh_batch(source, self.max_batch_bytes, |_scan, mut batch| {
-            if is_first_batch {
-                map_conversion = east_north_up_placement(&self.job.placement, source, &batch)?;
-                is_first_batch = false;
-            }
-            if let Some(map_conversion) = &map_conversion {
-                map_conversion.place_in_east_north_up(&mut batch.meshes)?;
-            }
-            on_batch(&batch.meshes)?;
-            if batch.completes_the_model {
-                complete_model = Some(batch.meshes);
-            }
-            Ok(())
-        })?;
+        let unreported = TilingProgress::unreported();
+        let read = for_each_mesh_batch(
+            source,
+            self.max_batch_bytes,
+            &unreported,
+            |_scan, mut batch| {
+                if is_first_batch {
+                    map_conversion = east_north_up_placement(&self.job.placement, source, &batch)?;
+                    is_first_batch = false;
+                }
+                if let Some(map_conversion) = &map_conversion {
+                    map_conversion.place_in_east_north_up(&mut batch.meshes)?;
+                }
+                on_batch(&batch.meshes)?;
+                if batch.completes_the_model {
+                    complete_model = Some(batch.meshes);
+                }
+                Ok(())
+            },
+        )?;
         if let Some(summary) = read.dropped.summary() {
             tracing::warn!("{}: {summary}", self.job.input_path);
         }

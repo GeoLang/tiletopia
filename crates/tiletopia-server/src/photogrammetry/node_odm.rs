@@ -9,7 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use super::photo_set::for_each_photo;
-use super::{COORDS_FILE, PhotogrammetryPreset, TEXTURING_DIR, stop_if_deleted};
+use super::{COORDS_FILE, PhotogrammetryPreset, TEXTURING_DIR, stop_if_cancelled};
 use crate::db::JobRecord;
 
 pub const NODE_ODM_URL_ENV: &str = "TILETOPIA_NODEODM_URL";
@@ -30,6 +30,7 @@ const CANCELED: i64 = 50;
 
 const UPLOAD_SHARE: f64 = 0.1;
 const PROCESSING_SHARE: f64 = 0.8;
+pub(crate) const RECONSTRUCTED_FRACTION: f64 = UPLOAD_SHARE + PROCESSING_SHARE;
 
 #[derive(Debug, Clone)]
 pub struct NodeOdm {
@@ -122,7 +123,7 @@ impl Session<'_> {
     }
 
     fn time_left(&self) -> Result<Duration, String> {
-        stop_if_deleted(self.cancellation)?;
+        stop_if_cancelled(self.cancellation)?;
         let left = self
             .deadline
             .get()
@@ -266,7 +267,7 @@ impl Session<'_> {
         }
 
         self.download(uuid, result_zip)?;
-        report_progress(UPLOAD_SHARE + PROCESSING_SHARE);
+        report_progress(RECONSTRUCTED_FRACTION);
         Ok(())
     }
 
@@ -317,7 +318,7 @@ impl Session<'_> {
                 .map_err(|e| format!("NodeODM download: {e}"))?;
             return Err(format!("NodeODM download answered {status}: {body}"));
         }
-        stop_if_deleted(self.cancellation)?;
+        stop_if_cancelled(self.cancellation)?;
         let mut file = std::fs::File::create(result_zip)
             .map_err(|e| format!("could not create {}: {e}", result_zip.display()))?;
         let mut chunk = vec![0u8; DOWNLOAD_CHUNK_BYTES];

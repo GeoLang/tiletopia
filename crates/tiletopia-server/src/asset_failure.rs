@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+use tiletopia_core::tiling_progress::TilingStopped;
 use tiletopia_ingest::IngestError;
 
 use crate::AssetStatus;
@@ -9,13 +10,14 @@ use crate::AssetStatus;
 pub(crate) enum AssetFailure {
     UploadedData(String),
     Server(String),
+    Cancelled,
 }
 
 impl AssetFailure {
     pub(crate) fn asset_status(&self) -> AssetStatus {
         match self {
             Self::UploadedData(_) => AssetStatus::DataError,
-            Self::Server(_) => AssetStatus::Error,
+            Self::Server(_) | Self::Cancelled => AssetStatus::Error,
         }
     }
 
@@ -23,6 +25,7 @@ impl AssetFailure {
         match self {
             Self::UploadedData(reason) => Self::UploadedData(format!("{prefix}: {reason}")),
             Self::Server(reason) => Self::Server(format!("{prefix}: {reason}")),
+            Self::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -31,6 +34,7 @@ impl fmt::Display for AssetFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::UploadedData(reason) | Self::Server(reason) => formatter.write_str(reason),
+            Self::Cancelled => formatter.write_str("the job was cancelled"),
         }
     }
 }
@@ -56,6 +60,13 @@ impl From<std::io::Error> for AssetFailure {
         } else {
             Self::Server(error.to_string())
         }
+    }
+}
+
+// the job queue records a stopped tiler as cancelled whatever its error says
+impl From<TilingStopped> for AssetFailure {
+    fn from(_stopped: TilingStopped) -> Self {
+        Self::Cancelled
     }
 }
 

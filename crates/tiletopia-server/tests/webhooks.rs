@@ -758,9 +758,6 @@ async fn the_advertised_event_types_are_exactly_the_ones_the_server_emits() {
     let state = common::test_state().await;
     let editor = common::token("editor-eight", "editor");
     let worker = Arc::clone(&state.webhooks).start();
-    // job_queue emits after it writes the settled row, and aborting this worker cancels the emit
-    let _job_worker = Arc::clone(&state.job_queue).start().await;
-
     let advertised = send(
         &state,
         empty_request("GET", "/api/v1/webhooks/events", &editor),
@@ -778,6 +775,34 @@ async fn the_advertised_event_types_are_exactly_the_ones_the_server_emits() {
     let (url, received) = receiver(StatusCode::OK).await;
     let events: Vec<&str> = advertised.iter().map(String::as_str).collect();
     subscribe(&state, &editor, &url, &events).await;
+
+    let (cancelled_asset, cancelled_input) = staged_asset(&state, "editor-eight", CUBE_OBJ).await;
+    let queued = state
+        .job_queue
+        .submit(
+            cancelled_asset,
+            cancelled_input,
+            ModelPlacement::default(),
+            MeshCompression::None,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let cancelled = send(
+        &state,
+        empty_request(
+            "POST",
+            &format!("/api/v1/jobs/{}/cancel", queued.id),
+            &editor,
+        ),
+    )
+    .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text);
+    assert_eq!(cancelled.body["status"], "cancelled");
+
+    // job_queue emits after it writes the settled row, and aborting this worker cancels the emit
+    let _job_worker = Arc::clone(&state.job_queue).start().await;
 
     // a mesh with coordinates tiles, so this job reaches Done
     let (done_asset, done_input) = staged_asset(&state, "editor-eight", CUBE_OBJ).await;
