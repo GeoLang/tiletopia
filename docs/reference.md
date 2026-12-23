@@ -766,20 +766,25 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 
 | Capability | TileTopia | Cesium Ion |
 |------------|-----------|------------|
-| Point cloud, mesh and CAD inputs | LAS, LAZ, E57, PLY, glTF, GLB, OBJ, FBX, DAE, DXF, CityGML, IFC | Includes LAS, LAZ, glTF, FBX, DAE, OBJ, CityGML, IFC, RVT, DWG, DXF, DGN |
-| Vector inputs | GeoJSON, TopoJSON, GeoPackage, KML, through mago-3d-tiler. CZML hosted as uploaded | Includes GeoJSON, TopoJSON, KML, CZML. KML, CZML and GeoJSON can be hosted as uploaded |
+| Point cloud, mesh and CAD inputs | LAS, LAZ, E57, PLY, glTF, GLB, OBJ, FBX, DAE, DXF, CityGML, IFC | LAS, LAZ, PLY, glTF, GLB, OBJ, FBX, DAE, CityGML, IFC, RVT, DWG, DXF, DGN |
+| Vector inputs | GeoJSON, TopoJSON, GeoPackage, KML, through mago-3d-tiler. CZML hosted as uploaded | GeoJSON, TopoJSON, KML, KMZ, Shapefile, geodatabase. KML, CZML and GeoJSON can be hosted as uploaded |
+| Raster and terrain inputs | GeoTIFF, COG, JPEG, PNG and JPEG 2000 as imagery. GeoTIFF, DTED, HGT and USGS DEM as terrain | GeoTIFF, JPEG, PNG, Erdas Imagine, Arc/Info ASCII grid, FLT, DTED, USGS DEM, terraindb |
+| NetCDF | Not taken | Tiled to 3D Tiles |
 | Gaussian splats | 3DGS PLY upload, tiled to SPZ glTF with coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
-| Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.0 and 1.1, TMS and WMTS, quantized-mesh, GLB |
+| Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
 | Tile compression | meshopt or Draco on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |
 | Accounts | Organizations, with admin, editor and viewer roles | Teams |
 | Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
+| Access tokens | API keys limited to chosen assets. No limit by page URL, and not through Ion's token API | Scopes, chosen assets and allowed URLs, managed through the token API |
+| Copies of an asset | Zip of the 3D Tiles, or of an offline viewer | Zip archive, or export to your S3 bucket |
 | MCP server | None | Hosted, since 2026-10-12 |
-| Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted, for commercial buyers, on Kubernetes |
+| Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |
-| Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads |
+| Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |
 | Global buildings | OpenStreetMap building ways extruded on request from an Overpass server, flat roofs, no multipolygons or building parts | Cesium OSM Buildings, the asset `createOsmBuildingsAsync` loads |
+| Global imagery and city models | One imagery tile URL you configure, see [World imagery](#world-imagery) | Bing Maps, Google Maps, Sentinel-2, Google Photorealistic 3D Tiles, Vexcel 3D Cities |
 
-TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-11-04 from [tiler data formats](https://cesium.com/learn/3d-tiling/tiler-data-formats/), [pricing](https://cesium.com/platform/cesium-ion/pricing/) and the [Cesium blog](https://cesium.com/blog/). The Gaussian splats row was read on 2026-11-05 from [3D reconstruction](https://cesium.com/learn/reality-data/reconstruction/), the [forum answer on PLY uploads](https://community.cesium.com/t/converting-3dgs-ply-to-3d-tiles-via-cesium-ion-rest-api/42003/2) and the tiles in CesiumJS's own `Specs/Data/Cesium3DTiles/GaussianSplats`, which ion wrote.
+TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-12-23 from [tiler data formats](https://cesium.com/learn/3d-tiling/tiler-data-formats/), [content](https://cesium.com/platform/cesium-ion/content/), [access tokens](https://cesium.com/learn/ion/cesium-ion-access-tokens/), [archives and exports](https://cesium.com/learn/ion/cesium-ion-archives-and-exports/), [Self-Hosted](https://cesium.com/platform/cesium-ion/cesium-ion-self-hosted/) and the [December release post](https://cesium.com/blog/2026/12/04/cesium-releases-in-december-2026/). The compression, accounts and presence rows were read on 2026-11-04. No output of this server has been compared with an asset Ion tiled. The Gaussian splats row was read on 2026-11-05 from [3D reconstruction](https://cesium.com/learn/reality-data/reconstruction/), the [forum answer on PLY uploads](https://community.cesium.com/t/converting-3dgs-ply-to-3d-tiles-via-cesium-ion-rest-api/42003/2) and the tiles in CesiumJS's own `Specs/Data/Cesium3DTiles/GaussianSplats`, which ion wrote.
 
 ---
 
