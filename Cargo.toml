@@ -54,7 +54,7 @@ geo = { version = "0.33", default-features = false }
 earcutr = "0.5"
 
 # CRS transforms
-projicio-core = "0.8.0"
+projicio-core = "0.10.0"
 
 # Mesh compression
 meshopt = "0.7"

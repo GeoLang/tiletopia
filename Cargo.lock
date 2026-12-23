@@ -2356,7 +2356,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#15431a032ec653ee6aa062ccaad73b22475b29f3"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#0554a10ea88b1fbcb91cfa6d196cd25262d964c2"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -3627,7 +3627,7 @@ dependencies = [
 [[package]]
 name = "jung-core"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#d58f42cb32e65d778d9949f609abecde689a34d1"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2fb7f2dd79ab22435a0d5cee7b95aadacc2caa3"
 dependencies = [
  "jung-mvt",
  "jung-style",
@@ -3640,7 +3640,7 @@ dependencies = [
 [[package]]
 name = "jung-mvt"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#d58f42cb32e65d778d9949f609abecde689a34d1"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2fb7f2dd79ab22435a0d5cee7b95aadacc2caa3"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3648,7 +3648,7 @@ dependencies = [
 [[package]]
 name = "jung-style"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#d58f42cb32e65d778d9949f609abecde689a34d1"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#b2fb7f2dd79ab22435a0d5cee7b95aadacc2caa3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5254,7 +5254,7 @@ dependencies = [
 [[package]]
 name = "primejpeg"
 version = "0.1.5"
-source = "git+https://github.com/GeoLang/PrimeJPEG.git?branch=main#4521da267b5d9a6d8ffb1bdddb766360503543a1"
+source = "git+https://github.com/GeoLang/PrimeJPEG.git?branch=main#a53e26de24f180f13b898aee9c24f1addf9976bc"
 dependencies = [
  "libc",
  "memmap2 0.9.12",
@@ -5304,10 +5304,11 @@ dependencies = [
 
 [[package]]
 name = "projicio-core"
-version = "0.8.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc620510190adca32038b5008398fb6124ec49a9c76ede7e0afd3d7370d663fe"
+checksum = "72367ad1fb8117b85fc389ca65a6ee22ea4b523b84367ef54a357283081a98c7"
 dependencies = [
+ "fearless_simd",
  "geolang-geotiff-reader",
  "jiff",
  "projicio-epsg-format",
@@ -5317,9 +5318,9 @@ dependencies = [
 
 [[package]]
 name = "projicio-epsg-format"
-version = "0.8.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300a9ae401ad4a6e70f1677ca0d8f1ef90a4a081c28f5901220fb781ad334205"
+checksum = "6b4aa17f8d60a670f3988cac47e0a84991eebfb9ea2e10fbf8eedc371ffaa03e"
 
 [[package]]
 name = "protobuf"
@@ -6997,7 +6998,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#dc202c24af13f87501c274a57838f69e8a1bc816"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#7a2b9f002833ad32264afa0c3162c8272d56dcb7"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
