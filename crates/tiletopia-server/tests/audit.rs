@@ -493,18 +493,14 @@ async fn a_create_records_the_id_the_handler_chose() {
     assert_eq!(story.status, StatusCode::CREATED);
     let story_id = story.body["id"].as_str().unwrap().to_owned();
 
-    let key = send(
+    let (status, key) = common::create_token(
         &state,
-        json_request(
-            "POST",
-            "/api/v1/api-keys",
-            &admin,
-            serde_json::json!({"name": "reader", "permissions": ["read"], "tier": "free"}),
-        ),
+        &common::stored_admin_token(&state).await,
+        serde_json::json!({"name": "reader", "scopes": ["catalog:read"]}),
     )
     .await;
-    assert_eq!(key.status, StatusCode::CREATED);
-    let key_id = key.body["api_key"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(status, StatusCode::OK);
+    let key_id = key["id"].as_str().unwrap().to_owned();
 
     let recorded = |resource_type: &str| {
         let entries = &state;

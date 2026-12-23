@@ -1,4 +1,5 @@
-//! API keys: minting, resolving a presented key, and per-key rate limiting.
+//! API keys, which are Ion's access tokens: scopes, what a key may open, and
+//! per-key rate limiting. The routes that manage them are in [`crate::tokens`].
 //!
 //! A key exists as plaintext once, in the create response. What is stored is the
 //! SHA-256 hex digest of the whole presented string, so the database never holds
@@ -7,13 +8,16 @@
 //! [`crate::auth`].
 
 use jiff::{SignedDuration, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::allowed_urls::AllowedUrl;
+use crate::auth::Claims;
+use crate::may_view_asset;
 use crate::users::to_hex;
 
 /// Prefix every key carries. It makes a leaked key recognizable in a log or a
@@ -27,87 +31,124 @@ const KEY_RANDOM_BYTES: usize = 32;
 /// Hex characters those bytes print as, and the length of the stored digest.
 const KEY_HEX_CHARS: usize = KEY_RANDOM_BYTES * 2;
 
-/// A key as it is stored: metadata plus the digest, never the key itself.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ApiKey {
     pub id: Uuid,
     pub name: String,
-    /// SHA-256 hex of the plaintext key. Never serialized, so no handler can
-    /// hand it out by returning this struct.
-    #[serde(skip_serializing)]
     pub key_hash: String,
-    pub permissions: Vec<Permission>,
-    pub asset_ids: Option<Vec<i64>>,
+    pub grant: KeyGrant,
     pub tier: RateLimitTier,
-    /// JWT `sub` of the admin who created the key.
-    pub created_by: String,
-    #[serde(serialize_with = "crate::rfc3339::serialize")]
+    pub is_default: bool,
+    pub created_by: Uuid,
     pub created_at: Timestamp,
-    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
+    pub modified_at: Timestamp,
     pub last_used_at: Option<Timestamp>,
-    #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
-    pub expires_at: Option<Timestamp>,
-    pub revoked: bool,
 }
 
-impl ApiKey {
-    pub fn allows(&self, permission: Permission) -> bool {
-        self.permissions.contains(&permission)
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyGrant {
+    pub scopes: Vec<Scope>,
+    pub asset_ids: Option<Vec<i64>>,
+    pub allowed_urls: Option<Vec<AllowedUrl>>,
+    pub expires_at: Option<Timestamp>,
+}
+
+impl KeyGrant {
+    pub fn allows(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
     }
 
     pub fn expired_at(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|expiry| expiry <= now)
     }
 
-    pub fn rate_limit(&self) -> RateLimit {
-        self.tier.limits()
-    }
-}
-
-/// What a key is allowed to reach. Every variant maps to a route class in
-/// [`crate::auth::route_access`]; there is no variant that reaches nothing, and
-/// none that reaches an admin surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Permission {
-    /// Read-only catalog and dataset metadata: catalog, STAC, COG.
-    Read,
-    /// Elevation queries.
-    Terrain,
-    /// Analysis compute: viewshed, flood, solar, terrain, geostatistics,
-    /// geoprocessing.
-    Analytics,
-    /// Rendered output a caller downloads: static maps and analysis exports.
-    Export,
-    Assets,
-}
-
-impl Permission {
-    pub const ALL: [Permission; 5] = [
-        Permission::Read,
-        Permission::Terrain,
-        Permission::Analytics,
-        Permission::Export,
-        Permission::Assets,
-    ];
-
-    /// Exact match, so an unknown or misspelled permission is refused at create
-    /// rather than landing in a scope. Same rule as
-    /// [`crate::users::UserRole::from_claim`].
-    pub fn from_name(name: &str) -> Option<Permission> {
-        Permission::ALL
-            .into_iter()
-            .find(|permission| permission.name() == name)
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Permission::Read => "read",
-            Permission::Terrain => "terrain",
-            Permission::Analytics => "analytics",
-            Permission::Export => "export",
-            Permission::Assets => "assets",
+    pub fn first_excess_over(&self, limit: &KeyGrant) -> Option<&'static str> {
+        if !self.scopes.iter().all(|scope| limit.allows(*scope)) {
+            return Some("scopes");
         }
+        if !is_within(self.asset_ids.as_deref(), limit.asset_ids.as_deref()) {
+            return Some("assetIds");
+        }
+        if !is_within(self.allowed_urls.as_deref(), limit.allowed_urls.as_deref()) {
+            return Some("allowedUrls");
+        }
+        let outlives = match (self.expires_at, limit.expires_at) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(expiry), Some(latest)) => expiry > latest,
+        };
+        outlives.then_some("expiration")
+    }
+}
+
+fn is_within<T: PartialEq>(values: Option<&[T]>, limit: Option<&[T]>) -> bool {
+    match (values, limit) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(values), Some(limit)) => values.iter().all(|value| limit.contains(value)),
+    }
+}
+
+#[derive(Clone)]
+pub struct KeyCaller {
+    pub key: ApiKey,
+    pub claims: Claims,
+    pub presented: String,
+}
+
+impl KeyCaller {
+    pub fn may_open_asset(&self, owner_id: Option<&str>, ion_id: i64) -> bool {
+        match &self.key.grant.asset_ids {
+            Some(asset_ids) => {
+                asset_ids.contains(&ion_id) && may_view_asset(&self.claims, owner_id)
+            }
+            None => owner_id == Some(self.claims.sub.as_str()),
+        }
+    }
+}
+
+macro_rules! scopes {
+    ($($variant:ident => $name:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum Scope {
+            $(#[serde(rename = $name)] $variant,)*
+        }
+
+        impl Scope {
+            pub const ALL: &[Scope] = &[$(Scope::$variant,)*];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Scope::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+scopes! {
+    AssetsList => "assets:list",
+    AssetsLimitedList => "assets:limited-list",
+    AssetsRead => "assets:read",
+    AssetsWrite => "assets:write",
+    Geocode => "geocode",
+    ProfileRead => "profile:read",
+    LabelsRead => "labels:read",
+    LabelsWrite => "labels:write",
+    TokensRead => "tokens:read",
+    TokensWrite => "tokens:write",
+    CatalogRead => "catalog:read",
+    ElevationRead => "elevation:read",
+    AnalysisRun => "analysis:run",
+    RendersRead => "renders:read",
+}
+
+impl Scope {
+    pub fn from_name(name: &str) -> Option<Scope> {
+        Scope::ALL
+            .iter()
+            .copied()
+            .find(|scope| scope.name() == name)
     }
 }
 
@@ -233,7 +274,7 @@ impl TokenBucket {
     }
 }
 
-/// Per-key rate limiting and usage counters. Process-local: it is reset by a
+/// Per-key rate limiting. Process-local: it is reset by a
 /// restart and not shared between replicas.
 pub struct RateLimiter {
     buckets: RwLock<HashMap<Uuid, TokenBucket>>,
@@ -315,8 +356,6 @@ impl RateLimiter {
         let counter = counters.entry(key_id).or_insert_with(DailyCounter::new);
         counter.maybe_reset();
 
-        // counted for every tier, so usage is real even where the daily limit is
-        // unlimited and there is nothing to compare against
         if rate_limit.requests_per_day > 0 && counter.requests >= rate_limit.requests_per_day {
             return RateLimitResult::Denied {
                 reason: "daily request limit exceeded".into(),
@@ -327,16 +366,6 @@ impl RateLimiter {
 
         RateLimitResult::Allowed
     }
-
-    /// Today's usage for a key, or `None` when it has made no request since the
-    /// process started.
-    pub async fn get_usage(&self, key_id: Uuid) -> Option<UsageSnapshot> {
-        let counters = self.daily_counts.read().await;
-        counters.get(&key_id).map(|counter| UsageSnapshot {
-            requests_today: counter.requests,
-            resets_at: counter.reset_at,
-        })
-    }
 }
 
 /// Result of a rate limit check.
@@ -344,14 +373,6 @@ impl RateLimiter {
 pub enum RateLimitResult {
     Allowed,
     Denied { reason: String, retry_after_ms: u64 },
-}
-
-/// Current usage for a key.
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct UsageSnapshot {
-    pub requests_today: u64,
-    #[serde(serialize_with = "crate::rfc3339::serialize")]
-    pub resets_at: Timestamp,
 }
 
 #[cfg(test)]
@@ -414,14 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn permission_names_parse_exactly() {
-        for permission in Permission::ALL {
-            assert_eq!(Permission::from_name(permission.name()), Some(permission));
+    fn scope_names_parse_exactly() {
+        for scope in Scope::ALL {
+            assert_eq!(Scope::from_name(scope.name()), Some(*scope));
         }
-        // near misses on a real one are not a permission, and neither is the
-        // admin scope this enum deliberately does not have
-        for name in ["", "admin", "write", "Read", "READ", " read", "read "] {
-            assert_eq!(Permission::from_name(name), None, "{name}");
+        for name in ["", "admin", "assets", "Assets:read", " assets:read", "*"] {
+            assert_eq!(Scope::from_name(name), None, "{name}");
         }
     }
 
@@ -446,49 +465,96 @@ mod tests {
         assert_eq!(enterprise.requests_per_day, 0);
     }
 
-    #[test]
-    fn an_expiry_in_the_past_is_expired() {
-        let now = Timestamp::now();
-        let key = |expires_at| ApiKey {
-            id: Uuid::new_v4(),
-            name: "k".into(),
-            key_hash: "0".repeat(64),
-            permissions: vec![Permission::Read],
+    fn grant(scopes: &[Scope]) -> KeyGrant {
+        KeyGrant {
+            scopes: scopes.to_vec(),
             asset_ids: None,
-            tier: RateLimitTier::Free,
-            created_by: "admin".into(),
-            created_at: now,
-            last_used_at: None,
-            expires_at,
-            revoked: false,
-        };
-        assert!(!key(None).expired_at(now));
-        assert!(!key(Some(now + SignedDuration::from_secs(1))).expired_at(now));
-        assert!(key(Some(now - SignedDuration::from_secs(1))).expired_at(now));
-        // the instant it expires, it is expired
-        assert!(key(Some(now)).expired_at(now));
+            allowed_urls: None,
+            expires_at: None,
+        }
     }
 
     #[test]
-    fn a_key_hash_never_serializes() {
-        let key = ApiKey {
-            id: Uuid::new_v4(),
-            name: "listing".into(),
-            key_hash: "a".repeat(64),
-            permissions: vec![Permission::Read],
-            asset_ids: None,
-            tier: RateLimitTier::Pro,
-            created_by: "admin".into(),
-            created_at: Timestamp::now(),
-            last_used_at: None,
-            expires_at: None,
-            revoked: false,
+    fn a_key_is_expired_from_the_instant_of_its_expiry() {
+        let now = Timestamp::now();
+        let expired = |expires_at| {
+            KeyGrant {
+                expires_at,
+                ..grant(&[Scope::AssetsRead])
+            }
+            .expired_at(now)
         };
-        let json = serde_json::to_string(&key).unwrap();
-        assert!(!json.contains(&key.key_hash), "{json}");
-        assert!(!json.contains("key_hash"), "{json}");
-        assert!(json.contains("\"read\""), "{json}");
-        assert!(json.contains("\"pro\""), "{json}");
+        assert!(!expired(None));
+        assert!(!expired(Some(now + SignedDuration::from_secs(1))));
+        assert!(expired(Some(now)));
+        assert!(expired(Some(now - SignedDuration::from_secs(1))));
+    }
+
+    #[test]
+    fn a_grant_exceeds_a_narrower_one_in_each_dimension() {
+        let now = Timestamp::now();
+        let url = |text: &str| AllowedUrl::parse(text).unwrap();
+        let limit = KeyGrant {
+            scopes: vec![Scope::AssetsRead, Scope::TokensWrite],
+            asset_ids: Some(vec![5, 6]),
+            allowed_urls: Some(vec![url("https://example.com")]),
+            expires_at: Some(now),
+        };
+        assert_eq!(limit.first_excess_over(&limit), None);
+        assert_eq!(limit.first_excess_over(&grant(Scope::ALL)), None);
+        for (excess, wider) in [
+            (
+                "scopes",
+                KeyGrant {
+                    scopes: vec![Scope::AssetsRead, Scope::AssetsWrite],
+                    ..limit.clone()
+                },
+            ),
+            (
+                "assetIds",
+                KeyGrant {
+                    asset_ids: Some(vec![5, 7]),
+                    ..limit.clone()
+                },
+            ),
+            (
+                "assetIds",
+                KeyGrant {
+                    asset_ids: None,
+                    ..limit.clone()
+                },
+            ),
+            (
+                "allowedUrls",
+                KeyGrant {
+                    allowed_urls: None,
+                    ..limit.clone()
+                },
+            ),
+            (
+                "allowedUrls",
+                KeyGrant {
+                    allowed_urls: Some(vec![url("https://other.example")]),
+                    ..limit.clone()
+                },
+            ),
+            (
+                "expiration",
+                KeyGrant {
+                    expires_at: None,
+                    ..limit.clone()
+                },
+            ),
+            (
+                "expiration",
+                KeyGrant {
+                    expires_at: Some(now + SignedDuration::from_secs(1)),
+                    ..limit.clone()
+                },
+            ),
+        ] {
+            assert_eq!(wider.first_excess_over(&limit), Some(excess), "{wider:?}");
+        }
     }
 
     #[tokio::test]
@@ -553,32 +619,5 @@ mod tests {
             }
             RateLimitResult::Allowed => panic!("a third request past a cap of two was allowed"),
         }
-    }
-
-    #[tokio::test]
-    async fn usage_counts_every_tier_including_the_uncapped_one() {
-        let limiter = RateLimiter::new();
-        let key_id = Uuid::new_v4();
-        let enterprise = RateLimitTier::Enterprise.limits();
-
-        assert!(limiter.get_usage(key_id).await.is_none());
-        for _ in 0..3 {
-            limiter.check_rate_limit(key_id, &enterprise).await;
-        }
-        assert_eq!(limiter.get_usage(key_id).await.unwrap().requests_today, 3);
-    }
-
-    #[tokio::test]
-    async fn usage_is_per_key() {
-        let limiter = RateLimiter::new();
-        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
-        let limits = RateLimitTier::Pro.limits();
-
-        limiter.check_rate_limit(one, &limits).await;
-        limiter.check_rate_limit(one, &limits).await;
-        limiter.check_rate_limit(two, &limits).await;
-
-        assert_eq!(limiter.get_usage(one).await.unwrap().requests_today, 2);
-        assert_eq!(limiter.get_usage(two).await.unwrap().requests_today, 1);
     }
 }

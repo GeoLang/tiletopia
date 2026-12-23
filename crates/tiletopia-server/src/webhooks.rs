@@ -66,7 +66,7 @@ impl WebhookEvent {
 
     /// Exact match, so an unknown or misspelled event is refused at subscribe
     /// rather than landing in a subscription that never fires. Same rule as
-    /// [`crate::api_keys::Permission::from_name`].
+    /// [`crate::api_keys::Scope::from_name`].
     pub fn from_name(name: &str) -> Option<WebhookEvent> {
         WebhookEvent::ALL.into_iter().find(|e| e.name() == name)
     }

@@ -10,13 +10,12 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::api_keys::Permission;
 use crate::auth::{self, RouteAccess};
 use crate::http_cache::CachePolicy;
 use crate::ion_compat::AssetReader;
 use crate::ion_upload::random_hex;
 use crate::terrain_bundle::cache_headers;
-use crate::{AppState, users};
+use crate::{AppState, key_usage, users};
 
 pub const TILE_KEY_PARAMETER: &str = "tile_key";
 const TILE_KEY_BYTES: usize = 16;
@@ -92,6 +91,10 @@ impl TileAccess {
 pub(crate) struct LinkKey(Option<TileKey>);
 
 impl LinkKey {
+    pub(crate) fn none() -> Self {
+        LinkKey(None)
+    }
+
     pub(crate) fn append_to(&self, url: &str) -> String {
         match &self.0 {
             Some(key) => key.append_to(url),
@@ -174,9 +177,9 @@ async fn reader(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Result<Option<AssetReader>, Box<Response>> {
-    if let Some(presented) = auth::presented_api_key(headers) {
-        let access = RouteAccess::Needs(Permission::Assets);
-        return auth::authorize_api_key(state, presented, access)
+    let access = RouteAccess::AssetTiles;
+    if let Some(presented) = auth::presented_api_key(headers, uri, access) {
+        return auth::authorize_api_key(state, headers, presented, access)
             .await
             .map(|key| Some(AssetReader::Key(key)));
     }
@@ -213,25 +216,27 @@ pub(crate) async fn require_tile_access(
     let opened_by_link = found.as_ref().is_some_and(|(asset, _)| {
         asset.tile_access.public || asset.tile_access.tile_key.is_in_query(&uri)
     });
-    let reader = if opened_by_link {
-        None
-    } else {
-        let headers = request.headers().clone();
-        match reader(&state, &headers, &uri).await {
-            Ok(reader) => reader,
-            Err(refusal) => return *refusal,
-        }
+    let headers = request.headers().clone();
+    let reader = match reader(&state, &headers, &uri).await {
+        Ok(reader) => reader,
+        Err(_) if opened_by_link => None,
+        Err(refusal) => return *refusal,
     };
-    let Some((asset, _)) = found.filter(|(asset, ion_id)| {
-        opened_by_link || reader.is_some_and(|reader| reader.may_view(asset, *ion_id))
-    }) else {
+    let Some((asset, ion_id)) = found else {
         return refused();
     };
-
-    request
-        .extensions_mut()
-        .insert(asset.tile_access.link_key());
+    let reader = reader.filter(|reader| reader.may_view(&asset, ion_id));
+    let link_key = match &reader {
+        _ if opened_by_link => asset.tile_access.link_key(),
+        Some(AssetReader::User(_)) => asset.tile_access.link_key(),
+        Some(AssetReader::Key(_)) => LinkKey::none(),
+        None => return refused(),
+    };
+    request.extensions_mut().insert(link_key);
     let mut response = next.run(request).await;
+    if let Some(AssetReader::Key(caller)) = &reader {
+        response = key_usage::counted(&state.key_usage, caller.key.id, response);
+    }
     if !response.headers().contains_key(header::CACHE_CONTROL) {
         response
             .headers_mut()

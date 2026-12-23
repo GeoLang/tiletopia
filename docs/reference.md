@@ -150,7 +150,8 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, token create, change and delete, label writes, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create, change, delete and label changes
+- A row for a request made with an access token has the account behind the token as its user, and the token's id in `details`
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
 - `GET /api/v1/audit` reads the rows back newest first, instance-admin only, filtered by `user_id`, `action`, `resource_type`, `from`, `to` and `limit` (100 by default, 1000 at most)
@@ -158,11 +159,16 @@ Storage is the local filesystem.
 
 ### Cesium Ion compatibility
 
-- `GET /v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` resolve asset ids and endpoints the way Ion does. Ion's token API is not implemented: `/api/v1/api-keys` mints this server's credentials
-- The three asset reads take an API key with the `assets` permission as `?access_token=`, which is how CesiumJS sends `Ion.defaultAccessToken`. An app built for Ion sets two values, `Cesium.Ion.defaultServer = 'https://tiles.example.com/'` and `Cesium.Ion.defaultAccessToken = 'ttk_...'`. See [Keys for web pages](#keys-for-web-pages)
+- `GET /v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` resolve asset ids and endpoints the way Ion does. `PATCH` takes `name` and `description`, and `DELETE` removes the asset
+- [Access tokens](#access-tokens) are made through Ion's `/v2/tokens` and sent as `Authorization: Bearer`, or as `?access_token=` where CesiumJS sends `Ion.defaultAccessToken`. An app built for Ion sets two values, `Cesium.Ion.defaultServer = 'https://tiles.example.com/'` and `Cesium.Ion.defaultAccessToken = 'ttk_...'`
+- `GET /v1/assets` takes Ion's `limit`, `page`, `search`, `sortBy`, `sortOrder`, `status` and `type`, and answers `Link` headers for the next and previous page. `search` also matches label names. `labelId`, which Ion does not have, keeps the assets with any of the labels named
+- `/v1/labels` and `/v1/assets/{id}/labels` follow Ion. A label belongs to one account and goes only on that account's assets. An empty `labelIds` removes every label from the asset. `stories` is always 0, because stories have no labels here
+- `GET /v1/me` answers `id`, a number derived from the account's id, and `scopes`, plus `username`, `email` and `storage.used` with `profile:read`. There is no storage limit, so `available` and `total` are left out, and so are `emailVerified`, `avatar` and `beta`
+- `GET /v1/coordinate-reference-system?search=` searches the names, aliases and codes of the EPSG systems projicio knows, without deprecated and vertical ones, and answers 200 of them at most
+- `/v1/geocode/search` and `/v1/geocode/autocomplete`, which `IonGeocoderService` calls, ask the [geokode](https://github.com/GeoLang/geokode) server `TILETOPIA_GEOCODER_URL` names, and answer 404 when it is unset. Each request to it has a 60 second token signed with `TILETOPIA_JWT_SECRET`, so the variable must name a geokode server you run. `geocoder=google` and `geocoder=bing` answer 400
 - `Cesium.Viewer` asks for Ion's world imagery, asset 2, and draws no globe without it. Set [World imagery](#world-imagery), or give the viewer `baseLayer: false` and `baseLayerPicker: false`
 - New assets get ids from 5 up, because CesiumJS asks for world terrain as 1 and world imagery as 2, 3 and 4. Assets a server already has keep their ids
-- They also take `Authorization: Bearer <jwt>`, and answer only for assets the caller may view, see [Access](#access). With an `Authorization` header on the request, `access_token` is not read
+- The asset routes also take a login as `Authorization: Bearer <jwt>`, and answer only for assets the caller may view, see [Access](#access). With an `Authorization` header on the request, `access_token` is not read
 - A terrain asset resolves to a bundle named after the asset id, which a DEM upload builds itself
 - An imagery asset resolves to `externalType: URL_TEMPLATE`. CesiumJS 1.147 drew one through `IonImageryProvider.fromAssetId` on 2026-12-16
 - A CZML asset resolves to type `CZML` with the document's own URL. CesiumJS 1.147 drew one through `CzmlDataSource.load(await IonResource.fromAssetId(id))` on 2026-12-16
@@ -217,10 +223,10 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
-- The `GET` routes take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an API key with the `assets` permission as `?access_token=`, see [Keys for web pages](#keys-for-web-pages). The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
+- The `GET` routes take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`
 
-CesiumJS 1.147's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an API key. With a JWT, build the service from a `Resource` that has the header:
+CesiumJS 1.147's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an access token. With a JWT, build the service from a `Resource` that has the header:
 
 ```js
 const resource = new Cesium.Resource({
@@ -274,7 +280,7 @@ claude mcp add --transport http tiletopia https://tiles.example.com/mcp \
   --header "Authorization: Bearer $TILETOPIA_TOKEN"
 ```
 
-The bearer token is a login JWT or an API key. Each tool call is sent through this server's REST routes with that token, so [Access](#access) applies as written there, and a tool that changes something is in the audit trail under the caller's name. A login JWT ends after 24 hours. An API key with the `assets` permission reads assets and elements and nothing else, and each tool call counts as two or more requests against its limit. There is no OAuth sign-in, so a client that takes only OAuth cannot connect.
+The bearer token is a login JWT or an [access token](#access-tokens). Each tool call is sent through this server's REST routes with that token, so [Access](#access) applies as written there, and a tool that changes something is in the audit trail under the caller's name. A login JWT ends after 24 hours. An access token with the `assets:list` and `assets:read` scopes reads assets and elements, no tool changes anything with one, and each tool call counts as two or more requests against its limit. There is no OAuth sign-in, so a client that takes only OAuth cannot connect.
 
 | Tools | |
 |---|---|
@@ -287,7 +293,7 @@ The bearer token is a login JWT or an API key. Each tool call is sent through th
 | `create_asset`, `compare_assets` | Write. `create_asset` takes a file of up to 256 KiB in the call |
 | `start_tiling`, `delete_asset` | Write, and marked destructive |
 
-- Text from uploaded files and from other people reaches the model through these tools: asset names, element labels, property values and job errors. It is untrusted, and a file can contain a sentence written as an instruction. Every answer has it under `untrustedData`, next to a notice that it is data. That does not stop a model from following it, so keep your client's confirmation on for the write tools, or connect with an API key, which cannot write
+- Text from uploaded files and from other people reaches the model through these tools: asset names, element labels, property values and job errors. It is untrusted, and a file can contain a sentence written as an instruction. Every answer has it under `untrustedData`, next to a notice that it is data. That does not stop a model from following it, so keep your client's confirmation on for the write tools, or connect with an access token, which cannot write here
 - A list answers 25 items unless `limit` asks for up to 100. `search_elements` answers 50. A text over 500 characters is cut, and an answer over 40,000 bytes is an error that asks for less
 - `wait_for_asset` waits up to 240 seconds a call
 - `tile_key` is in no answer
@@ -689,7 +695,7 @@ tiletopia/
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
 
-Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and API keys (`X-Api-Key`, admin-minted, hashed at rest) authenticate read routes. What answers fixed data instead is in [Not implemented](#not-implemented).
+Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
 
 ### Access
 
@@ -697,7 +703,7 @@ An asset is private when it is created, and has a random 128 bit key in `tile_ke
 
 - `?tile_key=<key>` on the URL, for a map library that cannot send a header with each tile
 - `Authorization: Bearer <jwt>` of the owner or an admin
-- `X-Api-Key` with the `assets` permission, when the key covers the asset. A key that is unknown, expired or over its limit answers as on every other route
+- An [access token](#access-tokens) with `assets:read` that covers the asset. A token that is unknown, expired or used from a page it does not allow answers as on every other route
 
 `GET /api/v1/assets` and `GET /api/v1/assets/{id}` give the key to the owner and admins. `POST /api/v1/assets/{id}/tile-key` replaces it, and every link with the old one answers 404. `PATCH /api/v1/assets/{id}` with `{"public": true}` lets anyone who has the uuid read the tiles, and `{"public": false}` ends that.
 
@@ -720,9 +726,9 @@ These are all the `GET` routes that take no token:
 | `/api/v1/health` | anyone |
 | `/api/v1/stories/share/{token}` | whoever has the story's token |
 
-"Its owner" includes admins and, for an asset, an API key that covers it.
+"Its owner" includes admins and, for an asset, an access token that covers it.
 
-Every document of a private asset has the key in its links: `tileset.json` and child tilesets, TileJSON, WMTS capabilities, the TMS TileMap, a bundle's `layer.json`, and the URL that `/v1/assets/{id}/endpoint` answers. CesiumJS also copies the query of a tileset or terrain URL to the tiles under it (`Resource.getDerivedResource`), and MapLibre uses the tile URLs of a TileJSON as they are written (`loadTileJson`). GDAL and other TMS clients append `/{x}/{y}.png` to the TileMap's `href`, so for a private asset that is `imagery/tms?tile_key=...&tile=/{z}`. The links inside an uploaded CZML document are served as uploaded.
+Every document of a private asset has the key in its links: `tileset.json` and child tilesets, TileJSON, WMTS capabilities, the TMS TileMap, a bundle's `layer.json`, and the URL that `/v1/assets/{id}/endpoint` answers. An access token gets documents without the key, because the key keeps working after the token ends. CesiumJS also copies the query of a tileset or terrain URL to the tiles under it (`Resource.getDerivedResource`), and MapLibre uses the tile URLs of a TileJSON as they are written (`loadTileJson`). GDAL and other TMS clients append `/{x}/{y}.png` to the TileMap's `href`, so for a private asset that is `imagery/tms?tile_key=...&tile=/{z}`. The links inside an uploaded CZML document are served as uploaded.
 
 Imagery and terrain tiles of an asset answer `Cache-Control: private` and everything else of it answers `no-store`, public assets included, so a shared cache keeps none of it. A browser that already loaded an imagery or terrain tile can show it for up to a day after the key is replaced.
 
@@ -735,7 +741,7 @@ More routes that take no token:
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.
 
-Everything else needs `Authorization: Bearer <jwt>`, and writes need the editor or admin role. Some read routes take an API key instead.
+Everything else needs `Authorization: Bearer <jwt>`, and writes need the editor or admin role. Some routes take an [access token](#access-tokens) instead.
 
 The `role` claim must be exactly `admin`, `editor` or `viewer`. Any other value is refused, so a token from a service with its own role names gets no access here.
 
@@ -750,7 +756,10 @@ On top of the role tier:
 | webhook deliveries | an event goes only to subscriptions whose creator may view the asset, by the asset's owner when the event is emitted and the creator's stored role. An event for an asset whose row is gone goes to admins only |
 | `POST`/`DELETE /api/v1/assets/{id}/annotations` | editor and owner of the asset, or admin. Deletes are scoped to the asset in the path. These serve the `gui/` dashboard. Viewtopia keeps annotations in Agora's live documents |
 | `POST /v1/assets/{id}/bcf/import`, `PUT`/`DELETE /v1/assets/{id}/bcf/topics/{guid}`, `POST /v1/assets/compare`, `POST /v1/assets/{id}/ids` | editor and owner of the asset, or admin. Another owner's asset answers 404, as on the reads |
-| `GET /api/v1/users/names` | any valid platform token, or a tool token with `tiletopia:read`. An agora share link session and an API key are refused. Ids match exactly, and an unknown id is left out. So is a user whose name has an `@` in it or is the account's email, because signup accepts any text as a name |
+| `GET /api/v1/users/names` | any valid platform token, or a tool token with `tiletopia:read`. An agora share link session and an access token are refused. Ids match exactly, and an unknown id is left out. So is a user whose name has an `@` in it or is the account's email, because signup accepts any text as a name |
+| `/v2/tokens`, `/api/v1/token-usage` | your own tokens. An admin login also lists every account's with `?allAccounts=true`, and reads and deletes them by id. Anyone else gets the 404 a missing token gets |
+| `/v1/labels` | your own labels |
+| `PATCH`/`DELETE /v1/assets/{id}`, `PUT`/`DELETE /v1/assets/{id}/labels` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/assets`, `GET /v1/assets` | token required. Lists your own assets, admins see all |
 | `GET /api/v1/assets/{id}`, `/jobs`, `/annotations`, `GET /v1/assets/{id}`, `/endpoint`, `GET /api/v1/jobs/{id}` | owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/exports` | editor and owner of the asset, or admin |
@@ -764,20 +773,51 @@ On top of the role tier:
 
 Assets created before ownership existed have no owner, and only admins can read or modify them. To give one an owner, set `owner_id` on its row in SQLite. `/martin` serves the archives from `TILETOPIA_PMTILES_DIR` to any signed-in caller, and a built tileset to its owner, admins and anyone with its key. Another caller gets the 404 a missing source gets. Deleting the tileset is the only way to end its key. `/martin/catalog` lists the archives plus the caller's own tilesets, and admins see every source.
 
-#### Keys for web pages
+#### Access tokens
 
-An Ion token sits in the source of a public page, so anyone can copy it. A key with the `assets` permission is the same kind of credential: it reads, and it cannot write. An admin creates one:
+Any account makes its own tokens. The value is in the answer that makes or regenerates it and nowhere else, the server stores its SHA-256:
 
 ```bash
-curl -X POST https://tiles.example.com/api/v1/api-keys \
-  -H "Authorization: Bearer $ADMIN_JWT" -H 'Content-Type: application/json' \
-  -d '{"name": "city map", "permissions": ["assets"], "asset_ids": [12, 15], "tier": "pro"}'
+curl -X POST https://tiles.example.com/v2/tokens \
+  -H "Authorization: Bearer $LOGIN_JWT" -H 'Content-Type: application/json' \
+  -d '{"name": "city map", "scopes": ["assets:read", "geocode"], "assetIds": [12, 15], "allowedUrls": ["https://example.com"]}'
 ```
 
-- `asset_ids` is the list of Ion ids the key reads, whoever owns them. Without it the key reads the assets its creator owns, not every asset the admin may see
-- The key reaches `GET` on `/v1/assets`, `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`. No other route reads `access_token`, and those routes take the key in `X-Api-Key` too
-- A login JWT in `access_token` answers 401
-- The tier's limit counts every visitor of the page together: `free` is 10 requests a second and 10,000 a day, `pro` 100 and 500,000, `enterprise` 1,000 with no daily limit. The tile URLs that `/endpoint` answers have the asset's `tile_key`, and reads with it do not count
+| Route | Does |
+|---|---|
+| `GET /v2/tokens` | Lists your tokens, with `limit`, `page`, `search`, `sortBy` (`NAME`, `LAST_USED`) and `sortOrder` |
+| `POST /v2/tokens` | Makes one. An invalid request answers 409, as Ion's API description says |
+| `GET /v2/tokens/{id}`, `GET /v2/tokens/default` | One token |
+| `PATCH /v2/tokens/{id}` | Changes `name`, `scopes`, `assetIds`, `allowedUrls`, `expiration` or `tier`. A changed `assetIds`, `allowedUrls` or `expiration`, or `regenerate: true`, answers a new value and stops the old one |
+| `DELETE /v2/tokens/{id}` | Ends one |
+| `GET /api/v1/token-usage?days=30&tokenId=` | Requests and response body bytes per token and UTC day |
+
+| Scope | Opens |
+|---|---|
+| `assets:list`, `assets:limited-list` | `GET /v1/assets`. The limited scope lists only the assets in `assetIds` |
+| `assets:read` | `GET` on `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`, and the asset's tiles |
+| `assets:write` | `POST /v1/assets`, `uploadComplete`, `PATCH`, `DELETE` and labels on an asset |
+| `labels:read`, `labels:write` | `/v1/labels` |
+| `profile:read` | the profile fields of `/v1/me` |
+| `tokens:read`, `tokens:write` | `/v2/tokens` and `/api/v1/token-usage` |
+| `geocode` | `/v1/geocode/...` and `/v1/coordinate-reference-system` |
+| `catalog:read` | `/api/v1/catalog`, `/stac` and `/cog` |
+| `elevation:read` | `/api/v1/elevation` |
+| `analysis:run` | `/api/v1/analysis`, `/geostatistics` and `/geoprocessing` |
+| `renders:read` | `/api/v1/static-map` and `/api/v1/analysis/export` |
+
+The last four are this server's and not Ion's. No scope opens an admin route.
+
+- A token does what its account may do at the time of the request. When the account loses the editor role its `assets:write` stops, and when the account is removed its tokens answer 401
+- `assetIds` limits every asset route and the tiles. Without it a token covers the assets its account owns, not every asset an admin may see. A token with `assetIds` creates no assets
+- `allowedUrls` is compared with the `Referer`, as [Ion does](https://cesium.com/learn/ion/cesium-ion-access-tokens/): protocol and port must match, a domain covers its subdomains, and a URL with a path covers that path and below it on that domain. A request with no `Referer` answers 403. Browsers send another origin only the page's origin unless the page sets `Referrer-Policy: no-referrer-when-downgrade`, so a URL with a path needs that policy. Programs other than browsers can send any `Referer`
+- A token with `tokens:write` makes and regenerates only tokens within its own scopes, `assetIds`, `allowedUrls` and `expiration`
+- Every account has a default token with `assets:read` and `geocode`. It can be regenerated, which is how to get its value, and nothing else about it changes
+- `X-Api-Key` takes a token on every route a scope opens. `access_token` is read only for `assets:read`, the asset list scopes and `geocode`, and not when the request has an `Authorization` header. A login JWT in `access_token` answers 401
+- `tier` is `free` (10 requests a second, 10,000 a day), `pro` (100 and 500,000, the default) or `enterprise` (1,000 and no daily limit), counted for all visitors of a page together. Tile requests are counted in the usage and not against the tier
+- The endpoint answers a token caller its own token as `accessToken`, which CesiumJS sends with each tile. In the imagery template the token is in the URL
+- Usage is written every 10 seconds and kept for 400 days. A stop loses at most the last 10 seconds. A deleted token's usage goes with it
+- `/v2/tokens` needs an account stored on this server. A login from another service and a tool token answer 403
 
 The realtime websocket needs any valid JWT. Browsers cannot set the Authorization header on a websocket handshake, so the token goes in as a subprotocol:
 
@@ -804,9 +844,9 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Tile compression | meshopt or Draco on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |
 | Accounts | Organizations, with admin, editor and viewer roles | Teams |
 | Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
-| Access tokens | API keys limited to chosen assets. No limit by page URL, and not through Ion's token API | Scopes, chosen assets and allowed URLs, managed through the token API |
+| Access tokens | Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once | Scopes, chosen assets and allowed URLs, managed through the token API |
 | Copies of an asset | Zip of the 3D Tiles, or of an offline viewer | Zip archive, or export to your S3 bucket |
-| MCP server | At `/mcp` with 23 tools, with a login token or an API key. No OAuth sign-in | Hosted, since 2026-10-12, with OAuth sign-in |
+| MCP server | At `/mcp` with 23 tools, with a login or an access token. No OAuth sign-in | Hosted, since 2026-10-12, with OAuth sign-in |
 | Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |
 | Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |

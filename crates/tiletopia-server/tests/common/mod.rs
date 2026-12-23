@@ -92,13 +92,20 @@ pub async fn first_job_event(received: &ReceivedJobEvents) -> serde_json::Value 
 }
 
 pub async fn stored_admin(state: &Arc<AppState>) -> uuid::Uuid {
-    use tiletopia_server::users::{User, UserRole};
+    stored_account(state, tiletopia_server::users::UserRole::Admin).await
+}
+
+pub async fn stored_account(
+    state: &Arc<AppState>,
+    role: tiletopia_server::users::UserRole,
+) -> uuid::Uuid {
+    use tiletopia_server::users::User;
     let id = uuid::Uuid::new_v4();
     let user = User {
         id,
         email: format!("{id}@example.com"),
-        name: "stored admin".to_string(),
-        role: UserRole::Admin,
+        name: "stored account".to_string(),
+        role,
         org_id: None,
         created_at: jiff::Timestamp::now(),
         last_login: None,
@@ -109,6 +116,33 @@ pub async fn stored_admin(state: &Arc<AppState>) -> uuid::Uuid {
 
 pub async fn stored_admin_token(state: &Arc<AppState>) -> String {
     token(&stored_admin(state).await.to_string(), "admin")
+}
+
+pub async fn create_token(
+    state: &Arc<AppState>,
+    bearer: &str,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v2/tokens")
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = tiletopia_server::router(Arc::clone(state))
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 pub const PLY_FIXTURE: &str = "\
@@ -393,6 +427,8 @@ async fn build_state_with_account_limits(
         catalog: tiletopia_server::catalog::OpenDataCatalog::new(),
         started_at: std::time::Instant::now(),
         api_key_rate_limiter: tiletopia_server::api_keys::RateLimiter::new(),
+        key_usage: Default::default(),
+        geocoder: None,
         account_limits,
         webhooks,
         export_engine,

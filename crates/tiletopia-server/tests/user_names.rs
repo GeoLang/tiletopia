@@ -110,16 +110,14 @@ async fn a_viewer_gets_the_names_of_the_ids_asked_for_and_nothing_else() {
 async fn only_a_platform_session_or_a_read_scoped_tool_token_gets_names() {
     let state = common::test_state().await;
     let ada = signup(&state, "ada@example.com", "Ada Lovelace").await;
-    let (status, created) = send_json(
+    let (status, created) = common::create_token(
         &state,
-        Method::POST,
-        "/api/v1/api-keys",
-        Some(&common::token("root", "admin")),
-        json!({ "name": "every permission", "permissions": ["read", "terrain", "analytics", "export", "assets"], "tier": "enterprise" }),
+        &common::stored_admin_token(&state).await,
+        json!({ "name": "every scope", "scopes": tiletopia_server::api_keys::Scope::ALL }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let api_key = created["key"].as_str().unwrap().to_string();
+    assert_eq!(status, StatusCode::OK);
+    let api_key = created["token"].as_str().unwrap().to_string();
 
     let share_link_session = signed(json!({
         "sub": format!("guest-{}", Uuid::new_v4()),

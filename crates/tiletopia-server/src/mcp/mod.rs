@@ -9,7 +9,7 @@ use axum::{
     extract::{Request, State},
     http::{
         HeaderValue, StatusCode,
-        header::{AUTHORIZATION, ORIGIN, WWW_AUTHENTICATE},
+        header::{ORIGIN, WWW_AUTHENTICATE},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -19,8 +19,7 @@ use rmcp::transport::streamable_http_server::{
 };
 
 use crate::AppState;
-use crate::api_keys::KEY_PREFIX;
-use crate::auth::{API_KEY_HEADER, auth_middleware};
+use crate::auth::auth_middleware;
 use tools::TiletopiaTools;
 
 const MOST_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -43,7 +42,7 @@ pub fn mcp_routes(rest_routes: Router, state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             auth_middleware,
         ))
-        .layer(middleware::from_fn(take_api_key_as_bearer))
+        .layer(middleware::from_fn(name_the_credential_scheme))
         .layer(middleware::from_fn_with_state(state, refuse_other_origins))
 }
 
@@ -66,14 +65,7 @@ async fn refuse_other_origins(
     next.run(request).await
 }
 
-async fn take_api_key_as_bearer(mut request: Request, next: Next) -> Response {
-    let bearer_key = platform_auth::bearer_header_value(request.headers(), "Authorization")
-        .filter(|token| token.starts_with(KEY_PREFIX))
-        .and_then(|key| HeaderValue::from_str(key).ok());
-    if let Some(key) = bearer_key {
-        request.headers_mut().remove(AUTHORIZATION);
-        request.headers_mut().insert(API_KEY_HEADER, key);
-    }
+async fn name_the_credential_scheme(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(

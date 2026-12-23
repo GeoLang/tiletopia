@@ -32,6 +32,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::api_keys::KeyCaller;
 use crate::db::Database;
 
 /// What `user_id` holds when the request carried no readable token: auth is off,
@@ -399,21 +400,63 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
     },
     AuditedRoute {
         method: "POST",
-        template: "/api/v1/api-keys",
+        template: "/v2/tokens",
         action: AuditAction::Create,
         resource_type: "api_key",
     },
     AuditedRoute {
-        method: "POST",
-        template: "/api/v1/api-keys/{id}/revoke",
+        method: "PATCH",
+        template: "/v2/tokens/{token_id}",
         action: AuditAction::PermissionChange,
         resource_type: "api_key",
     },
     AuditedRoute {
         method: "DELETE",
-        template: "/api/v1/api-keys/{id}",
+        template: "/v2/tokens/{token_id}",
         action: AuditAction::Delete,
         resource_type: "api_key",
+    },
+    AuditedRoute {
+        method: "PATCH",
+        template: "/v1/assets/{id}",
+        action: AuditAction::Update,
+        resource_type: "asset",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}",
+        action: AuditAction::Delete,
+        resource_type: "asset",
+    },
+    AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/labels",
+        action: AuditAction::Update,
+        resource_type: "asset",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/labels",
+        action: AuditAction::Update,
+        resource_type: "asset",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/labels",
+        action: AuditAction::Create,
+        resource_type: "label",
+    },
+    AuditedRoute {
+        method: "PATCH",
+        template: "/v1/labels/{label_id}",
+        action: AuditAction::Update,
+        resource_type: "label",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/labels/{label_id}",
+        action: AuditAction::Delete,
+        resource_type: "label",
     },
     AuditedRoute {
         method: "POST",
@@ -498,6 +541,7 @@ struct Pending {
     resource_id: String,
     method: &'static str,
     path: String,
+    api_key_id: Option<uuid::Uuid>,
     ip_address: Option<String>,
 }
 
@@ -524,9 +568,13 @@ fn pending(request: &Request) -> Option<Pending> {
         .iter()
         .find(|route| route.method == request.method().as_str() && route.template == template)?;
 
-    let user_id = crate::users::claims_from_headers(request.headers())
-        .map(|claims| claims.sub)
-        .unwrap_or_else(|_| UNIDENTIFIED_USER.to_owned());
+    let key_caller = request.extensions().get::<Arc<KeyCaller>>();
+    let user_id = match key_caller {
+        Some(caller) => caller.claims.sub.clone(),
+        None => crate::users::claims_from_headers(request.headers())
+            .map(|claims| claims.sub)
+            .unwrap_or_else(|_| UNIDENTIFIED_USER.to_owned()),
+    };
 
     let resource_id = match template {
         CALLER_IS_THE_RESOURCE => user_id.clone(),
@@ -540,6 +588,7 @@ fn pending(request: &Request) -> Option<Pending> {
         resource_id,
         method: route.method,
         path: request.uri().path().to_owned(),
+        api_key_id: key_caller.map(|caller| caller.key.id),
         // the direct peer, which is the proxy when one fronts the server
         ip_address: request
             .extensions()
@@ -568,6 +617,7 @@ pub async fn audit_middleware(
         "method": pending.method,
         "path": pending.path,
         "status": response.status().as_u16(),
+        "api_key_id": pending.api_key_id,
     })
     .to_string();
 

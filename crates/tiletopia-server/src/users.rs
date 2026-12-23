@@ -21,6 +21,7 @@ use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api_keys::KeyCaller;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::SignupOutcome;
@@ -326,7 +327,7 @@ fn verify_legacy_password(password: &str, hash: &str) -> bool {
 // whether an account exists (matches collecta).
 static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| hash_password("no-such-user"));
 
-fn jwt_secret() -> String {
+pub(crate) fn jwt_secret() -> String {
     // the serve path refuses to start without TILETOPIA_JWT_SECRET (see
     // auth::startup_check), so a missing secret only happens in tests / embedded
     // use. fall back to a random per-process secret, never a known constant, so
@@ -421,6 +422,12 @@ pub async fn require_admin(request: Request, next: Next) -> Result<Response, Sta
 /// Middleware that requires the user to have Editor or Admin role. Same JWT
 /// claims check as `require_admin`, widened to the Edit permission tier.
 pub async fn require_editor(request: Request, next: Next) -> Result<Response, StatusCode> {
+    if let Some(caller) = request.extensions().get::<Arc<KeyCaller>>() {
+        if !caller.claims.can_write() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return Ok(next.run(request).await);
+    }
     let token = crate::auth::request_token(request.headers(), request.uri())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let authenticated = crate::auth::verify_token_with_secret(token, &jwt_secret())?;

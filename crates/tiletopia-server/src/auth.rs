@@ -15,7 +15,9 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::api_keys::{ApiKey, Permission, RateLimitResult, hash_presented_key};
+use crate::allowed_urls::referer_is_allowed;
+use crate::api_keys::{ApiKey, KEY_PREFIX, KeyCaller, RateLimitResult, Scope, hash_presented_key};
+use crate::{key_usage, users};
 use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
 
 pub const TILETOPIA_READ_SCOPE: &str = "tiletopia:read";
@@ -262,81 +264,105 @@ pub const API_KEY_HEADER: &str = "X-Api-Key";
 /// What a live API key needs to reach a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteAccess {
-    /// No key reaches this route, whatever it carries.
     None,
-    /// Any live key. Reading a key's own usage needs no permission.
     AnyKey,
-    /// A key carrying this permission.
-    Needs(Permission),
+    AnyOf(&'static [Scope]),
+    AssetTiles,
 }
 
-/// Which routes an API key may reach, and with what permission.
+/// Which routes an API key may reach, and with what scope.
 ///
 /// Anything not listed refuses every key, so widening key access is a
-/// deliberate edit here. Two kinds of route are absent on purpose:
-///
-/// - admin surfaces. Key management, `/api/v1/admin/`, org management and the
-///   tile cache stats sit behind [`crate::users::require_admin`], which reads
-///   JWTs only, and there is no Admin permission for a key to carry.
-/// - routes whose handler reads the caller's JWT `sub` to scope its answer
-///   (`/api/v1/assets`, exports, tilesets, `/api/v1/users/me`). A
-///   key has no platform user behind it, so those would 401 inside the handler
-///   anyway.
+/// deliberate edit here. A handler behind one of these reads the caller from the
+/// [`KeyCaller`] extension, because a key has no JWT claims.
 pub fn route_access(method: &Method, path: &str) -> RouteAccess {
+    use RouteAccess::AnyOf;
+
     let segments = path_segments(path);
     let read_only = matches!(*method, Method::GET | Method::HEAD);
     let computes = matches!(*method, Method::GET | Method::POST);
 
     match segments.as_slice() {
-        // a key reading its own usage
-        ["api", "v1", "api-keys", "usage"] if read_only => RouteAccess::AnyKey,
+        ["v1", "me"] if read_only => RouteAccess::AnyKey,
 
         // each MCP tool call passes this check again as the REST request it makes
         ["mcp"] => RouteAccess::AnyKey,
 
-        // catalog and dataset metadata
-        ["api", "v1", "catalog", ..] if read_only => RouteAccess::Needs(Permission::Read),
-        ["api", "v1", "stac", ..] if read_only => RouteAccess::Needs(Permission::Read),
-        ["api", "v1", "cog", ..] if read_only => RouteAccess::Needs(Permission::Read),
-
-        // rendered output a caller downloads. the export arm consumes the path
-        // whatever the method, so the analysis compute arm below cannot claim a
-        // write to it
-        ["api", "v1", "analysis", "export", ..] if read_only => {
-            RouteAccess::Needs(Permission::Export)
-        }
-        ["api", "v1", "analysis", "export", ..] => RouteAccess::None,
-        ["api", "v1", "static-map", ..] if computes => RouteAccess::Needs(Permission::Export),
-
-        ["v1", "assets"]
-        | ["v1", "assets", _]
+        ["v1", "assets"] if read_only => AnyOf(&[Scope::AssetsList, Scope::AssetsLimitedList]),
+        ["v1", "assets"] if *method == Method::POST => AnyOf(&[Scope::AssetsWrite]),
+        ["v1", "assets", _]
         | ["v1", "assets", _, "endpoint"]
         | ["v1", "assets", _, "elements"]
         | ["v1", "assets", _, "elements", _]
         | ["v1", "assets", _, "tree", "children" | "parents"]
             if read_only =>
         {
-            RouteAccess::Needs(Permission::Assets)
+            AnyOf(&[Scope::AssetsRead])
+        }
+        ["v1", "assets", _] if matches!(*method, Method::PATCH | Method::DELETE) => {
+            AnyOf(&[Scope::AssetsWrite])
+        }
+        ["v1", "assets", _, "labels"] if matches!(*method, Method::PUT | Method::DELETE) => {
+            AnyOf(&[Scope::AssetsWrite])
+        }
+        ["v1", "assets", _, "uploadComplete"] if *method == Method::POST => {
+            AnyOf(&[Scope::AssetsWrite])
         }
 
-        // terrain and elevation compute
-        ["api", "v1", "elevation", ..] if computes => RouteAccess::Needs(Permission::Terrain),
+        ["v1", "labels"] if read_only => AnyOf(&[Scope::LabelsRead]),
+        ["v1", "labels"] if *method == Method::POST => AnyOf(&[Scope::LabelsWrite]),
+        ["v1", "labels", _] if matches!(*method, Method::PATCH | Method::DELETE) => {
+            AnyOf(&[Scope::LabelsWrite])
+        }
 
-        // analysis compute
-        ["api", "v1", "analysis", ..] if computes => RouteAccess::Needs(Permission::Analytics),
-        ["api", "v1", "geostatistics", ..] if computes => RouteAccess::Needs(Permission::Analytics),
-        ["api", "v1", "geoprocessing", ..] if computes => RouteAccess::Needs(Permission::Analytics),
+        ["v1", "geocode", "search" | "autocomplete"] | ["v1", "coordinate-reference-system"]
+            if read_only =>
+        {
+            AnyOf(&[Scope::Geocode])
+        }
+
+        ["v2", "tokens"] | ["v2", "tokens", _] | ["api", "v1", "token-usage"] if read_only => {
+            AnyOf(&[Scope::TokensRead])
+        }
+        ["v2", "tokens"] if *method == Method::POST => AnyOf(&[Scope::TokensWrite]),
+        ["v2", "tokens", _] if matches!(*method, Method::PATCH | Method::DELETE) => {
+            AnyOf(&[Scope::TokensWrite])
+        }
+
+        // catalog and dataset metadata
+        ["api", "v1", "catalog" | "stac" | "cog", ..] if read_only => AnyOf(&[Scope::CatalogRead]),
+
+        // rendered output a caller downloads. the export arm consumes the path
+        // whatever the method, so the analysis compute arm below cannot claim a
+        // write to it
+        ["api", "v1", "analysis", "export", ..] if read_only => AnyOf(&[Scope::RendersRead]),
+        ["api", "v1", "analysis", "export", ..] => RouteAccess::None,
+        ["api", "v1", "static-map", ..] if computes => AnyOf(&[Scope::RendersRead]),
+
+        ["api", "v1", "elevation", ..] if computes => AnyOf(&[Scope::ElevationRead]),
+
+        [
+            "api",
+            "v1",
+            "analysis" | "geostatistics" | "geoprocessing",
+            ..,
+        ] if computes => AnyOf(&[Scope::AnalysisRun]),
 
         _ => RouteAccess::None,
     }
 }
 
-/// The API key a request presents, if any.
-pub(crate) fn presented_api_key(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(API_KEY_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|presented| !presented.is_empty())
+fn reads_key_from_query(access: RouteAccess) -> bool {
+    match access {
+        RouteAccess::AssetTiles => true,
+        RouteAccess::AnyOf(scopes) => scopes.iter().all(|scope| {
+            matches!(
+                scope,
+                Scope::AssetsList | Scope::AssetsLimitedList | Scope::AssetsRead | Scope::Geocode
+            )
+        }),
+        RouteAccess::None | RouteAccess::AnyKey => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -344,15 +370,34 @@ struct IonQuery {
     access_token: Option<String>,
 }
 
-fn ion_query_key(headers: &HeaderMap, method: &Method, uri: &Uri) -> Option<String> {
+/// The API key a request presents, if any: `X-Api-Key`, a Bearer token with the
+/// key prefix, or `access_token` in the query where CesiumJS sends it.
+pub(crate) fn presented_api_key(
+    headers: &HeaderMap,
+    uri: &Uri,
+    access: RouteAccess,
+) -> Option<String> {
+    let in_header = headers
+        .get(API_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|presented| !presented.is_empty());
+    if let Some(presented) = in_header {
+        return Some(presented.to_string());
+    }
     // cesiumjs puts its built-in ion token in the query even when the app sends an Authorization header
-    if headers.contains_key(AUTHORIZATION)
-        || route_access(method, uri.path()) != RouteAccess::Needs(Permission::Assets)
-    {
+    if headers.contains_key(AUTHORIZATION) {
+        return platform_auth::bearer_token(headers)
+            .filter(|token| token.starts_with(KEY_PREFIX))
+            .map(str::to_string);
+    }
+    if !reads_key_from_query(access) {
         return None;
     }
     let Query(query) = Query::<IonQuery>::try_from_uri(uri).ok()?;
-    query.access_token.filter(|presented| !presented.is_empty())
+    query.access_token.filter(|presented| match access {
+        RouteAccess::AssetTiles => presented.starts_with(KEY_PREFIX),
+        _ => !presented.is_empty(),
+    })
 }
 
 /// A refusal naming the reason class. Never the key, and never which key.
@@ -362,40 +407,59 @@ fn key_refusal(status: StatusCode, reason: &str) -> Box<Response> {
 }
 
 /// Authorize a request that presented an API key: resolve the digest, check
-/// revocation and expiry, match its permissions against `access`, then spend a
-/// token from the rate limiter.
+/// expiry, the account behind it, the page it is used from and its scopes, then
+/// spend a request from the rate limiter.
 ///
 /// Every failure is a refusal, so a bad or over-budget key never falls back to
 /// the JWT path.
 pub(crate) async fn authorize_api_key(
     state: &AppState,
-    presented: &str,
+    headers: &HeaderMap,
+    presented: String,
     access: RouteAccess,
-) -> Result<ApiKey, Box<Response>> {
-    let hash = hash_presented_key(presented)
+) -> Result<Arc<KeyCaller>, Box<Response>> {
+    let hash = hash_presented_key(&presented)
         .ok_or_else(|| key_refusal(StatusCode::UNAUTHORIZED, "malformed api key"))?;
+    let lookup_failed = |error: sqlx::Error| {
+        tracing::error!("api key lookup failed: {error}");
+        key_refusal(StatusCode::INTERNAL_SERVER_ERROR, "api key lookup failed")
+    };
 
     let key = state
         .db
         .api_key_by_hash(&hash)
         .await
-        .map_err(|error| {
-            tracing::error!("api key lookup failed: {error}");
-            key_refusal(StatusCode::INTERNAL_SERVER_ERROR, "api key lookup failed")
-        })?
+        .map_err(lookup_failed)?
         .ok_or_else(|| key_refusal(StatusCode::UNAUTHORIZED, "unknown api key"))?;
-
-    if key.revoked {
-        return Err(key_refusal(StatusCode::UNAUTHORIZED, "revoked api key"));
-    }
-    if key.expired_at(jiff::Timestamp::now()) {
+    if key.grant.expired_at(jiff::Timestamp::now()) {
         return Err(key_refusal(StatusCode::UNAUTHORIZED, "expired api key"));
+    }
+
+    // read on every request, so a key follows its creator's role and stops with the account
+    let claims = users::claims_of_stored_subject(&state.db, &key.created_by.to_string())
+        .await
+        .map_err(lookup_failed)?;
+    if claims.parsed_role().is_none() {
+        return Err(key_refusal(
+            StatusCode::UNAUTHORIZED,
+            "the account of this api key is gone",
+        ));
+    }
+
+    if let Some(allowed_urls) = &key.grant.allowed_urls
+        && !referer_is_allowed(allowed_urls, headers)
+    {
+        return Err(key_refusal(
+            StatusCode::FORBIDDEN,
+            "api key not permitted from this page",
+        ));
     }
 
     let allowed = match access {
         RouteAccess::None => false,
         RouteAccess::AnyKey => true,
-        RouteAccess::Needs(permission) => key.allows(permission),
+        RouteAccess::AnyOf(scopes) => scopes.iter().any(|scope| key.grant.allows(*scope)),
+        RouteAccess::AssetTiles => key.grant.allows(Scope::AssetsRead),
     };
     if !allowed {
         return Err(key_refusal(
@@ -404,12 +468,25 @@ pub(crate) async fn authorize_api_key(
         ));
     }
 
+    // one visitor of a page loads hundreds of tiles a second
+    if access != RouteAccess::AssetTiles {
+        spend_request(state, &key).await?;
+    }
+
+    Ok(Arc::new(KeyCaller {
+        key,
+        claims,
+        presented,
+    }))
+}
+
+async fn spend_request(state: &AppState, key: &ApiKey) -> Result<(), Box<Response>> {
     match state
         .api_key_rate_limiter
-        .check_rate_limit(key.id, &key.rate_limit())
+        .check_rate_limit(key.id, &key.tier.limits())
         .await
     {
-        RateLimitResult::Allowed => {}
+        RateLimitResult::Allowed => Ok(()),
         RateLimitResult::Denied {
             reason,
             retry_after_ms,
@@ -417,7 +494,7 @@ pub(crate) async fn authorize_api_key(
             // seconds for the standard header, milliseconds in the body for a
             // caller that wants to retry sooner than a whole second
             let retry_after_seconds = retry_after_ms.div_ceil(1000).max(1);
-            return Err(Box::new(
+            Err(Box::new(
                 (
                     StatusCode::TOO_MANY_REQUESTS,
                     [(RETRY_AFTER, retry_after_seconds.to_string())],
@@ -428,21 +505,9 @@ pub(crate) async fn authorize_api_key(
                     })),
                 )
                     .into_response(),
-            ));
+            ))
         }
     }
-
-    // last use is a convenience for the key listing, so it runs off the
-    // request path and a failed write only logs
-    let db = Arc::clone(&state.db);
-    let key_id = key.id;
-    tokio::spawn(async move {
-        if let Err(error) = db.touch_api_key(key_id, jiff::Timestamp::now()).await {
-            tracing::warn!("recording api key use failed: {error}");
-        }
-    });
-
-    Ok(key)
 }
 
 #[cfg(feature = "martin")]
@@ -486,6 +551,15 @@ pub fn request_token<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str
     token.filter(|t| !t.is_empty())
 }
 
+pub(crate) fn names_global_layer(state: &AppState, ion_id: &str) -> bool {
+    state.global_terrain.is_named_by_ion_id(ion_id)
+        || state.osm_buildings.is_named_by_ion_id(ion_id)
+        || state
+            .world_imagery
+            .as_ref()
+            .is_some_and(|imagery| imagery.is_named_by_ion_id(ion_id))
+}
+
 fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bool {
     if *method != Method::GET {
         return false;
@@ -494,18 +568,12 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
     // createWorldTerrainAsync, createOsmBuildingsAsync and createWorldImageryAsync take no token option and ask for fixed asset ids
     matches!(
         segments.as_slice(),
-        ["v1", "assets", id, "endpoint"]
-            if state.global_terrain.is_named_by_ion_id(id)
-                || state.osm_buildings.is_named_by_ion_id(id)
-                || state
-                    .world_imagery
-                    .as_ref()
-                    .is_some_and(|imagery| imagery.is_named_by_ion_id(id))
+        ["v1", "assets", id, "endpoint"] if names_global_layer(state, id)
     )
 }
 
 /// Auth middleware — validates the JWT in the Authorization header, or the API
-/// key in `X-Api-Key`, or in `access_token` on Ion's asset reads.
+/// key [`presented_api_key`] finds.
 ///
 /// If `TILETOPIA_JWT_SECRET` is not set, auth is disabled (open access);
 /// [`startup_check`] is what keeps the serve path from reaching that state by
@@ -551,22 +619,18 @@ pub async fn auth_middleware(
         return Ok(next.run(request).await);
     }
 
-    // an X-Api-Key is the credential for the request that sends it: a bad key is
+    // a key is the credential for the request that sends it: a bad key is
     // refused rather than falling back to whatever bearer token came with it
-    let presented = presented_api_key(request.headers())
-        .map(str::to_owned)
-        .or_else(|| ion_query_key(request.headers(), request.method(), request.uri()));
-    if let Some(presented) = presented {
-        let access = route_access(request.method(), request.uri().path());
-        let key = match authorize_api_key(&state, &presented, access).await {
-            Ok(key) => key,
+    let access = route_access(request.method(), request.uri().path());
+    if let Some(presented) = presented_api_key(request.headers(), request.uri(), access) {
+        let caller = match authorize_api_key(&state, request.headers(), presented, access).await {
+            Ok(caller) => caller,
             Err(refusal) => return Ok(*refusal),
         };
-
-        // the resolved key, so the usage handler knows who asked without
-        // hashing and looking it up a second time
-        request.extensions_mut().insert(key);
-        return Ok(next.run(request).await);
+        let key_id = caller.key.id;
+        request.extensions_mut().insert(caller);
+        let response = next.run(request).await;
+        return Ok(key_usage::counted(&state.key_usage, key_id, response));
     }
 
     let token = request_token(request.headers(), request.uri()).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -931,9 +995,8 @@ mod tests {
     }
 
     #[test]
-    fn an_assets_key_reaches_ions_asset_reads_and_nothing_beside_them() {
+    fn each_method_of_ions_asset_routes_needs_its_own_scope() {
         for path in [
-            "/v1/assets",
             "/v1/assets/42",
             "/v1/assets/42/endpoint",
             "/v1/assets/42/elements",
@@ -944,16 +1007,42 @@ mod tests {
         ] {
             assert_eq!(
                 route_access(&Method::GET, path),
-                RouteAccess::Needs(Permission::Assets),
+                RouteAccess::AnyOf(&[Scope::AssetsRead]),
                 "{path}"
             );
-            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
-                assert_eq!(
-                    route_access(&method, path),
-                    RouteAccess::None,
-                    "{method} {path}"
-                );
-            }
+        }
+        assert_eq!(
+            route_access(&Method::GET, "/v1/assets"),
+            RouteAccess::AnyOf(&[Scope::AssetsList, Scope::AssetsLimitedList])
+        );
+        for (method, path) in [
+            (Method::POST, "/v1/assets"),
+            (Method::PATCH, "/v1/assets/42"),
+            (Method::DELETE, "/v1/assets/42"),
+            (Method::PUT, "/v1/assets/42/labels"),
+            (Method::DELETE, "/v1/assets/42/labels"),
+            (Method::POST, "/v1/assets/42/uploadComplete"),
+        ] {
+            assert_eq!(
+                route_access(&method, path),
+                RouteAccess::AnyOf(&[Scope::AssetsWrite]),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::PUT, "/v1/assets"),
+            (Method::DELETE, "/v1/assets"),
+            (Method::POST, "/v1/assets/compare"),
+            (Method::POST, "/v1/assets/42/endpoint"),
+            (Method::PATCH, "/v1/assets/42/labels"),
+            (Method::PUT, "/v1/assets/42/elements/abc"),
+            (Method::DELETE, "/v1/assets/42/elements"),
+        ] {
+            assert_eq!(
+                route_access(&method, path),
+                RouteAccess::None,
+                "{method} {path}"
+            );
         }
         for path in [
             "/v1/assets/42/uploadComplete",
@@ -1021,63 +1110,77 @@ mod tests {
     // ── which routes a key reaches ───────────────────────────────────────────
 
     #[test]
-    fn each_permission_reaches_the_routes_it_names() {
-        for (method, path, permission) in [
-            (Method::GET, "/api/v1/catalog", Permission::Read),
+    fn each_scope_of_this_server_reaches_the_routes_it_names() {
+        for (method, path, scope) in [
+            (Method::GET, "/api/v1/catalog", Scope::CatalogRead),
             (
                 Method::GET,
                 "/api/v1/catalog/opentopography",
-                Permission::Read,
+                Scope::CatalogRead,
             ),
-            (Method::GET, "/api/v1/stac/collections", Permission::Read),
-            (Method::GET, "/api/v1/cog/datasets", Permission::Read),
+            (Method::GET, "/api/v1/stac/collections", Scope::CatalogRead),
+            (Method::GET, "/api/v1/cog/datasets", Scope::CatalogRead),
             (
                 Method::GET,
                 "/api/v1/cog/datasets/ramp/window",
-                Permission::Read,
+                Scope::CatalogRead,
             ),
-            (Method::GET, "/api/v1/elevation/point", Permission::Terrain),
+            (Method::GET, "/api/v1/elevation/point", Scope::ElevationRead),
             (
                 Method::POST,
                 "/api/v1/analysis/viewshed",
-                Permission::Analytics,
+                Scope::AnalysisRun,
             ),
             (
                 Method::POST,
                 "/api/v1/geostatistics/interpolate",
-                Permission::Analytics,
+                Scope::AnalysisRun,
             ),
             (
                 Method::POST,
                 "/api/v1/geoprocessing/run",
-                Permission::Analytics,
+                Scope::AnalysisRun,
             ),
-            (Method::GET, "/api/v1/static-map/render", Permission::Export),
+            (Method::GET, "/api/v1/static-map/render", Scope::RendersRead),
             (
                 Method::POST,
                 "/api/v1/static-map/render",
-                Permission::Export,
+                Scope::RendersRead,
             ),
             (
                 Method::GET,
                 "/api/v1/analysis/export/hillshade",
-                Permission::Export,
+                Scope::RendersRead,
             ),
         ] {
-            assert_eq!(
-                route_access(&method, path),
-                RouteAccess::Needs(permission),
-                "{method} {path}"
-            );
+            let RouteAccess::AnyOf(scopes) = route_access(&method, path) else {
+                panic!("no key reaches {method} {path}");
+            };
+            assert_eq!(scopes, [scope], "{method} {path}");
         }
     }
 
     #[test]
-    fn a_key_reads_its_own_usage_without_a_permission() {
-        assert_eq!(
-            route_access(&Method::GET, "/api/v1/api-keys/usage"),
-            RouteAccess::AnyKey
-        );
+    fn a_key_is_read_from_the_query_only_where_cesiumjs_sends_it() {
+        let presented = |path: &str| {
+            let uri: Uri = format!("{path}?access_token=ttk_abc").parse().unwrap();
+            presented_api_key(
+                &HeaderMap::new(),
+                &uri,
+                route_access(&Method::GET, uri.path()),
+            )
+        };
+        for path in [
+            "/v1/assets",
+            "/v1/assets/42/endpoint",
+            "/v1/geocode/search",
+            "/v1/geocode/autocomplete",
+        ] {
+            assert_eq!(presented(path).as_deref(), Some("ttk_abc"), "{path}");
+        }
+        for path in ["/v1/me", "/v1/labels", "/v2/tokens", "/api/v1/catalog"] {
+            assert_eq!(presented(path), None, "{path}");
+        }
     }
 
     /// Key management, admin surfaces, and the routes whose handler scopes its
@@ -1086,9 +1189,6 @@ mod tests {
     #[test]
     fn no_key_reaches_an_admin_surface_or_a_user_scoped_route() {
         for path in [
-            "/api/v1/api-keys",
-            "/api/v1/api-keys/8d1f",
-            "/api/v1/api-keys/8d1f/revoke",
             "/api/v1/admin/stats",
             "/api/v1/admin/users",
             "/api/v1/admin/users/8d1f/role",
@@ -1121,7 +1221,6 @@ mod tests {
             "/api/v1/stac/search",
             "/api/v1/cog/datasets",
             "/api/v1/analysis/export/slope",
-            "/api/v1/api-keys/usage",
         ] {
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 assert_eq!(
@@ -1152,7 +1251,6 @@ mod tests {
             "/api/v1/staccato",
             "/api/v1/cognition/datasets",
             "/api/v1/elevation-admin/x",
-            "/api/v1/api-keys/usage/all",
             "/api/v1",
             "/",
         ] {
@@ -1175,14 +1273,26 @@ mod tests {
 
     #[test]
     fn a_missing_or_empty_api_key_header_is_no_credential() {
-        assert_eq!(presented_api_key(&HeaderMap::new()), None);
+        let presented = |headers: &HeaderMap| {
+            presented_api_key(
+                headers,
+                &uri("/v2/tokens"),
+                RouteAccess::AnyOf(&[Scope::TokensRead]),
+            )
+        };
+        assert_eq!(presented(&HeaderMap::new()), None);
 
         let mut headers = HeaderMap::new();
         headers.insert(API_KEY_HEADER, "".parse().unwrap());
-        assert_eq!(presented_api_key(&headers), None);
+        assert_eq!(presented(&headers), None);
+
+        headers.insert(AUTHORIZATION, "Bearer a.login.jwt".parse().unwrap());
+        assert_eq!(presented(&headers), None);
+        headers.insert(AUTHORIZATION, "Bearer ttk_def".parse().unwrap());
+        assert_eq!(presented(&headers).as_deref(), Some("ttk_def"));
 
         headers.insert(API_KEY_HEADER, "ttk_abc".parse().unwrap());
-        assert_eq!(presented_api_key(&headers), Some("ttk_abc"));
+        assert_eq!(presented(&headers).as_deref(), Some("ttk_abc"));
     }
 
     fn uri(s: &str) -> Uri {

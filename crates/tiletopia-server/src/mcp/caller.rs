@@ -112,7 +112,7 @@ fn refusal_message(status: StatusCode, bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return match status {
             StatusCode::UNAUTHORIZED => {
-                "this call needs a login token, and an API key is not one".to_string()
+                "this call needs a login token, and an access token is not one".to_string()
             }
             StatusCode::FORBIDDEN => "this credential may not do that".to_string(),
             StatusCode::NOT_FOUND => "not found, or not visible to this credential".to_string(),

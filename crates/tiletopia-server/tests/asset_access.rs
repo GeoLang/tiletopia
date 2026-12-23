@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{test_state, test_state_with_global_terrain, token};
+use common::{stored_admin, test_state, test_state_with_global_terrain, token};
 use serde_json::{Value, json};
 use tiletopia_server::global_terrain::{GlobalTerrain, GlobalTerrainSettings};
 use tiletopia_server::ion_compat::{fixed_ion_ids, reserve_ion_ids};
@@ -128,32 +128,15 @@ async fn asset_read_routes(state: &Arc<AppState>, id: Uuid, ion_id: i64) -> Vec<
     ]
 }
 
-async fn assets_key(state: &Arc<AppState>, creator: &str, asset_ids: Option<&[i64]>) -> String {
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/api-keys")
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", token(creator, "admin")),
-        )
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "name": "web page",
-                "permissions": ["assets"],
-                "asset_ids": asset_ids,
-                "tier": "free",
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let created: Value = serde_json::from_slice(&bytes).unwrap();
-    created["key"].as_str().unwrap().to_string()
+async fn assets_key(state: &Arc<AppState>, creator: Uuid, asset_ids: Option<&[i64]>) -> String {
+    let mut body = json!({ "name": "web page", "scopes": ["assets:list", "assets:read"] });
+    if let Some(asset_ids) = asset_ids {
+        body["assetIds"] = json!(asset_ids);
+    }
+    let creator = token(&creator.to_string(), "admin");
+    let (status, created) = common::create_token(state, &creator, body).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    created["token"].as_str().unwrap().to_string()
 }
 
 fn listed_ids(answer: &Answer) -> Vec<i64> {
@@ -170,7 +153,7 @@ async fn a_key_in_the_query_reads_only_the_assets_it_names() {
     let state = test_state().await;
     let (named, named_ion_id) = seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
     let (_, other_ion_id) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
-    let key = assets_key(&state, ADMIN, Some(&[named_ion_id])).await;
+    let key = assets_key(&state, stored_admin(&state).await, Some(&[named_ion_id])).await;
 
     let endpoint = get(
         &state,
@@ -179,12 +162,15 @@ async fn a_key_in_the_query_reads_only_the_assets_it_names() {
     )
     .await;
     assert_eq!(endpoint.status, StatusCode::OK);
-    assert!(
-        endpoint.json()["url"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("/api/v1/assets/{named}/tileset.json?tile_key="))
+    let endpoint = endpoint.json();
+    assert_eq!(
+        endpoint["url"],
+        format!(
+            "{}/api/v1/assets/{named}/tileset.json",
+            common::TEST_ION_BASE_URL
+        )
     );
+    assert_eq!(endpoint["accessToken"], key.as_str());
 
     for uri in [
         format!("/v1/assets/{other_ion_id}/endpoint?access_token={key}"),
@@ -203,10 +189,11 @@ async fn a_key_in_the_query_reads_only_the_assets_it_names() {
 #[tokio::test]
 async fn a_key_that_names_no_assets_reads_the_ones_its_creator_owns() {
     let state = test_state().await;
-    let (_, own) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
+    let admin = stored_admin(&state).await;
+    let (_, own) = seed_asset(&state, Some(&admin.to_string()), AssetType::PointCloud).await;
     seed_asset(&state, Some(OWNER), AssetType::PointCloud).await;
     seed_asset(&state, None, AssetType::PointCloud).await;
-    let key = assets_key(&state, ADMIN, None).await;
+    let key = assets_key(&state, admin, None).await;
 
     let listed = get(&state, &format!("/v1/assets?access_token={key}"), None).await;
 
@@ -251,7 +238,7 @@ async fn an_authorization_header_is_used_before_a_token_in_the_query() {
 async fn a_key_in_the_query_is_no_credential_on_any_other_route() {
     let state = test_state().await;
     let (id, ion_id) = seed_asset(&state, Some(ADMIN), AssetType::PointCloud).await;
-    let key = assets_key(&state, ADMIN, None).await;
+    let key = assets_key(&state, stored_admin(&state).await, None).await;
     for (method, path) in [
         ("GET", format!("/api/v1/assets/{id}")),
         ("GET", "/api/v1/assets".to_string()),
@@ -713,7 +700,7 @@ async fn an_api_key_reads_the_tiles_of_the_assets_it_covers() {
         let dir = state.data_dir.join(id.to_string());
         write_file(dir.join("tileset.json"), TILESET.as_bytes());
     }
-    let api_key = assets_key(&state, ADMIN, Some(&[covered_ion_id])).await;
+    let api_key = assets_key(&state, stored_admin(&state).await, Some(&[covered_ion_id])).await;
     let status = |id: Uuid, api_key: String| {
         let state = Arc::clone(&state);
         async move {

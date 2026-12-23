@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header::WWW_AUTHENTICATE};
-use common::{TEST_ION_BASE_URL, test_state, token};
+use common::{TEST_ION_BASE_URL, create_token, stored_admin_token, test_state, token};
 use serde_json::{Value, json};
 use tiletopia_server::audit::AuditQuery;
 use tiletopia_server::{AppState, router};
@@ -182,23 +182,11 @@ async fn create_model(
 }
 
 async fn mint_assets_key(state: &Arc<AppState>, asset_id: &Value) -> String {
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/v1/api-keys")
-        .header("authorization", format!("Bearer {}", token("root", "admin")))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({ "name": "agent", "permissions": ["assets"], "asset_ids": [asset_id], "tier": "pro" })
-                .to_string(),
-        ))
-        .unwrap();
-    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let minted: Value = serde_json::from_slice(&bytes).unwrap();
-    minted["key"].as_str().unwrap().to_string()
+    let admin = stored_admin_token(state).await;
+    let body = json!({ "scopes": ["assets:list", "assets:read"], "assetIds": [asset_id] });
+    let (status, created) = create_token(state, &admin, body).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    created["token"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]
@@ -281,7 +269,7 @@ async fn a_model_is_created_queried_compared_and_deleted() {
         json!({ "search": "MODEL" }),
     )
     .await;
-    assert_eq!(found["total"], 2);
+    assert_eq!(found["items"].as_array().unwrap().len(), 2);
     assert_eq!(found["items"][0]["id"], second);
 
     let walls = data(
@@ -421,7 +409,7 @@ async fn a_caller_reaches_only_what_the_rest_routes_give_it() {
     let asset_id = create_model(&state, "REI30", None).await;
     let stranger = token("mcp-stranger", "editor");
     let listed = data(&state, &stranger, "list_assets", json!({})).await;
-    assert_eq!(listed["total"], 0);
+    assert_eq!(listed["items"], json!([]));
     for tool in [
         "get_asset",
         "get_tileset",

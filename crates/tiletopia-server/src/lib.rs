@@ -5,10 +5,12 @@
 
 pub mod admin;
 pub mod alignment;
+pub mod allowed_urls;
 pub mod analysis;
 pub mod analysis_tiles;
 pub mod api_keys;
 mod asset_failure;
+pub(crate) mod asset_listing;
 pub mod asset_tiles;
 pub mod audit;
 pub mod auth;
@@ -18,6 +20,7 @@ pub mod catalog;
 pub mod change_reports;
 pub mod cicd;
 pub mod cog;
+pub(crate) mod crs_search;
 pub mod czml;
 pub mod db;
 pub mod drawing;
@@ -35,11 +38,15 @@ pub mod http_cache;
 pub mod ids_check;
 pub mod imagery;
 pub mod imagery_services;
+pub mod ion_account;
 pub mod ion_compat;
+pub mod ion_geocode;
 pub mod ion_s3_endpoint;
 pub mod ion_upload;
 pub mod job_queue;
 mod jp2;
+pub mod key_usage;
+pub(crate) mod labels;
 pub mod map_tiles;
 mod mcp;
 pub mod model_versions;
@@ -62,6 +69,7 @@ pub mod terrain_rgb;
 mod tile_cache;
 #[cfg(feature = "martin")]
 pub mod tilesets;
+pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
 pub mod users;
@@ -106,6 +114,8 @@ pub struct AppState {
     /// Per-key request budgets. Process-local and fed by
     /// [`auth::auth_middleware`]; the keys themselves live in the database.
     pub api_key_rate_limiter: api_keys::RateLimiter,
+    pub key_usage: Arc<key_usage::KeyUsage>,
+    pub geocoder: Option<ion_geocode::Geocoder>,
     pub account_limits: users::AccountLimits,
     /// Queues and delivers webhook events. Shared with [`job_queue::JobQueue`],
     /// which emits the job lifecycle events.
@@ -384,7 +394,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(global_terrain::global_terrain_routes())
         .merge(osm_buildings::osm_buildings_routes())
         .merge(terrain_rgb::terrain_rgb_routes())
-        .merge(premium_routes::api_key_routes())
+        .merge(ion_account::ion_account_routes())
         .merge(premium_routes::webhook_routes())
         .merge(premium_routes::export_routes())
         .merge(premium_routes::scheduler_routes())
@@ -541,7 +551,15 @@ async fn delete_asset(
     if !may_modify_asset(&claims, asset.owner_id.as_deref()) {
         return Err(StatusCode::FORBIDDEN);
     }
+    remove_asset(&state, &asset, &claims.sub).await
+}
 
+pub(crate) async fn remove_asset(
+    state: &AppState,
+    asset: &Asset,
+    deleted_by: &str,
+) -> Result<StatusCode, StatusCode> {
+    let id = asset.id;
     model_versions::delete_asset(&state.db, &state.data_dir, id)
         .await
         .map_err(|error| {
@@ -565,7 +583,7 @@ async fn delete_asset(
             serde_json::json!({
                 "asset_id": id,
                 "name": asset.name,
-                "deleted_by": claims.sub,
+                "deleted_by": deleted_by,
             }),
         )
         .await;

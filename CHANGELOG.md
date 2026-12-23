@@ -9,16 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-23: breaking: `/api/v1/api-keys`, replaced by `/v2/tokens`. The `api_keys` table changed, so a database from before needs `DROP TABLE api_keys` before the first start.
 - 2026-12-23: `POST /api/v1/catalog/{id}/add`. It queued a dataset URL the job queue cannot read, so every job failed.
 - 2026-12-22: breaking: the `/api/v1/plugins/registry` routes, the `plugins` table, the `plugin-dylib` feature and `tiletopia_core::plugin`. The routes stored manifests and nothing ran a plugin. The `ConfigChange` audit action, which only these routes wrote, is gone too.
 
 ### Added
 
-- 2026-12-23: `/mcp`, a Model Context Protocol server with 23 tools for assets, tiling jobs, IFC elements, model comparisons and uploads. It takes a login JWT or an API key as a bearer token, with the access that credential has on the REST routes.
+- 2026-12-23: access tokens follow Ion's `/v2/tokens`. Any account makes them, with Ion's scopes, `assetIds`, `allowedUrls` and `expiration`. A token follows its account's role and ends with the account.
+- 2026-12-23: `/v1/me`, `/v1/labels`, asset labels, paging, sorting and filters on `/v1/assets`, `PATCH` and `DELETE /v1/assets/{id}`, `/v1/coordinate-reference-system`.
+- 2026-12-23: `/v1/geocode` through a geokode server named by `TILETOPIA_GEOCODER_URL`.
+- 2026-12-23: requests and bytes per token and day at `/api/v1/token-usage`.
+- 2026-12-23: `/mcp`, a Model Context Protocol server with 23 tools for assets, tiling jobs, IFC elements, model comparisons and uploads. It takes a login JWT or an access token as a bearer token, with the access that credential has on the REST routes.
 - 2026-12-23: `GET /api/v1/users/names?ids=` answers the display names of up to 100 users to a signed-in caller. Names that show an email address are left out.
 
 ### Changed
 
+- 2026-12-23: the Ion endpoint gives a token caller its own token, and no longer the asset's `tile_key`.
 - 2026-12-23: a `las`, `laz` or `obj` export of a point cloud over 11,184,810 points answers 422 with its count, where the server read the whole file into memory. One export runs at a time, and the rest read `Queued`.
 - 2026-12-23: E57 files whose record counts overflow 64 bits, and PLY files with a counted element that has no properties before the vertices, are refused.
 - 2026-12-23: CityGML building, bridge and tunnel parts, and each object in a `featureMembers`, are tiled at their own highest level of detail.

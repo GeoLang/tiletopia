@@ -9,7 +9,8 @@ use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
-use crate::api_keys::{ApiKey, Permission, RateLimitTier};
+use crate::allowed_urls::AllowedUrl;
+use crate::api_keys::{ApiKey, KeyGrant, RateLimitTier, Scope};
 use crate::asset_tiles::{TileAccess, TileKey};
 use crate::audit::{AuditAction, AuditEntry, AuditQuery};
 use crate::ion_upload::{IonUpload, MOST_ASSETS_AWAITING_FILES_PER_OWNER};
@@ -155,7 +156,7 @@ const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original
 // cesiumjs asks for world terrain as asset 1 and for world imagery as 2, 3 and 4
 const LAST_CESIUM_DEFAULT_LAYER_ION_ID: i64 = 4;
 
-const API_KEY_COLUMNS: &str = "id, name, key_hash, permissions, asset_ids, tier, created_by, created_at, expires_at, last_used_at, revoked";
+const API_KEY_COLUMNS: &str = "id, name, key_hash, scopes, asset_ids, allowed_urls, tier, is_default, created_by, created_at, modified_at, expires_at, last_used_at";
 
 const WEBHOOK_COLUMNS: &str = "id, url, events, secret, created_by, active, created_at";
 
@@ -357,48 +358,32 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // api_keys used to hold a plaintext `token` column and had no writer, so
-        // no row was ever stored in that shape. Dropping it is what lets the
-        // hashed shape below be created on a database that saw the old one.
-        let stores_plaintext_tokens =
-            sqlx::query("SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'token'")
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some();
-        if stores_plaintext_tokens {
-            sqlx::query("DROP TABLE api_keys")
-                .execute(&self.pool)
-                .await?;
-        }
-
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS api_keys (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 key_hash TEXT NOT NULL UNIQUE,
-                permissions TEXT NOT NULL DEFAULT '[]',
+                scopes TEXT NOT NULL,
                 asset_ids TEXT,
+                allowed_urls TEXT,
                 tier TEXT NOT NULL,
+                is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                modified_at TEXT NOT NULL,
                 expires_at TEXT,
-                last_used_at TEXT,
-                revoked INTEGER NOT NULL DEFAULT 0
+                last_used_at TEXT
             )",
         )
         .execute(&self.pool)
         .await?;
-
-        let has_asset_ids =
-            sqlx::query("SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'asset_ids'")
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some();
-        if !has_asset_ids {
-            sqlx::query("ALTER TABLE api_keys ADD COLUMN asset_ids TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS api_keys_default ON api_keys(created_by) WHERE is_default = 1",
+        )
+        .execute(&self.pool)
+        .await?;
+        crate::key_usage::create_table(&self.pool).await?;
+        crate::labels::create_tables(&self.pool).await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS webhook_subscriptions (
@@ -863,6 +848,7 @@ impl Database {
         for statement in [
             "DELETE FROM ids_checks WHERE asset_id = ?",
             "DELETE FROM annotations WHERE asset_id = ?",
+            "DELETE FROM asset_labels WHERE asset_id = ?",
             "DELETE FROM jobs WHERE asset_id = ?",
             "DELETE FROM ion_uploads WHERE asset_id = ?",
             "DELETE FROM assets WHERE id = ?",
@@ -1126,35 +1112,31 @@ impl Database {
     // -- API Key management --
 
     pub async fn create_api_key(&self, key: &ApiKey) -> Result<(), sqlx::Error> {
-        let permissions = serde_json::to_string(&key.permissions).unwrap_or_else(|_| "[]".into());
-
-        sqlx::query(
-            "INSERT INTO api_keys \
-             (id, name, key_hash, permissions, asset_ids, tier, created_by, created_at, expires_at, last_used_at, revoked) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
+        // an account has one default key, so a second insert of it changes nothing
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO api_keys ({API_KEY_COLUMNS})
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(created_by) WHERE is_default = 1 DO NOTHING"
+        )))
         .bind(key.id.to_string())
         .bind(&key.name)
         .bind(&key.key_hash)
-        .bind(&permissions)
-        .bind(key.asset_ids.as_ref().map(|ids| serde_json::json!(ids).to_string()))
+        .bind(serde_json::json!(key.grant.scopes).to_string())
+        .bind(asset_ids_to_json(&key.grant))
+        .bind(allowed_urls_to_json(&key.grant))
         .bind(key.tier.name())
-        .bind(&key.created_by)
+        .bind(key.is_default)
+        .bind(key.created_by.to_string())
         .bind(rfc3339::format(key.created_at))
-        .bind(key.expires_at.map(rfc3339::format))
+        .bind(rfc3339::format(key.modified_at))
+        .bind(key.grant.expires_at.map(rfc3339::format))
         .bind(key.last_used_at.map(rfc3339::format))
-        .bind(key.revoked as i64)
         .execute(&self.pool)
         .await?;
 
         Ok(())
     }
 
-    /// The key with this digest. Exact match on the UNIQUE `key_hash` column, so
-    /// resolving a credential is one indexed lookup rather than a scan.
-    ///
-    /// Revoked and expired rows come back like any other: the credential path
-    /// decides, so it can answer which of the two it was.
     pub async fn api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, sqlx::Error> {
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE key_hash = ?"
@@ -1163,44 +1145,80 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|r| row_to_api_key(&r)))
+        row.map(|row| row_to_api_key(&row)).transpose()
+    }
+
+    pub async fn api_key_by_id(&self, id: Uuid) -> Result<Option<ApiKey>, sqlx::Error> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE id = ?"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|row| row_to_api_key(&row)).transpose()
     }
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {API_KEY_COLUMNS} FROM api_keys ORDER BY created_at DESC"
+            "SELECT {API_KEY_COLUMNS} FROM api_keys ORDER BY created_at, id"
         )))
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows.iter().map(row_to_api_key).collect())
+        rows.iter().map(row_to_api_key).collect()
     }
 
-    /// Mark a key dead, keeping the row so a leaked key cannot come back and the
-    /// listing still shows it. Returns the rows changed.
-    pub async fn revoke_api_key(&self, id: Uuid) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("UPDATE api_keys SET revoked = 1 WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
+    pub async fn api_keys_of(&self, account: Uuid) -> Result<Vec<ApiKey>, sqlx::Error> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {API_KEY_COLUMNS} FROM api_keys WHERE created_by = ? ORDER BY created_at, id"
+        )))
+        .bind(account.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(row_to_api_key).collect()
     }
 
-    pub async fn delete_api_key(&self, id: Uuid) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM api_keys WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
+    pub async fn replace_api_key(
+        &self,
+        read: &ApiKey,
+        changed: &ApiKey,
+    ) -> Result<bool, sqlx::Error> {
+        // a change made since the read would be undone, and could give back a scope it removed
+        let result = sqlx::query(
+            "UPDATE api_keys SET name = ?, key_hash = ?, scopes = ?, asset_ids = ?, allowed_urls = ?,
+                 tier = ?, modified_at = ?, expires_at = ?
+             WHERE id = ? AND key_hash = ? AND modified_at = ?",
+        )
+        .bind(&changed.name)
+        .bind(&changed.key_hash)
+        .bind(serde_json::json!(changed.grant.scopes).to_string())
+        .bind(asset_ids_to_json(&changed.grant))
+        .bind(allowed_urls_to_json(&changed.grant))
+        .bind(changed.tier.name())
+        .bind(rfc3339::format(changed.modified_at))
+        .bind(changed.grant.expires_at.map(rfc3339::format))
+        .bind(read.id.to_string())
+        .bind(&read.key_hash)
+        .bind(rfc3339::format(read.modified_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
-    pub async fn touch_api_key(&self, id: Uuid, at: Timestamp) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-            .bind(rfc3339::format(at))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    pub async fn delete_api_key(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in [
+            "DELETE FROM api_key_usage WHERE key_id = ?",
+            "DELETE FROM api_keys WHERE id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(id.to_string())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await
     }
 
     // -- Webhook subscriptions --
@@ -1910,11 +1928,18 @@ impl Database {
     }
 
     pub async fn delete_user(&self, id: Uuid) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM users WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in [
+            "DELETE FROM api_key_usage WHERE key_id IN (SELECT id FROM api_keys WHERE created_by = ?)",
+            "DELETE FROM api_keys WHERE created_by = ?",
+            "DELETE FROM users WHERE id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(id.to_string())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await
     }
 
     // -- Organization management --
@@ -2279,35 +2304,59 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> JobRecord {
     }
 }
 
-/// A stored key. An unreadable permission, asset list or tier maps to the narrowest thing
-/// there is, so a hand-edited row can only ever lose reach.
-fn row_to_api_key(row: &sqlx::sqlite::SqliteRow) -> ApiKey {
-    let id_str: String = row.get("id");
-    let permissions_str: String = row.get("permissions");
+fn asset_ids_to_json(grant: &KeyGrant) -> Option<String> {
+    let asset_ids = grant.asset_ids.as_ref()?;
+    Some(serde_json::json!(asset_ids).to_string())
+}
+
+fn allowed_urls_to_json(grant: &KeyGrant) -> Option<String> {
+    let allowed_urls = grant.allowed_urls.as_ref()?;
+    let texts: Vec<&str> = allowed_urls.iter().map(AllowedUrl::as_str).collect();
+    Some(serde_json::json!(texts).to_string())
+}
+
+fn undecodable<E: Into<Box<dyn std::error::Error + Send + Sync>>>(error: E) -> sqlx::Error {
+    sqlx::Error::Decode(error.into())
+}
+
+fn row_to_api_key(row: &sqlx::sqlite::SqliteRow) -> Result<ApiKey, sqlx::Error> {
+    let id: String = row.get("id");
+    let created_by: String = row.get("created_by");
+    let scopes: String = row.get("scopes");
     let asset_ids: Option<String> = row.get("asset_ids");
-    let tier_str: String = row.get("tier");
-    let created_at_str: String = row.get("created_at");
-    let expires_at: Option<String> = row.get("expires_at");
-    let last_used_at: Option<String> = row.get("last_used_at");
+    let allowed_urls: Option<String> = row.get("allowed_urls");
+    let tier: String = row.get("tier");
+    let scopes: Vec<Scope> = serde_json::from_str(&scopes).map_err(undecodable)?;
+    let asset_ids = asset_ids
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(undecodable)?;
+    let allowed_urls = allowed_urls
+        .map(|text| serde_json::from_str::<Vec<String>>(&text))
+        .transpose()
+        .map_err(undecodable)?
+        .map(|texts| texts.iter().map(|text| AllowedUrl::parse(text)).collect())
+        .transpose()
+        .map_err(undecodable::<String>)?;
 
-    let permission_names: Vec<String> = serde_json::from_str(&permissions_str).unwrap_or_default();
-
-    ApiKey {
-        id: Uuid::parse_str(&id_str).unwrap_or_default(),
+    Ok(ApiKey {
+        id: Uuid::parse_str(&id).map_err(undecodable)?,
         name: row.get("name"),
         key_hash: row.get("key_hash"),
-        permissions: permission_names
-            .iter()
-            .filter_map(|name| Permission::from_name(name))
-            .collect(),
-        asset_ids: asset_ids.map(|ids| serde_json::from_str(&ids).unwrap_or_default()),
-        tier: RateLimitTier::from_name(&tier_str).unwrap_or(RateLimitTier::Free),
-        created_by: row.get("created_by"),
-        created_at: parse_datetime(&created_at_str),
-        last_used_at: parse_optional_datetime(last_used_at),
-        expires_at: parse_optional_datetime(expires_at),
-        revoked: row.get::<i64, _>("revoked") != 0,
-    }
+        grant: KeyGrant {
+            scopes,
+            asset_ids,
+            allowed_urls,
+            expires_at: parse_optional_datetime(row.get("expires_at")),
+        },
+        tier: RateLimitTier::from_name(&tier)
+            .ok_or_else(|| undecodable(format!("unknown tier {tier}")))?,
+        is_default: row.get("is_default"),
+        created_by: Uuid::parse_str(&created_by).map_err(undecodable)?,
+        created_at: parse_datetime(row.get("created_at")),
+        modified_at: parse_datetime(row.get("modified_at")),
+        last_used_at: parse_optional_datetime(row.get("last_used_at")),
+    })
 }
 
 fn webhook_events_to_json(events: &[WebhookEvent]) -> String {
@@ -2522,35 +2571,6 @@ fn row_to_story(row: &sqlx::sqlite::SqliteRow) -> crate::stories_api::Story {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_key_stored_before_asset_ids_existed_names_no_assets() {
-        let directory = tempfile::tempdir().unwrap();
-        let url = format!(
-            "sqlite:{}?mode=rwc",
-            directory.path().join("old.db").display()
-        );
-        let db = Database::new(&url).await.unwrap();
-        db.migrate().await.unwrap();
-        sqlx::query("ALTER TABLE api_keys DROP COLUMN asset_ids")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO api_keys (id, name, key_hash, permissions, tier, created_by, created_at) \
-             VALUES (?, 'old', 'digest', '[\"read\"]', 'free', 'admin', '2026-11-01T00:00:00Z')",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .execute(&db.pool)
-        .await
-        .unwrap();
-
-        db.migrate().await.unwrap();
-
-        let key = db.api_key_by_hash("digest").await.unwrap().unwrap();
-        assert_eq!(key.asset_ids, None);
-        assert_eq!(key.permissions, [Permission::Read]);
-    }
 
     #[test]
     fn stored_timestamps_read_back_as_written() {

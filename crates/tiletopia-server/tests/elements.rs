@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tiletopia_core::mesh_tiler::MeshData;
 use tiletopia_ingest::ifc_elements::ModelOrigin;
 use tiletopia_server::api_keys::{
-    ApiKey, Permission, RateLimitTier, generate_key, hash_presented_key,
+    ApiKey, KeyGrant, RateLimitTier, Scope, generate_key, hash_presented_key,
 };
 use tiletopia_server::db::{JobRecord, JobStatus, ModelPlacement};
 use tiletopia_server::element_store::{build_store_and_label_meshes, finish_build, store_path};
@@ -1110,14 +1110,18 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
             id: Uuid::new_v4(),
             name: "web page".to_string(),
             key_hash: hash_presented_key(&key).unwrap(),
-            permissions: vec![Permission::Assets],
-            asset_ids: Some(vec![ion_id]),
+            grant: KeyGrant {
+                scopes: vec![Scope::AssetsRead],
+                asset_ids: Some(vec![ion_id]),
+                allowed_urls: None,
+                expires_at: None,
+            },
             tier: RateLimitTier::Enterprise,
-            created_by: "an-admin".to_string(),
+            is_default: false,
+            created_by: common::stored_admin(&state).await,
             created_at: jiff::Timestamp::now(),
+            modified_at: jiff::Timestamp::now(),
             last_used_at: None,
-            expires_at: None,
-            revoked: false,
         })
         .await
         .unwrap();

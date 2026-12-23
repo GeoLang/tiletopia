@@ -363,6 +363,9 @@ async fn main() -> anyhow::Result<()> {
             .await
             .map_err(anyhow::Error::msg)?;
 
+            let key_usage = Arc::new(tiletopia_server::key_usage::KeyUsage::default());
+            Arc::clone(&key_usage).start(Arc::clone(&db));
+
             let state = Arc::new(tiletopia_server::AppState {
                 db,
                 store,
@@ -376,6 +379,9 @@ async fn main() -> anyhow::Result<()> {
                 catalog: tiletopia_server::catalog::OpenDataCatalog::new(),
                 started_at: std::time::Instant::now(),
                 api_key_rate_limiter: tiletopia_server::api_keys::RateLimiter::new(),
+                key_usage,
+                geocoder: tiletopia_server::ion_geocode::Geocoder::from_env()
+                    .map_err(anyhow::Error::msg)?,
                 account_limits,
                 webhooks,
                 export_engine,

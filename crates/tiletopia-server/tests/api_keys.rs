@@ -1,4 +1,4 @@
-//! The API key loop through the real router: an admin mints a key, the key
+//! The API key loop through the real router: an account makes a token, the token
 //! authenticates a request, and every way it can fail is refused.
 //!
 //! Its own binary because the auth middleware only enforces when
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use sqlx::Row;
-use tiletopia_server::api_keys::{ApiKey, Permission, RateLimitTier, hash_presented_key};
+use tiletopia_server::api_keys::{ApiKey, KeyGrant, RateLimitTier, Scope, hash_presented_key};
 use tiletopia_server::{AppState, router};
 use tower::ServiceExt;
 
@@ -57,49 +57,22 @@ async fn get_with_key(state: &Arc<AppState>, uri: &str, key: Option<&str>) -> An
     send(state, request.body(Body::empty()).unwrap()).await
 }
 
-async fn get_with_token(state: &Arc<AppState>, uri: &str, bearer: &str) -> Answer {
-    send(
-        state,
-        Request::builder()
-            .method("GET")
-            .uri(uri)
-            .header("authorization", format!("Bearer {bearer}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-}
-
-/// Mint a key through the admin route and hand back the plaintext plus its id.
 async fn create_key(
     state: &Arc<AppState>,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let answer = send(
-        state,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/api-keys")
-            .header(
-                "authorization",
-                format!("Bearer {}", common::token("root", "admin")),
-            )
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await;
-    (answer.status, answer.body)
+    let admin = common::stored_admin_token(state).await;
+    common::create_token(state, &admin, body).await
 }
 
 async fn create_read_key(state: &Arc<AppState>) -> String {
     let (status, body) = create_key(
         state,
-        serde_json::json!({ "name": "reader", "permissions": ["read"], "tier": "free" }),
+        serde_json::json!({ "name": "reader", "scopes": ["catalog:read"], "tier": "free" }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["key"].as_str().unwrap().to_string()
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["token"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]
@@ -160,75 +133,6 @@ async fn presenting_the_stored_hash_instead_of_the_key_is_unauthorized() {
 }
 
 #[tokio::test]
-async fn a_revoked_key_is_unauthorized() {
-    let state = common::test_state().await;
-    let (status, created) = create_key(
-        &state,
-        serde_json::json!({ "name": "doomed", "permissions": ["read"], "tier": "free" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let key = created["key"].as_str().unwrap().to_string();
-    let id = created["api_key"]["id"].as_str().unwrap();
-
-    assert_eq!(
-        get_with_key(&state, READ_ROUTE, Some(&key)).await.status,
-        StatusCode::OK
-    );
-
-    let revoked = send(
-        &state,
-        Request::builder()
-            .method("POST")
-            .uri(format!("/api/v1/api-keys/{id}/revoke"))
-            .header(
-                "authorization",
-                format!("Bearer {}", common::token("root", "admin")),
-            )
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text);
-
-    let answer = get_with_key(&state, READ_ROUTE, Some(&key)).await;
-    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(answer.body["error"], "revoked api key");
-}
-
-#[tokio::test]
-async fn a_deleted_key_is_unauthorized() {
-    let state = common::test_state().await;
-    let (status, created) = create_key(
-        &state,
-        serde_json::json!({ "name": "temporary", "permissions": ["read"], "tier": "free" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let key = created["key"].as_str().unwrap().to_string();
-    let id = created["api_key"]["id"].as_str().unwrap();
-
-    let deleted = send(
-        &state,
-        Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/v1/api-keys/{id}"))
-            .header(
-                "authorization",
-                format!("Bearer {}", common::token("root", "admin")),
-            )
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
-
-    let answer = get_with_key(&state, READ_ROUTE, Some(&key)).await;
-    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(answer.body["error"], "unknown api key");
-}
-
-#[tokio::test]
 async fn an_expired_key_is_unauthorized() {
     let state = common::test_state().await;
     let key = "ttk_".to_string() + &"ab".repeat(32);
@@ -238,14 +142,18 @@ async fn an_expired_key_is_unauthorized() {
             id: uuid::Uuid::new_v4(),
             name: "last year's key".into(),
             key_hash: hash_presented_key(&key).unwrap(),
-            permissions: vec![Permission::Read],
-            asset_ids: None,
+            grant: KeyGrant {
+                scopes: vec![Scope::CatalogRead],
+                asset_ids: None,
+                allowed_urls: None,
+                expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)),
+            },
             tier: RateLimitTier::Free,
-            created_by: "root".into(),
+            is_default: false,
+            created_by: common::stored_admin(&state).await,
             created_at: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(400 * 24),
+            modified_at: jiff::Timestamp::now(),
             last_used_at: None,
-            expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)),
-            revoked: false,
         })
         .await
         .unwrap();
@@ -256,7 +164,7 @@ async fn an_expired_key_is_unauthorized() {
 }
 
 #[tokio::test]
-async fn a_key_without_the_permission_for_a_route_class_is_forbidden() {
+async fn a_key_without_the_scope_for_a_route_class_is_forbidden() {
     let state = common::test_state().await;
     let key = create_read_key(&state).await;
 
@@ -264,14 +172,14 @@ async fn a_key_without_the_permission_for_a_route_class_is_forbidden() {
     assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.text);
     assert_eq!(answer.body["error"], "api key not permitted on this route");
 
-    // the same route with the permission for it
+    // the same route with the scope for it
     let (status, created) = create_key(
         &state,
-        serde_json::json!({ "name": "analyst", "permissions": ["analytics"], "tier": "free" }),
+        serde_json::json!({ "name": "analyst", "scopes": ["analysis:run"], "tier": "free" }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let analyst = created["key"].as_str().unwrap();
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let analyst = created["token"].as_str().unwrap();
     assert_eq!(
         get_with_key(&state, ANALYTICS_ROUTE, Some(analyst))
             .await
@@ -286,19 +194,19 @@ async fn no_key_reaches_an_admin_route_whatever_it_carries() {
     let (status, created) = create_key(
         &state,
         serde_json::json!({
-            "name": "every permission there is",
-            "permissions": ["read", "terrain", "analytics", "export", "assets"],
+            "name": "every scope there is",
+            "scopes": Scope::ALL,
             "tier": "enterprise"
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let key = created["key"].as_str().unwrap();
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let key = created["token"].as_str().unwrap();
 
     for uri in [
         "/api/v1/admin/stats",
         "/api/v1/admin/users",
-        "/api/v1/api-keys",
+        "/api/v1/audit",
         "/api/v1/orgs",
     ] {
         let answer = get_with_key(&state, uri, Some(key)).await;
@@ -365,192 +273,6 @@ async fn the_stored_row_holds_a_hash_and_never_the_key() {
             "column {column} holds the key's random half"
         );
     }
-}
-
-#[tokio::test]
-async fn the_listing_carries_no_key_and_no_hash() {
-    let state = common::test_state().await;
-    let key = create_read_key(&state).await;
-    let hash = hash_presented_key(&key).unwrap();
-
-    let answer = get_with_token(&state, "/api/v1/api-keys", &common::token("root", "admin")).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
-    assert!(!answer.text.contains(&key), "{}", answer.text);
-    assert!(!answer.text.contains(&hash), "{}", answer.text);
-    assert!(!answer.text.contains("key_hash"), "{}", answer.text);
-    assert!(!answer.text.contains("ttk_"), "{}", answer.text);
-
-    let listed = &answer.body["keys"][0];
-    assert_eq!(listed["name"], "reader");
-    assert_eq!(listed["tier"], "free");
-    assert_eq!(listed["permissions"][0], "read");
-    assert_eq!(listed["created_by"], "root");
-    assert_eq!(listed["revoked"], false);
-}
-
-#[tokio::test]
-async fn a_non_admin_token_cannot_manage_keys() {
-    let state = common::test_state().await;
-    let viewer = common::token("someone", "viewer");
-    let editor = common::token("someone", "editor");
-
-    for bearer in [&viewer, &editor] {
-        let listing = get_with_token(&state, "/api/v1/api-keys", bearer).await;
-        assert_eq!(listing.status, StatusCode::FORBIDDEN);
-
-        let created = send(
-            &state,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/api-keys")
-                .header("authorization", format!("Bearer {bearer}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "name": "mine", "permissions": ["read"], "tier": "enterprise"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(created.status, StatusCode::FORBIDDEN);
-
-        let id = uuid::Uuid::new_v4();
-        let deleted = send(
-            &state,
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/api-keys/{id}"))
-                .header("authorization", format!("Bearer {bearer}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(deleted.status, StatusCode::FORBIDDEN);
-    }
-
-    // and no key was minted along the way
-    let listing = get_with_token(&state, "/api/v1/api-keys", &common::token("root", "admin")).await;
-    assert_eq!(listing.body["keys"].as_array().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn an_unknown_permission_or_tier_is_refused_at_create() {
-    let state = common::test_state().await;
-
-    for (body, expected) in [
-        (
-            serde_json::json!({ "name": "k", "permissions": ["admin"], "tier": "free" }),
-            "admin",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["write"], "tier": "free" }),
-            "write",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["Read"], "tier": "free" }),
-            "Read",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": [], "tier": "free" }),
-            "at least one permission",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["read"], "tier": "unlimited" }),
-            "unlimited",
-        ),
-        (
-            serde_json::json!({ "name": " ", "permissions": ["read"], "tier": "free" }),
-            "name must be",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["read"], "asset_ids": [1], "tier": "free" }),
-            "asset_ids needs the assets permission",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["assets"], "asset_ids": [], "tier": "free" }),
-            "asset_ids is empty",
-        ),
-        (
-            serde_json::json!({ "name": "k", "permissions": ["assets"], "asset_ids": [98765], "tier": "free" }),
-            "98765",
-        ),
-    ] {
-        let (status, answer) = create_key(&state, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
-        assert!(
-            answer["error"].as_str().unwrap().contains(expected),
-            "{answer}"
-        );
-    }
-
-    let (status, answer) = create_key(
-        &state,
-        serde_json::json!({
-            "name": "already dead", "permissions": ["read"], "tier": "free",
-            "expires_at": "2020-01-01T00:00:00Z"
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
-    assert!(
-        answer["error"].as_str().unwrap().contains("past"),
-        "{answer}"
-    );
-}
-
-#[tokio::test]
-async fn a_key_reads_its_own_usage_and_nobody_elses() {
-    let state = common::test_state().await;
-    let mine = create_read_key(&state).await;
-    let (status, other) = create_key(
-        &state,
-        serde_json::json!({ "name": "someone else", "permissions": ["read"], "tier": "free" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{other}");
-
-    // two reads, then the usage read itself
-    for _ in 0..2 {
-        assert_eq!(
-            get_with_key(&state, READ_ROUTE, Some(&mine)).await.status,
-            StatusCode::OK
-        );
-    }
-    let answer = get_with_key(&state, "/api/v1/api-keys/usage", Some(&mine)).await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
-    let usage = answer.body["usage"].as_array().unwrap();
-    assert_eq!(usage.len(), 1, "{}", answer.text);
-    assert_eq!(usage[0]["name"], "reader");
-    assert_eq!(usage[0]["requests_today"], 3);
-    assert_eq!(usage[0]["requests_per_second"], 10);
-
-    // an admin sees every key, and the untouched one has no traffic
-    let all = get_with_token(
-        &state,
-        "/api/v1/api-keys/usage",
-        &common::token("root", "admin"),
-    )
-    .await;
-    assert_eq!(all.status, StatusCode::OK, "{}", all.text);
-    let usage = all.body["usage"].as_array().unwrap();
-    assert_eq!(usage.len(), 2);
-    let idle = usage
-        .iter()
-        .find(|entry| entry["name"] == "someone else")
-        .unwrap();
-    assert_eq!(idle["requests_today"], 0);
-    assert_eq!(idle["resets_at"], serde_json::Value::Null);
-
-    // a viewer is not allowed to read anyone's usage
-    let refused = get_with_token(
-        &state,
-        "/api/v1/api-keys/usage",
-        &common::token("nobody", "viewer"),
-    )
-    .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
 }
 
 /// An `X-Api-Key` is the credential for the request that sends it. A bad key is

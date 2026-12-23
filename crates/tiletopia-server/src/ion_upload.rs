@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::{
     Extension,
     extract::{Path as RoutePath, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Json,
 };
 use jiff::Timestamp;
@@ -19,10 +19,9 @@ use uuid::Uuid;
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
-use crate::auth::Claims;
 use crate::db::{Database, ModelPlacement};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
-use crate::ion_compat::{IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
+use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
 use crate::job_queue::{MERGED_MODELS_FILE, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
@@ -30,9 +29,7 @@ use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
 use crate::zip_unpack::unpack_zip;
-use crate::{
-    AppState, Asset, AssetStatus, AssetType, may_modify_asset, model_versions, upload, users,
-};
+use crate::{AppState, Asset, AssetStatus, AssetType, model_versions, upload};
 
 // s3 sdks address a bucket whose name is no valid hostname path-style
 pub const UPLOAD_BUCKET: &str = "tiletopia_ion_uploads";
@@ -420,7 +417,7 @@ fn requested_base_ion_id(request: &CreateIonAssetRequest) -> Result<Option<i64>,
 
 pub(crate) async fn create_asset(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    caller: AssetReader,
     Json(request): Json<CreateIonAssetRequest>,
 ) -> Result<
     (
@@ -430,9 +427,15 @@ pub(crate) async fn create_asset(
     ),
     IonError,
 > {
-    // the route sits behind require_editor, so a valid token is always present
-    let claims = users::claims_from_headers(&headers)
-        .map_err(|status| ion_error(status, "no valid token"))?;
+    if let AssetReader::Key(key_caller) = &caller
+        && key_caller.key.grant.asset_ids.is_some()
+    {
+        return Err(ion_error(
+            StatusCode::FORBIDDEN,
+            "this token is limited to the assets in its assetIds, so it creates none",
+        ));
+    }
+    let claims = caller.claims().clone();
 
     let (source, tiling) = requested_source(&request)?;
     let base_asset = match requested_base_ion_id(&request)? {
@@ -520,7 +523,7 @@ pub(crate) async fn create_asset(
         StatusCode::OK,
         Extension(AuditedResource(asset.id.to_string())),
         Json(CreatedIonAsset {
-            asset_metadata: to_ion_asset(&asset, ion_id, true, None),
+            asset_metadata: to_ion_asset(&asset, ion_id, true, None, Vec::new()),
             upload_location: UploadLocation {
                 endpoint: base_url.clone(),
                 bucket: UPLOAD_BUCKET,
@@ -750,22 +753,20 @@ fn check_main_file(
 pub(crate) async fn upload_complete(
     State(state): State<Arc<AppState>>,
     RoutePath(id): RoutePath<String>,
-    headers: HeaderMap,
+    caller: AssetReader,
 ) -> Result<StatusCode, IonError> {
-    let claims = users::claims_from_headers(&headers)
-        .map_err(|status| ion_error(status, "no valid token"))?;
-    run_past_disconnect(finish_upload(state, id, claims)).await
+    run_past_disconnect(finish_upload(state, id, caller)).await
 }
 
 async fn finish_upload(
     state: Arc<AppState>,
     id: String,
-    claims: Claims,
+    caller: AssetReader,
 ) -> Result<StatusCode, IonError> {
     let (asset, _) = resolve_asset(&state, &id)
         .await
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?
-        .filter(|(asset, _)| may_modify_asset(&claims, asset.owner_id.as_deref()))
+        .filter(|(asset, ion_id)| caller.may_modify(asset, *ion_id))
         .ok_or_else(|| ion_error(StatusCode::NOT_FOUND, format!("no asset {id}")))?;
 
     let not_awaiting_files = || {

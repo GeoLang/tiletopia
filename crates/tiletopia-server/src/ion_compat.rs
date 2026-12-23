@@ -16,15 +16,18 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::api_keys::ApiKey;
+use crate::api_keys::KeyCaller;
+use crate::asset_listing;
+use crate::asset_tiles::LinkKey;
 use crate::auth::Claims;
 use crate::db::Database;
 use crate::global_terrain::GlobalTerrain;
+use crate::labels::{self, Label};
 use crate::osm_buildings::OsmBuildings;
 use crate::world_imagery::WorldImagery;
 use crate::{
-    AppState, AssetType, czml, global_terrain, imagery, ion_upload, may_view_asset, osm_buildings,
-    terrain_bundle, users, world_imagery,
+    AppState, AssetType, czml, global_terrain, imagery, ion_upload, may_modify_asset,
+    may_view_asset, osm_buildings, terrain_bundle, users, world_imagery,
 };
 
 // ─── Ion-format response types ───────────────────────────────────────────────
@@ -42,11 +45,7 @@ pub(crate) struct IonAsset {
     #[serde(rename = "dateAdded")]
     date_added: String,
     bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct IonAssetList {
-    items: Vec<IonAsset>,
+    labels: Vec<Label>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,7 +69,7 @@ struct IonEndpoint {
 
 pub fn ion_compat_read_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/v1/assets", get(list_assets))
+        .route("/v1/assets", get(asset_listing::list_assets))
         .route("/v1/assets/{id}", get(get_asset))
         .route("/v1/assets/{id}/endpoint", get(get_endpoint))
 }
@@ -89,7 +88,7 @@ pub fn ion_compat_write_routes() -> Router<Arc<AppState>> {
         )
 }
 
-fn map_asset_type(asset_type: &AssetType) -> String {
+pub(crate) fn map_asset_type(asset_type: &AssetType) -> String {
     match asset_type {
         AssetType::PointCloud | AssetType::Model | AssetType::Vector => "3DTILES".to_string(),
         AssetType::Terrain => "TERRAIN".to_string(),
@@ -98,7 +97,7 @@ fn map_asset_type(asset_type: &AssetType) -> String {
     }
 }
 
-fn ion_status(status: &crate::AssetStatus, awaiting_files: bool) -> String {
+pub(crate) fn ion_status(status: &crate::AssetStatus, awaiting_files: bool) -> String {
     match status {
         crate::AssetStatus::Ready => "COMPLETE".to_string(),
         crate::AssetStatus::Tiling => "IN_PROGRESS".to_string(),
@@ -125,6 +124,7 @@ pub(crate) fn to_ion_asset(
     ion_id: i64,
     awaiting_files: bool,
     running_job_progress: Option<f64>,
+    labels: Vec<Label>,
 ) -> IonAsset {
     IonAsset {
         id: ion_id,
@@ -135,6 +135,7 @@ pub(crate) fn to_ion_asset(
         percent_complete: percent_complete(&asset.status, running_job_progress),
         date_added: crate::rfc3339::format(asset.created_at),
         bytes: asset.size_bytes,
+        labels,
     }
 }
 
@@ -187,7 +188,7 @@ pub(crate) async fn resolve_asset(
 
 pub(crate) enum AssetReader {
     User(Claims),
-    Key(ApiKey),
+    Key(Arc<KeyCaller>),
 }
 
 impl AssetReader {
@@ -199,10 +200,22 @@ impl AssetReader {
         let owner_id = asset.owner_id.as_deref();
         match self {
             Self::User(claims) => may_view_asset(claims, owner_id),
-            Self::Key(key) => match &key.asset_ids {
-                Some(asset_ids) => asset_ids.contains(&ion_id),
-                None => owner_id == Some(key.created_by.as_str()),
-            },
+            Self::Key(caller) => caller.may_open_asset(owner_id, ion_id),
+        }
+    }
+
+    pub(crate) fn may_modify(&self, asset: &crate::Asset, ion_id: i64) -> bool {
+        let owner_id = asset.owner_id.as_deref();
+        match self {
+            Self::User(claims) => may_modify_asset(claims, owner_id),
+            Self::Key(caller) => caller.may_open_asset(owner_id, ion_id),
+        }
+    }
+
+    pub(crate) fn claims(&self) -> &Claims {
+        match self {
+            Self::User(claims) => claims,
+            Self::Key(caller) => &caller.claims,
         }
     }
 }
@@ -211,49 +224,14 @@ impl<S: Send + Sync> FromRequestParts<S> for AssetReader {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, StatusCode> {
-        match parts.extensions.get::<ApiKey>() {
-            Some(key) => Ok(Self::Key(key.clone())),
+        match parts.extensions.get::<Arc<KeyCaller>>() {
+            Some(caller) => Ok(Self::Key(Arc::clone(caller))),
             None => Self::from_headers(&parts.headers),
         }
     }
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
-
-async fn list_assets(
-    State(state): State<Arc<AppState>>,
-    reader: AssetReader,
-) -> Result<Json<IonAssetList>, StatusCode> {
-    let assets = state
-        .db
-        .list_assets_with_ion_ids()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let awaiting_files = state
-        .db
-        .asset_ids_awaiting_files()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let running_job_progress = state
-        .db
-        .running_job_progress()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let items: Vec<IonAsset> = assets
-        .iter()
-        .filter(|(asset, ion_id)| reader.may_view(asset, *ion_id))
-        .map(|(asset, ion_id)| {
-            to_ion_asset(
-                asset,
-                *ion_id,
-                awaiting_files.contains(&asset.id),
-                running_job_progress.get(&asset.id).copied(),
-            )
-        })
-        .collect();
-    Ok(Json(IonAssetList { items }))
-}
 
 async fn get_asset(
     State(state): State<Arc<AppState>>,
@@ -275,11 +253,17 @@ async fn get_asset(
         .running_job_progress()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let labels = labels::labels_by_asset(&state.db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .remove(&asset.id)
+        .unwrap_or_default();
     Ok(Json(to_ion_asset(
         &asset,
         ion_id,
         awaiting_files.contains(&asset.id),
         running_job_progress.get(&asset.id).copied(),
+        labels,
     )))
 }
 
@@ -310,7 +294,7 @@ async fn get_endpoint(
     let reader = reader.map_err(|status| {
         ion_error(
             status,
-            "send a login token in an Authorization: Bearer header, or an API key with the assets permission in access_token",
+            "send a login token in an Authorization: Bearer header, or an access token with the assets:read scope in access_token",
         )
     })?;
     let (asset, _) = resolve_asset(&state, &id)
@@ -320,7 +304,11 @@ async fn get_endpoint(
         .ok_or_else(|| ion_error(StatusCode::NOT_FOUND, format!("no asset {id}")))?;
 
     let base_url = &state.ion_base_url;
-    let link_key = asset.tile_access.link_key();
+    // the tile key of an asset outlives the token that asked for it, so token callers get their own token back
+    let (link_key, access_token) = match &reader {
+        AssetReader::User(_) => (asset.tile_access.link_key(), String::new()),
+        AssetReader::Key(caller) => (LinkKey::none(), caller.presented.clone()),
+    };
     let url = match asset.asset_type {
         // CesiumTerrainProvider appends layer.json to whatever url arrives
         // here, so it has to be the directory of a quantized-mesh bundle. A
@@ -355,8 +343,12 @@ async fn get_endpoint(
                         ),
                     )
                 })?;
-            let url =
-                link_key.append_to(&format!("{base_url}{}", imagery::tile_template(asset.id)));
+            let template = format!("{base_url}{}", imagery::tile_template(asset.id));
+            // cesiumjs sends no Authorization header with URL_TEMPLATE tiles
+            let url = match &reader {
+                AssetReader::User(_) => link_key.append_to(&template),
+                AssetReader::Key(_) => format!("{template}?access_token={access_token}"),
+            };
             let options = json!({
                 "url": url,
                 "maximumLevel": manifest.max_zoom,
@@ -365,7 +357,7 @@ async fn get_endpoint(
             return Ok(Json(IonEndpoint {
                 endpoint_type: map_asset_type(&asset.asset_type),
                 url,
-                access_token: String::new(),
+                access_token,
                 attributions: Vec::new(),
                 external_type: Some("URL_TEMPLATE"),
                 options: Some(options),
@@ -379,7 +371,7 @@ async fn get_endpoint(
     Ok(Json(IonEndpoint {
         endpoint_type: map_asset_type(&asset.asset_type),
         url: link_key.append_to(&url),
-        access_token: String::new(),
+        access_token,
         attributions: Vec::new(),
         external_type: None,
         options: None,
