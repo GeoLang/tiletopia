@@ -1348,16 +1348,16 @@ async fn a_zip_with_a_symbolic_link_is_refused() {
 }
 
 #[tokio::test]
-async fn a_zip_with_several_or_no_main_files_is_refused_naming_them() {
+async fn a_zip_with_an_ifc_beside_another_model_or_no_main_file_is_refused_naming_them() {
     let state = test_state().await;
 
-    let created = created_placed_model(&state).await;
+    let created = created_placed_bim_model(&state).await;
     let zip = zip_of(&[
-        ("a/first.obj", TEXTURED_OBJ.as_bytes()),
-        ("b/second.glb", b"glb".as_slice()),
+        ("a/first.ifc", b"ISO-10303-21;".as_slice()),
+        ("b/second.obj", TEXTURED_OBJ.as_bytes()),
         ("statue.mtl", MATERIALS.as_bytes()),
     ]);
-    assert_refused_naming(&state, &created, &zip, &["a/first.obj", "b/second.glb"]).await;
+    assert_refused_naming(&state, &created, &zip, &["a/first.ifc", "b/second.obj"]).await;
 
     let created = created_placed_model(&state).await;
     let zip = zip_of(&[("statue.mtl", MATERIALS.as_bytes())]);
@@ -1393,12 +1393,190 @@ async fn a_zip_of_photos_is_no_3d_capture_source() {
 }
 
 #[tokio::test]
-async fn a_zip_that_unpacks_past_the_limit_is_refused() {
+async fn upload_complete_waits_for_a_multipart_join() {
     let state = test_state().await;
     let created = created_placed_model(&state).await;
-    let zeros = vec![0u8; 64 * 1024 * 1024];
-    let zip = zip_of(&[("statue.obj", zeros.as_slice())]);
-    assert_refused_naming(&state, &created, &zip, &["unpacks to more than"]).await;
+    let (status, _) = put_file(&state, &created, "wall.obj", wall_obj(0.0).as_bytes()).await;
+    assert_eq!(status, StatusCode::OK);
+    let joining = asset_dir(&state, &created).join("ion_upload_parts/session.joining");
+    std::fs::create_dir_all(&joining).unwrap();
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        ion_asset(&state, &created).await["status"],
+        "AWAITING_FILES"
+    );
+
+    std::fs::remove_dir(&joining).unwrap();
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn upload_complete_finishes_after_its_client_disconnects() {
+    let state = test_state().await;
+    let created = created(&state, "IMAGERY", "RASTER_IMAGERY").await;
+    let mut raster = GDAL_COG.to_vec();
+    raster.resize(raster.len() + 64 * 1024 * 1024, 0);
+    let zip = zip_of(&[("nodata.tif", raster.as_slice())]);
+    let (status, _) = put_file(&state, &created, "nodata.zip", &zip).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let unpacked = asset_dir(&state, &created).join("ion_upload_unpacked");
+    let unpacking = async {
+        while !unpacked.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    // select drops the request future once the unpacking starts, as hyper does when a client disconnects
+    tokio::select! {
+        _ = upload_complete(&state, &created) => {}
+        () = unpacking => {}
+    }
+
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+}
+
+#[tokio::test]
+async fn a_zipped_raster_of_one_value_past_100_to_1_is_stored() {
+    let state = test_state().await;
+    let created = created(&state, "IMAGERY", "RASTER_IMAGERY").await;
+    let mut raster = GDAL_COG.to_vec();
+    raster.resize(raster.len() + 32 * 1024 * 1024, 0);
+    let zip = zip_of(&[("nodata.tif", raster.as_slice())]);
+    assert!(zip.len() * 100 < raster.len());
+    let (status, _) = put_file(&state, &created, "nodata.zip", &zip).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = upload_complete(&state, &created).await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let stored = std::fs::read(asset_dir(&state, &created).join("input/nodata.tif")).unwrap();
+    assert!(stored == raster);
+}
+
+fn wall_obj(east: f64) -> String {
+    format!(
+        "v {east} 0 0\nv {} 0 0\nv {east} 3 0\nf 1 2 3\n",
+        east + 1.0
+    )
+}
+
+// glTF and OBJ are y up, and this drawing's z axis is up
+fn wall_dxf(east: f64) -> String {
+    [
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\n3DFACE\n8\n0\n",
+        &format!("10\n{east}\n20\n0\n30\n0\n"),
+        &format!("11\n{}\n21\n0\n31\n0\n", east + 1.0),
+        &format!("12\n{east}\n22\n0\n32\n3\n"),
+        &format!("13\n{east}\n23\n0\n33\n3\n"),
+        "0\nENDSEC\n0\nEOF\n",
+    ]
+    .concat()
+}
+
+async fn root_box(state: &Arc<AppState>, created: &Value) -> Vec<f64> {
+    let request = Request::builder()
+        .uri(format!(
+            "/api/v1/assets/{}/tileset.json",
+            created_asset_id(created)
+        ))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes) = send(state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let tileset: Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_value(tileset["root"]["boundingVolume"]["box"].clone()).unwrap()
+}
+
+fn assert_spans(root_box: &[f64], east: [f64; 2], up: [f64; 2]) {
+    // mesh_tiler pads the box of a repeated shape by 1 mm
+    for (axis, [low, high]) in [(0, east), (2, up)] {
+        let half: f64 = (0..3).map(|row| root_box[3 + row * 3 + axis].abs()).sum();
+        assert!(
+            (root_box[axis] - half - low).abs() < 0.002
+                && (root_box[axis] + half - high).abs() < 0.002,
+            "axis {axis} is not {low} to {high} in {root_box:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn several_models_of_one_upload_tile_into_one_asset_with_their_offsets() {
+    let state = test_state().await;
+    let created = created_placed_model(&state).await;
+    let west = wall_obj(0.0);
+    let east = wall_obj(40.0);
+    for (key, contents) in [("west/wall.obj", &west), ("east/wall.obj", &east)] {
+        let (status, _) = put_file(&state, &created, key, contents.as_bytes()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    assert_spans(&root_box(&state, &created).await, [0.0, 41.0], [0.0, 3.0]);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/assets/{}/tile",
+            created_asset_id(&created)
+        ))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&state, request).await.0, StatusCode::ACCEPTED);
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    assert_spans(&root_box(&state, &created).await, [0.0, 41.0], [0.0, 3.0]);
+}
+
+#[tokio::test]
+async fn a_y_up_and_a_z_up_model_of_one_zip_both_stand_upright() {
+    let state = test_state().await;
+    let created = created_placed_bim_model(&state).await;
+    let zip = zip_of(&[
+        ("wall.obj", wall_obj(0.0).as_bytes()),
+        ("plan/wall.dxf", wall_dxf(10.0).as_bytes()),
+    ]);
+    let (status, _) = put_file(&state, &created, "walls.zip", &zip).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+
+    let root_box = root_box(&state, &created).await;
+    assert_spans(&root_box, [0.0, 11.0], [0.0, 3.0]);
+    let north_half: f64 = (0..3).map(|row| root_box[4 + row * 3].abs()).sum();
+    assert!(north_half < 0.01, "{root_box:?}");
+}
+
+#[tokio::test]
+async fn one_model_with_no_geometry_fails_the_merge_naming_it() {
+    let state = test_state().await;
+    let created = created_placed_model(&state).await;
+    for (key, contents) in [
+        ("wall.obj", wall_obj(0.0)),
+        ("empty.obj", "v 0 0 0\n".to_string()),
+    ] {
+        let (status, _) = put_file(&state, &created, key, contents.as_bytes()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "ERROR", "{settled}");
+    let error = only_job(&state, &created).await.error.unwrap();
+    assert!(error.contains("empty.obj"), "{error}");
 }
 
 #[tokio::test]

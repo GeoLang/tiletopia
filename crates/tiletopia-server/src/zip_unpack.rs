@@ -6,8 +6,9 @@ use crate::upload::MAX_UPLOAD_BYTES;
 
 // zip holds every central directory record in memory, a few hundred bytes each
 const CENTRAL_DIRECTORY_READ_BYTES: u64 = 8 * 1024 * 1024;
-// deflate reaches about 1032 to 1 on a bomb, and a 51 MB GeoJSON measured 3.3 to 1
-const MOST_UNPACKED_SOURCE_BYTES_PER_ZIP_BYTE: u64 = 100;
+// sqlite and running tiling jobs write to the same disk as the unpacked files
+const LEAST_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+const BYTES_BETWEEN_DISK_CHECKS: u64 = 64 * 1024 * 1024;
 pub(crate) const MOST_ZIP_ENTRIES: usize = 10_000;
 // macos archive utility writes resource forks under this directory
 const MACOS_RESOURCE_FORK_DIR: &str = "__MACOSX";
@@ -99,21 +100,34 @@ pub(crate) struct UnpackedZip {
     pub(crate) total_bytes: u64,
 }
 
+struct UnpackLimits {
+    most_bytes: u64,
+    least_free_disk_bytes: u64,
+}
+
 pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<UnpackedZip, String> {
-    let OpenedZip {
-        mut archive,
-        zip_bytes,
-    } = open_zip(zip_path)?;
+    unpack_within(
+        zip_path,
+        destination,
+        &UnpackLimits {
+            most_bytes: MAX_UPLOAD_BYTES as u64,
+            least_free_disk_bytes: LEAST_FREE_DISK_BYTES,
+        },
+    )
+}
+
+fn unpack_within(
+    zip_path: &Path,
+    destination: &Path,
+    limits: &UnpackLimits,
+) -> Result<UnpackedZip, String> {
+    let mut archive = open_zip(zip_path)?.archive;
     let entry_count = archive.len();
     if entry_count > MOST_ZIP_ENTRIES {
         return Err(format!(
             "the zip holds {entry_count} entries, more than the {MOST_ZIP_ENTRIES} allowed"
         ));
     }
-    let most_unpacked_bytes = zip_bytes
-        .saturating_mul(MOST_UNPACKED_SOURCE_BYTES_PER_ZIP_BYTE)
-        .min(MAX_UPLOAD_BYTES as u64);
-
     let mut relative_paths = Vec::new();
     let mut total_bytes = 0u64;
     for index in 0..entry_count {
@@ -139,13 +153,29 @@ pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<Unpacked
             .create_new(true)
             .open(&path)
             .map_err(|e| format!("{entry_name}: {e}"))?;
-        let room_left = most_unpacked_bytes - total_bytes;
-        total_bytes += std::io::copy(&mut (&mut entry).take(room_left + 1), &mut file)
-            .map_err(|e| format!("{entry_name}: {e}"))?;
-        if total_bytes > most_unpacked_bytes {
-            return Err(format!(
-                "the zip unpacks to more than {most_unpacked_bytes} bytes, the limit for a zip of {zip_bytes} bytes"
-            ));
+        loop {
+            let free_disk_bytes =
+                fs4::available_space(destination).map_err(|e| format!("{entry_name}: {e}"))?;
+            if free_disk_bytes < limits.least_free_disk_bytes {
+                return Err(format!(
+                    "the server has {free_disk_bytes} bytes of free disk, and unpacking stops under {}",
+                    limits.least_free_disk_bytes
+                ));
+            }
+            let room_left = limits.most_bytes - total_bytes;
+            let piece_bytes = BYTES_BETWEEN_DISK_CHECKS.min(room_left + 1);
+            let copied = std::io::copy(&mut (&mut entry).take(piece_bytes), &mut file)
+                .map_err(|e| format!("{entry_name}: {e}"))?;
+            total_bytes += copied;
+            if total_bytes > limits.most_bytes {
+                return Err(format!(
+                    "the zip unpacks to more than {} bytes",
+                    limits.most_bytes
+                ));
+            }
+            if copied == 0 {
+                break;
+            }
         }
         relative_paths.push(relative_path);
     }
@@ -153,4 +183,72 @@ pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<Unpacked
         relative_paths,
         total_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zip_of_zeros(directory: &Path, unpacked_bytes: usize) -> PathBuf {
+        let path = directory.join("zeros.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file("zeros.tif", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&vec![0u8; unpacked_bytes]).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    fn limits_of(most_bytes: u64) -> UnpackLimits {
+        UnpackLimits {
+            most_bytes,
+            least_free_disk_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_constant_file_unpacks_up_to_the_byte_limit_and_no_further() {
+        let directory = tempfile::tempdir().unwrap();
+        let unpacked_bytes = 8 * 1024 * 1024;
+        let zip_path = zip_of_zeros(directory.path(), unpacked_bytes);
+        assert!(zip_path.metadata().unwrap().len() * 900 < unpacked_bytes as u64);
+
+        let within = directory.path().join("within");
+        let unpacked =
+            unpack_within(&zip_path, &within, &limits_of(unpacked_bytes as u64)).unwrap();
+        assert_eq!(unpacked.total_bytes, unpacked_bytes as u64);
+        assert_eq!(
+            std::fs::read(within.join("zeros.tif")).unwrap(),
+            vec![0u8; unpacked_bytes]
+        );
+
+        let past = directory.path().join("past");
+        let refusal = unpack_within(&zip_path, &past, &limits_of(unpacked_bytes as u64 - 1))
+            .err()
+            .unwrap();
+        assert!(refusal.contains("unpacks to more than"), "{refusal}");
+    }
+
+    #[test]
+    fn a_disk_with_less_free_space_than_the_floor_stops_the_unpack() {
+        let directory = tempfile::tempdir().unwrap();
+        let zip_path = zip_of_zeros(directory.path(), 1000);
+        let destination = directory.path().join("unpacked");
+
+        let refusal = unpack_within(
+            &zip_path,
+            &destination,
+            &UnpackLimits {
+                most_bytes: 1000,
+                least_free_disk_bytes: u64::MAX,
+            },
+        )
+        .err()
+        .unwrap();
+
+        assert!(refusal.contains("free disk"), "{refusal}");
+        assert_eq!(destination.join("zeros.tif").metadata().unwrap().len(), 0);
+    }
 }

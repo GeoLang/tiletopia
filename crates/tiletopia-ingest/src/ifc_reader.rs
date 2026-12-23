@@ -187,10 +187,16 @@ fn resize_mesh(mesh: &mut MeshData, axis_factors: [f64; 3]) {
 
 pub fn bytes_held_by_mesh(mesh: &MeshData) -> u64 {
     let text_bytes = mesh.name.len() + mesh.asset_id.as_ref().map_or(0, String::len);
+    let texture_bytes = mesh
+        .material
+        .as_ref()
+        .and_then(|material| material.texture.as_ref())
+        .map_or(0, |texture| texture.image_data.len());
     (mesh.positions.len() as u64)
         .saturating_mul(BYTES_HELD_PER_VERTEX)
         .saturating_add((mesh.indices.len() as u64).saturating_mul(4))
         .saturating_add(text_bytes as u64)
+        .saturating_add(texture_bytes as u64)
         .saturating_add(BYTES_HELD_PER_MESH)
 }
 

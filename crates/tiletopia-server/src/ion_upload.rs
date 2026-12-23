@@ -17,11 +17,13 @@ use uuid::Uuid;
 
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
+use crate::auth::Claims;
 use crate::db::{Database, ModelPlacement};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::ion_compat::{IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
-use crate::ion_s3_endpoint::{StoredFile, stored_files};
-use crate::job_queue::{is_splat_capture, stored_input_path};
+use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
+use crate::job_queue::{MERGED_MODELS_FILE, is_splat_capture, stored_input_path};
+use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
@@ -637,11 +639,11 @@ async fn gather_source_files(
     })
 }
 
-fn main_source_file<'a>(
+fn main_source_files<'a>(
     source: &IonSource,
     relative_paths: &'a [PathBuf],
-) -> Result<&'a Path, String> {
-    let mut candidates: Vec<&Path> = relative_paths
+) -> Result<Vec<&'a Path>, String> {
+    let mut main_files: Vec<&Path> = relative_paths
         .iter()
         .map(PathBuf::as_path)
         .filter(|path| {
@@ -652,22 +654,48 @@ fn main_source_file<'a>(
                 .any(|accepted| *accepted == extension)
         })
         .collect();
-    candidates.sort();
+    main_files.sort();
     let accepted = source.extensions.join(", ");
-    match candidates[..] {
-        [main_file] => Ok(main_file),
-        [] => Err(format!(
+    if main_files.is_empty() {
+        return Err(format!(
             "{}: {} takes {accepted}",
             named_files(relative_paths),
             source.source_type
-        )),
-        _ => Err(format!(
-            "{} source files were uploaded ({}): this server tiles one source file per asset, and {} takes {accepted}",
-            candidates.len(),
-            named_files(&candidates),
-            source.source_type
-        )),
+        ));
     }
+    if main_files.len() == 1 {
+        return Ok(main_files);
+    }
+    if source.asset_type != AssetType::Model {
+        return Err(format!(
+            "{} source files were uploaded ({}): this server merges models only, and {} takes one of {accepted}",
+            main_files.len(),
+            named_files(&main_files),
+            source.source_type
+        ));
+    }
+    if main_files
+        .iter()
+        .any(|path| lowercase_extension(path) == "ifc")
+    {
+        return Err(format!(
+            "{} source files were uploaded ({}): an IFC has an element store of its own, so it must be the only model of its asset",
+            main_files.len(),
+            named_files(&main_files)
+        ));
+    }
+    Ok(main_files)
+}
+
+fn list_merged_models(directory: &Path, main_files: &[&Path]) -> Result<(), String> {
+    let model_files: Vec<String> = main_files
+        .iter()
+        .map(|path| slash_separated(path))
+        .collect();
+    // create_new refuses an uploaded file of the same name
+    std::fs::File::create_new(directory.join(MERGED_MODELS_FILE))
+        .and_then(|file| Ok(serde_json::to_writer(file, &model_files)?))
+        .map_err(|error| format!("{MERGED_MODELS_FILE}: {error}"))
 }
 
 fn check_main_file(
@@ -710,6 +738,14 @@ pub(crate) async fn upload_complete(
 ) -> Result<StatusCode, IonError> {
     let claims = users::claims_from_headers(&headers)
         .map_err(|status| ion_error(status, "no valid token"))?;
+    run_past_disconnect(finish_upload(state, id, claims)).await
+}
+
+async fn finish_upload(
+    state: Arc<AppState>,
+    id: String,
+    claims: Claims,
+) -> Result<StatusCode, IonError> {
     let (asset, _) = resolve_asset(&state, &id)
         .await
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?
@@ -732,6 +768,24 @@ pub(crate) async fn upload_complete(
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "upload lookup failed"))?;
     if !awaiting.contains(&asset.id) {
         return Err(not_awaiting_files());
+    }
+
+    let unfinished_join = has_unfinished_join(&parts_dir(&state.data_dir, asset.id))
+        .await
+        .map_err(|error| {
+            tracing::error!("reading the multipart uploads of asset {id} failed: {error}");
+            ion_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read the uploaded files",
+            )
+        })?;
+    if unfinished_join {
+        return Err(ion_error(
+            StatusCode::CONFLICT,
+            format!(
+                "asset {id} has a multipart upload whose parts are not joined yet: wait for the CompleteMultipartUpload body, or send CompleteMultipartUpload again if its connection was cut, then call uploadComplete"
+            ),
+        ));
     }
 
     let staged = staged_files(&staging_dir(&state.data_dir, asset.id)).await?;
@@ -769,37 +823,51 @@ pub(crate) async fn upload_complete(
         Ok(sources) => sources,
         Err(answer) => return Err(fail_upload(&state, asset, answer).await),
     };
-    let main_file = match main_source_file(source, &sources.relative_paths) {
-        Ok(main_file) => main_file,
+    let main_files = match main_source_files(source, &sources.relative_paths) {
+        Ok(main_files) => main_files,
         Err(reason) => {
             let answer = bad_request(reason);
             return Err(fail_upload(&state, asset, answer).await);
         }
     };
-    let file_name = slash_separated(main_file);
-    let extension = lowercase_extension(main_file);
+    let file_name = named_files(&main_files);
 
+    let checked_files: Vec<PathBuf> = main_files.iter().map(|path| path.to_path_buf()).collect();
+    let checked_directory = sources.directory.clone();
+    let checked_placement = upload.tiling.placement.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        checked_files.iter().try_for_each(|main_file| {
+            check_main_file(
+                source,
+                &checked_directory.join(main_file),
+                &checked_placement,
+            )
+            .map_err(|reason| format!("{}: {reason}", slash_separated(main_file)))
+        })
+    })
+    .await
+    .expect("main file check task panicked");
+    if let Err(reason) = checked {
+        return Err(fail_upload(&state, asset, bad_request(reason)).await);
+    }
+
+    let main_path = if let [main_file] = main_files[..] {
+        sources.directory.join(main_file)
+    } else {
+        if let Err(reason) = list_merged_models(&sources.directory, &main_files) {
+            return Err(fail_upload(&state, asset, bad_request(reason)).await);
+        }
+        sources.directory.join(MERGED_MODELS_FILE)
+    };
     // the mesh readers refuse a sidecar path that climbs out of the main file's directory
-    let main_path = sources.directory.join(main_file);
     let main_dir = main_path
         .parent()
         .expect("a main file has an extension, so it has a parent");
     let main_name = main_path
         .file_name()
         .expect("a main file has an extension, so it has a file name");
+    let extension = lowercase_extension(&main_path);
     let input_path = asset_dir.join("input").join(main_name);
-
-    let checked_path = main_path.clone();
-    let checked_placement = upload.tiling.placement.clone();
-    let checked = tokio::task::spawn_blocking(move || {
-        check_main_file(source, &checked_path, &checked_placement)
-    })
-    .await
-    .expect("main file check task panicked");
-    if let Err(reason) = checked {
-        let answer = bad_request(format!("{file_name}: {reason}"));
-        return Err(fail_upload(&state, asset, answer).await);
-    }
 
     if let Err(error) = tokio::fs::rename(main_dir, asset_dir.join("input")).await {
         tracing::error!("moving {} failed: {error}", main_dir.display());
@@ -941,8 +1009,8 @@ mod tests {
         ] {
             let paths = [PathBuf::from(file)];
             assert_eq!(
-                main_source_file(source_named(source_type), &paths).unwrap(),
-                Path::new(file)
+                main_source_files(source_named(source_type), &paths).unwrap(),
+                [Path::new(file)]
             );
         }
     }
@@ -951,7 +1019,7 @@ mod tests {
     fn a_j2k_is_refused_naming_the_file_and_what_raster_imagery_takes() {
         let paths = [PathBuf::from("ortho.j2k")];
 
-        let error = main_source_file(source_named("RASTER_IMAGERY"), &paths).unwrap_err();
+        let error = main_source_files(source_named("RASTER_IMAGERY"), &paths).unwrap_err();
 
         assert!(error.contains("ortho.j2k"), "{error}");
         assert!(error.contains("jp2"), "{error}");

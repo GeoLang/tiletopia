@@ -528,18 +528,6 @@ impl Database {
         .await?;
 
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS plugins (
-                id TEXT PRIMARY KEY,
-                manifest TEXT NOT NULL,
-                installed_at TEXT NOT NULL,
-                enabled INTEGER DEFAULT 1,
-                config TEXT DEFAULT '{}'
-            )",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
             "CREATE TABLE IF NOT EXISTS audit_entries (
                 id TEXT PRIMARY KEY,
                 timestamp TEXT NOT NULL,
@@ -2206,89 +2194,6 @@ impl Database {
 
         Ok(row.map(|r| row_to_story(&r)))
     }
-
-    // -- Plugin Registry CRUD --
-
-    pub async fn install_plugin(
-        &self,
-        plugin: &crate::plugin_registry::InstalledPlugin,
-    ) -> Result<(), sqlx::Error> {
-        let manifest = serde_json::to_string(&plugin.manifest).unwrap_or_else(|_| "{}".into());
-        let installed_at = rfc3339::format(plugin.installed_at);
-        let config = serde_json::to_string(&plugin.config).unwrap_or_else(|_| "{}".into());
-
-        sqlx::query(
-            "INSERT INTO plugins (id, manifest, installed_at, enabled, config) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&plugin.manifest.id)
-        .bind(&manifest)
-        .bind(&installed_at)
-        .bind(plugin.enabled as i32)
-        .bind(&config)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn get_plugin(
-        &self,
-        id: &str,
-    ) -> Result<Option<crate::plugin_registry::InstalledPlugin>, sqlx::Error> {
-        let row = sqlx::query(
-            "SELECT id, manifest, installed_at, enabled, config FROM plugins WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|r| row_to_plugin(&r)))
-    }
-
-    pub async fn list_plugins(
-        &self,
-    ) -> Result<Vec<crate::plugin_registry::InstalledPlugin>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT id, manifest, installed_at, enabled, config FROM plugins ORDER BY installed_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows.iter().map(row_to_plugin).collect())
-    }
-
-    pub async fn update_plugin_config(
-        &self,
-        id: &str,
-        config: &serde_json::Value,
-    ) -> Result<(), sqlx::Error> {
-        let config_str = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
-
-        sqlx::query("UPDATE plugins SET config = ? WHERE id = ?")
-            .bind(&config_str)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-
-        Ok(())
-    }
-
-    pub async fn delete_plugin(&self, id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM plugins WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn set_plugin_enabled(&self, id: &str, enabled: bool) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE plugins SET enabled = ? WHERE id = ?")
-            .bind(enabled as i32)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
 }
 
 fn row_to_asset(row: &sqlx::sqlite::SqliteRow) -> Asset {
@@ -2596,32 +2501,6 @@ fn row_to_story(row: &sqlx::sqlite::SqliteRow) -> crate::stories_api::Story {
         share_token: row.get("share_token"),
         created_at: parse_datetime(&created_at_str),
         updated_at: parse_datetime(&updated_at_str),
-    }
-}
-
-fn row_to_plugin(row: &sqlx::sqlite::SqliteRow) -> crate::plugin_registry::InstalledPlugin {
-    let manifest_str: String = row.get("manifest");
-    let installed_at_str: String = row.get("installed_at");
-    let enabled: i32 = row.get("enabled");
-    let config_str: String = row.get("config");
-
-    crate::plugin_registry::InstalledPlugin {
-        manifest: serde_json::from_str(&manifest_str).unwrap_or_else(|_| {
-            crate::plugin_registry::PluginManifest {
-                id: row.get("id"),
-                name: String::new(),
-                version: String::new(),
-                description: String::new(),
-                author: String::new(),
-                license: String::new(),
-                entry_point: String::new(),
-                capabilities: Vec::new(),
-                config_schema: None,
-            }
-        }),
-        installed_at: parse_datetime(&installed_at_str),
-        enabled: enabled != 0,
-        config: serde_json::from_str(&config_str).unwrap_or_default(),
     }
 }
 

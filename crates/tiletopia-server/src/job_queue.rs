@@ -16,6 +16,7 @@ use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
 use crate::terrain_bundle;
+use crate::upload::lowercase_extension;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
@@ -709,6 +710,7 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         // dxf world coordinates are z up
         "dxf" => mesh(true),
         "gml" => mesh(true),
+        MERGED_MODELS_EXTENSION => mesh(true),
         "geojson" => Ok(Tiler::External("geojson")),
         "topojson" => Ok(Tiler::External("geojson")),
         "gpkg" => Ok(Tiler::External("gpkg")),
@@ -744,6 +746,83 @@ pub(crate) fn east_north_up_placement(
     Ok(Some(map_conversion))
 }
 
+pub(crate) const MERGED_MODELS_FILE: &str = "models.merged";
+const MERGED_MODELS_EXTENSION: &str = "merged";
+
+fn turn_z_up(meshes: &mut [tiletopia_ingest::MeshData], source_is_z_up: bool) {
+    for mesh in meshes {
+        for position in &mut mesh.positions {
+            *position = crate::dxf_export::z_up(*position, source_is_z_up);
+        }
+        for normal in &mut mesh.normals {
+            *normal = crate::dxf_export::z_up(*normal, source_is_z_up);
+        }
+    }
+}
+
+fn read_model_file(
+    path: &Path,
+    upload_unit: Option<&str>,
+    max_bytes_held: u64,
+) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
+    if lowercase_extension(path) != "dxf" {
+        return tiletopia_ingest::read_mesh(path, max_bytes_held);
+    }
+    let upload_unit = upload_unit
+        .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
+        .transpose()?;
+    tiletopia_ingest::dxf_reader::read(path, max_bytes_held, upload_unit)
+}
+
+pub(crate) fn read_model(
+    job: &JobRecord,
+    max_bytes_held: u64,
+) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
+    let input_path = Path::new(&job.input_path);
+    let upload_unit = job.placement.units.as_deref();
+    if lowercase_extension(input_path) != MERGED_MODELS_EXTENSION {
+        return read_model_file(input_path, upload_unit, max_bytes_held);
+    }
+
+    let model_files: Vec<String> = serde_json::from_slice(&std::fs::read(input_path)?)
+        .map_err(|error| IngestError::ParseError(format!("{}: {error}", input_path.display())))?;
+    let mut merged = Vec::new();
+    let mut bytes_held = 0;
+    for model_file in &model_files {
+        let path = input_path.with_file_name(model_file);
+        let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&lowercase_extension(&path)) else {
+            return Err(IngestError::UnsupportedFormat(model_file.clone()));
+        };
+        let mut meshes =
+            read_model_file(&path, upload_unit, max_bytes_held - bytes_held).map_err(|error| {
+                match error {
+                    IngestError::TooLarge(reason) => {
+                        IngestError::TooLarge(format!("{model_file}: {reason}"))
+                    }
+                    error => IngestError::ParseError(format!("{model_file}: {error}")),
+                }
+            })?;
+        if meshes.is_empty() {
+            return Err(IngestError::ParseError(format!(
+                "{model_file} holds no geometry"
+            )));
+        }
+        turn_z_up(&mut meshes, source_is_z_up);
+        bytes_held += meshes
+            .iter()
+            .map(tiletopia_ingest::ifc_reader::bytes_held_by_mesh)
+            .sum::<u64>();
+        if bytes_held > max_bytes_held {
+            return Err(IngestError::TooLarge(format!(
+                "the {} merged models hold {bytes_held} bytes at {model_file}, past the {max_bytes_held} byte limit",
+                model_files.len()
+            )));
+        }
+        merged.append(&mut meshes);
+    }
+    Ok(merged)
+}
+
 // A geometry read peaks near ten times the IFC size.
 const IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE: u64 = 10;
 const MAX_IFC_PIECE_BYTES: u64 = 32 * 1024 * 1024;
@@ -771,19 +850,7 @@ fn tile_native(
         return tile_ifc(job, asset_dir, &source, source_is_z_up, JOB_BUDGET_BYTES);
     }
 
-    let mut read = if extension == "dxf" {
-        let upload_unit = job
-            .placement
-            .units
-            .as_deref()
-            .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        tiletopia_ingest::dxf_reader::read(input_path, JOB_BUDGET_BYTES, upload_unit)
-            .map_err(|e| e.to_string())?
-    } else {
-        tiletopia_ingest::read_mesh(input_path, JOB_BUDGET_BYTES).map_err(|e| e.to_string())?
-    };
+    let mut read = read_model(job, JOB_BUDGET_BYTES).map_err(|e| e.to_string())?;
     if read.is_empty() {
         return Err(format!("the {extension} holds no geometry"));
     }
@@ -792,14 +859,7 @@ fn tile_native(
             let epsg = tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
                 format!("crs {crs}: meshes take an EPSG code, such as EPSG:32632")
             })?;
-            for mesh in &mut read {
-                for position in &mut mesh.positions {
-                    *position = crate::dxf_export::z_up(*position, source_is_z_up);
-                }
-                for normal in &mut mesh.normals {
-                    *normal = crate::dxf_export::z_up(*normal, source_is_z_up);
-                }
-            }
+            turn_z_up(&mut read, source_is_z_up);
             let root_transform = crate::photogrammetry::placement::place_in_east_north_up(
                 &mut read,
                 &crate::photogrammetry::placement::Georeference {
@@ -2131,6 +2191,44 @@ pub(crate) mod tests {
 
     const FAR_BOX_GLOBAL_ID: &str = "0003";
     const FAR_STOREY_GLOBAL_ID: &str = "0004";
+
+    #[test]
+    fn merged_models_past_the_budget_in_textures_alone_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // png cannot shrink this noise, so the texture outweighs the triangle
+        let noise = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb(
+                (x * 64 + y + 1).wrapping_mul(2_654_435_761).to_be_bytes()[..3]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        let texture = dir.path().join("wall.png");
+        noise.save(&texture).unwrap();
+        std::fs::write(
+            dir.path().join("wall.mtl"),
+            "newmtl wall\nmap_Kd wall.png\n",
+        )
+        .unwrap();
+        for name in ["first.obj", "second.obj"] {
+            std::fs::write(
+                dir.path().join(name),
+                "mtllib wall.mtl\nusemtl wall\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+            )
+            .unwrap();
+        }
+        let list = dir.path().join(MERGED_MODELS_FILE);
+        std::fs::write(&list, r#"["first.obj", "second.obj"]"#).unwrap();
+        let job = dxf_job(&list, None);
+        let texture_bytes = texture.metadata().unwrap().len();
+
+        assert_eq!(read_model(&job, texture_bytes * 3).unwrap().len(), 2);
+        let refusal = read_model(&job, texture_bytes * 2 - 1).unwrap_err();
+        assert!(
+            matches!(&refusal, IngestError::TooLarge(reason) if reason.contains("second.obj")),
+            "{refusal}"
+        );
+    }
 
     fn unplaced_job_reading(dir: &Path, ifc: &str) -> JobRecord {
         let input = dir.join("boxes.ifc");

@@ -8,7 +8,6 @@ description = "Core tiling engine — spatial indexing, LOD generation, 3D Tiles
 [features]
 default = ["ktx2"]
 ktx2 = ["dep:basisu_c_sys"]
-plugin-dylib = ["dep:libloading"]
 ml = ["dep:reqwest"]
 
 [dependencies]
@@ -22,7 +21,6 @@ projicio-core = { workspace = true }
 meshopt = { workspace = true }
 bytemuck = { workspace = true }
 draco-gltf = { workspace = true }
-libloading = { version = "0.8", optional = true }
 image = { workspace = true }
 basisu_c_sys = { workspace = true, optional = true }
 flate2 = "1"

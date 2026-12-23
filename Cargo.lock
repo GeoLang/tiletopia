@@ -2109,6 +2109,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
+dependencies = [
+ "rustix 1.1.6",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "fsst-rs"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7102,7 +7112,6 @@ dependencies = [
  "gltf",
  "image",
  "ktx2",
- "libloading",
  "meshopt",
  "projicio-core",
  "rayon",
@@ -7177,6 +7186,7 @@ dependencies = [
  "cron",
  "earcutr",
  "flate2",
+ "fs4",
  "futures",
  "geo",
  "geoplumb",

@@ -20,7 +20,9 @@ use crate::drawing::paper;
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
-use crate::job_queue::{Tiler, east_north_up_placement, job_with_input_in_asset_dir, tiler_for};
+use crate::job_queue::{
+    Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_for,
+};
 use crate::section::{
     MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
 };
@@ -152,7 +154,7 @@ impl<'a> TilesetMeshes<'a> {
         // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
         self.complete_model = ifc_lite_processing::run_on_geometry_pool(|| {
             let Some(source) = &self.ifc_source else {
-                let meshes = self.read_other_format()?;
+                let meshes = read_model(self.job, self.max_batch_bytes)?;
                 on_batch(&meshes)?;
                 return Ok(Some(meshes));
             };
@@ -160,21 +162,6 @@ impl<'a> TilesetMeshes<'a> {
         })
         .map_err(std::io::Error::other)??;
         Ok(())
-    }
-
-    fn read_other_format(&self) -> Result<Vec<MeshData>, IngestError> {
-        let path = Path::new(&self.job.input_path);
-        if lowercase_extension(path) != "dxf" {
-            return tiletopia_ingest::read_mesh(path, self.max_batch_bytes);
-        }
-        let upload_unit = self
-            .job
-            .placement
-            .units
-            .as_deref()
-            .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
-            .transpose()?;
-        tiletopia_ingest::dxf_reader::read(path, self.max_batch_bytes, upload_unit)
     }
 
     fn read_ifc_batches(

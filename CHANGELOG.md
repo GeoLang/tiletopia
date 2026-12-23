@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- 2026-12-22: breaking: the `/api/v1/plugins/registry` routes, the `plugins` table, the `plugin-dylib` feature and `tiletopia_core::plugin`. The routes stored manifests and nothing ran a plugin. The `ConfigChange` audit action, which only these routes wrote, is gone too.
+
+### Changed
+
+- 2026-12-22: several glTF, OBJ, FBX, DAE, DXF or CityGML files in one Ion upload are merged into one asset, where they answered 400. An IFC must still be the only model of its asset.
+- 2026-12-22: a zip may unpack to 4 GiB whatever its own size, where 100 times its size was the limit and a raster of mostly nodata was refused. Unpacking stops when the disk has under 1 GiB free.
+- 2026-12-22: `CompleteMultipartUpload` answers before it joins the parts and sends a space every 10 seconds until it is done, where a long join sent nothing and a proxy could close the request. `uploadComplete` answers 409 while a join is unfinished.
+
+### Fixed
+
+- 2026-12-22: `uploadComplete` carries on when its client disconnects, where the asset stayed in `AWAITING_FILES` for good.
+- 2026-12-22: a `TILETOPIA_JWT_SECRET` of only whitespace is refused at startup, where 32 or more spaces were accepted.
+
 ### Security
 
 - 2026-12-22: the npm packages with open advisories are updated: dompurify, zod, fast-xml-parser, fflate, source-map-js and parse5 in the viewer, sharp and dompurify in the tiles validator. The viewer no longer installs `texture-compressor` and its `image-size`.

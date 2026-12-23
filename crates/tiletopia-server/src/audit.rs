@@ -97,13 +97,12 @@ pub enum AuditAction {
     Login,
     Logout,
     PermissionChange,
-    ConfigChange,
     Export,
     Share,
 }
 
 impl AuditAction {
-    pub const ALL: [AuditAction; 12] = [
+    pub const ALL: [AuditAction; 11] = [
         AuditAction::Create,
         AuditAction::Read,
         AuditAction::Update,
@@ -113,7 +112,6 @@ impl AuditAction {
         AuditAction::Login,
         AuditAction::Logout,
         AuditAction::PermissionChange,
-        AuditAction::ConfigChange,
         AuditAction::Export,
         AuditAction::Share,
     ];
@@ -130,7 +128,6 @@ impl AuditAction {
             AuditAction::Login => "Login",
             AuditAction::Logout => "Logout",
             AuditAction::PermissionChange => "PermissionChange",
-            AuditAction::ConfigChange => "ConfigChange",
             AuditAction::Export => "Export",
             AuditAction::Share => "Share",
         }
@@ -339,36 +336,6 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         template: "/api/v1/tilesets/{id}",
         action: AuditAction::Delete,
         resource_type: "tileset",
-    },
-    AuditedRoute {
-        method: "POST",
-        template: "/api/v1/plugins/registry",
-        action: AuditAction::Create,
-        resource_type: "plugin",
-    },
-    AuditedRoute {
-        method: "DELETE",
-        template: "/api/v1/plugins/registry/{id}",
-        action: AuditAction::Delete,
-        resource_type: "plugin",
-    },
-    AuditedRoute {
-        method: "PUT",
-        template: "/api/v1/plugins/registry/{id}/config",
-        action: AuditAction::ConfigChange,
-        resource_type: "plugin",
-    },
-    AuditedRoute {
-        method: "POST",
-        template: "/api/v1/plugins/registry/{id}/enable",
-        action: AuditAction::ConfigChange,
-        resource_type: "plugin",
-    },
-    AuditedRoute {
-        method: "POST",
-        template: "/api/v1/plugins/registry/{id}/disable",
-        action: AuditAction::ConfigChange,
-        resource_type: "plugin",
     },
     AuditedRoute {
         method: "POST",

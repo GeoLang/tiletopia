@@ -38,7 +38,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets --no-default-features --features plugin-dylib,ml,martin -- -D warnings
+        run: cargo clippy --all-targets --no-default-features --features ml,martin -- -D warnings
       # the mago jar ships linux/x64 and windows/x64 natives only, so the
       # external tiler test skips itself on macos
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -75,7 +75,7 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/manby" --strip-components=1
           echo "$RUNNER_TEMP/manby" >> "$GITHUB_PATH"
       - name: Test
-        run: cargo test --all --no-fail-fast --no-default-features --features plugin-dylib,ml,martin
+        run: cargo test --all --no-fail-fast --no-default-features --features ml,martin
 
   validate-tiles:
     runs-on: ubuntu-latest
@@ -120,7 +120,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
       - name: Generate coverage
-        run: cargo llvm-cov --features plugin-dylib,ml,martin --workspace --lcov --output-path lcov.info
+        run: cargo llvm-cov --features ml,martin --workspace --lcov --output-path lcov.info
       - name: Upload coverage
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
         with:

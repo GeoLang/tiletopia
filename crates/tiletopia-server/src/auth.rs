@@ -21,9 +21,6 @@ use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
 pub const TILETOPIA_READ_SCOPE: &str = "tiletopia:read";
 pub const TILETOPIA_WRITE_SCOPE: &str = "tiletopia:write";
 
-/// Shortest HS256 secret we accept, matching ptolemy and collecta.
-pub const MIN_SECRET_LEN: usize = 32;
-
 /// JWT claims.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -177,21 +174,12 @@ pub fn check_secret(secret: Option<&str>, auth_disabled: bool) -> Result<(), Str
         tracing::warn!("{MSG}");
         return Ok(());
     }
-    let secret = secret.unwrap_or_default();
-    if secret.is_empty() {
-        return Err(
-            "TILETOPIA_JWT_SECRET is not set. Set it to 32+ random bytes shared with the other \
-             platform services, or set TILETOPIA_AUTH_DISABLED=true to run without auth."
-                .into(),
-        );
-    }
-    if secret.len() < MIN_SECRET_LEN {
-        return Err(format!(
-            "TILETOPIA_JWT_SECRET is {} bytes, need at least {MIN_SECRET_LEN}",
-            secret.len()
-        ));
-    }
-    Ok(())
+    let secret = secret.ok_or(
+        "TILETOPIA_JWT_SECRET is not set. Set it to 32+ random bytes shared with the other \
+         platform services, or set TILETOPIA_AUTH_DISABLED=true to run without auth.",
+    )?;
+    platform_auth::check_signing_secret("TILETOPIA_JWT_SECRET", secret)
+        .map_err(|error| error.to_string())
 }
 
 /// Path prefix of the realtime collaboration WebSocket.
@@ -706,7 +694,17 @@ mod tests {
     fn missing_secret_refuses_startup() {
         let err = check_secret(None, false).unwrap_err();
         assert!(err.contains("TILETOPIA_JWT_SECRET is not set"));
-        assert!(check_secret(Some(""), false).is_err());
+    }
+
+    #[test]
+    fn a_blank_secret_of_any_length_refuses_startup() {
+        for secret in ["", " ", &" ".repeat(32), &"\t\n".repeat(20)] {
+            assert_eq!(
+                check_secret(Some(secret), false).unwrap_err(),
+                "TILETOPIA_JWT_SECRET is empty or only whitespace",
+                "{secret:?}"
+            );
+        }
     }
 
     #[test]
@@ -1088,7 +1086,6 @@ mod tests {
             "/api/v1/admin/users",
             "/api/v1/admin/users/8d1f/role",
             "/api/v1/orgs",
-            "/api/v1/plugins/registry",
             "/api/v1/users/me",
             "/api/v1/assets",
             "/api/v1/assets/8d1f",

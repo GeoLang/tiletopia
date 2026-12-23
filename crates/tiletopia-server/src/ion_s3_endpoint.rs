@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -17,6 +19,7 @@ use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -42,6 +45,8 @@ const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const ETAG_HEX_DIGITS: usize = 32;
 
 const S3_NAMESPACE: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+const XML_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 
 const MULTIPART_KEY_FILE: &str = "key";
 
@@ -85,19 +90,19 @@ fn s3_error(status: StatusCode, code: &'static str, message: impl Into<String>) 
     }
 }
 
-impl IntoResponse for S3Error {
-    fn into_response(self) -> Response {
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message></Error>",
+impl S3Error {
+    fn xml(&self) -> String {
+        format!(
+            "<Error><Code>{}</Code><Message>{}</Message></Error>",
             self.code,
             xml_escape(&self.message)
-        );
-        (
-            self.status,
-            [(header::CONTENT_TYPE, "application/xml")],
-            body,
         )
-            .into_response()
+    }
+}
+
+impl IntoResponse for S3Error {
+    fn into_response(self) -> Response {
+        (self.status, xml_response(self.xml())).into_response()
     }
 }
 
@@ -127,7 +132,7 @@ fn xml_escape(text: &str) -> String {
 fn xml_response(body: String) -> Response {
     (
         [(header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}"),
+        format!("{XML_DECLARATION}{body}"),
     )
         .into_response()
 }
@@ -879,6 +884,24 @@ async fn clear_interrupted_writes(parts: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn has_unfinished_join(parts: &Path) -> std::io::Result<bool> {
+    let mut entries = match tokio::fs::read_dir(parts).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == JOINING_EXTENSION)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 type LedgerCell = tokio::sync::OnceCell<Arc<StagedLedger>>;
 
 #[derive(Default)]
@@ -1378,8 +1401,7 @@ async fn claim_session(
 
 async fn store_claimed_session(
     target: ObjectTarget,
-    upload_id: String,
-    listed: Vec<(u32, String)>,
+    claimed: ClaimedSession,
     ledger: Arc<StagedLedger>,
 ) -> Result<(), S3Error> {
     let ClaimedSession {
@@ -1388,7 +1410,7 @@ async fn store_claimed_session(
         usage,
         part_paths,
         reservation,
-    } = claim_session(&target, &upload_id, &listed, &ledger).await?;
+    } = claimed;
 
     let joined = async {
         let (incoming, file) = IncomingFile::create(&target.parts).await?;
@@ -1419,6 +1441,38 @@ async fn store_claimed_session(
     Ok(())
 }
 
+// cloudfront closes a request after 30 seconds with no bytes from the origin, and an aws load balancer after 60
+const JOIN_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+fn response_during_join(joining: JoinHandle<Result<(), S3Error>>, result_xml: String) -> Response {
+    // s3 answers CompleteMultipartUpload 200 before it joins, sends spaces while it works, and puts a late error in the body
+    let declaration = futures::stream::iter([Bytes::from_static(XML_DECLARATION.as_bytes())]);
+    let spaces_then_result = futures::stream::unfold(Some(joining), move |joining| {
+        let result_xml = result_xml.clone();
+        async move {
+            let mut joining = joining?;
+            let Ok(joined) = tokio::time::timeout(JOIN_KEEP_ALIVE_INTERVAL, &mut joining).await
+            else {
+                return Some((Bytes::from_static(b" "), Some(joining)));
+            };
+            let xml = match joined.expect("the task joining the parts panicked") {
+                Ok(()) => result_xml,
+                Err(error) => error.xml(),
+            };
+            Some((Bytes::from(xml), None))
+        }
+    });
+    (
+        [(header::CONTENT_TYPE, "application/xml")],
+        Body::from_stream(
+            declaration
+                .chain(spaces_then_result)
+                .map(Ok::<Bytes, Infallible>),
+        ),
+    )
+        .into_response()
+}
+
 async fn complete_multipart_upload(
     target: &ObjectTarget,
     upload_id: &str,
@@ -1432,12 +1486,16 @@ async fn complete_multipart_upload(
     let listed_etags: String = listed.iter().map(|(_, etag)| etag.as_str()).collect();
     let listed_count = listed.len();
 
-    run_past_disconnect(store_claimed_session(
-        target.clone(),
-        upload_id.to_string(),
-        listed,
-        Arc::clone(ledger),
-    ))
+    let (claimed_target, claimed_ledger) = (target.clone(), Arc::clone(ledger));
+    let upload_id = upload_id.to_string();
+    let joining = run_past_disconnect(async move {
+        let claimed = claim_session(&claimed_target, &upload_id, &listed, &claimed_ledger).await?;
+        Ok::<_, S3Error>(tokio::spawn(store_claimed_session(
+            claimed_target,
+            claimed,
+            claimed_ledger,
+        )))
+    })
     .await?;
 
     let etag = format!(
@@ -1445,11 +1503,12 @@ async fn complete_multipart_upload(
         &to_hex(&Sha256::digest(listed_etags.as_bytes()))[..ETAG_HEX_DIGITS],
     );
     let location = format!("{ion_base_url}/{UPLOAD_BUCKET}/{}", target.key);
-    Ok(xml_response(format!(
+    let result_xml = format!(
         "<CompleteMultipartUploadResult xmlns=\"{S3_NAMESPACE}\"><Location>{}</Location><Bucket>{UPLOAD_BUCKET}</Bucket><Key>{}</Key><ETag>&quot;{etag}&quot;</ETag></CompleteMultipartUploadResult>",
         xml_escape(&location),
         xml_escape(&target.key)
-    )))
+    );
+    Ok(response_during_join(joining, result_xml))
 }
 
 async fn abort_multipart_upload(
@@ -1941,8 +2000,8 @@ mod tests {
         upload_id: &str,
         parts: &[(u32, &str)],
         ledger: &Arc<StagedLedger>,
-    ) -> Result<Response, S3Error> {
-        complete_multipart_upload(
+    ) -> Result<String, S3Error> {
+        let response = complete_multipart_upload(
             target,
             upload_id,
             &PayloadMode::Unsigned,
@@ -1950,7 +2009,69 @@ mod tests {
             "http://tiletopia.test",
             ledger,
         )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(body_text(response).await)
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_join_answers_before_it_ends_and_sends_a_space_every_interval() {
+        let joining = tokio::spawn(async {
+            tokio::time::sleep(JOIN_KEEP_ALIVE_INTERVAL * 7 / 2).await;
+            Ok(())
+        });
+        let started = tokio::time::Instant::now();
+        let mut frames = response_during_join(joining, "<Done/>".to_string())
+            .into_body()
+            .into_data_stream();
+
+        assert_eq!(frames.next().await.unwrap().unwrap(), XML_DECLARATION);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        for spaces in 1..=3 {
+            assert_eq!(frames.next().await.unwrap().unwrap(), " ");
+            assert_eq!(
+                started.elapsed().as_secs(),
+                spaces * JOIN_KEEP_ALIVE_INTERVAL.as_secs()
+            );
+        }
+        assert_eq!(frames.next().await.unwrap().unwrap(), "<Done/>");
+        assert!(frames.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_is_an_error_in_the_body_and_its_session_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = target_in(dir.path());
+        // a directory's own size runs to a few KiB
+        let ledger = ledger_of(0, 1024 * 1024);
+        let upload_id = opened_session(&target, &ledger).await;
+        let directory_etag = "0".repeat(ETAG_HEX_DIGITS);
+        let unreadable_part = target
+            .parts
+            .join(&upload_id)
+            .join(format!("00001-{directory_etag}"));
+        std::fs::create_dir(&unreadable_part).unwrap();
+
+        let xml = complete(
+            &target,
+            &upload_id,
+            &[(1, directory_etag.as_str())],
+            &ledger,
+        )
         .await
+        .unwrap();
+
+        assert!(xml.contains("<Code>InternalError</Code>"), "{xml}");
+        assert!(!xml.contains("CompleteMultipartUploadResult"), "{xml}");
+        multipart_session(&target, &upload_id).await.unwrap();
+        assert!(!target.staging.join(&target.relative_key).exists());
     }
 
     struct PausedBody {
