@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Removed
 
 - 2026-12-22: `/api/v1/portal/items` and its `portal_items` table. The viewer's Catalog panel was the only caller and is deleted.
