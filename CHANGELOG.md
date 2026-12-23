@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: a `las`, `laz` or `obj` export of a point cloud over 11,184,810 points answers 422 with its count, where the server read the whole file into memory. One export runs at a time, and the rest read `Queued`.
+- 2026-12-23: E57 files whose record counts overflow 64 bits, and PLY files with a counted element that has no properties before the vertices, are refused.
+- 2026-12-23: CityGML building, bridge and tunnel parts, and each object in a `featureMembers`, are tiled at their own highest level of detail.
+- 2026-12-23: `GET /api/v1/assets?status=error` also lists assets that failed because of their uploaded data.
 - 2026-12-23: martin-core 0.20.
 - 2026-12-23: the Ion API reports `DATA_ERROR` when the upload is invalid or unsupported, and `ERROR` for other failures. `/api/v1/assets` still answers `error` for both.
 - 2026-12-22: several glTF, OBJ, FBX, DAE, DXF or CityGML files in one Ion upload are merged into one asset, where they answered 400. An IFC must still be the only model of its asset.

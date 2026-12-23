@@ -108,6 +108,15 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("2 points"), "{message}");
         assert!(message.contains("at most 1 "), "{message}");
+
+        let fits = crate::read_point_cloud_wgs84(&path, None, 2 * 32).unwrap();
+        assert_eq!(fits.points.len(), 2);
+        let Err(error) = crate::read_point_cloud_wgs84(&path, None, 2 * 32 - 1) else {
+            panic!("two points were exported within the budget of one");
+        };
+        let message = error.to_string();
+        assert!(message.contains("an export"), "{message}");
+        assert!(message.contains("at most 1 "), "{message}");
     }
 
     #[test]

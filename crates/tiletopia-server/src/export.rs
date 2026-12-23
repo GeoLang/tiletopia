@@ -9,11 +9,12 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use tiletopia_ingest::PointsForExport;
+use tiletopia_ingest::{IngestError, PointsForExport};
 
+use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::job_queue::point_cloud_upload_epsg;
 use crate::offline_export::copy_tileset;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
@@ -138,6 +139,7 @@ pub struct ExportJob {
 /// Export engine.
 pub struct ExportEngine {
     jobs: Arc<RwLock<Vec<ExportJob>>>,
+    pub export_slots: Semaphore,
 }
 
 impl Default for ExportEngine {
@@ -150,6 +152,7 @@ impl ExportEngine {
     pub fn new() -> Self {
         Self {
             jobs: Arc::new(RwLock::new(Vec::new())),
+            export_slots: Semaphore::new(1),
         }
     }
 
@@ -287,17 +290,7 @@ impl ExportEngine {
             ExportFormat::Obj => {
                 let path = output_dir.join("export.obj");
                 let points = read_asset_points(data_dir, job)?.points;
-                let mut obj = format!(
-                    "# TileTopia OBJ Export\n# Asset: {}\n# Exported: {}\n# Points: {}\n\n",
-                    job.asset_id,
-                    crate::rfc3339::format(Timestamp::now()),
-                    points.len()
-                );
-                for p in &points {
-                    use std::fmt::Write;
-                    writeln!(obj, "v {} {} {}", p.x, p.y, p.z).unwrap();
-                }
-                std::fs::write(&path, obj).map_err(|e| format!("Write error: {e}"))?;
+                write_obj(&path, job.asset_id, &points).map_err(|e| format!("Write error: {e}"))?;
                 path
             }
             ExportFormat::Tiles3DZip => {
@@ -360,6 +353,23 @@ fn find_input_point_cloud(
         })
 }
 
+pub fn check_point_cloud_size(
+    data_dir: &std::path::Path,
+    asset_id: Uuid,
+    format: &ExportFormat,
+) -> Result<(), IngestError> {
+    if !matches!(
+        format,
+        ExportFormat::Las | ExportFormat::Laz | ExportFormat::Obj
+    ) {
+        return Ok(());
+    }
+    match find_input_point_cloud(data_dir, asset_id) {
+        Some(input) => tiletopia_ingest::check_export_point_count(&input, BUILD_BUDGET_BYTES),
+        None => Ok(()),
+    }
+}
+
 /// Read the asset's point cloud from its original upload, reprojected to WGS84.
 fn read_asset_points(
     data_dir: &std::path::Path,
@@ -368,12 +378,31 @@ fn read_asset_points(
     let input = find_input_point_cloud(data_dir, job.asset_id)
         .ok_or_else(|| format!("no input point cloud on disk for asset {}", job.asset_id))?;
     let upload_epsg = point_cloud_upload_epsg(job.upload_crs.as_deref())?;
-    let cloud = tiletopia_ingest::read_point_cloud_wgs84(&input, upload_epsg)
+    let cloud = tiletopia_ingest::read_point_cloud_wgs84(&input, upload_epsg, BUILD_BUDGET_BYTES)
         .map_err(|e| format!("failed to read point cloud: {e}"))?;
     if cloud.points.is_empty() {
         return Err("point cloud has no points to export".to_string());
     }
     Ok(cloud)
+}
+
+fn write_obj(
+    path: &std::path::Path,
+    asset_id: Uuid,
+    points: &[tiletopia_ingest::Point3D],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut obj = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(
+        obj,
+        "# TileTopia OBJ Export\n# Asset: {asset_id}\n# Exported: {}\n# Points: {}\n\n",
+        crate::rfc3339::format(Timestamp::now()),
+        points.len()
+    )?;
+    for p in points {
+        writeln!(obj, "v {} {} {}", p.x, p.y, p.z)?;
+    }
+    obj.flush()
 }
 
 fn write_las(path: &std::path::Path, cloud: &PointsForExport) -> Result<(), String> {

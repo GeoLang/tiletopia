@@ -541,7 +541,9 @@ mod tests {
             ],
         );
 
-        let exported = crate::read_point_cloud_wgs84(&path, None).unwrap().points;
+        let exported = crate::read_point_cloud_wgs84(&path, None, u64::MAX)
+            .unwrap()
+            .points;
         assert!((exported[0].z - 304.8).abs() < 1e-6, "{}", exported[0].z);
     }
 

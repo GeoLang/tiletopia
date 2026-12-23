@@ -11,6 +11,22 @@ struct CityPolygon {
     rings: Vec<Vec<[f64; 3]>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ElementKind {
+    Member,
+    CityObject,
+    Other,
+}
+
+fn element_kind(name: &[u8], parent: Option<ElementKind>) -> ElementKind {
+    match name {
+        b"BuildingPart" | b"BridgePart" | b"TunnelPart" => ElementKind::CityObject,
+        b"cityObjectMember" | b"featureMember" | b"featureMembers" => ElementKind::Member,
+        _ if parent == Some(ElementKind::Member) => ElementKind::CityObject,
+        _ => ElementKind::Other,
+    }
+}
+
 #[derive(Default)]
 struct Triangles {
     positions: Vec<[f64; 3]>,
@@ -65,13 +81,13 @@ fn ring_normal(corners: &[[f64; 3]]) -> [f64; 3] {
 }
 
 impl Triangles {
-    fn add_highest_level(&mut self, city_object: &mut Vec<CityPolygon>) {
+    fn add_highest_level(&mut self, city_object: Vec<CityPolygon>) {
         let highest = city_object
             .iter()
             .map(|polygon| polygon.level_of_detail)
             .max()
             .flatten();
-        for polygon in city_object.drain(..) {
+        for polygon in city_object {
             if polygon.level_of_detail == highest {
                 self.add_polygon(polygon.rings);
             }
@@ -138,7 +154,9 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
     let mut reader = Reader::from_str(&data);
 
     let mut triangles = Triangles::default();
-    let mut city_object: Vec<CityPolygon> = Vec::new();
+    let mut open_elements: Vec<ElementKind> = Vec::new();
+    let mut outside_city_objects: Vec<CityPolygon> = Vec::new();
+    let mut open_city_objects: Vec<Vec<CityPolygon>> = Vec::new();
     let mut polygon = CityPolygon::default();
     let mut current_level_of_detail = None;
     let mut in_position = false;
@@ -148,7 +166,13 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
-                match local_name(qname.as_ref()) {
+                let name = local_name(qname.as_ref());
+                let kind = element_kind(name, open_elements.last().copied());
+                open_elements.push(kind);
+                if kind == ElementKind::CityObject {
+                    open_city_objects.push(Vec::new());
+                }
+                match name {
                     b"Polygon" | b"PolygonPatch" | b"Triangle" | b"Rectangle" => {
                         polygon = CityPolygon {
                             level_of_detail: current_level_of_detail,
@@ -176,16 +200,23 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
                     b"posList" | b"pos" => in_position = false,
                     b"LinearRing" => polygon.rings.push(ring_corners(&ring_text)?),
                     b"Polygon" | b"PolygonPatch" | b"Triangle" | b"Rectangle" => {
-                        city_object.push(std::mem::take(&mut polygon));
-                    }
-                    b"cityObjectMember" | b"featureMember" => {
-                        triangles.add_highest_level(&mut city_object);
+                        open_city_objects
+                            .last_mut()
+                            .unwrap_or(&mut outside_city_objects)
+                            .push(std::mem::take(&mut polygon));
                     }
                     element => {
                         if level_of_detail(element).is_some() {
                             current_level_of_detail = None;
                         }
                     }
+                }
+                if open_elements.pop() == Some(ElementKind::CityObject) {
+                    triangles.add_highest_level(
+                        open_city_objects
+                            .pop()
+                            .expect("each open city object has a polygon list"),
+                    );
                 }
             }
             Ok(Event::Eof) => break,
@@ -197,7 +228,11 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
             _ => {}
         }
     }
-    triangles.add_highest_level(&mut city_object);
+    // quick-xml reports no error for elements still open at the end of a cut-off file
+    for city_object in open_city_objects {
+        triangles.add_highest_level(city_object);
+    }
+    triangles.add_highest_level(outside_city_objects);
     if triangles.skipped_polygons > 0 {
         tracing::warn!(
             "{}: skipped {} polygons whose outer ring has no area",
@@ -420,14 +455,6 @@ mod tests {
 
     #[test]
     fn each_city_object_is_drawn_once_at_its_highest_level_of_detail() {
-        let square_at = |height: u32| {
-            polygon(
-                &pos_list(&format!(
-                    "0 0 {height} 1 0 {height} 1 1 {height} 0 1 {height} 0 0 {height}"
-                )),
-                &[],
-            )
-        };
         let detailed = format!(
             "<Building><lod1Solid>{}</lod1Solid><boundedBy><RoofSurface><lod2MultiSurface>{}\
              </lod2MultiSurface></RoofSurface></boundedBy></Building>",
@@ -443,6 +470,68 @@ mod tests {
         let mut heights: Vec<f64> = mesh.positions.iter().map(|corner| corner[2]).collect();
         heights.dedup();
         assert_eq!(heights, [20.0, 30.0]);
+    }
+
+    fn square_at(height: u32) -> String {
+        let corners = format!("0 0 {height} 1 0 {height} 1 1 {height} 0 1 {height} 0 0 {height}");
+        polygon(&pos_list(&corners), &[])
+    }
+
+    fn solid(level_of_detail: u8, height: u32) -> String {
+        format!(
+            "<lod{level_of_detail}Solid>{}</lod{level_of_detail}Solid>",
+            square_at(height)
+        )
+    }
+
+    fn square_heights(mesh: &MeshData) -> Vec<f64> {
+        let (squares, rest) = mesh.positions.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let mut heights: Vec<f64> = squares.iter().map(|square| square[0][2]).collect();
+        heights.sort_by(f64::total_cmp);
+        heights
+    }
+
+    #[test]
+    fn each_building_part_is_drawn_once_at_its_own_highest_level_of_detail() {
+        let part = |geometry: String| {
+            format!(
+                "<consistsOfBuildingPart><BuildingPart>{geometry}</BuildingPart>\
+                 </consistsOfBuildingPart>"
+            )
+        };
+        let building = format!(
+            "<Building>{}{}{}{}{}</Building>",
+            solid(1, 10),
+            solid(2, 20),
+            part(solid(1, 30)),
+            part(solid(1, 40) + &solid(2, 50)),
+            solid(2, 60),
+        );
+        let mesh = read_city_objects(&[building]);
+
+        assert_eq!(square_heights(&mesh), [20.0, 30.0, 50.0, 60.0]);
+    }
+
+    #[test]
+    fn buildings_in_one_plural_member_element_keep_their_own_levels_of_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("city.gml");
+        std::fs::write(
+            &path,
+            format!(
+                "<CityModel xmlns:gml=\"http://www.opengis.net/gml\"><gml:featureMembers>\
+                 <Building>{}</Building><Building>{}{}</Building>\
+                 </gml:featureMembers></CityModel>",
+                solid(1, 10),
+                solid(1, 20),
+                solid(2, 30),
+            ),
+        )
+        .unwrap();
+        let mesh = read(&path).unwrap().swap_remove(0);
+
+        assert_eq!(square_heights(&mesh), [10.0, 30.0]);
     }
 
     #[test]

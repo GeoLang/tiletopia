@@ -2041,8 +2041,11 @@ impl Database {
             binds.push(at.to_string());
         }
         if let Some(st) = status {
-            sql.push_str(" AND status = ?");
+            sql.push_str(" AND status IN (?, ?)");
             binds.push(st.to_string());
+            // Asset is serialized with status error for both failures
+            let also_listed = if st == "error" { "data_error" } else { st };
+            binds.push(also_listed.to_string());
         }
         sql.push_str(" ORDER BY created_at DESC");
 

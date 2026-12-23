@@ -1831,6 +1831,23 @@ async fn data_the_tiling_job_cannot_read_ends_in_data_error_and_a_server_fault_i
     let settled = poll_until_settled(&state, &lost).await;
 
     assert_eq!(settled["status"], "ERROR", "{settled}");
+
+    let request = Request::builder()
+        .uri("/api/v1/assets?status=error")
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes) = send(&state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    let mut listed: Vec<&str> = listed
+        .iter()
+        .map(|asset| asset["id"].as_str().unwrap())
+        .collect();
+    listed.sort_unstable();
+    let mut failed = [&truncated, &lost].map(|created| created_asset_id(created).to_string());
+    failed.sort_unstable();
+    assert_eq!(listed, failed);
 }
 
 #[tokio::test]

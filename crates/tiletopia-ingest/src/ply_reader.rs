@@ -2,7 +2,7 @@
 
 use crate::{IngestError, Point3D};
 use ply_rs::parser::Parser;
-use ply_rs::ply::{Header, Property, PropertyAccess};
+use ply_rs::ply::{ElementDef, Header, Property, PropertyAccess};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -80,12 +80,26 @@ pub fn read(path: &Path) -> Result<Vec<Point3D>, IngestError> {
     let (header, mut reader) = open(path)?;
     let parser = Parser::<Point3D>::new();
     for (name, element) in &header.elements {
-        let points = parser
-            .read_payload_for_element(&mut reader, element, &header)
-            .map_err(parse_error)?;
         if name == VERTEX {
+            let points = parser
+                .read_payload_for_element(&mut reader, element, &header)
+                .map_err(parse_error)?;
             tracing::info!("Read {} points from {}", points.len(), path.display());
             return Ok(points);
+        }
+        if element.count > 0 && element.properties.is_empty() {
+            return Err(IngestError::ParseError(format!(
+                "PLY: element {name} has no properties"
+            )));
+        }
+        let one_element = ElementDef {
+            count: 1,
+            ..element.clone()
+        };
+        for _ in 0..element.count {
+            parser
+                .read_payload_for_element(&mut reader, &one_element, &header)
+                .map_err(parse_error)?;
         }
     }
     Err(no_vertices())
@@ -129,6 +143,37 @@ end_header\r
         assert_eq!(points[2].b, 255);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn vertices_after_another_element_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement camera 2\nproperty float x\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\nend_header\n8\n9\n1 2 3\n",
+        )
+        .unwrap();
+
+        let points = read(&path).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!([points[0].x, points[0].y, points[0].z], [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn a_counted_element_with_no_properties_before_the_vertices_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat binary_little_endian 1.0\nelement camera 1000\n\
+             element vertex 1\nproperty float x\nend_header\n1234",
+        )
+        .unwrap();
+
+        let message = read(&path).unwrap_err().to_string();
+        assert!(message.contains("camera"), "{message}");
     }
 
     #[test]

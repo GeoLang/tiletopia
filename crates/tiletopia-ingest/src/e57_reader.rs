@@ -7,7 +7,10 @@ use std::path::Path;
 pub fn point_count(path: &Path) -> Result<u64, IngestError> {
     let reader = e57::E57Reader::from_file(path)
         .map_err(|e| IngestError::ParseError(format!("E57 open error: {e}")))?;
-    Ok(reader.pointclouds().iter().map(|cloud| cloud.records).sum())
+    Ok(reader
+        .pointclouds()
+        .iter()
+        .fold(0, |total, cloud| total.saturating_add(cloud.records)))
 }
 
 /// Read an E57 file into a vector of points.
@@ -65,6 +68,45 @@ mod tests {
     fn test_read_nonexistent_file() {
         let result = read(Path::new("/tmp/nonexistent_e57_file.e57"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn record_counts_that_add_up_past_u64_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.e57");
+        let mut writer = e57::E57Writer::from_file(&path, "file").unwrap();
+        for guid in ["first", "second"] {
+            let prototype = vec![
+                e57::Record::CARTESIAN_X_F64,
+                e57::Record::CARTESIAN_Y_F64,
+                e57::Record::CARTESIAN_Z_F64,
+            ];
+            let mut cloud = writer.add_pointcloud(guid, prototype).unwrap();
+            for _ in 0..2 {
+                cloud
+                    .add_point(vec![e57::RecordValue::Double(1.0); 3])
+                    .unwrap();
+            }
+            cloud.finalize().unwrap();
+        }
+        writer
+            .finalize_customized_xml(|xml| {
+                assert_eq!(xml.matches("recordCount=\"2\"").count(), 2);
+                Ok(xml.replace(
+                    "recordCount=\"2\"",
+                    &format!("recordCount=\"{}\"", 1_u64 << 63),
+                ))
+            })
+            .unwrap();
+        drop(writer);
+
+        let Err(error) = crate::read_located_point_cloud(&path, Some(4978), 1000) else {
+            panic!("the counts add up to zero in 64 bits");
+        };
+        assert!(
+            matches!(error, IngestError::PointCloudRefused(_)),
+            "{error}"
+        );
     }
 
     #[test]

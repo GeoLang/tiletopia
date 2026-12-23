@@ -218,21 +218,73 @@ pub struct PointsForExport {
     pub is_wgs84: bool,
 }
 
+struct PointBudget {
+    max_bytes_held: u64,
+    bytes_per_point: u64,
+    job: &'static str,
+    advice: &'static str,
+}
+
+fn point_count_within(path: &std::path::Path, budget: PointBudget) -> Result<u64, IngestError> {
+    // the las, e57 and ply readers stop at the count in the header, however many points follow
+    let point_count = match lowercase_extension(path).as_deref() {
+        Some("las" | "laz") => las_reader::open(path)?.header().number_of_points(),
+        Some("e57") => e57_reader::point_count(path)?,
+        Some("ply") => ply_reader::point_count(path)?,
+        other => {
+            return Err(IngestError::UnsupportedFormat(
+                other.unwrap_or("unknown").to_string(),
+            ));
+        }
+    };
+    let most_points = budget.max_bytes_held / budget.bytes_per_point;
+    if point_count > most_points {
+        let file_name = path.file_name().unwrap_or_default().display();
+        return Err(IngestError::PointCloudRefused(format!(
+            "{file_name} has {point_count} points, and {} on this server takes at most {most_points} \
+             from this format. {}",
+            budget.job, budget.advice
+        )));
+    }
+    Ok(point_count)
+}
+
+pub fn check_export_point_count(
+    path: &std::path::Path,
+    max_bytes_held: u64,
+) -> Result<(), IngestError> {
+    point_count_within(
+        path,
+        PointBudget {
+            max_bytes_held,
+            bytes_per_point: std::mem::size_of::<Point3D>() as u64,
+            job: "an export",
+            advice: "Thin or split the file, and upload and export the result",
+        },
+    )?;
+    Ok(())
+}
+
 /// Read a point cloud file and reproject to WGS84 if needed.
 pub fn read_point_cloud_wgs84(
     path: &std::path::Path,
     fallback_source_epsg: Option<u32>,
+    max_bytes_held: u64,
 ) -> Result<PointsForExport, IngestError> {
+    const POINTS_REPROJECTED_AT_ONCE: usize = 65_536;
+    check_export_point_count(path, max_bytes_held)?;
     let mut points = read_point_cloud(path)?;
     let crs = source_crs(path, fallback_source_epsg);
     if !matches!(
         crs,
         crs_detect::DetectedCrs::Wgs84 | crs_detect::DetectedCrs::Unknown
     ) {
-        let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        crs_detect::reproject_to_wgs84(&mut coords, &crs)?;
-        for (point, coord) in points.iter_mut().zip(coords) {
-            [point.x, point.y, point.z] = coord;
+        for points in points.chunks_mut(POINTS_REPROJECTED_AT_ONCE) {
+            let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+            crs_detect::reproject_to_wgs84(&mut coords, &crs)?;
+            for (point, coord) in points.iter_mut().zip(coords) {
+                [point.x, point.y, point.z] = coord;
+            }
         }
     }
     Ok(PointsForExport {
@@ -252,41 +304,26 @@ pub fn read_located_point_cloud(
     fallback_source_epsg: Option<u32>,
     max_bytes_held: u64,
 ) -> Result<LocatedPointCloud, IngestError> {
-    let extension = lowercase_extension(path);
-    let (point_count, bytes_per_point) = match extension.as_deref() {
-        Some("las" | "laz") => (
-            las_reader::open(path)?.header().number_of_points(),
-            BYTES_HELD_PER_TILED_POINT,
-        ),
-        Some("e57") => (
-            e57_reader::point_count(path)?,
-            BYTES_HELD_PER_READ_AND_TILED_POINT,
-        ),
-        Some("ply") => (
-            ply_reader::point_count(path)?,
-            BYTES_HELD_PER_READ_AND_TILED_POINT,
-        ),
-        other => {
-            return Err(IngestError::UnsupportedFormat(
-                other.unwrap_or("unknown").to_string(),
-            ));
-        }
-    };
-    let most_points = max_bytes_held / bytes_per_point;
-    if point_count > most_points {
-        return Err(IngestError::PointCloudRefused(format!(
-            "{} has {point_count} points, and a tiling job on this server takes at most {most_points} from this format. \
-             Thin or split the file, or tile it with the tiletopia command, which has no limit",
-            path.display()
-        )));
-    }
+    let is_las = matches!(lowercase_extension(path).as_deref(), Some("las" | "laz"));
+    let point_count = point_count_within(
+        path,
+        PointBudget {
+            max_bytes_held,
+            bytes_per_point: match is_las {
+                true => BYTES_HELD_PER_TILED_POINT,
+                false => BYTES_HELD_PER_READ_AND_TILED_POINT,
+            },
+            job: "a tiling job",
+            advice: "Thin or split the file, or tile it with the tiletopia command, which has no limit",
+        },
+    )?;
 
     let to_earth = route_to_ecef(path, fallback_source_epsg)?;
     let mut cloud = PointCloud::default();
     cloud
         .try_reserve_exact(point_count as usize)
         .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
-    if let Some("las" | "laz") = extension.as_deref() {
+    if is_las {
         for point in las_reader::points(&mut las_reader::open(path)?)? {
             point?.push_to(&mut cloud);
         }

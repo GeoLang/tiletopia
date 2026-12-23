@@ -6327,6 +6327,54 @@ f 1 2 4\nf 1 3 2\n";
         panic!("export never settled");
     }
 
+    #[tokio::test]
+    async fn a_point_export_of_a_cloud_past_the_memory_budget_is_refused_at_the_request() {
+        let state = test_state().await;
+        let token = bootstrap_export_owner(&state, "large-cloud-editor@example.com").await;
+        let input_dir = state.data_dir.join(EXPORT_ASSET).join("input");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        std::fs::write(
+            input_dir.join("cloud.ply"),
+            "ply\nformat ascii 1.0\nelement vertex 500000000\nproperty float x\n\
+             property float y\nproperty float z\nend_header\n1 2 3\n",
+        )
+        .unwrap();
+
+        for format in ["las", "laz", "obj"] {
+            let body = serde_json::json!({ "asset_id": EXPORT_ASSET, "format": format });
+            let (status, answer) = post_export(&state, Some(&token), body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            let reason = answer["error"].as_str().unwrap();
+            assert!(reason.contains("500000000 points"), "{reason}");
+            assert!(
+                !reason.contains(state.data_dir.to_str().unwrap()),
+                "{reason}"
+            );
+        }
+        let (_, _, exports) = get_export(&state, "/api/v1/exports", &token).await;
+        let exports: serde_json::Value = serde_json::from_slice(&exports).unwrap();
+        assert_eq!(exports["exports"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn an_export_waits_for_the_one_before_it() {
+        let state = test_state().await;
+        let token = bootstrap_export_owner(&state, "queued-export-editor@example.com").await;
+        seed_tiled_asset(&state.data_dir, EXPORT_ASSET);
+        let running_export = state.export_engine.export_slots.acquire().await.unwrap();
+
+        let (status, job) = post_export(&state, Some(&token), tileset_export_body()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = job["id"].as_str().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (_, _, waiting) = get_export(&state, &format!("/api/v1/exports/{id}"), &token).await;
+        let waiting: serde_json::Value = serde_json::from_slice(&waiting).unwrap();
+        assert_eq!(waiting["status"], "Queued");
+
+        drop(running_export);
+        assert_eq!(settled_export(&state, id, &token).await["status"], "Ready");
+    }
+
     /// An offline viewer export hands back one zip holding the viewer page, the
     /// tiles it reads, and the script that serves them.
     #[tokio::test]

@@ -14,6 +14,7 @@ use axum::{
 use platform_webhook::{PrivateHosts, WebhookUrl, WebhookUrlError, check_webhook_registration};
 use serde::Deserialize;
 use std::sync::Arc;
+use tiletopia_ingest::IngestError;
 use uuid::Uuid;
 
 use crate::{
@@ -673,6 +674,20 @@ async fn create_export(
         .into_iter()
         .next()
         .and_then(|tiling| tiling.placement.crs);
+    let data_dir = state.data_dir.clone();
+    let size_check = tokio::task::spawn_blocking({
+        let format = format.clone();
+        move || crate::export::check_point_cloud_size(&data_dir, req.asset_id, &format)
+    })
+    .await
+    .map_err(|_| refused(StatusCode::INTERNAL_SERVER_ERROR))?;
+    match size_check {
+        Err(IngestError::PointCloudRefused(reason)) => {
+            return Err(refuse_as_json(StatusCode::UNPROCESSABLE_ENTITY, reason));
+        }
+        Err(error) => tracing::warn!("export of asset {}: {error}", req.asset_id),
+        Ok(()) => {}
+    }
     let job = state
         .export_engine
         .create_export(tenant_id, req.asset_id, format, upload_crs)
@@ -682,6 +697,13 @@ async fn create_export(
     let job_id = job.id;
     let worker_state = Arc::clone(&state);
     tokio::spawn(async move {
+        let _export_slot = worker_state
+            .export_engine
+            .export_slots
+            .acquire()
+            .await
+            .expect("the export semaphore is never closed");
+        let _build_slot = worker_state.elevation_store.build_slot().await;
         if let Err(reason) = worker_state
             .export_engine
             .execute_export(job_id, &worker_state.data_dir)
