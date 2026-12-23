@@ -60,6 +60,10 @@ impl AuthenticatedClaims {
         matches!(self.authority, TokenAuthority::Platform) && self.claims.can_admin()
     }
 
+    pub(crate) fn is_tool(&self) -> bool {
+        matches!(self.authority, TokenAuthority::Tool(_))
+    }
+
     fn allows_scope(&self, required: &str) -> bool {
         match &self.authority {
             TokenAuthority::Platform => true,
@@ -573,7 +577,7 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
 }
 
 /// Auth middleware — validates the JWT in the Authorization header, or the API
-/// key [`presented_api_key`] finds.
+/// key `presented_api_key` finds.
 ///
 /// If `TILETOPIA_JWT_SECRET` is not set, auth is disabled (open access);
 /// [`startup_check`] is what keeps the serve path from reaching that state by

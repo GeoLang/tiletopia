@@ -14,6 +14,7 @@ use crate::api_keys::{ApiKey, KeyGrant, RateLimitTier, Scope};
 use crate::asset_tiles::{TileAccess, TileKey};
 use crate::audit::{AuditAction, AuditEntry, AuditQuery};
 use crate::ion_upload::{IonUpload, MOST_ASSETS_AWAITING_FILES_PER_OWNER};
+use crate::organizations::OrgRole;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::rfc3339;
 use crate::scheduler::{Outcome, RunOutcome, Schedule, ScheduledAction, ScheduledJob};
@@ -137,6 +138,7 @@ pub struct DeletedAsset {
 
 pub struct Database {
     pub pool: SqlitePool,
+    pub(crate) session_changes: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +191,10 @@ impl Database {
             .max_connections(5)
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            session_changes: tokio::sync::watch::Sender::new(()),
+        })
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
@@ -207,7 +212,8 @@ impl Database {
                 tags TEXT DEFAULT '[]',
                 owner_id TEXT,
                 public INTEGER NOT NULL CHECK (public IN (0, 1)),
-                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32)
+                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32),
+                org_id TEXT
             )",
         )
         .execute(&self.pool)
@@ -352,7 +358,8 @@ impl Database {
                 built_at TEXT,
                 error TEXT,
                 owner_id TEXT NOT NULL,
-                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32)
+                tile_key TEXT NOT NULL CHECK (length(tile_key) = 32),
+                org_id TEXT
             )",
         )
         .execute(&self.pool)
@@ -422,13 +429,15 @@ impl Database {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
-                email TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
+                password_hash TEXT,
                 role TEXT NOT NULL DEFAULT 'viewer',
                 org_id TEXT,
+                org_role TEXT CHECK (org_role IN ('owner', 'member')),
                 created_at TEXT NOT NULL,
-                last_login TEXT
+                last_login TEXT,
+                CHECK ((org_id IS NULL) = (org_role IS NULL))
             )",
         )
         .execute(&self.pool)
@@ -475,7 +484,8 @@ impl Database {
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 max_storage_bytes INTEGER DEFAULT 10737418240,
-                max_assets INTEGER DEFAULT 100
+                max_assets INTEGER DEFAULT 100,
+                sso_required INTEGER NOT NULL DEFAULT 0 CHECK (sso_required IN (0, 1))
             )",
         )
         .execute(&self.pool)
@@ -610,6 +620,12 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        self.create_session_tables().await?;
+        self.create_password_link_tables().await?;
+        self.create_single_sign_on_tables().await?;
+        self.create_organization_tables().await?;
+        self.create_request_limit_tables().await?;
 
         Ok(())
     }
@@ -1829,8 +1845,8 @@ impl Database {
         let org_id = user.org_id.map(|id| id.to_string());
 
         sqlx::query(
-            "INSERT INTO users (id, email, name, password_hash, role, org_id, created_at, last_login)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, email, name, password_hash, role, org_id, org_role, created_at, last_login)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&user.email)
@@ -1838,6 +1854,7 @@ impl Database {
         .bind(password_hash)
         .bind(&role)
         .bind(&org_id)
+        .bind(user.org_id.map(|_| OrgRole::Member))
         .bind(&created_at)
         .bind(&last_login)
         .execute(&self.pool)
@@ -1849,7 +1866,7 @@ impl Database {
     pub async fn get_user_by_email(
         &self,
         email: &str,
-    ) -> Result<Option<(User, String)>, sqlx::Error> {
+    ) -> Result<Option<(User, Option<String>)>, sqlx::Error> {
         let row = sqlx::query(
             "SELECT id, email, name, password_hash, role, org_id, created_at, last_login FROM users WHERE email = ?",
         )
@@ -1858,7 +1875,7 @@ impl Database {
         .await?;
 
         Ok(row.map(|r| {
-            let pw: String = r.get("password_hash");
+            let pw: Option<String> = r.get("password_hash");
             (row_to_user(&r), pw)
         }))
     }
@@ -1886,32 +1903,55 @@ impl Database {
         Ok(rows.iter().map(row_to_user).collect())
     }
 
-    pub async fn update_user(&self, user: &User) -> Result<(), sqlx::Error> {
-        let id = user.id.to_string();
-        let role = enum_to_str(&user.role);
-        let last_login = user.last_login.map(rfc3339::format);
-        let org_id = user.org_id.map(|id| id.to_string());
-
-        sqlx::query("UPDATE users SET name = ?, role = ?, org_id = ?, last_login = ? WHERE id = ?")
-            .bind(&user.name)
-            .bind(&role)
-            .bind(&org_id)
-            .bind(&last_login)
-            .bind(&id)
+    pub(crate) async fn set_user_name(&self, id: Uuid, name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET name = ? WHERE id = ?")
+            .bind(name)
+            .bind(id.to_string())
             .execute(&self.pool)
             .await?;
-
         Ok(())
     }
 
-    pub async fn set_password_hash(
+    pub(crate) async fn record_login(&self, id: Uuid, at: Timestamp) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET last_login = ? WHERE id = ?")
+            .bind(rfc3339::format(at))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_role(&self, id: Uuid, role: &UserRole) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET role = ? WHERE id = ?")
+            .bind(role.claim_name())
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if *role == UserRole::Viewer {
+            // a viewer may not upload, and upload credentials last 12 hours on their own
+            sqlx::query(
+                "UPDATE ion_uploads SET expires_at = 0
+                 WHERE asset_id IN (SELECT id FROM assets WHERE owner_id = ?)",
+            )
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        }
+        self.session_changes.send_replace(());
+        Ok(())
+    }
+
+    pub(crate) async fn upgrade_password_hash(
         &self,
         id: Uuid,
-        password_hash: &str,
+        verified_hash: &str,
+        new_hash: &str,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
-            .bind(password_hash)
+        // a reset can finish between the password check and this write
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?")
+            .bind(new_hash)
             .bind(id.to_string())
+            .bind(verified_hash)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1927,21 +1967,6 @@ impl Database {
         Ok(rows.iter().map(row_to_user).collect())
     }
 
-    pub async fn delete_user(&self, id: Uuid) -> Result<(), sqlx::Error> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for statement in [
-            "DELETE FROM api_key_usage WHERE key_id IN (SELECT id FROM api_keys WHERE created_by = ?)",
-            "DELETE FROM api_keys WHERE created_by = ?",
-            "DELETE FROM users WHERE id = ?",
-        ] {
-            sqlx::query(statement)
-                .bind(id.to_string())
-                .execute(&mut *transaction)
-                .await?;
-        }
-        transaction.commit().await
-    }
-
     // -- Organization management --
 
     pub async fn create_org(&self, org: &Organization) -> Result<(), sqlx::Error> {
@@ -1949,14 +1974,15 @@ impl Database {
         let created_at = rfc3339::format(org.created_at);
 
         sqlx::query(
-            "INSERT INTO organizations (id, name, created_at, max_storage_bytes, max_assets)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO organizations (id, name, created_at, max_storage_bytes, max_assets, sso_required)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&org.name)
         .bind(&created_at)
         .bind(org.max_storage_bytes as i64)
         .bind(org.max_assets as i64)
+        .bind(org.sso_required)
         .execute(&self.pool)
         .await?;
 
@@ -1965,7 +1991,7 @@ impl Database {
 
     pub async fn list_orgs(&self) -> Result<Vec<Organization>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, name, created_at, max_storage_bytes, max_assets FROM organizations ORDER BY created_at DESC",
+            "SELECT id, name, created_at, max_storage_bytes, max_assets, sso_required FROM organizations ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1975,7 +2001,7 @@ impl Database {
 
     pub async fn get_org(&self, id: Uuid) -> Result<Option<Organization>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT id, name, created_at, max_storage_bytes, max_assets FROM organizations WHERE id = ?",
+            "SELECT id, name, created_at, max_storage_bytes, max_assets, sso_required FROM organizations WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -2527,6 +2553,7 @@ fn row_to_org(row: &sqlx::sqlite::SqliteRow) -> Organization {
         created_at: parse_datetime(&created_at_str),
         max_storage_bytes: row.get::<i64, _>("max_storage_bytes") as u64,
         max_assets: row.get::<i64, _>("max_assets") as u32,
+        sso_required: row.get("sso_required"),
     }
 }
 

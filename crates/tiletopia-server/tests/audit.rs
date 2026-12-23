@@ -368,6 +368,7 @@ async fn an_admin_puts_a_user_in_an_org() {
         created_at: Timestamp::now(),
         max_storage_bytes: 0,
         max_assets: 0,
+        sso_required: false,
     };
     state.db.create_org(&org).await.unwrap();
 

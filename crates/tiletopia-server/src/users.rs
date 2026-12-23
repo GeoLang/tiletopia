@@ -5,18 +5,17 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::{
     Extension,
-    extract::{ConnectInfo, Query, Request, State},
+    extract::{Query, Request, State},
     http::{Extensions, HeaderMap, Method, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
 use hmac::{Hmac, Mac};
 use jiff::{SignedDuration, Timestamp};
-use jsonwebtoken::{EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
@@ -25,6 +24,9 @@ use crate::api_keys::KeyCaller;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::SignupOutcome;
+use crate::organizations::{Membership, checked_org_name};
+use crate::request_limits::caller_address;
+use crate::sessions::{SignInProof, start_session};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -80,7 +82,11 @@ impl UserRole {
         }
     }
 
-    fn claim_name(&self) -> &'static str {
+    pub(crate) fn covers(&self, other: &UserRole) -> bool {
+        self == other || *self == UserRole::Admin || *other == UserRole::Viewer
+    }
+
+    pub(crate) fn claim_name(&self) -> &'static str {
         match self {
             UserRole::Admin => "admin",
             UserRole::Editor => "editor",
@@ -97,6 +103,7 @@ pub struct Organization {
     pub created_at: Timestamp,
     pub max_storage_bytes: u64,
     pub max_assets: u32,
+    pub sso_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,6 +241,18 @@ fn count_from(name: &str, raw: Option<String>) -> Result<Option<u64>, String> {
 pub enum AccountError {
     Status(StatusCode),
     Refused(StatusCode, String),
+    Coded {
+        status: StatusCode,
+        code: &'static str,
+        reason: String,
+    },
+}
+
+impl From<sqlx::Error> for AccountError {
+    fn from(error: sqlx::Error) -> Self {
+        tracing::error!("an account query failed: {error}");
+        Self::Status(StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 impl From<StatusCode> for AccountError {
@@ -249,6 +268,15 @@ impl IntoResponse for AccountError {
             Self::Refused(status, reason) => {
                 (status, Json(serde_json::json!({ "error": reason }))).into_response()
             }
+            Self::Coded {
+                status,
+                code,
+                reason,
+            } => (
+                status,
+                Json(serde_json::json!({ "error": reason, "code": code })),
+            )
+                .into_response(),
         }
     }
 }
@@ -280,7 +308,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-async fn hash_password_off_runtime(password: String) -> String {
+pub(crate) async fn hash_password_off_runtime(password: String) -> String {
     let _slot = PASSWORD_HASH_SLOTS
         .acquire()
         .await
@@ -337,25 +365,6 @@ pub(crate) fn jwt_secret() -> String {
         to_hex(&bytes)
     });
     std::env::var("TILETOPIA_JWT_SECRET").unwrap_or_else(|_| EPHEMERAL.clone())
-}
-
-fn create_jwt(user: &User) -> Result<String, StatusCode> {
-    let role = serde_json::to_string(&user.role)
-        .unwrap_or_default()
-        .trim_matches('"')
-        .to_string();
-    let claims = Claims {
-        sub: user.id.to_string(),
-        exp: (Timestamp::now() + SignedDuration::from_hours(24)).as_second() as usize,
-        role,
-    };
-    jsonwebtoken::encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret().as_bytes())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub fn extract_claims(request: &Request) -> Result<Claims, StatusCode> {
@@ -437,15 +446,56 @@ pub async fn require_editor(request: Request, next: Next) -> Result<Response, St
     Ok(next.run(request).await)
 }
 
+pub(crate) fn require_password_sign_in(state: &AppState) -> Result<(), AccountError> {
+    if state.sign_in.single_sign_on_only {
+        return Err(AccountError::Coded {
+            status: StatusCode::FORBIDDEN,
+            code: "sso_only",
+            reason: "this server accepts single sign-on only".to_string(),
+        });
+    }
+    Ok(())
+}
+
+const MIN_PASSWORD_CHARACTERS: usize = 8;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+pub(crate) fn check_new_password(password: &str) -> Result<(), AccountError> {
+    if password.chars().count() < MIN_PASSWORD_CHARACTERS || password.len() > MAX_PASSWORD_BYTES {
+        return Err(AccountError::Coded {
+            status: StatusCode::BAD_REQUEST,
+            code: "bad_password",
+            reason: format!(
+                "a password has at least {MIN_PASSWORD_CHARACTERS} characters and at most {MAX_PASSWORD_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub async fn signup(
     State(state): State<Arc<AppState>>,
     extensions: Extensions,
     headers: HeaderMap,
     Json(req): Json<SignupRequest>,
 ) -> Result<(StatusCode, Json<AuthResponse>), AccountError> {
+    require_password_sign_in(&state)?;
     if req.email.is_empty() || req.password.is_empty() || req.name.is_empty() {
         return Err(StatusCode::BAD_REQUEST.into());
     }
+    let has_sso_domain = state
+        .sign_in
+        .provider
+        .as_ref()
+        .is_some_and(|provider| provider.serves_email(&req.email));
+    if has_sso_domain {
+        return Err(AccountError::Coded {
+            status: StatusCode::FORBIDDEN,
+            code: "use_sso",
+            reason: "accounts of this email domain sign up with single sign-on".to_string(),
+        });
+    }
+    check_new_password(&req.password)?;
 
     // Check if user already exists
     if let Ok(Some(_)) = state.db.get_user_by_email(&req.email).await {
@@ -464,10 +514,7 @@ pub async fn signup(
     };
 
     let limits = state.account_limits;
-    let peer = extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(peer)| peer.ip());
-    let address = client_address(&headers, peer, limits.trusted_proxy_hops);
+    let address = caller_address(&state, &extensions, &headers);
     let outcome = state
         .db
         .create_user_within_signup_limits(
@@ -510,7 +557,14 @@ pub async fn signup(
         }
     }
 
-    let token = create_jwt(&user)?;
+    let token = start_session(
+        &state.db,
+        &user,
+        SignInProof::Password {
+            verified_hash: &password_hash,
+        },
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(AuthResponse { token, user })))
 }
 
@@ -542,28 +596,14 @@ fn locked_out(minutes: i64, failures: u32, scope: &str) -> AccountError {
     )
 }
 
-pub async fn login(
-    State(state): State<Arc<AppState>>,
-    extensions: Extensions,
-    headers: HeaderMap,
-    Json(req): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, AccountError> {
-    let Some((mut user, password_hash)) = state
-        .db
-        .get_user_by_email(&req.email)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    else {
-        // spend the same work on an unknown email so timing doesn't leak it
-        let _ = verify_password_off_runtime(req.password, None).await;
-        return Err(StatusCode::UNAUTHORIZED.into());
-    };
-
+pub(crate) async fn check_password(
+    state: &AppState,
+    user: &User,
+    stored_hash: Option<String>,
+    password: String,
+    address: &str,
+) -> Result<String, AccountError> {
     let limits = state.account_limits;
-    let peer = extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(peer)| peer.ip());
-    let address = client_address(&headers, peer, limits.trusted_proxy_hops);
     let minutes = limits.login_lockout.as_mins();
     // counted before the password is checked, so a burst of guesses cannot all pass
     if let Some(failures) = limits.login_lockout_failures {
@@ -571,13 +611,12 @@ pub async fn login(
             .db
             .claim_address_login_attempt(
                 user.id,
-                &address,
+                address,
                 Timestamp::now(),
                 failures,
                 limits.login_lockout,
             )
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .await?;
         if !claimed {
             return Err(locked_out(minutes, failures, " from this address"));
         }
@@ -586,67 +625,107 @@ pub async fn login(
         let claimed = state
             .db
             .claim_login_attempt(user.id, Timestamp::now(), failures, limits.login_lockout)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .await?;
         if !claimed {
             return Err(locked_out(minutes, failures, ""));
         }
     }
 
-    let ok = if is_legacy_hash(&password_hash) {
-        if verify_legacy_password(&req.password, &password_hash) {
-            // transparently upgrade old salted-HMAC hashes to argon2id
-            let new_hash = hash_password_off_runtime(req.password.clone()).await;
-            state
-                .db
-                .set_password_hash(user.id, &new_hash)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            true
-        } else {
-            false
+    let legacy_hash = stored_hash.as_deref().filter(|hash| is_legacy_hash(hash));
+    let verified_hash = if let Some(legacy_hash) = legacy_hash {
+        if !verify_legacy_password(&password, legacy_hash) {
+            return Err(StatusCode::UNAUTHORIZED.into());
         }
+        // transparently upgrade old salted-HMAC hashes to argon2id
+        let new_hash = hash_password_off_runtime(password).await;
+        state
+            .db
+            .upgrade_password_hash(user.id, legacy_hash, &new_hash)
+            .await?;
+        new_hash
     } else {
-        verify_password_off_runtime(req.password, Some(password_hash)).await
+        // accounts made by single sign-on have no hash, and the dummy one takes as long
+        let matches = verify_password_off_runtime(password, stored_hash.clone()).await;
+        stored_hash
+            .filter(|_| matches)
+            .ok_or(StatusCode::UNAUTHORIZED)?
     };
-    if !ok {
-        return Err(StatusCode::UNAUTHORIZED.into());
-    }
     if limits.login_lockout_failures.is_some() {
         state
             .db
-            .clear_address_failed_logins(user.id, &address)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .clear_address_failed_logins(user.id, address)
+            .await?;
     }
     if limits.account_lockout_failures.is_some() {
-        state
-            .db
-            .clear_failed_logins(user.id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        state.db.clear_failed_logins(user.id).await?;
+    }
+    Ok(verified_hash)
+}
+
+pub async fn login(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<AuthResponse>, AccountError> {
+    require_password_sign_in(&state)?;
+    let Some((mut user, stored_hash)) = state.db.get_user_by_email(&req.email).await? else {
+        // spend the same work on an unknown email so timing doesn't leak it
+        let _ = verify_password_off_runtime(req.password, None).await;
+        return Err(StatusCode::UNAUTHORIZED.into());
+    };
+    let address = caller_address(&state, &extensions, &headers);
+    let verified_hash = check_password(&state, &user, stored_hash, req.password, &address).await?;
+    let organization = state.db.organization_of(&user).await?;
+    if organization.is_some_and(|organization| organization.sso_required) {
+        return Err(AccountError::Coded {
+            status: StatusCode::FORBIDDEN,
+            code: "sso_required",
+            reason: "your organization requires single sign-on".to_string(),
+        });
     }
 
-    user.last_login = Some(Timestamp::now());
-    let _ = state.db.update_user(&user).await;
+    let now = Timestamp::now();
+    state.db.record_login(user.id, now).await?;
+    user.last_login = Some(now);
 
-    let token = create_jwt(&user)?;
+    let token = start_session(
+        &state.db,
+        &user,
+        SignInProof::Password {
+            verified_hash: &verified_hash,
+        },
+    )
+    .await?;
     Ok(Json(AuthResponse { token, user }))
+}
+
+#[derive(Serialize)]
+pub struct Account {
+    #[serde(flatten)]
+    user: User,
+    organization: Option<Membership>,
+    has_password: bool,
+    has_single_sign_on: bool,
 }
 
 pub async fn get_me(
     State(state): State<Arc<AppState>>,
     request: Request,
-) -> Result<Json<User>, StatusCode> {
+) -> Result<Json<Account>, AccountError> {
     let claims = extract_claims(&request)?;
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let user = state
         .db
         .get_user(user_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .await?
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(user))
+    Ok(Json(Account {
+        organization: state.db.membership_of(&user).await?,
+        has_password: state.db.password_hash_of(user_id).await?.is_some(),
+        has_single_sign_on: state.db.has_linked_identity(user_id).await?,
+        user,
+    }))
 }
 
 pub async fn update_me(
@@ -673,7 +752,7 @@ pub async fn update_me(
     user.name = req.name;
     state
         .db
-        .update_user(&user)
+        .set_user_name(user_id, &user.name)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -737,20 +816,17 @@ pub async fn list_orgs(
 pub async fn create_org(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateOrgRequest>,
-) -> Result<(StatusCode, Extension<AuditedResource>, Json<Organization>), StatusCode> {
+) -> Result<(StatusCode, Extension<AuditedResource>, Json<Organization>), AccountError> {
     let org = Organization {
         id: Uuid::new_v4(),
-        name: req.name,
+        name: checked_org_name(&req.name)?,
         created_at: Timestamp::now(),
         max_storage_bytes: req.max_storage_bytes.unwrap_or(10_737_418_240),
         max_assets: req.max_assets.unwrap_or(100),
+        sso_required: false,
     };
 
-    state
-        .db
-        .create_org(&org)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.db.create_org(&org).await?;
 
     Ok((
         StatusCode::CREATED,

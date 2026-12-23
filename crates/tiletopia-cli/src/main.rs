@@ -191,6 +191,8 @@ async fn main() -> anyhow::Result<()> {
             tiletopia_server::auth::startup_check().map_err(anyhow::Error::msg)?;
             // a bbox typo would otherwise only show up as failing analysis tiles
             tiletopia_server::analysis_tiles::startup_check().map_err(anyhow::Error::msg)?;
+            let sign_in =
+                tiletopia_server::sign_in::SignIn::from_env().map_err(anyhow::Error::msg)?;
             let ion_base_url = tiletopia_server::ion_compat::ion_base_url_from_env()
                 .map_err(anyhow::Error::msg)?;
 
@@ -383,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
                 geocoder: tiletopia_server::ion_geocode::Geocoder::from_env()
                     .map_err(anyhow::Error::msg)?,
                 account_limits,
+                sign_in,
                 webhooks,
                 export_engine,
                 scheduler,
@@ -441,7 +444,7 @@ async fn main() -> anyhow::Result<()> {
             };
 
             u.role = role;
-            db.update_user(u).await?;
+            db.set_user_role(u.id, &u.role).await?;
             println!("set {} ({}) to role {:?}", u.email, u.id, u.role);
         }
 

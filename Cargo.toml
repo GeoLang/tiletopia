@@ -103,9 +103,13 @@ rand = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
 subtle = "2.6"
+base64 = "0.23"
 
 # Password hashing (argon2id), matching collecta
 argon2 = "0.6"
+
+# Account emails
+lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "builder", "rustls-platform-verifier", "smtp-transport", "tokio1-rustls"] }
 
 # Cron parsing (scheduler)
 cron = "0.15"

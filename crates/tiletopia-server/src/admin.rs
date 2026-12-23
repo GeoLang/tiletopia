@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Json,
 };
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::db::JobRecord;
-use crate::users::{User, UserRole};
+use crate::organizations::{AssetSuccessor, OrgRole};
+use crate::users::{AccountError, User, UserRole, claims_from_headers};
 use crate::{AppState, Asset};
 
 #[derive(Debug, Serialize)]
@@ -153,7 +154,7 @@ pub async fn set_user_role(
     user.role = req.role;
     state
         .db
-        .update_user(&user)
+        .set_user_role(id, &user.role)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -163,49 +164,67 @@ pub async fn set_user_role(
 #[derive(Debug, Deserialize)]
 pub struct SetOrgRequest {
     pub org_id: Option<Uuid>,
+    #[serde(default = "member_role")]
+    pub org_role: OrgRole,
 }
 
-/// Admin-only: put a user in an organization, or take them out with `null`.
-/// The organization must exist.
+fn member_role() -> OrgRole {
+    OrgRole::Member
+}
+
 pub async fn set_user_org(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<SetOrgRequest>,
-) -> Result<Json<User>, StatusCode> {
-    let mut user = state
-        .db
-        .get_user(id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
+) -> Result<Json<User>, AccountError> {
+    let caller = claims_from_headers(&headers)?.sub;
+    let mut user = state.db.get_user(id).await?.ok_or(StatusCode::NOT_FOUND)?;
     if let Some(org_id) = req.org_id {
         state
             .db
             .get_org(org_id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .await?
             .ok_or(StatusCode::NOT_FOUND)?;
     }
-
+    if let Some(current) = user.org_id
+        && req.org_id != Some(current)
+    {
+        state
+            .db
+            .leave_org(id, current, AssetSuccessor::InstanceAdmin(&caller))
+            .await?;
+    }
+    if let Some(org_id) = req.org_id {
+        let changed = if user.org_id == Some(org_id) {
+            state.db.set_org_role(id, org_id, req.org_role).await?
+        } else {
+            state.db.join_org(id, org_id, req.org_role).await?
+        };
+        if !changed {
+            return Err(AccountError::Refused(
+                StatusCode::CONFLICT,
+                "the membership changed meanwhile, or this is the organization's last owner"
+                    .to_string(),
+            ));
+        }
+    }
     user.org_id = req.org_id;
-    state
-        .db
-        .update_user(&user)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
     Ok(Json(user))
 }
 
 pub async fn delete_user(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, StatusCode> {
-    state
-        .db
-        .delete_user(id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    headers: HeaderMap,
+) -> Result<StatusCode, AccountError> {
+    let caller = claims_from_headers(&headers)?.sub;
+    if caller == id.to_string() {
+        return Err(AccountError::Refused(
+            StatusCode::CONFLICT,
+            "an admin cannot delete the account they are signed in to".to_string(),
+        ));
+    }
+    state.db.delete_user(id, &caller).await?;
     Ok(StatusCode::NO_CONTENT)
 }

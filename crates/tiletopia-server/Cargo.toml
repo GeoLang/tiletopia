@@ -41,12 +41,13 @@ reqwest = { workspace = true, features = ["blocking", "form", "multipart", "quer
 image = { workspace = true }
 memmap2 = { workspace = true }
 rmcp = { workspace = true }
-base64 = "0.23"
 tower = { version = "0.5", features = ["util"] }
 rand = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
+base64 = { workspace = true }
+lettre = { workspace = true }
 percent-encoding = { workspace = true }
 argon2 = { workspace = true }
 tiff = { workspace = true }
@@ -78,6 +79,8 @@ default = []
 martin = ["martin-core", "martin-tile-utils", "tilejson", "object_store"]
 
 [dev-dependencies]
+# keys the stand-in sign-in provider of the tests signs with
+aws-lc-rs = "1"
 terrano-core = { workspace = true }
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }

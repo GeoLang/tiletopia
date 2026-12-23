@@ -47,19 +47,28 @@ pub mod job_queue;
 mod jp2;
 pub mod key_usage;
 pub(crate) mod labels;
+pub(crate) mod link_tokens;
+pub mod mail;
 pub mod map_tiles;
 mod mcp;
 pub mod model_versions;
 pub mod offline_export;
+pub mod oidc;
+pub mod organizations;
 pub mod osm_buildings;
+pub(crate) mod passwords;
 mod past_disconnect;
 pub mod photogrammetry;
 pub mod premium_routes;
 pub mod realtime;
+pub(crate) mod request_limits;
 pub mod rfc3339;
 pub mod scheduler;
 pub(crate) mod scratch_files;
 mod section;
+pub(crate) mod sessions;
+pub mod sign_in;
+pub(crate) mod single_sign_on;
 pub mod stac;
 pub mod static_map;
 pub mod stories_api;
@@ -117,6 +126,7 @@ pub struct AppState {
     pub key_usage: Arc<key_usage::KeyUsage>,
     pub geocoder: Option<ion_geocode::Geocoder>,
     pub account_limits: users::AccountLimits,
+    pub sign_in: sign_in::SignIn,
     /// Queues and delivers webhook events. Shared with [`job_queue::JobQueue`],
     /// which emits the job lifecycle events.
     pub webhooks: Arc<webhooks::WebhookQueue>,
@@ -386,6 +396,8 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(realtime_routes)
         .merge(admin_routes)
         .merge(org_routes)
+        .merge(organizations::organization_routes())
+        .merge(sign_in::account_routes())
         .route("/api/v1/health", get(health))
         .merge(audit::audit_routes())
         .merge(catalog::catalog_routes())
@@ -468,6 +480,11 @@ fn rest_router(state: Arc<AppState>) -> Router {
         auth::auth_middleware,
     ))
     .merge(auth_routes)
+    .merge(sign_in::public_routes())
+    .layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        sessions::drop_ended_credentials,
+    ))
     // s3 clients sign with the upload credential POST /v1/assets issued, never a JWT
     .merge(ion_s3_endpoint::ion_s3_routes())
     .layer(CorsLayer::permissive())

@@ -435,16 +435,24 @@ pub async fn require_room_join(mut request: Request, next: Next) -> Result<Respo
     let token = crate::auth::request_token(request.headers(), request.uri())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let claims = crate::users::claims_from_token(token)?;
+    let token = RoomToken(token.to_owned());
     // the handler stamps every message with these claims
     request.extensions_mut().insert(claims);
+    request.extensions_mut().insert(token);
     Ok(next.run(request).await)
 }
+
+#[derive(Clone)]
+pub struct RoomToken(String);
+
+pub const SESSION_ENDED_CLOSE_CODE: u16 = 4401;
 
 /// WebSocket upgrade handler.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(room): Path<String>,
     Extension(claims): Extension<Claims>,
+    Extension(token): Extension<RoomToken>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, StatusCode> {
     if room.len() > MAX_ROOM_ID_LEN {
@@ -481,7 +489,13 @@ pub async fn ws_handler(
                     .await;
             });
         })
-        .on_upgrade(move |socket| handle_socket(socket, tx, rx, room, claims.sub, conn, state)))
+        .on_upgrade(move |socket| {
+            let sender = RoomSender {
+                sub: claims.sub,
+                token: token.0,
+            };
+            handle_socket(socket, tx, rx, room, sender, conn, state)
+        }))
 }
 
 /// Refuse a connection that would go past a room or connection limit. It holds
@@ -503,19 +517,40 @@ async fn broadcast_presence(tx: &broadcast::Sender<String>, state: &AppState, ro
     }
 }
 
+struct RoomSender {
+    sub: String,
+    token: String,
+}
+
 async fn handle_socket(
     mut socket: WebSocket,
     tx: broadcast::Sender<String>,
     mut rx: broadcast::Receiver<String>,
     room: String,
-    sub: String,
+    sender: RoomSender,
     conn: ConnId,
     state: Arc<AppState>,
 ) {
+    let RoomSender { sub, token } = sender;
     let mut joined = false;
+    let mut session_changes = state.db.session_changes.subscribe();
+    // a sign-out between the handshake and the subscription sends no change
+    session_changes.mark_changed();
 
     loop {
         tokio::select! {
+            _ = session_changes.changed() => {
+                let live = crate::sessions::is_token_live(&state, &token).await;
+                if !live.is_ok_and(|live| live) {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: SESSION_ENDED_CLOSE_CODE,
+                            reason: "session ended".into(),
+                        })))
+                        .await;
+                    break;
+                }
+            }
             msg = rx.recv() => {
                 match msg {
                     Ok(data) => {

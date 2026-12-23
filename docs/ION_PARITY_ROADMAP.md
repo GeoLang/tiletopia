@@ -87,7 +87,8 @@ Each item below says whether it is done or still open.
 
 ### 3.1 User & organization management
 - **Done**: `POST /api/v1/auth/signup` and `/login` answer a 24-hour JWT, roles are admin, editor and viewer, orgs have their own routes, and asset, tileset, annotation and story writes check ownership. `tiletopia set-role` promotes the first admin against the database
-- **Left**: no password reset and no session revocation. A minted token stands until it expires
+- **Done**: OpenID Connect sign-on, password reset, ending sessions, organization invitations
+- **Left**: members of an organization do not share assets, SAML, and ended sessions on the other services
 
 ### 3.2 Admin dashboard
 - **Current**: `/api/v1/admin/stats`, `/health`, `/jobs` and `/users` (list, delete, set role, set org) answer, admin only. The GUI's admin view shows the audit trail from `GET /api/v1/audit` and nothing from those routes

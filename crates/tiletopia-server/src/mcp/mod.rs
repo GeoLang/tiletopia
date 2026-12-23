@@ -20,6 +20,7 @@ use rmcp::transport::streamable_http_server::{
 
 use crate::AppState;
 use crate::auth::auth_middleware;
+use crate::sessions::drop_ended_credentials;
 use tools::TiletopiaTools;
 
 const MOST_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -41,6 +42,10 @@ pub fn mcp_routes(rest_routes: Router, state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            drop_ended_credentials,
         ))
         .layer(middleware::from_fn(name_the_credential_scheme))
         .layer(middleware::from_fn_with_state(state, refuse_other_origins))

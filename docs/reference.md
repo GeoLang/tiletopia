@@ -97,7 +97,7 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 - REST API for assets, tiling jobs and access control, with multipart upload and CORS
 - WebSocket at `/api/v1/realtime/{room}` for presence, cursors, chat and view sync. It relays six message types and logs and drops anything else
 - JWT authentication. `TILETOPIA_JWT_SECRET` (32 bytes or more, not only whitespace) is required to serve, and `TILETOPIA_AUTH_DISABLED=true` turns the auth middleware off. Routes with no role or owner check of their own are then open to anonymous callers, and routes that check a role or an owner still need a token
-- `POST /api/v1/auth/signup` and `POST /api/v1/auth/login` answer a token good for 24 hours. A signup gets the `viewer` role. `tiletopia set-role <email> admin` promotes a user directly in the SQLite database, so the first admin needs no admin route
+- `POST /api/v1/auth/signup` and `POST /api/v1/auth/login` answer a token good for 24 hours. A signup gets the `viewer` role. `tiletopia set-role <email> admin` promotes a user directly in the SQLite database, so the first admin needs no admin route. Sign-out, password links, single sign-on and organizations are in [Accounts](#accounts)
 - Roles `admin`, `editor` and `viewer`, plus per-asset ownership on writes
 - 3D annotation layers, persisted, with owner-or-admin writes
 - Admin routes under `/api/v1/admin/` for stats, health, jobs and user management
@@ -697,6 +697,85 @@ tiletopia/
 
 Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
 
+### Accounts
+
+A sign-in answers `{"token", "user"}`, a JWT good for 24 hours. Its `sid` claim is the id of a row in the `sessions` table, and every request looks that row up. A refusal has `{"error": "<text>"}`, and a `code` where the table names one.
+
+| Method | Endpoint | Answer |
+|---|---|---|
+| `GET` | `/api/v1/auth/methods` | `{"password", "signup", "password_reset_email", "single_sign_on": {"name", "start"} or null}`, for the sign-in dialog |
+| `POST` | `/api/v1/auth/logout` | 204, ends this session |
+| `POST` | `/api/v1/auth/logout-all` | 204, ends every session of the account |
+| `POST` | `/api/v1/auth/password/change` | `{"current_password", "new_password"}`. Ends every session and answers a new `{"token", "user"}` |
+| `POST` | `/api/v1/auth/password/forgot` | `{"email"}`. 202 whether or not the address has an account. 409 `email_not_configured` without SMTP |
+| `POST` | `/api/v1/auth/password/reset` | `{"token", "password"}`. 204, and ends every session. 400 `invalid_link` or `bad_password` |
+| `POST` | `/api/v1/admin/users/{id}/password-link` | 201 `{"token", "url", "expires_at"}`, admin only. The link works once within 24 hours |
+| `GET` | `/api/v1/auth/sso/start?return_to=&code_challenge=` | Redirects the browser to the provider |
+| `POST` | `/api/v1/auth/sso/exchange` | `{"code", "code_verifier"}`. `{"token", "user"}` |
+| `POST` | `/api/v1/auth/sso/link` | `{"code", "code_verifier", "password"}` with the account's token. 204, connects the identity to the account |
+| `GET` | `/api/v1/users/me` | The account, with `organization` (null, or the organization and the caller's `role` in it), `has_password` and `has_single_sign_on` |
+
+#### Ending sessions
+
+- A token of an ended session is treated as no token: 401 where one is needed. Open websockets of the session are closed with code 4401
+- A token whose role is above the account's stored role is refused, so a demotion works on the next request. After a promotion the old token keeps the old role until the next sign-in
+- `DELETE /api/v1/admin/users/{id}` also ends the account's sessions, upload credentials, webhooks, scheduled jobs and the access tokens it created. Assets outside an organization stay, visible to admins only. Tokens that other services sign for a deleted account are refused too
+- **Other GeoLang services do not look sessions up.** agora, ptolemy, geolang, geokode, itinera and sibyl accept a signed-out token until it expires, up to 24 hours. geolang can still exchange it for a five-minute tool token, which tiletopia accepts unless the account was deleted
+
+#### Password links
+
+`TILETOPIA_SMTP_HOST` turns emailed links on. They work once within an hour. An address gets at most 3 an hour, and one client address may ask 20 times an hour. Set `TILETOPIA_TRUSTED_PROXY_HOPS` behind a proxy, or everybody shares that limit. New passwords have 8 characters or more.
+
+- `TILETOPIA_ACCOUNT_PAGES`: comma-separated URLs of the pages people sign in on. Required with SMTP or single sign-on. Links open the first one, with the token after the `#`: `#password_reset=<token>` and `#invitation=<token>`
+- `TILETOPIA_SMTP_HOST`, `TILETOPIA_SMTP_FROM`: the mail server and the sender address
+- `TILETOPIA_SMTP_ENCRYPTION`: `starttls` (the default), `tls` or `none`. `TILETOPIA_SMTP_PORT` defaults to 587, 465 or 25 to match
+- `TILETOPIA_SMTP_USERNAME`, `TILETOPIA_SMTP_PASSWORD`: optional, set both or neither
+
+#### Single sign-on
+
+OpenID Connect, authorization code flow with PKCE. Register `TILETOPIA_OIDC_REDIRECT_URL` at the provider.
+
+- `TILETOPIA_OIDC_ISSUER`, `TILETOPIA_OIDC_CLIENT_ID`, `TILETOPIA_OIDC_CLIENT_SECRET`: the issuer has to be `https`, or `http` on localhost, and spelled as in its discovery document
+- `TILETOPIA_OIDC_REDIRECT_URL`: the address browsers reach `/api/v1/auth/sso/callback` at
+- `TILETOPIA_OIDC_NAME`: the button's text. `TILETOPIA_OIDC_SCOPES`: `openid email profile` by default
+- `TILETOPIA_OIDC_EMAIL_DOMAINS`: comma-separated. Set, every sign-on needs a verified email of one of them, and password signup refuses them. A subdomain does not match
+- `TILETOPIA_OIDC_ROLE_CLAIM` with `TILETOPIA_OIDC_ROLES`: a claim, or a path such as `realm_access.roles`, and a JSON object such as `{"gis-admins": "admin", "gis": "editor"}`. The highest match is stored as the account's role at every sign-on, and no match stores `viewer`
+- `TILETOPIA_OIDC_ORG_CLAIM` with `TILETOPIA_OIDC_ORGS`: the same for organizations, `{"surveyors": "<organization uuid>"}`. Losing the claim value takes the account out of a listed organization, unless it is the last owner
+- `TILETOPIA_SSO_ONLY=true`: password sign-in, signup and password links answer 403 `sso_only`, password sessions end, and platform tokens signed by other services are refused. geolang's tool tokens still work
+
+The claims are read from the ID token. The userinfo endpoint is not called.
+
+The page makes a random verifier, keeps it in `sessionStorage`, and sends the browser to `start` with its own URL as `return_to` and the base64url SHA-256 of the verifier as `code_challenge`. The browser comes back to the page with `#sso_code=<code>`, good once for one minute at `exchange`, or `#sso_error=` with `access_denied` or `provider_error`.
+
+An identity is the provider's issuer and `sub`, never the email. At its first sign-on:
+
+- No account has its email: an account is created, if the provider says `"email_verified": true`. Otherwise 403 `email_not_verified`
+- An account has its email: 409 `account_exists`. The user signs in with the password and connects the identity through `link`
+- An account has its email, and its password cannot be used because of `TILETOPIA_SSO_ONLY` or its organization: a verified email takes the account over. The password is deleted, and the account's sessions, access tokens, upload credentials, webhooks and scheduled jobs end
+- The account with its email is connected to another identity: 409 `account_linked_elsewhere`
+
+Deleting an account here does not stop its owner from signing on again as a new viewer. Remove them at the provider too.
+
+#### Organizations
+
+An admin creates one with `POST /api/v1/orgs` and places its first owner with `PUT /api/v1/admin/users/{id}/org`, `{"org_id", "org_role": "owner"}`. An account is in one organization at a time. The organization role is `owner` or `member`, separate from the server role.
+
+| Method | Endpoint | Who |
+|---|---|---|
+| `GET` | `/api/v1/orgs/{id}`, `/api/v1/orgs/{id}/members` | members. Anyone else gets a 404 |
+| `PATCH` | `/api/v1/orgs/{id}` with `name`, `sso_required` | owners |
+| `PUT` | `/api/v1/orgs/{id}/members/{user_id}/role` with `role` | owners. 409 `last_owner` for the last one |
+| `DELETE` | `/api/v1/orgs/{id}/members/{user_id}?transfer_to=` | owners, or the member who leaves. 409 `last_owner` when the last owner leaves |
+| `GET`, `POST` | `/api/v1/orgs/{id}/invitations`, `POST` with `role` | owners. The answer has the link once |
+| `DELETE` | `/api/v1/orgs/{id}/invitations/{invitation_id}` | owners |
+| `POST` | `/api/v1/orgs/invitations/preview`, `/accept` with `token` | any signed-in account. 400 `invalid_link`, 409 `already_in_an_organization`, 403 `sso_required` |
+
+Server admins may do what owners do. An invitation works once within 7 days, and stops working when its maker is no longer an owner.
+
+Assets and vector tilesets uploaded while a member stay with the organization: when the member leaves or is removed, they go to `transfer_to`, or to the owner who removed them, or to the oldest owner when a member leaves. What the member uploaded before joining stays theirs. Tile keys do not change, so a link the member copied keeps working until `POST /api/v1/assets/{id}/tile-key`. Members do not see each other's assets.
+
+With `sso_required` a member's password sign-in answers 403 `sso_required` and password sessions end.
+
 ### Access
 
 An asset is private when it is created, and has a random 128 bit key in `tile_key`. A read of its tile data passes with any one of these, and otherwise answers the 404 a missing asset gets:
@@ -736,7 +815,7 @@ The key is a secret in a URL. The audit trail records paths without their query,
 
 More routes that take no token:
 
-- `/api/v1/auth/signup` and `/api/v1/auth/login`
+- `/api/v1/auth/signup`, `/login`, `/methods`, `/password/forgot`, `/password/reset`, `/sso/start`, `/sso/callback` and `/sso/exchange`, see [Accounts](#accounts)
 - `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, for 2, 3 and 4 when [World imagery](#world-imagery) is set, and no other id
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.
@@ -842,7 +921,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Gaussian splats | 3DGS PLY upload, tiled to SPZ glTF with coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
 | Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
 | Tile compression | meshopt or Draco on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |
-| Accounts | Organizations, with admin, editor and viewer roles | Teams |
+| Accounts | Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML | Teams with owners and members. SAML when self-hosted |
 | Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
 | Access tokens | Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once | Scopes, chosen assets and allowed URLs, managed through the token API |
 | Copies of an asset | Zip of the 3D Tiles, or of an offline viewer | Zip archive, or export to your S3 bucket |
@@ -853,7 +932,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Global buildings | OpenStreetMap building ways extruded on request from an Overpass server, flat roofs, no multipolygons or building parts | Cesium OSM Buildings, the asset `createOsmBuildingsAsync` loads |
 | Global imagery and city models | One imagery tile URL you configure, see [World imagery](#world-imagery) | Bing Maps, Google Maps, Sentinel-2, Google Photorealistic 3D Tiles, Vexcel 3D Cities |
 
-TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-12-23 from [tiler data formats](https://cesium.com/learn/3d-tiling/tiler-data-formats/), [content](https://cesium.com/platform/cesium-ion/content/), [access tokens](https://cesium.com/learn/ion/cesium-ion-access-tokens/), [archives and exports](https://cesium.com/learn/ion/cesium-ion-archives-and-exports/), [Self-Hosted](https://cesium.com/platform/cesium-ion/cesium-ion-self-hosted/) and the [December release post](https://cesium.com/blog/2026/12/04/cesium-releases-in-december-2026/). The compression, accounts and presence rows were read on 2026-11-04. No output of this server has been compared with an asset Ion tiled. The Gaussian splats row was read on 2026-11-05 from [3D reconstruction](https://cesium.com/learn/reality-data/reconstruction/), the [forum answer on PLY uploads](https://community.cesium.com/t/converting-3dgs-ply-to-3d-tiles-via-cesium-ion-rest-api/42003/2) and the tiles in CesiumJS's own `Specs/Data/Cesium3DTiles/GaussianSplats`, which ion wrote.
+TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-12-23 from [tiler data formats](https://cesium.com/learn/3d-tiling/tiler-data-formats/), [content](https://cesium.com/platform/cesium-ion/content/), [access tokens](https://cesium.com/learn/ion/cesium-ion-access-tokens/), [archives and exports](https://cesium.com/learn/ion/cesium-ion-archives-and-exports/), [Self-Hosted](https://cesium.com/platform/cesium-ion/cesium-ion-self-hosted/) and the [December release post](https://cesium.com/blog/2026/12/04/cesium-releases-in-december-2026/). The accounts row was read on the same day from [ion teams](https://cesium.com/learn/ion/ion-teams/). The compression and presence rows were read on 2026-11-04. No output of this server has been compared with an asset Ion tiled. The Gaussian splats row was read on 2026-11-05 from [3D reconstruction](https://cesium.com/learn/reality-data/reconstruction/), the [forum answer on PLY uploads](https://community.cesium.com/t/converting-3dgs-ply-to-3d-tiles-via-cesium-ion-rest-api/42003/2) and the tiles in CesiumJS's own `Specs/Data/Cesium3DTiles/GaussianSplats`, which ion wrote.
 
 ---
 

@@ -399,6 +399,66 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "user",
     },
     AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/orgs/{id}/members/{user_id}",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "PUT",
+        template: "/api/v1/orgs/{id}/members/{user_id}/role",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "PATCH",
+        template: "/api/v1/orgs/{id}",
+        action: AuditAction::Update,
+        resource_type: "organization",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/orgs/{id}/invitations",
+        action: AuditAction::Create,
+        resource_type: "invitation",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/orgs/{id}/invitations/{invitation_id}",
+        action: AuditAction::Delete,
+        resource_type: "invitation",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/orgs/invitations/accept",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/admin/users/{id}/password-link",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/auth/password/change",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/auth/sso/link",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/auth/logout-all",
+        action: AuditAction::PermissionChange,
+        resource_type: "user",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v2/tokens",
         action: AuditAction::Create,
@@ -528,9 +588,15 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
     },
 ];
 
-/// The one audited route whose path names no id: it acts on whoever is calling,
-/// so the row names them.
+/// The audited routes whose path names no id: they act on whoever is calling, so
+/// the row names them.
 const CALLER_IS_THE_RESOURCE: &str = "/api/v1/users/me";
+const ALSO_ACT_ON_THE_CALLER: [&str; 4] = [
+    "/api/v1/orgs/invitations/accept",
+    "/api/v1/auth/password/change",
+    "/api/v1/auth/sso/link",
+    "/api/v1/auth/logout-all",
+];
 
 /// Everything the row needs, taken off the request before the handler consumes
 /// it.
@@ -578,6 +644,7 @@ fn pending(request: &Request) -> Option<Pending> {
 
     let resource_id = match template {
         CALLER_IS_THE_RESOURCE => user_id.clone(),
+        template if ALSO_ACT_ON_THE_CALLER.contains(&template) => user_id.clone(),
         _ => resource_id(template, request.uri().path()),
     };
 

@@ -262,7 +262,7 @@ async fn a_token_does_no_more_than_the_role_its_maker_has_now() {
 
     let mut user = state.db.get_user(editor.id).await.unwrap().unwrap();
     user.role = UserRole::Viewer;
-    state.db.update_user(&user).await.unwrap();
+    state.db.set_user_role(user.id, &user.role).await.unwrap();
     for (method, body) in [("PATCH", change), ("DELETE", None)] {
         let answer = call(&state, method, &uri, &token, body).await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
@@ -299,7 +299,7 @@ async fn a_token_ends_with_the_account_that_made_it() {
         );
     }
     let (status, _) = create_token(&state, &editor.login, json!({ "scopes": ["geocode"] })).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -413,7 +413,7 @@ async fn an_admins_token_stops_opening_an_asset_the_admin_may_no_longer_see() {
 
     let mut user = state.db.get_user(admin.id).await.unwrap().unwrap();
     user.role = UserRole::Editor;
-    state.db.update_user(&user).await.unwrap();
+    state.db.set_user_role(user.id, &user.role).await.unwrap();
     assert_eq!(
         read(&state, &uri, &token).await.status,
         StatusCode::NOT_FOUND

@@ -1590,7 +1590,7 @@ mod tests {
         let id = uuid::Uuid::parse_str(&uid).unwrap();
         let mut user = state.db.get_user(id).await.unwrap().unwrap();
         user.role = tiletopia_server::users::UserRole::Admin;
-        state.db.update_user(&user).await.unwrap();
+        state.db.set_user_role(user.id, &user.role).await.unwrap();
         let (status, body) = login(state, email, "pw123456").await;
         assert_eq!(status, StatusCode::OK);
         body["token"].as_str().unwrap().to_string()
@@ -1737,6 +1737,7 @@ mod tests {
 
         // and it was transparently upgraded to argon2id
         let (_u, stored) = state.db.get_user_by_email(email).await.unwrap().unwrap();
+        let stored = stored.unwrap();
         assert!(
             stored.starts_with("$argon2"),
             "hash should be argon2id, got {stored}"
@@ -2197,7 +2198,7 @@ mod tests {
         let id = uuid::Uuid::parse_str(&uid).unwrap();
         let mut user = state.db.get_user(id).await.unwrap().unwrap();
         user.role = tiletopia_server::users::UserRole::Editor;
-        state.db.update_user(&user).await.unwrap();
+        state.db.set_user_role(user.id, &user.role).await.unwrap();
         let (status, body) = login(state, email, "pw123456").await;
         assert_eq!(status, StatusCode::OK);
         (body["token"].as_str().unwrap().to_string(), uid)
@@ -2314,23 +2315,15 @@ mod tests {
         id
     }
 
-    // tiletopia reads the role out of the token, so one admin token works against every state
-    async fn ion_reader_token() -> String {
-        static TOKEN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-        TOKEN
-            .get_or_init(|| async {
-                let state = test_state().await;
-                bootstrap_admin(&state, "ion-reader@example.com").await
-            })
-            .await
-            .clone()
+    async fn ion_reader_token(state: &Arc<AppState>) -> String {
+        bootstrap_admin(state, &format!("{}@example.com", uuid::Uuid::new_v4())).await
     }
 
     async fn ion_endpoint(
         state: &Arc<AppState>,
         id: impl std::fmt::Display,
     ) -> (StatusCode, serde_json::Value) {
-        let token = ion_reader_token().await;
+        let token = ion_reader_token(state).await;
         let (status, bytes) =
             get_with_token(state, &format!("/v1/assets/{id}/endpoint"), &token).await;
         let body = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -2445,7 +2438,7 @@ mod tests {
     }
 
     async fn ion_assets(state: &Arc<AppState>) -> Vec<serde_json::Value> {
-        let token = ion_reader_token().await;
+        let token = ion_reader_token(state).await;
         let (status, bytes) = get_with_token(state, "/v1/assets", &token).await;
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2462,7 +2455,7 @@ mod tests {
 
         // the number off the list is all an Ion client has, and
         // IonImageryProvider.fromAssetId refuses an id that is not one
-        let token = ion_reader_token().await;
+        let token = ion_reader_token(&state).await;
         let (status, bytes) = get_with_token(&state, &format!("/v1/assets/{ion_id}"), &token).await;
         assert_eq!(status, StatusCode::OK);
         let asset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

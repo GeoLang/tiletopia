@@ -1,5 +1,5 @@
 //! API keys, which are Ion's access tokens: scopes, what a key may open, and
-//! per-key rate limiting. The routes that manage them are in [`crate::tokens`].
+//! per-key rate limiting. The routes that manage them are in `crate::tokens`.
 //!
 //! A key exists as plaintext once, in the create response. What is stored is the
 //! SHA-256 hex digest of the whole presented string, so the database never holds

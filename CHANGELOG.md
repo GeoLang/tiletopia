@@ -9,12 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- 2026-12-23: breaking: `/api/v1/api-keys`, replaced by `/v2/tokens`. The `api_keys` table changed, so a database from before needs `DROP TABLE api_keys` before the first start.
+- 2026-12-23: breaking: `/api/v1/api-keys`, replaced by `/v2/tokens`.
 - 2026-12-23: `POST /api/v1/catalog/{id}/add`. It queued a dataset URL the job queue cannot read, so every job failed.
 - 2026-12-22: breaking: the `/api/v1/plugins/registry` routes, the `plugins` table, the `plugin-dylib` feature and `tiletopia_core::plugin`. The routes stored manifests and nothing ran a plugin. The `ConfigChange` audit action, which only these routes wrote, is gone too.
 
 ### Added
 
+- 2026-12-23: single sign-on through OpenID Connect, with email domains, role and organization claims, and `TILETOPIA_SSO_ONLY`.
+- 2026-12-23: `POST /api/v1/auth/logout` and `/logout-all`. Signing out, demoting or deleting a user ends their tokens and websockets on this server at once. Other GeoLang services accept the token until it expires.
+- 2026-12-23: password change, and password reset by an emailed or admin-made link. New passwords have 8 characters or more.
+- 2026-12-23: organizations have owners, members and invitation links, can require single sign-on, and keep the assets of a member who leaves.
 - 2026-12-23: access tokens follow Ion's `/v2/tokens`. Any account makes them, with Ion's scopes, `assetIds`, `allowedUrls` and `expiration`. A token follows its account's role and ends with the account.
 - 2026-12-23: `/v1/me`, `/v1/labels`, asset labels, paging, sorting and filters on `/v1/assets`, `PATCH` and `DELETE /v1/assets/{id}`, `/v1/coordinate-reference-system`.
 - 2026-12-23: `/v1/geocode` through a geokode server named by `TILETOPIA_GEOCODER_URL`.
@@ -24,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: email addresses match whatever their case.
+- 2026-12-23: breaking: the users, organizations, assets and tilesets tables changed, a database from before has to be deleted.
 - 2026-12-23: the Ion endpoint gives a token caller its own token, and no longer the asset's `tile_key`.
 - 2026-12-23: a `las`, `laz` or `obj` export of a point cloud over 11,184,810 points answers 422 with its count, where the server read the whole file into memory. One export runs at a time, and the rest read `Queued`.
 - 2026-12-23: E57 files whose record counts overflow 64 bits, and PLY files with a counted element that has no properties before the vertices, are refused.
