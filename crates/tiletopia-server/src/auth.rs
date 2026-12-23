@@ -287,7 +287,7 @@ pub enum RouteAccess {
 ///   tile cache stats sit behind [`crate::users::require_admin`], which reads
 ///   JWTs only, and there is no Admin permission for a key to carry.
 /// - routes whose handler reads the caller's JWT `sub` to scope its answer
-///   (`/api/v1/assets`, exports, portal items, tilesets, `/api/v1/users/me`). A
+///   (`/api/v1/assets`, exports, tilesets, `/api/v1/users/me`). A
 ///   key has no platform user behind it, so those would 401 inside the handler
 ///   anyway.
 pub fn route_access(method: &Method, path: &str) -> RouteAccess {
@@ -806,7 +806,6 @@ mod tests {
             &Method::GET,
             "/api/v1/analysis/export/hillshade"
         ));
-        assert!(!is_public_read(&Method::GET, "/api/v1/portal/items"));
         // an asset's jobs sit under the same prefix as its public tiles
         assert!(!is_public_read(&Method::GET, "/api/v1/assets/abc/jobs"));
         // the realtime websocket needs a token like any other non-tile route
@@ -872,7 +871,6 @@ mod tests {
             "/tiles/v1/terrain/layer.json",
             // a crafted suffix or segment named like the public ones
             "/api/v1/admin/stats/tileset.json",
-            "/api/v1/portal/items/tileset.json",
             "/api/v1/catalog/tileset.json",
             // nested tile paths: the route captures one segment and the tilers
             // never emit these, so the matcher agrees with the router instead of
@@ -1097,7 +1095,6 @@ mod tests {
             "/api/v1/assets/8d1f/jobs",
             "/api/v1/exports",
             "/api/v1/exports/download/8d1f",
-            "/api/v1/portal/items",
             "/api/v1/tilesets",
         ] {
             for method in [Method::GET, Method::POST, Method::DELETE, Method::PUT] {
@@ -1201,7 +1198,7 @@ mod tests {
             Some("jwt-here")
         );
         // anywhere else a subprotocol offer is not a credential
-        assert_eq!(request_token(&headers, &uri("/api/v1/portal/items")), None);
+        assert_eq!(request_token(&headers, &uri("/api/v1/exports")), None);
     }
 
     #[test]
@@ -1227,7 +1224,7 @@ mod tests {
             None
         );
         assert_eq!(
-            request_token(&headers, &uri("/api/v1/portal/items?token=abc")),
+            request_token(&headers, &uri("/api/v1/exports?token=abc")),
             None
         );
     }
@@ -1246,6 +1243,6 @@ mod tests {
     fn non_bearer_header_is_no_token() {
         let mut headers = HeaderMap::new();
         headers.insert("Authorization", "Basic dXNlcjpwdw==".parse().unwrap());
-        assert_eq!(request_token(&headers, &uri("/api/v1/portal/items")), None);
+        assert_eq!(request_token(&headers, &uri("/api/v1/exports")), None);
     }
 }

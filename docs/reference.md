@@ -149,7 +149,7 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, plugin install, uninstall, config and enable/disable, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, portal item create and delete, adding a catalog dataset, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, plugin install, uninstall, config and enable/disable, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, adding a catalog dataset, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
 - `GET /api/v1/audit` reads the rows back newest first, instance-admin only, filtered by `user_id`, `action`, `resource_type`, `from`, `to` and `limit` (100 by default, 1000 at most)

@@ -466,18 +466,6 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         action: AuditAction::Delete,
         resource_type: "story",
     },
-    AuditedRoute {
-        method: "POST",
-        template: "/api/v1/portal/items",
-        action: AuditAction::Create,
-        resource_type: "portal_item",
-    },
-    AuditedRoute {
-        method: "DELETE",
-        template: "/api/v1/portal/items/{id}",
-        action: AuditAction::Delete,
-        resource_type: "portal_item",
-    },
     // the row names the catalog dataset that was copied in, which the path
     // carries; the asset it created is in the body
     AuditedRoute {

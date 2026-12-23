@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- 2026-12-22: `/api/v1/portal/items` and its `portal_items` table. The viewer's Catalog panel was the only caller and is deleted.
+
 ### Changed
 
 - 2026-12-22: `.jp2` and `.j2k` uploads decode through the `primejpeg` crate in every build, where they needed the `jp2` cargo feature and a Grok library. The feature, the Grok stage of the Docker image and the CI `jp2` job are gone. A truncated file, or one with a tile missing, is refused.

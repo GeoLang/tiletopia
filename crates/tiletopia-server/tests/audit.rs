@@ -636,64 +636,6 @@ async fn story_writes_land_rows() {
     assert!(entries.iter().all(|entry| entry.user_id == "editor-1"));
 }
 
-/// A portal item is a shared listing of someone's work, so creating and
-/// deleting one is recorded. Deleting another owner's item is refused and lands
-/// nothing.
-#[tokio::test]
-async fn portal_writes_land_rows() {
-    let state = common::test_state().await;
-    let owner_id = Uuid::new_v4();
-    let owner = common::token(&owner_id.to_string(), "editor");
-    let stranger = common::token(&Uuid::new_v4().to_string(), "editor");
-
-    let created = send(
-        &state,
-        json_request(
-            "POST",
-            "/api/v1/portal/items",
-            &owner,
-            serde_json::json!({"title": "the survey", "type": "Feature Service"}),
-        ),
-    )
-    .await;
-    assert_eq!(created.status, StatusCode::CREATED);
-    let item_id = created.body["id"].as_str().unwrap().to_owned();
-
-    let refused = send(
-        &state,
-        empty_request(
-            "DELETE",
-            &format!("/api/v1/portal/items/{item_id}"),
-            &stranger,
-        ),
-    )
-    .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
-
-    let deleted = send(
-        &state,
-        empty_request("DELETE", &format!("/api/v1/portal/items/{item_id}"), &owner),
-    )
-    .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
-
-    let entries = all_entries(&state).await;
-    assert_eq!(entries.len(), 2, "{entries:?}");
-    assert!(
-        entries
-            .iter()
-            .all(|entry| entry.resource_type == "portal_item")
-    );
-    assert!(entries.iter().all(|entry| entry.resource_id == item_id));
-    assert_eq!(entries[0].action, AuditAction::Delete);
-    assert_eq!(entries[1].action, AuditAction::Create);
-    assert!(
-        entries
-            .iter()
-            .all(|entry| entry.user_id == owner_id.to_string())
-    );
-}
-
 /// Copying a catalog dataset in creates an asset and queues a job, so the row
 /// names the dataset that was copied. A viewer is refused and lands nothing.
 #[tokio::test]

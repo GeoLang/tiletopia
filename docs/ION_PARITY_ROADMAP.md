@@ -27,7 +27,7 @@ Each item below says whether it is done or still open.
 - **Done**: `tiletopia-core/src/mesh_tiler.rs` subdivides a mesh and builds LODs with `meshopt` simplification. CityGML, IFC, glTF, OBJ, FBX, DAE and DXF uploads tile through it. The CityJSON reader exists, and the upload route takes no CityJSON extension
 
 ### 1.3 Persistent asset database
-- **Current**: SQLite via sqlx in `tiletopia-server/src/db.rs`. Tables: assets, ion_id_counter, jobs, tilesets, api_keys, webhook_subscriptions, scheduled_jobs, users, login_failures, organizations, annotations, stories, plugins, portal_items, audit_entries, asset_versions, change_reports, bcf_topics, bcf_projects. `Database::migrate` runs idempotent `CREATE TABLE IF NOT EXISTS` at startup
+- **Current**: SQLite via sqlx in `tiletopia-server/src/db.rs`. Tables: assets, ion_id_counter, jobs, tilesets, api_keys, webhook_subscriptions, scheduled_jobs, users, login_failures, organizations, annotations, stories, plugins, audit_entries, asset_versions, change_reports, bcf_topics, bcf_projects. `Database::migrate` runs idempotent `CREATE TABLE IF NOT EXISTS` at startup
 - **Need**: Versioned migrations. Each added column (assets `owner_id` and `ion_id`, several on jobs, api_keys `token`) is a hand-written `pragma_table_info` check plus `ALTER TABLE`
 - **Work**: `schema_version` table, ordered migration steps applied in sequence
 - **Impact**: Schema can evolve without per-column pragma probes

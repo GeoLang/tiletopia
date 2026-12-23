@@ -46,7 +46,6 @@ pub mod osm_buildings;
 mod past_disconnect;
 pub mod photogrammetry;
 pub mod plugin_registry;
-pub mod portal;
 pub mod premium_routes;
 pub mod realtime;
 pub mod rfc3339;
@@ -371,7 +370,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(analysis_tiles::analysis_tile_routes())
         .merge(premium_routes::geostatistics_routes())
         .merge(stories_api::story_routes())
-        .merge(portal::portal_routes())
         .merge(catalog::add_dataset_routes())
         .merge(plugin_registry::plugin_registry_routes())
         .merge(ion_compat::ion_compat_read_routes())
