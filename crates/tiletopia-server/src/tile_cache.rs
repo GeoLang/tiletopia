@@ -42,7 +42,7 @@ pub(crate) struct TileCache {
     index: Mutex<Option<CacheIndex>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct TileAddress {
     pub level: u32,
     pub x: u32,

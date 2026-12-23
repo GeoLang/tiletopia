@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: global buildings read a local `.osm.pbf` with `TILETOPIA_OSM_BUILDINGS_EXTRACT`, indexed on disk once, and draw large buildings from coarser levels. They have courtyards, `building:part`, `min_height`, six roof shapes, wall and roof colours, and the property names of Cesium OSM Buildings. A tile waits out a short Overpass failure.
 - 2026-12-23: netCDF uploads (`.nc`, `.nc4`) become 3D Tiles voxel tilesets, with `voxel_variables` and `time_step` fields, and `sourceType` `NETCDF` in the Ion upload flow. CesiumJS draws them with `VoxelPrimitive`.
 - 2026-12-23: single sign-on through OpenID Connect, with email domains, role and organization claims, and `TILETOPIA_SSO_ONLY`.
 - 2026-12-23: `POST /api/v1/auth/logout` and `/logout-all`. Signing out, demoting or deleting a user ends their tokens and websockets on this server at once. Other GeoLang services accept the token until it expires.
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: a global building with no height or level tag is one level of 3 m, it was three of 3.2 m.
 - 2026-12-23: email addresses match whatever their case.
 - 2026-12-23: breaking: the users, organizations, assets and tilesets tables changed, a database from before has to be deleted.
 - 2026-12-23: the Ion endpoint gives a token caller its own token, and no longer the asset's `tile_key`.

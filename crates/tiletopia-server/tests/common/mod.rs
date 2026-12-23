@@ -320,12 +320,14 @@ pub fn unconfigured_osm_buildings() -> tiletopia_server::osm_buildings::OsmBuild
     tiletopia_server::osm_buildings::OsmBuildings::new(
         tiletopia_server::osm_buildings::OsmBuildingsSettings {
             overpass_url: None,
+            extract: None,
             cache_dir: None,
             cache_bytes: 1 << 30,
             ion_asset_id: None,
         },
         &unconfigured_global_terrain(),
     )
+    .unwrap()
 }
 
 pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::GlobalTerrain {

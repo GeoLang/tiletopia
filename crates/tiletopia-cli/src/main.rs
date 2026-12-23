@@ -351,7 +351,8 @@ async fn main() -> anyhow::Result<()> {
                 tiletopia_server::osm_buildings::OsmBuildingsSettings::from_env()
                     .map_err(anyhow::Error::msg)?,
                 &global_terrain,
-            );
+            )
+            .map_err(anyhow::Error::msg)?;
             let world_imagery = tiletopia_server::world_imagery::WorldImagery::from_env()
                 .map_err(anyhow::Error::msg)?;
             tiletopia_server::ion_compat::reserve_ion_ids(

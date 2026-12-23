@@ -811,12 +811,14 @@ async fn buildings_stand_on_the_lowest_terrain_under_their_corners() {
     let osm_buildings = OsmBuildings::new(
         OsmBuildingsSettings {
             overpass_url: Some(overpass_url),
+            extract: None,
             cache_dir: Some(buildings_cache.path().to_path_buf()),
             cache_bytes: 1 << 30,
             ion_asset_id: None,
         },
         &global_terrain,
-    );
+    )
+    .unwrap();
     let state = common::test_state_with_global_layers(global_terrain, osm_buildings).await;
     let get = |uri: String| {
         let state = Arc::clone(&state);
@@ -843,7 +845,7 @@ async fn buildings_stand_on_the_lowest_terrain_under_their_corners() {
         })
         .fold(f64::INFINITY, f64::min);
     for &[corner_longitude, corner_latitude] in &ring {
-        for height in [ground, ground + 2.0 * 3.2] {
+        for height in [ground, ground + 2.0 * 3.0] {
             let expected = geodetic_to_ecef(
                 corner_latitude.to_radians(),
                 corner_longitude.to_radians(),

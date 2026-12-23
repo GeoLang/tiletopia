@@ -95,10 +95,17 @@ pub struct MetadataProperty {
 
 pub enum MetadataValues {
     String(Vec<String>),
+    OptionalString(Vec<Option<String>>),
     Float32(Vec<f32>),
+    OptionalFloat32(Vec<Option<f32>>),
+    OptionalFloat64(Vec<Option<f64>>),
     Int32(Vec<i32>),
     Uint8(Vec<u8>),
 }
+
+// a reader compares noData from the json with the binary value, so it has to survive the trip through json
+const FLOAT32_NO_DATA: f32 = f32::MIN;
+const FLOAT64_NO_DATA: f64 = f64::MIN;
 
 struct BufferLayout {
     positions_offset: usize,
@@ -121,6 +128,7 @@ struct BufferLayout {
 
 /// A segment of the binary buffer used for metadata property values.
 struct MetadataBufferSegment {
+    padding_before: usize,
     offset: usize,
     len: usize,
     /// For string properties: offset/length of the string-offsets array.
@@ -130,6 +138,21 @@ struct MetadataBufferSegment {
 
 pub(crate) fn align4(n: usize) -> usize {
     (n + 3) & !3
+}
+
+fn string_segment(offset: &mut usize, count: usize, total_bytes: usize) -> MetadataBufferSegment {
+    let data_offset = *offset;
+    // u32 byte offsets (count + 1 entries)
+    let string_offsets_len = (count + 1) * 4;
+    let string_offsets_offset = data_offset + align4(total_bytes);
+    *offset = string_offsets_offset + string_offsets_len;
+    MetadataBufferSegment {
+        padding_before: 0,
+        offset: data_offset,
+        len: total_bytes,
+        string_offsets_offset,
+        string_offsets_len,
+    }
 }
 
 fn compute_layout(mesh: &GlbMesh) -> BufferLayout {
@@ -184,6 +207,7 @@ fn compute_layout(mesh: &GlbMesh) -> BufferLayout {
                 MetadataValues::Float32(v) => {
                     let len = v.len() * 4;
                     metadata_segments.push(MetadataBufferSegment {
+                        padding_before: 0,
                         offset,
                         len,
                         string_offsets_offset: 0,
@@ -191,9 +215,35 @@ fn compute_layout(mesh: &GlbMesh) -> BufferLayout {
                     });
                     offset += align4(len);
                 }
+                MetadataValues::OptionalFloat32(v) => {
+                    let len = v.len() * 4;
+                    metadata_segments.push(MetadataBufferSegment {
+                        padding_before: 0,
+                        offset,
+                        len,
+                        string_offsets_offset: 0,
+                        string_offsets_len: 0,
+                    });
+                    offset += align4(len);
+                }
+                MetadataValues::OptionalFloat64(v) => {
+                    // EXT_structural_metadata aligns values to the size of their component
+                    let padding_before = offset.next_multiple_of(8) - offset;
+                    offset += padding_before;
+                    let len = v.len() * 8;
+                    metadata_segments.push(MetadataBufferSegment {
+                        padding_before,
+                        offset,
+                        len,
+                        string_offsets_offset: 0,
+                        string_offsets_len: 0,
+                    });
+                    offset += len;
+                }
                 MetadataValues::Int32(v) => {
                     let len = v.len() * 4;
                     metadata_segments.push(MetadataBufferSegment {
+                        padding_before: 0,
                         offset,
                         len,
                         string_offsets_offset: 0,
@@ -204,6 +254,7 @@ fn compute_layout(mesh: &GlbMesh) -> BufferLayout {
                 MetadataValues::Uint8(v) => {
                     let len = v.len();
                     metadata_segments.push(MetadataBufferSegment {
+                        padding_before: 0,
                         offset,
                         len,
                         string_offsets_offset: 0,
@@ -212,22 +263,12 @@ fn compute_layout(mesh: &GlbMesh) -> BufferLayout {
                     offset += align4(len);
                 }
                 MetadataValues::String(strings) => {
-                    // Concatenated UTF-8 bytes
-                    let total_bytes: usize = strings.iter().map(|s| s.len()).sum();
-                    let data_offset = offset;
-                    offset += align4(total_bytes);
-
-                    // u32 byte offsets (count + 1 entries)
-                    let offsets_len = (strings.len() + 1) * 4;
-                    let offsets_offset = offset;
-                    offset += align4(offsets_len);
-
-                    metadata_segments.push(MetadataBufferSegment {
-                        offset: data_offset,
-                        len: total_bytes,
-                        string_offsets_offset: offsets_offset,
-                        string_offsets_len: offsets_len,
-                    });
+                    let total_bytes = strings.iter().map(String::len).sum();
+                    metadata_segments.push(string_segment(&mut offset, strings.len(), total_bytes));
+                }
+                MetadataValues::OptionalString(strings) => {
+                    let total_bytes = strings.iter().flatten().map(String::len).sum();
+                    metadata_segments.push(string_segment(&mut offset, strings.len(), total_bytes));
                 }
             }
         }
@@ -276,7 +317,10 @@ fn property_table_count(metadata: &TileMetadata) -> usize {
         .first()
         .map(|property| match &property.values {
             MetadataValues::String(values) => values.len(),
+            MetadataValues::OptionalString(values) => values.len(),
             MetadataValues::Float32(values) => values.len(),
+            MetadataValues::OptionalFloat32(values) => values.len(),
+            MetadataValues::OptionalFloat64(values) => values.len(),
             MetadataValues::Int32(values) => values.len(),
             MetadataValues::Uint8(values) => values.len(),
         })
@@ -528,10 +572,13 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
             let seg = &layout.metadata_segments[i];
 
             let (type_str, component_type) = match &prop.values {
-                MetadataValues::Float32(_) => ("SCALAR", Some("FLOAT32")),
+                MetadataValues::Float32(_) | MetadataValues::OptionalFloat32(_) => {
+                    ("SCALAR", Some("FLOAT32"))
+                }
+                MetadataValues::OptionalFloat64(_) => ("SCALAR", Some("FLOAT64")),
                 MetadataValues::Int32(_) => ("SCALAR", Some("INT32")),
                 MetadataValues::Uint8(_) => ("SCALAR", Some("UINT8")),
-                MetadataValues::String(_) => ("STRING", None),
+                MetadataValues::String(_) | MetadataValues::OptionalString(_) => ("STRING", None),
             };
 
             // Schema property
@@ -539,6 +586,21 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
             schema_prop.insert("type".to_string(), serde_json::json!(type_str));
             if let Some(ct) = component_type {
                 schema_prop.insert("componentType".to_string(), serde_json::json!(ct));
+            }
+            match &prop.values {
+                MetadataValues::OptionalString(_) => {
+                    schema_prop.insert("noData".to_string(), serde_json::json!(""));
+                }
+                MetadataValues::OptionalFloat32(_) => {
+                    schema_prop.insert(
+                        "noData".to_string(),
+                        serde_json::json!(f64::from(FLOAT32_NO_DATA)),
+                    );
+                }
+                MetadataValues::OptionalFloat64(_) => {
+                    schema_prop.insert("noData".to_string(), serde_json::json!(FLOAT64_NO_DATA));
+                }
+                _ => {}
             }
             schema_props.insert(prop.name.clone(), serde_json::Value::Object(schema_prop));
 
@@ -556,7 +618,10 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
             pt_prop.insert("values".to_string(), serde_json::json!(values_bv));
 
             // String offsets buffer view
-            if matches!(&prop.values, MetadataValues::String(_)) {
+            if matches!(
+                &prop.values,
+                MetadataValues::String(_) | MetadataValues::OptionalString(_)
+            ) {
                 buffer_views.push(serde_json::json!({
                     "buffer": 0,
                     "byteOffset": seg.string_offsets_offset,
@@ -721,6 +786,32 @@ fn write_bin<W: Write>(mesh: &GlbMesh, layout: &BufferLayout, w: &mut W) -> io::
                         w.write_all(&val.to_le_bytes())?;
                     }
                     write_padding(w, seg.len)?;
+                }
+                MetadataValues::OptionalFloat32(v) => {
+                    for val in v {
+                        w.write_all(&val.unwrap_or(FLOAT32_NO_DATA).to_le_bytes())?;
+                    }
+                    write_padding(w, seg.len)?;
+                }
+                MetadataValues::OptionalFloat64(v) => {
+                    w.write_all(&vec![0u8; seg.padding_before])?;
+                    for val in v {
+                        w.write_all(&val.unwrap_or(FLOAT64_NO_DATA).to_le_bytes())?;
+                    }
+                }
+                MetadataValues::OptionalString(strings) => {
+                    for s in strings.iter().flatten() {
+                        w.write_all(s.as_bytes())?;
+                    }
+                    write_padding(w, seg.len)?;
+
+                    let mut byte_offset = 0u32;
+                    w.write_all(&byte_offset.to_le_bytes())?;
+                    for s in strings {
+                        byte_offset += s.as_ref().map_or(0, String::len) as u32;
+                        w.write_all(&byte_offset.to_le_bytes())?;
+                    }
+                    write_padding(w, seg.string_offsets_len)?;
                 }
                 MetadataValues::Int32(v) => {
                     for &val in v {
@@ -1730,7 +1821,12 @@ pub(crate) fn write_container<W: Write>(
 ) -> io::Result<()> {
     let json_str = serde_json::to_string(document).expect("JSON serialisation failed");
     let json_bytes = json_str.as_bytes();
-    let json_padded_len = align4(json_bytes.len());
+    // cesium reads FLOAT64 metadata in place, which throws unless the binary chunk starts at a multiple of 8
+    let json_start = 20;
+    let binary_header = 8;
+    let json_padded_len = (json_start + json_bytes.len() + binary_header).next_multiple_of(8)
+        - json_start
+        - binary_header;
 
     let bin_padded_len = bin.len();
 
@@ -1845,6 +1941,94 @@ mod tests {
         assert!(buf.len() >= 12);
         assert_eq!(&buf[0..4], &GLB_MAGIC.to_le_bytes());
         assert_eq!(&buf[4..8], &GLB_VERSION.to_le_bytes());
+    }
+
+    #[test]
+    fn optional_and_double_metadata_reads_back_with_its_gaps() {
+        let mesh = GlbMesh {
+            positions: vec![[0.0; 3]; 3],
+            normals: None,
+            indices: None,
+            colors: None,
+            texcoords: None,
+            metadata: Some(TileMetadata {
+                class_name: "building".to_string(),
+                properties: vec![
+                    MetadataProperty {
+                        name: "name".to_string(),
+                        values: MetadataValues::OptionalString(vec![
+                            Some("Hall".to_string()),
+                            None,
+                        ]),
+                    },
+                    MetadataProperty {
+                        name: "elementId".to_string(),
+                        values: MetadataValues::OptionalFloat64(vec![Some(5_000_000_001.0), None]),
+                    },
+                    MetadataProperty {
+                        name: "height".to_string(),
+                        values: MetadataValues::OptionalFloat32(vec![None, Some(12.5)]),
+                    },
+                ],
+            }),
+            feature_ids: Some(vec![0, 1, 1]),
+            texture: None,
+            base_color_factor: None,
+            node_translation: None,
+            instanced_meshes: Vec::new(),
+            edge_visibility: None,
+        };
+        let mut buf = Vec::new();
+        write_glb(&mesh, &mut buf).unwrap();
+
+        let glb = gltf::Glb::from_slice(&buf).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let bin = glb.bin.unwrap();
+        let extension = &json["extensions"]["EXT_structural_metadata"];
+        let schema = &extension["schema"]["classes"]["building"]["properties"];
+        let table = &extension["propertyTables"][0]["properties"];
+        let view = |index: &serde_json::Value| {
+            let view = &json["bufferViews"][index.as_u64().unwrap() as usize];
+            let start = view["byteOffset"].as_u64().unwrap() as usize;
+            (start, start + view["byteLength"].as_u64().unwrap() as usize)
+        };
+
+        let (start, end) = view(&table["elementId"]["values"]);
+        let binary_start = 12 + 8 + glb.json.len() + 8;
+        assert_eq!((binary_start + start) % 8, 0);
+        let ids: Vec<f64> = bin[start..end]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&bytes| f64::from_le_bytes(bytes))
+            .collect();
+        assert_eq!(ids[0], 5_000_000_001.0);
+        assert_eq!(ids[1], schema["elementId"]["noData"].as_f64().unwrap());
+
+        let (start, end) = view(&table["height"]["values"]);
+        let heights: Vec<f32> = bin[start..end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| f32::from_le_bytes(bytes))
+            .collect();
+        assert_eq!(
+            f64::from(heights[0]),
+            schema["height"]["noData"].as_f64().unwrap()
+        );
+        assert_eq!(heights[1], 12.5);
+
+        assert_eq!(schema["name"]["noData"], "");
+        let (start, end) = view(&table["name"]["values"]);
+        assert_eq!(&bin[start..end], b"Hall");
+        let (start, end) = view(&table["name"]["stringOffsets"]);
+        let offsets: Vec<u32> = bin[start..end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| u32::from_le_bytes(bytes))
+            .collect();
+        assert_eq!(offsets, [0, 4, 4]);
     }
 
     #[test]

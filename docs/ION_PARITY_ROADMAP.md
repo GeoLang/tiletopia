@@ -124,7 +124,7 @@ Each item below says whether it is done or still open.
 ### 4.2 Curated open data catalog
 - **Current**: `catalog.rs` lists open datasets (Copernicus, SRTM, OSM and others) at `GET /api/v1/catalog`. No route copies a dataset into an asset
 - **Need**: One-click add of curated datasets to your workspace that fetches the data
-- **Work**: Wire catalog to DEM downloader. Global terrain needs no download, see 2.2, and neither do global buildings, which `/api/v1/buildings/osm/` extrudes from an Overpass server per tile
+- **Work**: Wire catalog to DEM downloader. Global terrain needs no download, see 2.2, and neither do global buildings, which `/api/v1/buildings/osm/` reads from a local `.osm.pbf`, or from an Overpass server per tile
 
 ### 4.3 Real-time collaboration
 - **Current**: `/api/v1/realtime/{room}` relays six message types, presence and cursors among them. Nothing is persisted

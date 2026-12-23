@@ -614,14 +614,18 @@ sqlite3 <data-dir>/tiletopia.db "UPDATE ion_id_counter SET last_ion_id = last_io
 
 ### Global buildings
 
-`/api/v1/buildings/osm/tileset.json` is one 3D Tiles 1.1 tileset of OpenStreetMap buildings for the whole Earth, extruded on request from their footprints. It is an implicit quadtree over a region covering the globe. Only level 15 has content, tiles of 0.011 by 0.0055 degrees, about 1.2 by 0.6 km at the equator. A level 15 tile is one Overpass query for the ways tagged `building` in its box. The answer is extruded into one GLB and written to disk, and later requests read the disk.
+`/api/v1/buildings/osm/tileset.json` is one 3D Tiles 1.1 tileset of OpenStreetMap buildings, built on request from their footprints. It is an implicit quadtree of 15 levels over a region covering the globe, with `ADD` refinement, so each building is in one tile. A built tile is written to disk as a GLB, and later requests read the disk.
 
-- `TILETOPIA_OSM_BUILDINGS_OVERPASS_URL`: an Overpass API interpreter, `https://overpass-api.de/api/interpreter` for the public one. At most two queries run at once. The [public instance's usage policy](https://wiki.openstreetmap.org/wiki/Overpass_API) asks for fewer than 10,000 queries a day, so a deployment with real traffic runs its own Overpass.
-- `TILETOPIA_OSM_BUILDINGS_CACHE_DIR`: where built tiles are written, as `{ground}/15/{x}/{y}.glb`.
-- `TILETOPIA_OSM_BUILDINGS_CACHE_MB`: size cap of that directory, 1024 by default. Past it the oldest tiles are deleted. A value that is not a whole number above 0 refuses startup.
-- `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`: an Ion asset id that resolves to this tileset, with "© OpenStreetMap contributors" in `attributions`. New assets never take it, and startup is refused when an asset already holds it or when it equals `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`. `Cesium.createOsmBuildingsAsync()` asks for id 96188 in the CesiumJS 1.147 source, so with `96188` this tileset answers that request once `Cesium.Ion.defaultServer` points at this server.
+The buildings come from one of two sources. Setting both refuses startup.
 
-With the Overpass URL or the cache directory unset, every route answers 503 naming what is missing. A failed Overpass query answers 503 naming the URL, and nothing is cached for that tile. CesiumJS 1.148 does not request a failed tile again, so its buildings are missing until the page is reloaded.
+- `TILETOPIA_OSM_BUILDINGS_EXTRACT`: an `.osm.pbf` file on this server, such as one from [Geofabrik](https://download.geofabrik.de/) or [BBBike](https://download.bbbike.org/osm/). The tileset covers what the file covers and needs no internet. The first start reads the file and writes `extract/buildings.index` in the cache directory before the server listens. Later starts read the index. A file with another size or modification time is read again, and the tiles built from the old one are deleted.
+- `TILETOPIA_OSM_BUILDINGS_OVERPASS_URL`: an Overpass API interpreter, `https://overpass-api.de/api/interpreter` for the public one, for the whole Earth. Each tile is one query, and at most two run at once. The [public instance's usage policy](https://wiki.openstreetmap.org/wiki/Overpass_API) asks for fewer than 10,000 queries a day, so a deployment with real traffic uses an extract or runs its own Overpass.
+
+Both need the cache directory.
+
+- `TILETOPIA_OSM_BUILDINGS_CACHE_DIR`: where built tiles are written, as `{extract or overpass}/{ground}/{level}/{x}/{y}.glb`.
+- `TILETOPIA_OSM_BUILDINGS_CACHE_MB`: size cap of the tiles, 1024 by default. Past it the oldest tiles are deleted. The extract's index is not counted. A value that is not a whole number above 0 refuses startup.
+- `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`: an Ion asset id that resolves to this tileset, with "© OpenStreetMap contributors" in `attributions`. New assets never take it, and startup is refused when an asset already holds it or when it equals `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`. `Cesium.createOsmBuildingsAsync()` asks for id 96188 in the CesiumJS 1.148 source, so with `96188` this tileset answers that request once `Cesium.Ion.defaultServer` points at this server.
 
 ```javascript
 Cesium.Ion.defaultServer = 'http://localhost:3000/'
@@ -629,13 +633,48 @@ const buildings = await Cesium.createOsmBuildingsAsync()
 viewer.scene.primitives.add(buildings)
 ```
 
-- Each building stands on the lowest global terrain height under its corners when [global terrain](#global-terrain) is configured, and on the WGS84 ellipsoid otherwise. The tileset's `extras.ground` names which. Tiles built on one ground are cached apart from the other.
-- The height is the `height` tag in metres, otherwise `building:levels` times 3.2 m, otherwise 3 levels.
-- Each building is a feature with the properties `cesium#color`, `name`, `building` and `height`. `cesium#color` is the `building:colour` tag when it is a hex colour and empty otherwise, which `createOsmBuildingsAsync`'s default style reads.
-- A way belongs to the tile holding the average of its corners, so a building on a tile edge is drawn once.
-- Ways only: `type=multipolygon` relations, courtyards and `building:part` are not drawn, and roofs are flat.
-- CesiumJS refines a level 14 tile into its buildings within about 2.7 km on a 1000 pixel tall view at the default maximum screen space error.
-- A headed CesiumJS 1.147 run over Bern on 2026-11-13 drew 706 buildings in 26 tiles from `createOsmBuildingsAsync()` on this server's global terrain. For 30 buildings the base was within 1.4 m of the lowest terrain CesiumJS sampled under the corners, and 26 were within 0.3 m.
+With the source or the cache directory unset, every route answers 503 naming what is missing.
+
+CesiumJS does not request a failed tile again. When Overpass is busy, answers a server error or does not finish a query, the tile's request stays open and the query is sent up to five more times over 67 s. Once Overpass has failed for 60 s in a row, each new request sends one query and answers 503 if it fails, so that waiting tiles do not take all of a browser's connections. Those tiles are missing until the page is reloaded. Nothing is cached for a failed tile.
+
+**Levels.** With an extract, a building is in the coarsest tile whose geometric error is below its size, which is the larger of its footprint's diagonal and its height: over 50 m at level 14, over 100 m at level 13, over 200 m at level 12, and the rest at level 15. Large buildings are drawn from further away that way. With Overpass, only level 15 has content.
+
+**Shapes**
+
+- Closed ways and `type=multipolygon` relations tagged `building` or `building:part`, with their courtyards.
+- A building's parts are drawn instead of its outline when they cover at least half of it, and beside it otherwise. A part belongs to the smallest building around it, `type=building` relations are not read.
+- `height` in metres or feet, otherwise `building:levels` times 3 m plus the roof, otherwise one level of 3 m, as [Cesium OSM Buildings](https://cesium.com/platform/cesium-ion/content/cesium-osm-buildings/) does it. A part with neither has its building's height. `min_height` or `building:min_level` raises the floor.
+- `roof:shape` `flat`, `skillion`, `gabled`, `hipped`, `pyramidal` and `dome`. Other shapes are drawn flat at the full height. So are gabled and hipped roofs on footprints that fill less than 70 % of their rectangle, and pyramids and domes on footprints with a courtyard or a corner hidden from the centre.
+- `roof:height` or `roof:levels` sets the roof's height, otherwise it is 3 m or half the building, the smaller. `roof:direction` is the way the slope falls, in degrees or compass points, and `roof:orientation=across` turns a ridge across the long side. `roof:angle` is not read.
+- Each building stands on the lowest global terrain height under its corners when [global terrain](#global-terrain) is configured, and on the WGS84 ellipsoid otherwise. The tileset's `extras.ground` names which.
+
+**Properties.** Each building or part is a feature. Styles and picks read these names, which are the ones Cesium OSM Buildings documents:
+
+| Property | Value |
+|---|---|
+| `elementType`, `elementId` | `way` or `relation`, and the OpenStreetMap id as a number |
+| `cesium#estimatedHeight` | the drawn height of the top, in metres, always present |
+| `cesium#longitude`, `cesium#latitude` | the building's centre, in degrees |
+| `cesium#color` | the building's `building:colour` as a hex colour. Undefined when it has none, or when `roof:colour` is another colour, and then the vertices have both colours |
+| `height` | the `height` tag as a number of metres, undefined without one |
+| `name`, `building`, `addr:street` and every other tag | the tag's text, undefined on features without it |
+| `part#elementId`, `part#height` and so on | the same for the drawn `building:part`, while the names without `part#` describe its building |
+
+A comparison such as `${height} > 50` raises an error in CesiumJS on a feature without a height, so compare `${feature['cesium#estimatedHeight']}`. Names with `#` and `:` are what Cesium's styles use, and the [3D Metadata specification](https://github.com/CesiumGS/3d-tiles/tree/main/specification/Metadata) allows only letters, digits and `_`, so a strict validator reports them.
+
+**Measured** on 2026-12-23 on a 20-core arm64 machine, with [BBBike](https://download.bbbike.org/osm/bbbike/) extracts of 2026-12-19:
+
+| | Toronto | Berlin |
+|---|---|---|
+| Extract | 103 MB | 184 MB |
+| First start, with the index written | 9 to 11 s | 12 to 18 s |
+| Memory peak of the first start, file cache included | 2.0 GB | 3.1 GB |
+| Index | 67 MB | 95 MB |
+| Buildings, libosmium and this server | 739,157 and 739,146 | 1,087,503 and 1,087,476 |
+| Building parts, libosmium and this server | 19,973 and 19,974 | 37,119 and 37,119 |
+| Largest tile | 5.7 MB | 5.0 MB |
+
+A way that repeats the building tag of the relation it is the outer way of is left out, and libosmium counts it. Memory grows with the number of buildings in the extract, so a country needs a machine sized for it.
 
 ### Use with CesiumJS
 
@@ -977,7 +1016,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |
 | Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |
-| Global buildings | OpenStreetMap building ways extruded on request from an Overpass server, flat roofs, no multipolygons or building parts | Cesium OSM Buildings, the asset `createOsmBuildingsAsync` loads |
+| Global buildings | OpenStreetMap buildings with parts, courtyards, six roof shapes, colours and Cesium OSM Buildings' property names, from a local `.osm.pbf` or an Overpass server. Coarser levels need the `.osm.pbf` | Cesium OSM Buildings, the asset `createOsmBuildingsAsync` loads |
 | Global imagery and city models | One imagery tile URL you configure, see [World imagery](#world-imagery) | Bing Maps, Google Maps, Sentinel-2, Google Photorealistic 3D Tiles, Vexcel 3D Cities |
 
 TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-12-23 from [tiler data formats](https://cesium.com/learn/3d-tiling/tiler-data-formats/), [content](https://cesium.com/platform/cesium-ion/content/), [access tokens](https://cesium.com/learn/ion/cesium-ion-access-tokens/), [archives and exports](https://cesium.com/learn/ion/cesium-ion-archives-and-exports/), [Self-Hosted](https://cesium.com/platform/cesium-ion/cesium-ion-self-hosted/) and the [December release post](https://cesium.com/blog/2026/12/04/cesium-releases-in-december-2026/). The accounts row was read on the same day from [ion teams](https://cesium.com/learn/ion/ion-teams/). The compression and presence rows were read on 2026-11-04. No output of this server has been compared with an asset Ion tiled. The Gaussian splats row was read on 2026-11-05 from [3D reconstruction](https://cesium.com/learn/reality-data/reconstruction/), the [forum answer on PLY uploads](https://community.cesium.com/t/converting-3dgs-ply-to-3d-tiles-via-cesium-ion-rest-api/42003/2) and the tiles in CesiumJS's own `Specs/Data/Cesium3DTiles/GaussianSplats`, which ion wrote.
