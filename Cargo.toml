@@ -92,6 +92,9 @@ ifc-lite-processing = "35.0"
 basisu_c_sys = { version = "0.9", features = ["encoder", "extra"] }
 ktx2 = "0.5"
 
+# Model Context Protocol server
+rmcp = { version = "3.14", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
+
 # Random bytes (api keys, webhook secrets)
 rand = "0.9"
 

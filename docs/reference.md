@@ -265,6 +265,34 @@ A re-upload with `base_asset_id` on `POST /api/v1/assets`, or `options.baseAsset
 - `report` is the output of ifctester's JSON reporter as the sidecar wrote it, present when `status` is `done`. `checkedAt` is when the check ended, null while it runs. A failed check has the sidecar's error in `error`, such as an IDS file that does not validate against the IDS 1.0 schema. A check running when the server stops reads `failed` at the next `serve`. An asset never checked answers 404 `IDS_NOT_CHECKED`. Deleting the asset deletes its IDS file and report
 - Every route needs `Authorization: Bearer <jwt>` from the asset's owner or an admin, and another caller gets the same 404 as a missing asset. Any valid token reaches an asset with no owner
 
+### MCP server
+
+`/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) server over streamable HTTP, so an assistant can find assets, follow tiling jobs and query IFC elements. It answers protocol version 2026-07-28, and the earlier versions that start with `initialize`. It keeps no session.
+
+```bash
+claude mcp add --transport http tiletopia https://tiles.example.com/mcp \
+  --header "Authorization: Bearer $TILETOPIA_TOKEN"
+```
+
+The bearer token is a login JWT or an API key. Each tool call is sent through this server's REST routes with that token, so [Access](#access) applies as written there, and a tool that changes something is in the audit trail under the caller's name. A login JWT ends after 24 hours. An API key with the `assets` permission reads assets and elements and nothing else, and each tool call counts as two or more requests against its limit. There is no OAuth sign-in, so a client that takes only OAuth cannot connect.
+
+| Tools | |
+|---|---|
+| `list_assets`, `search_assets`, `get_asset`, `get_tileset` | Assets and the root of a tileset |
+| `wait_for_asset`, `list_asset_jobs`, `get_job` | Tiling status |
+| `list_asset_elements`, `get_asset_element`, `search_elements`, `aggregate_asset_elements`, `list_asset_element_properties`, `list_asset_element_property_values` | Elements of an IFC |
+| `list_tileset_revisions`, `list_change_reports`, `get_change_report`, `list_report_changes` | Versions of a model and what changed between them |
+| `list_catalog` | Links to public datasets |
+| `get_upload_instructions` | A curl command that uploads a file from the user's disk |
+| `create_asset`, `compare_assets` | Write. `create_asset` takes a file of up to 256 KiB in the call |
+| `start_tiling`, `delete_asset` | Write, and marked destructive |
+
+- Text from uploaded files and from other people reaches the model through these tools: asset names, element labels, property values and job errors. It is untrusted, and a file can contain a sentence written as an instruction. Every answer has it under `untrustedData`, next to a notice that it is data. That does not stop a model from following it, so keep your client's confirmation on for the write tools, or connect with an API key, which cannot write
+- A list answers 25 items unless `limit` asks for up to 100. `search_elements` answers 50. A text over 500 characters is cut, and an answer over 40,000 bytes is an error that asks for less
+- `wait_for_asset` waits up to 240 seconds a call
+- `tile_key` is in no answer
+- A request with an `Origin` header other than `TILETOPIA_ION_BASE_URL` answers 403, so a web page on another site cannot use the endpoint
+
 ### Not implemented
 
 These exist in the code or answer on a route, and do not do what their names say:
@@ -659,6 +687,7 @@ tiletopia/
 | `GET` | `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | Hillshade, slope or ndvi tile |
 | `GET` | `/api/v1/analysis/export/{op}` | One analysis op over a bbox as a web mercator COG |
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
+| `POST` | `/mcp` | [MCP server](#mcp-server) |
 
 Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and API keys (`X-Api-Key`, admin-minted, hashed at rest) authenticate read routes. What answers fixed data instead is in [Not implemented](#not-implemented).
 
@@ -777,7 +806,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
 | Access tokens | API keys limited to chosen assets. No limit by page URL, and not through Ion's token API | Scopes, chosen assets and allowed URLs, managed through the token API |
 | Copies of an asset | Zip of the 3D Tiles, or of an offline viewer | Zip archive, or export to your S3 bucket |
-| MCP server | None | Hosted, since 2026-10-12 |
+| MCP server | At `/mcp` with 23 tools, with a login token or an API key. No OAuth sign-in | Hosted, since 2026-10-12, with OAuth sign-in |
 | Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |
 | Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |

@@ -41,6 +41,7 @@ pub mod ion_upload;
 pub mod job_queue;
 mod jp2;
 pub mod map_tiles;
+mod mcp;
 pub mod model_versions;
 pub mod offline_export;
 pub mod osm_buildings;
@@ -237,6 +238,13 @@ fn serialize_without_failure_cause<S: serde::Serializer>(
 
 /// Build the Axum router.
 pub fn router(state: Arc<AppState>) -> Router {
+    let rest_routes = rest_router(Arc::clone(&state));
+    rest_routes
+        .clone()
+        .merge(mcp::mcp_routes(rest_routes, state))
+}
+
+fn rest_router(state: Arc<AppState>) -> Router {
     // Auth routes — placed BEFORE the auth middleware layer so they don't require auth
     let auth_routes = Router::new()
         .route("/api/v1/auth/signup", axum::routing::post(users::signup))

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: `/mcp`, a Model Context Protocol server with 23 tools for assets, tiling jobs, IFC elements, model comparisons and uploads. It takes a login JWT or an API key as a bearer token, with the access that credential has on the REST routes.
 - 2026-12-23: `GET /api/v1/users/names?ids=` answers the display names of up to 100 users to a signed-in caller. Names that show an email address are left out.
 
 ### Changed

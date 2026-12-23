@@ -94,6 +94,10 @@ pub(crate) fn verify_token_with_secret(
 }
 
 fn required_tool_scope(method: &Method, path: &str) -> &'static str {
+    // each MCP tool call passes this check again as the REST request it makes
+    if path_segments(path) == ["mcp"] {
+        return TILETOPIA_READ_SCOPE;
+    }
     if path.starts_with(REALTIME_PREFIX)
         || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
     {
@@ -286,6 +290,9 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
     match segments.as_slice() {
         // a key reading its own usage
         ["api", "v1", "api-keys", "usage"] if read_only => RouteAccess::AnyKey,
+
+        // each MCP tool call passes this check again as the REST request it makes
+        ["mcp"] => RouteAccess::AnyKey,
 
         // catalog and dataset metadata
         ["api", "v1", "catalog", ..] if read_only => RouteAccess::Needs(Permission::Read),
