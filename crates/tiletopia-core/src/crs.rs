@@ -3,8 +3,11 @@
 //! Transforms coordinates between arbitrary coordinate reference systems.
 //! Supports EPSG codes, WKT, and PROJ strings.
 
-use projicio_core::iso19111::Crs;
+use std::collections::BTreeMap;
+
+pub use projicio_core::iso19111::CfAttributeValue;
 use projicio_core::iso19111::authority_factory::create_coordinate_reference_system;
+use projicio_core::iso19111::{Crs, WktDialect, WktLayout};
 use projicio_core::registry::{self, CrsKind};
 use projicio_core::{Coord3d, Transform};
 
@@ -36,6 +39,15 @@ pub struct AxisUnits {
 }
 
 impl CrsDef {
+    pub fn from_cf_grid_mapping(
+        attributes: &BTreeMap<String, CfAttributeValue>,
+    ) -> Result<Self, ReprojError> {
+        Crs::from_cf_grid_mapping(attributes, Some("m"))
+            .and_then(|crs| crs.to_wkt(WktDialect::Wkt2_2019, WktLayout::SingleLine))
+            .map(Self::Wkt)
+            .map_err(|error| ReprojError::Projicio(error.to_string()))
+    }
+
     fn parsed(&self) -> Result<Crs, ReprojError> {
         match self {
             Self::Epsg(code) => create_coordinate_reference_system(*code),

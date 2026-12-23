@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: netCDF uploads (`.nc`, `.nc4`) become 3D Tiles voxel tilesets, with `voxel_variables` and `time_step` fields, and `sourceType` `NETCDF` in the Ion upload flow. CesiumJS draws them with `VoxelPrimitive`.
 - 2026-12-23: single sign-on through OpenID Connect, with email domains, role and organization claims, and `TILETOPIA_SSO_ONLY`.
 - 2026-12-23: `POST /api/v1/auth/logout` and `/logout-all`. Signing out, demoting or deleting a user ends their tokens and websockets on this server at once. Other GeoLang services accept the token until it expires.
 - 2026-12-23: password change, and password reset by an emailed or admin-made link. New passwords have 8 characters or more.

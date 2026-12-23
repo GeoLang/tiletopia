@@ -639,6 +639,7 @@ fn tile(
                 "imagery assets are not tiled".to_string(),
             ));
         }
+        AssetType::Voxels => crate::voxels::tile(input_path, asset_dir, placement)?,
         AssetType::Czml => {
             return Err(AssetFailure::Server(
                 "CZML assets are served as uploaded, not tiled".to_string(),

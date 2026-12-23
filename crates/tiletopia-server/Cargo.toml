@@ -42,6 +42,9 @@ image = { workspace = true }
 memmap2 = { workspace = true }
 rmcp = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+bytemuck = { workspace = true }
+rayon = { workspace = true }
+netcdf-reader = { workspace = true }
 rand = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
@@ -63,7 +66,7 @@ las = { workspace = true, features = ["laz"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 kamadak-exif = "0.6"
 tempfile = "3"
-fs4 = { version = "1.1", default-features = false }
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 martin-core = { workspace = true, optional = true }
 martin-tile-utils = { workspace = true, optional = true }
 tilejson = { workspace = true, optional = true }
@@ -89,6 +92,8 @@ flate2 = "1"
 brotli = "8"
 gltf = { workspace = true }
 ktx2 = { workspace = true }
+# netcdf-reader pins the netcdf-core version this has to match
+netcdf-writer = "=0.13.0"
 # martin-core builds pmtiles without its write feature, so the writer that
 # builds the test fixtures is not reachable without this
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }

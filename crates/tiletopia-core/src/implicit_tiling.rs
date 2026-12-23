@@ -1,268 +1,82 @@
-//! Implicit tiling (3D Tiles Next) — subtree-based tiling for massive datasets.
-//!
-//! Implements the 3D Tiles 1.1 implicit tiling extension with octree/quadtree
-//! subtree files for efficient traversal of billion-point datasets.
+const SUBTREE_MAGIC: &[u8; 4] = b"subt";
+const SUBTREE_VERSION: u32 = 1;
+const SUBTREE_ALIGNMENT: usize = 8;
 
-use serde::{Deserialize, Serialize};
-use std::io;
-
-/// Subtree availability bitstream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Availability {
-    /// Bitvector: 1 = available, 0 = not available.
-    pub bitstream: Vec<u8>,
-    /// Number of valid bits.
-    pub available_count: u32,
+pub struct OctreeAvailability {
+    level_count: u32,
+    bits: Vec<u8>,
+    available_count: usize,
 }
 
-/// Implicit tiling subdivision scheme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum SubdivisionScheme {
-    Octree,
-    Quadtree,
-}
-
-/// Implicit tiling configuration in tileset.json.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImplicitTiling {
-    pub subdivision_scheme: SubdivisionScheme,
-    pub subtree_levels: u32,
-    pub available_levels: u32,
-    pub subtrees: SubtreeRef,
-}
-
-/// Reference to subtree files.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubtreeRef {
-    pub uri: String,
-}
-
-/// A subtree file containing availability information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Subtree {
-    pub tile_availability: Availability,
-    pub content_availability: Availability,
-    pub child_subtree_availability: Availability,
-}
-
-/// Morton code (Z-order curve) for spatial indexing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MortonCode(pub u64);
-
-impl MortonCode {
-    /// Encode 3D coordinates (each 0..2^21) into a 64-bit Morton code.
-    pub fn encode_3d(x: u32, y: u32, z: u32) -> Self {
-        Self(split_by_3(x as u64) | (split_by_3(y as u64) << 1) | (split_by_3(z as u64) << 2))
-    }
-
-    /// Decode a Morton code back to 3D coordinates.
-    pub fn decode_3d(self) -> (u32, u32, u32) {
-        let x = compact_by_3(self.0) as u32;
-        let y = compact_by_3(self.0 >> 1) as u32;
-        let z = compact_by_3(self.0 >> 2) as u32;
-        (x, y, z)
-    }
-
-    /// Get the Morton code for a child node at given octant (0-7).
-    pub fn child(self, octant: u8) -> Self {
-        Self((self.0 << 3) | octant as u64)
-    }
-
-    /// Get the parent Morton code.
-    pub fn parent(self) -> Self {
-        Self(self.0 >> 3)
-    }
-
-    /// Get the level of this node (root = 0).
-    pub fn level(self) -> u32 {
-        if self.0 == 0 {
-            return 0;
-        }
-        ((64 - self.0.leading_zeros()) / 3).saturating_sub(0)
-    }
-}
-
-fn split_by_3(mut x: u64) -> u64 {
-    x &= 0x1fffff; // 21 bits
-    x = (x | (x << 32)) & 0x1f00000000ffff;
-    x = (x | (x << 16)) & 0x1f0000ff0000ff;
-    x = (x | (x << 8)) & 0x100f00f00f00f00f;
-    x = (x | (x << 4)) & 0x10c30c30c30c30c3;
-    x = (x | (x << 2)) & 0x1249249249249249;
-    x
-}
-
-fn compact_by_3(mut x: u64) -> u64 {
-    x &= 0x1249249249249249;
-    x = (x | (x >> 2)) & 0x10c30c30c30c30c3;
-    x = (x | (x >> 4)) & 0x100f00f00f00f00f;
-    x = (x | (x >> 8)) & 0x1f0000ff0000ff;
-    x = (x | (x >> 16)) & 0x1f00000000ffff;
-    x = (x | (x >> 32)) & 0x1fffff;
-    x
-}
-
-/// Builder for implicit tilesets.
-pub struct ImplicitTilesetBuilder {
-    subdivision: SubdivisionScheme,
-    subtree_levels: u32,
-    max_levels: u32,
-    /// Points per cell threshold for subdivision.
-    points_threshold: usize,
-}
-
-impl ImplicitTilesetBuilder {
-    pub fn new(subdivision: SubdivisionScheme, subtree_levels: u32, max_levels: u32) -> Self {
+impl OctreeAvailability {
+    pub fn new(level_count: u32) -> Self {
         Self {
-            subdivision,
-            subtree_levels,
-            max_levels,
-            points_threshold: 10000,
+            level_count,
+            bits: vec![0; first_index_of_level(level_count).div_ceil(8)],
+            available_count: 0,
         }
     }
 
-    pub fn with_points_threshold(mut self, threshold: usize) -> Self {
-        self.points_threshold = threshold;
-        self
+    pub fn mark_available(&mut self, level: u32, [x, y, z]: [u32; 3]) {
+        let index = first_index_of_level(level) + morton_index(x, y, z) as usize;
+        let (byte, bit) = (index / 8, 1 << (index % 8));
+        assert!(self.bits[byte] & bit == 0, "tile marked twice");
+        self.bits[byte] |= bit;
+        self.available_count += 1;
     }
 
-    /// Build implicit tiling structure from point positions.
-    /// Returns the tileset implicit tiling config and subtree files.
-    pub fn build(&self, points: &[[f64; 3]]) -> (ImplicitTiling, Vec<(String, Subtree)>) {
-        // Compute bounding box
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-        for p in points {
-            for i in 0..3 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
-        }
+    pub fn available_count(&self) -> usize {
+        self.available_count
+    }
 
-        let extent = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-        let max_extent = extent[0].max(extent[1]).max(extent[2]);
+    pub fn to_subtree(&self) -> Vec<u8> {
+        let mut json = serde_json::to_vec(&serde_json::json!({
+            "buffers": [{ "byteLength": self.bits.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": self.bits.len() }],
+            "tileAvailability": { "bitstream": 0, "availableCount": self.available_count },
+            "contentAvailability": [{ "bitstream": 0, "availableCount": self.available_count }],
+            "childSubtreeAvailability": { "constant": 0 },
+        }))
+        .expect("a JSON value serialises");
+        json.resize(json.len().next_multiple_of(SUBTREE_ALIGNMENT), b' ');
+        let mut binary = self.bits.clone();
+        binary.resize(binary.len().next_multiple_of(SUBTREE_ALIGNMENT), 0);
 
-        // Quantize points to grid
-        let grid_size = 1u32 << self.max_levels;
-        let scale = (grid_size as f64 - 1.0) / max_extent;
+        let mut subtree = Vec::with_capacity(24 + json.len() + binary.len());
+        subtree.extend_from_slice(SUBTREE_MAGIC);
+        subtree.extend_from_slice(&SUBTREE_VERSION.to_le_bytes());
+        subtree.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        subtree.extend_from_slice(&(binary.len() as u64).to_le_bytes());
+        subtree.extend_from_slice(&json);
+        subtree.extend_from_slice(&binary);
+        subtree
+    }
 
-        let quantized: Vec<(u32, u32, u32)> = points
-            .iter()
-            .map(|p| {
-                (
-                    ((p[0] - min[0]) * scale) as u32,
-                    ((p[1] - min[1]) * scale) as u32,
-                    ((p[2] - min[2]) * scale) as u32,
-                )
-            })
-            .collect();
-
-        // Build availability for subtree levels
-        let nodes_per_subtree = nodes_in_subtree(self.subtree_levels, &self.subdivision);
-        let mut tile_bits = vec![0u8; nodes_per_subtree.div_ceil(8)];
-        let mut content_bits = vec![0u8; nodes_per_subtree.div_ceil(8)];
-
-        // Count points per node at each level
-        for level in 0..self.subtree_levels {
-            let shift = self.max_levels - level - 1;
-            let mut cells: std::collections::HashSet<(u32, u32, u32)> =
-                std::collections::HashSet::new();
-            for &(x, y, z) in &quantized {
-                cells.insert((x >> shift, y >> shift, z >> shift));
-            }
-            for (cx, cy, cz) in cells {
-                let node_idx = node_index_in_subtree(level, cx, cy, cz, &self.subdivision);
-                if node_idx < nodes_per_subtree {
-                    set_bit(&mut tile_bits, node_idx);
-                    set_bit(&mut content_bits, node_idx);
-                }
-            }
-        }
-
-        let available_count = tile_bits.iter().map(|b| b.count_ones()).sum::<u32>();
-
-        let subtree = Subtree {
-            tile_availability: Availability {
-                bitstream: tile_bits,
-                available_count,
-            },
-            content_availability: Availability {
-                bitstream: content_bits.clone(),
-                available_count,
-            },
-            child_subtree_availability: Availability {
-                bitstream: vec![0xFF; nodes_per_subtree.div_ceil(8)], // all children available
-                available_count: nodes_per_subtree as u32,
-            },
-        };
-
-        let tiling = ImplicitTiling {
-            subdivision_scheme: self.subdivision,
-            subtree_levels: self.subtree_levels,
-            available_levels: self.max_levels,
-            subtrees: SubtreeRef {
-                uri: "subtrees/{level}/{x}/{y}/{z}.subtree".to_string(),
-            },
-        };
-
-        (tiling, vec![("0/0/0/0.subtree".to_string(), subtree)])
+    pub fn implicit_tiling(&self, subtree_uri: &str) -> serde_json::Value {
+        serde_json::json!({
+            "subdivisionScheme": "OCTREE",
+            "subtreeLevels": self.level_count,
+            "availableLevels": self.level_count,
+            "subtrees": { "uri": subtree_uri },
+        })
     }
 }
 
-/// Serialize a subtree to binary (.subtree format).
-pub fn serialize_subtree(subtree: &Subtree) -> io::Result<Vec<u8>> {
-    let json = serde_json::to_vec(subtree).map_err(io::Error::other)?;
-    // In production, this would use the binary subtree format with buffers
-    // For now, JSON is valid per spec (JSON subtrees are allowed)
-    Ok(json)
+fn first_index_of_level(level: u32) -> usize {
+    (8usize.pow(level) - 1) / 7
 }
 
-fn nodes_in_subtree(levels: u32, scheme: &SubdivisionScheme) -> usize {
-    let branching = match scheme {
-        SubdivisionScheme::Octree => 8usize,
-        SubdivisionScheme::Quadtree => 4usize,
-    };
-    // Total nodes = sum of branching^i for i in 0..levels
-    (0..levels).map(|i| branching.pow(i)).sum()
+fn morton_index(x: u32, y: u32, z: u32) -> u64 {
+    split_by_3(x) | (split_by_3(y) << 1) | (split_by_3(z) << 2)
 }
 
-fn node_index_in_subtree(level: u32, x: u32, y: u32, z: u32, scheme: &SubdivisionScheme) -> usize {
-    let branching = match scheme {
-        SubdivisionScheme::Octree => 8usize,
-        SubdivisionScheme::Quadtree => 4usize,
-    };
-    // Offset for this level
-    let level_offset: usize = (0..level).map(|i| branching.pow(i)).sum();
-    // Index within level (Morton order)
-    let within_level = match scheme {
-        SubdivisionScheme::Octree => MortonCode::encode_3d(x, y, z).0 as usize,
-        SubdivisionScheme::Quadtree => (interleave_2d(x, y)) as usize,
-    };
-    let max_in_level = branching.pow(level);
-    level_offset + (within_level % max_in_level)
-}
-
-fn interleave_2d(x: u32, y: u32) -> u64 {
-    let mut x = x as u64;
-    let mut y = y as u64;
-    x = (x | (x << 16)) & 0x0000FFFF0000FFFF;
-    x = (x | (x << 8)) & 0x00FF00FF00FF00FF;
-    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F;
-    x = (x | (x << 2)) & 0x3333333333333333;
-    x = (x | (x << 1)) & 0x5555555555555555;
-    y = (y | (y << 16)) & 0x0000FFFF0000FFFF;
-    y = (y | (y << 8)) & 0x00FF00FF00FF00FF;
-    y = (y | (y << 4)) & 0x0F0F0F0F0F0F0F0F;
-    y = (y | (y << 2)) & 0x3333333333333333;
-    y = (y | (y << 1)) & 0x5555555555555555;
-    x | (y << 1)
-}
-
-fn set_bit(bits: &mut [u8], index: usize) {
-    bits[index / 8] |= 1 << (index % 8);
+fn split_by_3(coordinate: u32) -> u64 {
+    let mut bits = u64::from(coordinate) & 0x1fffff;
+    bits = (bits | (bits << 32)) & 0x1f00000000ffff;
+    bits = (bits | (bits << 16)) & 0x1f0000ff0000ff;
+    bits = (bits | (bits << 8)) & 0x100f00f00f00f00f;
+    bits = (bits | (bits << 4)) & 0x10c30c30c30c30c3;
+    (bits | (bits << 2)) & 0x1249249249249249
 }
 
 #[cfg(test)]
@@ -270,59 +84,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_morton_encode_decode() {
-        let code = MortonCode::encode_3d(5, 3, 7);
-        let (x, y, z) = code.decode_3d();
-        assert_eq!((x, y, z), (5, 3, 7));
-    }
+    fn a_subtree_has_the_binary_layout_and_bit_order_of_3d_tiles_1_1() {
+        let mut availability = OctreeAvailability::new(3);
+        availability.mark_available(0, [0, 0, 0]);
+        availability.mark_available(1, [1, 0, 1]);
+        availability.mark_available(2, [3, 0, 2]);
 
-    #[test]
-    fn test_morton_parent_child() {
-        let root = MortonCode(1);
-        let child = root.child(3);
-        assert_eq!(child.parent(), root);
-    }
+        let subtree = availability.to_subtree();
+        let length_at =
+            |offset: usize| u64::from_le_bytes(subtree[offset..offset + 8].try_into().unwrap());
+        let (json_length, binary_length) = (length_at(8) as usize, length_at(16) as usize);
+        assert_eq!(&subtree[..4], b"subt");
+        assert_eq!(subtree[4..8], 1u32.to_le_bytes());
+        assert_eq!((json_length % 8, binary_length % 8), (0, 0));
+        assert_eq!(subtree.len(), 24 + json_length + binary_length);
 
-    #[test]
-    fn test_build_implicit_tileset() {
-        let points: Vec<[f64; 3]> = (0..1000)
-            .map(|i| [(i % 10) as f64, ((i / 10) % 10) as f64, (i / 100) as f64])
+        let json: serde_json::Value =
+            serde_json::from_slice(&subtree[24..24 + json_length]).unwrap();
+        assert_eq!(json["tileAvailability"]["availableCount"], 3);
+        let bits = &subtree[24 + json_length..];
+        let set: Vec<usize> = (0..73)
+            .filter(|bit| bits[bit / 8] >> (bit % 8) & 1 == 1)
             .collect();
-        let builder = ImplicitTilesetBuilder::new(SubdivisionScheme::Octree, 3, 5);
-        let (tiling, subtrees) = builder.build(&points);
-        assert_eq!(tiling.subdivision_scheme, SubdivisionScheme::Octree);
-        assert_eq!(tiling.subtree_levels, 3);
-        assert!(!subtrees.is_empty());
-        assert!(subtrees[0].1.tile_availability.available_count > 0);
-    }
-
-    #[test]
-    fn test_serialize_subtree() {
-        let subtree = Subtree {
-            tile_availability: Availability {
-                bitstream: vec![0xFF, 0x0F],
-                available_count: 12,
-            },
-            content_availability: Availability {
-                bitstream: vec![0xFF, 0x0F],
-                available_count: 12,
-            },
-            child_subtree_availability: Availability {
-                bitstream: vec![0xFF],
-                available_count: 8,
-            },
-        };
-        let data = serialize_subtree(&subtree).unwrap();
-        assert!(!data.is_empty());
-        // Should be valid JSON
-        let _parsed: Subtree = serde_json::from_slice(&data).unwrap();
-    }
-
-    #[test]
-    fn test_nodes_in_subtree() {
-        // Octree with 3 levels: 1 + 8 + 64 = 73
-        assert_eq!(nodes_in_subtree(3, &SubdivisionScheme::Octree), 73);
-        // Quadtree with 3 levels: 1 + 4 + 16 = 21
-        assert_eq!(nodes_in_subtree(3, &SubdivisionScheme::Quadtree), 21);
+        // level 1 starts at bit 1 and level 2 at bit 9, x is the lowest of each three morton bits
+        assert_eq!(set, [0, 1 + 0b101, 9 + 0b101_001]);
     }
 }

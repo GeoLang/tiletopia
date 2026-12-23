@@ -2772,6 +2772,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdf5-writer"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7545adf9836e914f56a9f619e6ac32eeaf145811a9dbcd5a4b47c4448852721c"
+dependencies = [
+ "flate2",
+ "hdf5-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "heapless"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4527,6 +4538,17 @@ dependencies = [
  "hdf5-reader",
  "memmap2 0.9.12",
  "ndarray",
+ "netcdf-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "netcdf-writer"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c31a66fc5423c82a6469752a14b3292ecac26362a31751d27557346b5785b62"
+dependencies = [
+ "hdf5-writer",
  "netcdf-core",
  "thiserror 2.0.21",
 ]
@@ -7368,6 +7390,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "brotli 8.0.4",
+ "bytemuck",
  "bytes",
  "chrono",
  "cron",
@@ -7393,6 +7416,8 @@ dependencies = [
  "martin-core",
  "martin-tile-utils",
  "memmap2 0.9.12",
+ "netcdf-reader",
+ "netcdf-writer",
  "object_store",
  "percent-encoding",
  "platform-auth",
@@ -7403,6 +7428,7 @@ dependencies = [
  "projicio-core",
  "quick-xml 0.41.0",
  "rand 0.9.5",
+ "rayon",
  "reqwest",
  "rmcp",
  "serde",

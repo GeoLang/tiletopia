@@ -73,6 +73,55 @@ The job reads the PLY a record at a time and holds 27 bytes a splat at degree 0,
 
 CesiumJS 1.147 drew a capture of 60,000 splats on 2026-12-16 through `Cesium3DTileset.fromIonAssetId` with no options, and the tests decode the tiles written here. It needs WebGL 2 and `ThirdParty/wasm_splats_bg.wasm` from the Cesium build. A client without the SPZ extension cannot load them, since the tiles carry no uncompressed copy. The SPZ extension draft asks for left, up, front packing. These tiles hold the capture's own z up axes with a node matrix that turns them y up, as Cesium ion's splat tiles do, and CesiumJS 1.147 unpacks SPZ with no axis conversion. A decoder that converts from left, up, front negates the stored x and z.
 
+### Voxels
+
+A netCDF upload (`.nc`, `.nc4`, classic or netCDF-4) becomes a 3D Tiles 1.1 voxel tileset with implicit octree tiling. Each tile is a GLB with `EXT_primitive_voxels`, and its values are `FLOAT32` properties through `EXT_structural_metadata`. The asset's `asset_type` is `voxels`.
+
+A variable is tiled when it has longitude and latitude, or `x` and `y` in metres, as one-dimensional coordinate variables, and a vertical axis of two or more levels. It may also have a time axis. The axes can be in any order. The vertical axis is one of:
+
+- a height or depth in metres, kilometres, centimetres or feet. It runs down when `positive` is `down`, or when it has no `positive` and is named depth
+- a pressure, when the file has a geopotential or geopotential height on the same levels. Each column of cells then gets heights of its own, and the geopotential is left out of the tileset
+
+A file without either answers 400 with the reason, and so do sigma and model levels, curvilinear grids, and variables that are only in netCDF-4 groups. Chunks over 128 MiB, and filters other than deflate, shuffle and Fletcher-32, are refused.
+
+| Field of `POST /api/v1/assets` | Meaning |
+|---|---|
+| `voxel_variables` | Comma separated variable names, up to 8, all on one grid. Without it every variable on the largest grid is tiled, and a grid with more than 8 answers 400 naming them |
+| `time_step` | The time step to tile, counted from 0, which is the default. `metadata.properties.time` in the tileset has its time as the file writes it |
+| `longitude`, `latitude` | The place of the center of a grid in metres that names no CRS, with `x` east and `y` north |
+| `crs` | An EPSG code for a grid in metres that names no CRS. A `grid_mapping` in the file is used before it |
+
+A tileset has one time step, because CesiumJS 1.148.1 rejects every other keyframe of a 3D Tiles voxel provider. Upload the file once per step to show several.
+
+A grid in longitude and latitude makes a `region`. A grid in metres makes a `box` while the corners of a flat box are within one voxel's height of the curved earth, and otherwise a `region` on longitudes and latitudes with cells of the same size. Heights are used as heights above the WGS 84 ellipsoid, without a geoid correction.
+
+Each voxel has the value of the source cell its center is in, never a mix of two. An octree has the same power of two of tiles on every axis, so the voxel count along an axis can be a few percent over the source's. A grid around the whole earth starts at 180 degrees west, half a cell off a source with a cell centered there. Uneven levels are resampled to even heights: as many slices as the thinnest level needs, 4 times that on pressure levels, and 512 at most. A level thinner than a slice can then be missed, such as the 5 m levels at the top of a 5,500 m ocean. Coarser tiles average the values of their 8 children and skip missing ones.
+
+A missing value is `9.969209968386869e36`, `NC_FILL_FLOAT`, and is `noData` in the schema and the tiles. CesiumJS 1.148.1 draws it like any other value, so give the primitive a shader that hides it. `NAME` is a key of `schema.classes.voxel.properties`, the variable's name with other characters than letters and digits turned into `_`:
+
+```js
+const provider = await Cesium.Cesium3DTilesVoxelProvider.fromUrl(await Cesium.IonResource.fromAssetId(id))
+const voxels = viewer.scene.primitives.add(new Cesium.VoxelPrimitive({
+  provider,
+  customShader: new Cesium.CustomShader({
+    fragmentShaderText: `void fragmentMain(FragmentInput fsInput, inout czm_modelMaterial material) {
+      float low = fsInput.metadataStatistics.NAME.min;
+      float high = fsInput.metadataStatistics.NAME.max;
+      float value = fsInput.metadata.NAME;
+      material.diffuse = vec3((value - low) / (high - low));
+      material.alpha = value > high ? 0.0 : 1.0;
+    }`,
+  }),
+}))
+voxels.nearestSampling = true
+```
+
+`Cesium3DTileset` does not load voxels, and the extensions are drafts. `nearestSampling` keeps the shader from mixing values with missing ones. Tiles carry no `padding`, because CesiumJS 1.147 and 1.148.1 report the wrong `orientedBoundingBox` for a picked cell of a padded tile, and linear sampling shows the seams between tiles. Tiles with no value are not written, and CesiumJS raises `tileFailed` for each one it asks for.
+
+One upload is at most 1,073,741,824 values, counted as voxels of the finest level times variables, and 33,554,432 voxels on one level. The job works in scratch files in the asset's directory, up to 4.6 GiB that are deleted at the end, and reads the source in blocks of 4,194,304 cells.
+
+In Ion's upload flow the `sourceType` is `NETCDF` with type `3DTILES`. Ion's REST description does not name one for its voxel tiler, so the name is this server's. `position` and `inputCrs` do what `longitude`, `latitude` and `crs` do above. The first time step is tiled.
+
 ### Photo sets
 
 `POST /api/v1/assets` with a `.zip` of geotagged JPEG photos runs [OpenDroneMap](https://github.com/OpenDroneMap/ODM) on them through a [NodeODM](https://github.com/OpenDroneMap/NodeODM) server and tiles the textured mesh it writes. This server does no reconstruction of its own, so `TILETOPIA_NODEODM_URL` has to name a node:
@@ -177,7 +226,7 @@ Storage is the local filesystem.
 
 Ion's upload flow runs against this server:
 
-- `POST /v1/assets` (editor) takes `name`, `description`, `type` and `options.sourceType`, and answers 200 with `assetMetadata`, `uploadLocation` and `onComplete`. `3DTILES` takes `POINT_CLOUD`, `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD`, `CITYGML`, `KML`, `VECTOR_DATA` and `GEOJSON`. `IMAGERY` takes `RASTER_IMAGERY` and `TERRAIN` takes `RASTER_TERRAIN`
+- `POST /v1/assets` (editor) takes `name`, `description`, `type` and `options.sourceType`, and answers 200 with `assetMetadata`, `uploadLocation` and `onComplete`. `3DTILES` takes `POINT_CLOUD`, `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD`, `CITYGML`, `KML`, `VECTOR_DATA`, `GEOJSON` and `NETCDF`. `IMAGERY` takes `RASTER_IMAGERY` and `TERRAIN` takes `RASTER_TERRAIN`
 - Options this server does not apply answer 400 instead of being dropped, and so do `from` and a non-empty `attribution`. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs` and `position` on point clouds
 - A mesh other than an IFC needs `position`. Without it the tiling job fails and the asset goes to `ERROR`
 - `POINT_CLOUD` applies `position` to a Gaussian splat PLY only. A splat PLY without it, and any other point cloud with it, answers 400 at `uploadComplete`
@@ -305,7 +354,6 @@ These exist in the code or answer on a route, and do not do what their names say
 
 | Subsystem | State |
 |-----------|-------|
-| Implicit tiling | `tiletopia_core::implicit_tiling` has no caller. Tilesets are written with explicit children |
 | DXF solids | A DXF upload with a known unit answers 201 whatever entities it holds. Its job fails on 3DSOLID, BODY or REGION, and skips 2D entities extruded by a thickness |
 | Global terrain below level 7 | `/api/v1/terrain/global/` answers levels 0 to 6 with the geoid surface and no relief, unless `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` names one global DEM |
 
@@ -917,7 +965,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Point cloud, mesh and CAD inputs | LAS, LAZ, E57, PLY, glTF, GLB, OBJ, FBX, DAE, DXF, CityGML, IFC | LAS, LAZ, PLY, glTF, GLB, OBJ, FBX, DAE, CityGML, IFC, RVT, DWG, DXF, DGN |
 | Vector inputs | GeoJSON, TopoJSON, GeoPackage, KML, through mago-3d-tiler. CZML hosted as uploaded | GeoJSON, TopoJSON, KML, KMZ, Shapefile, geodatabase. KML, CZML and GeoJSON can be hosted as uploaded |
 | Raster and terrain inputs | GeoTIFF, COG, JPEG, PNG and JPEG 2000 as imagery. GeoTIFF, DTED, HGT and USGS DEM as terrain | GeoTIFF, JPEG, PNG, Erdas Imagine, Arc/Info ASCII grid, FLT, DTED, USGS DEM, terraindb |
-| NetCDF | Not taken | Tiled to 3D Tiles |
+| NetCDF voxels | A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables | Tiled to 3D Tiles |
 | Gaussian splats | 3DGS PLY upload, tiled to SPZ glTF with coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
 | Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
 | Tile compression | meshopt or Draco on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |

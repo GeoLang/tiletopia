@@ -9,7 +9,8 @@ Tiletopia has **real, working** code for:
 - HTTP tile server (Axum) with JWT auth, multipart upload
 - Local filesystem tile store
 - CesiumJS/deck.gl/MapLibre web viewer with asset management
-- meshopt simplification for mesh LODs, meshopt or Draco geometry compression and KTX2 textures on mesh tiles. `implicit_tiling` compiles but nothing in the tiling pipeline calls it
+- meshopt simplification for mesh LODs, meshopt or Draco geometry compression and KTX2 textures on mesh tiles
+- Voxel tiling (netCDF → octree → `EXT_primitive_voxels` .glb)
 - Gaussian splat tiling (3DGS PLY → octree with coarser levels → SPZ-compressed `KHR_gaussian_splatting` .glb)
 - CLI: `tile`, `serve`, `info`, `validate`, `set-role`, `edge`
 

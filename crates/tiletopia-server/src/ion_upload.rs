@@ -28,6 +28,7 @@ use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
+use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, model_versions, upload};
 
@@ -66,7 +67,7 @@ struct IonSource {
     options: &'static [&'static str],
 }
 
-static ION_SOURCES: [IonSource; 10] = [
+static ION_SOURCES: [IonSource; 11] = [
     IonSource {
         source_type: "POINT_CLOUD",
         ion_type: "3DTILES",
@@ -123,6 +124,14 @@ static ION_SOURCES: [IonSource; 10] = [
         asset_type: AssetType::Vector,
         extensions: &["geojson"],
         options: &[],
+    },
+    // ion's REST description names no sourceType for its voxel tiler
+    IonSource {
+        source_type: "NETCDF",
+        ion_type: "3DTILES",
+        asset_type: AssetType::Voxels,
+        extensions: VOXEL_EXTENSIONS,
+        options: &["inputCrs", "position"],
     },
     IonSource {
         source_type: "RASTER_IMAGERY",
@@ -729,6 +738,10 @@ fn check_main_file(
             ))
         })?;
     }
+    if source.asset_type == AssetType::Voxels {
+        return check_file(main_path, &VoxelOptions::default(), placement)
+            .map_err(AssetFailure::UploadedData);
+    }
     if source.asset_type != AssetType::PointCloud {
         return Ok(());
     }
@@ -1023,6 +1036,7 @@ mod tests {
             ("RASTER_IMAGERY", "ortho.jp2"),
             ("BIM_CAD", "plan.dxf"),
             ("VECTOR_DATA", "roads.topojson"),
+            ("NETCDF", "ocean.nc"),
         ] {
             let paths = [PathBuf::from(file)];
             assert_eq!(

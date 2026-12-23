@@ -26,6 +26,7 @@ use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
 use crate::scratch_files::UploadDir;
+use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 use tiletopia_core::mesh_tiler::TextureCompression;
@@ -33,7 +34,7 @@ use tiletopia_ingest::dxf_reader::DrawingUnit;
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, tif, tiff, hgt, dt0, dt1, dt2, \
-     gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, topojson, gpkg, kml, gml, czml, jpg, jpeg, png, jp2, j2k, zip";
+     gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, topojson, gpkg, kml, gml, czml, jpg, jpeg, png, jp2, j2k, nc, nc4, zip";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
 /// Axum's own default is 2 MB, which is smaller than most of what either takes.
@@ -214,6 +215,7 @@ async fn store_upload(
         photogrammetry_preset,
         base_asset_id,
         carries_ids,
+        voxel_options,
     } = fields;
 
     let base_asset = match &base_asset_id {
@@ -287,6 +289,12 @@ async fn store_upload(
             "{asset_name}: ids applies to ifc and ifczip uploads"
         )));
     }
+    let is_voxels = detected_type == AssetType::Voxels;
+    if !voxel_options.is_default() && !is_voxels {
+        return Err(bad_request(format!(
+            "{asset_name}: voxel_variables and time_step apply to nc and nc4 uploads"
+        )));
+    }
     if units.is_some() && extension != "dxf" {
         return Err(bad_request(format!(
             "{asset_name}: units applies to dxf uploads"
@@ -321,6 +329,25 @@ async fn store_upload(
         .await
         .expect("DXF unit check task panicked");
         checked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
+    }
+
+    let placement = ModelPlacement {
+        longitude,
+        latitude,
+        crs,
+        units: units.map(|unit| unit.name.to_string()),
+    };
+    if is_voxels {
+        voxel_options
+            .write(upload_dir.path())
+            .map_err(|_| server_error("could not store the voxel options"))?;
+        let (netcdf_path, placement) = (input_path.clone(), placement.clone());
+        tokio::task::spawn_blocking(move || {
+            voxels::check_file(&netcdf_path, &voxel_options, &placement)
+        })
+        .await
+        .expect("netCDF check task panicked")
+        .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
     let PreparedUpload {
@@ -375,12 +402,6 @@ async fn store_upload(
     }
 
     let job_id = if tiles_on_upload(&asset.asset_type) {
-        let placement = ModelPlacement {
-            longitude,
-            latitude,
-            crs,
-            units: units.map(|unit| unit.name.to_string()),
-        };
         let job = state
             .job_queue
             .submit(
@@ -460,6 +481,7 @@ struct UploadFields {
     photogrammetry_preset: Option<PhotogrammetryPreset>,
     base_asset_id: Option<String>,
     carries_ids: bool,
+    voxel_options: VoxelOptions,
 }
 
 async fn read_fields(
@@ -481,6 +503,7 @@ async fn read_fields(
         photogrammetry_preset: None,
         base_asset_id: None,
         carries_ids: false,
+        voxel_options: VoxelOptions::default(),
     };
 
     while let Some(mut field) = multipart.next_field().await? {
@@ -535,6 +558,20 @@ async fn read_fields(
             "base_asset_id" => {
                 fields.base_asset_id =
                     Some(read_text_field(&mut field, "base_asset_id", MAX_TEXT_FIELD_BYTES).await?);
+            }
+            "voxel_variables" => {
+                let text =
+                    read_text_field(&mut field, "voxel_variables", MAX_TEXT_FIELD_BYTES).await?;
+                let names = text.split(',').map(|name| name.trim().to_string());
+                fields.voxel_options.variables = Some(names.collect());
+            }
+            "time_step" => {
+                let text = read_text_field(&mut field, "time_step", MAX_TEXT_FIELD_BYTES).await?;
+                fields.voxel_options.time_step = text.trim().parse().map_err(|_| {
+                    bad_request(format!(
+                        "time_step {text}: expected a number counted from 0"
+                    ))
+                })?;
             }
             "photogrammetry_preset" => {
                 let text =
@@ -731,7 +768,11 @@ async fn read_degrees(
 pub(crate) fn tiles_on_upload(asset_type: &AssetType) -> bool {
     matches!(
         asset_type,
-        AssetType::PointCloud | AssetType::Model | AssetType::Vector | AssetType::Terrain
+        AssetType::PointCloud
+            | AssetType::Model
+            | AssetType::Vector
+            | AssetType::Terrain
+            | AssetType::Voxels
     )
 }
 
@@ -746,6 +787,7 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
         "geojson" | "topojson" | "gpkg" | "kml" | "gml" => Some(AssetType::Vector),
         "jpg" | "jpeg" | "png" | "jp2" | "j2k" => Some(AssetType::Imagery),
         "czml" => Some(AssetType::Czml),
+        _ if voxels::VOXEL_EXTENSIONS.contains(&ext.as_str()) => Some(AssetType::Voxels),
         _ => None,
     }
 }
@@ -983,6 +1025,12 @@ mod tests {
             );
         }
         assert_eq!(detect_asset_type("a.czml"), Some(AssetType::Czml));
+        for ext in ["nc", "nc4"] {
+            assert_eq!(
+                detect_asset_type(&format!("a.{ext}")),
+                Some(AssetType::Voxels)
+            );
+        }
     }
 
     #[test]
@@ -1049,6 +1097,7 @@ mod tests {
         assert!(tiles_on_upload(&AssetType::Model));
         assert!(tiles_on_upload(&AssetType::Vector));
         assert!(tiles_on_upload(&AssetType::Terrain));
+        assert!(tiles_on_upload(&AssetType::Voxels));
         assert!(!tiles_on_upload(&AssetType::Imagery));
         assert!(!tiles_on_upload(&AssetType::Czml));
     }

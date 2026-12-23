@@ -52,6 +52,7 @@ pub mod mail;
 pub mod map_tiles;
 mod mcp;
 pub mod model_versions;
+mod netcdf_grid;
 pub mod offline_export;
 pub mod oidc;
 pub mod organizations;
@@ -82,6 +83,7 @@ pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
 pub mod users;
+mod voxels;
 pub mod webhooks;
 pub mod world_imagery;
 pub(crate) mod zip_unpack;
@@ -226,6 +228,7 @@ pub enum AssetType {
     Imagery,
     Vector,
     Czml,
+    Voxels,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
