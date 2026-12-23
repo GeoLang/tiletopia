@@ -5,7 +5,7 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::{
     Extension,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{Extensions, HeaderMap, Method, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
@@ -15,6 +15,7 @@ use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
@@ -670,6 +671,49 @@ pub async fn update_me(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserNamesQuery {
+    pub ids: String,
+}
+
+fn name_without_email(user: &User) -> Option<&str> {
+    let name = user.name.trim();
+    // signup and PUT /api/v1/users/me store any text as the name, an email address included
+    let shows_email = name.contains('@') || name.eq_ignore_ascii_case(user.email.trim());
+    (!name.is_empty() && !shows_email).then_some(name)
+}
+
+pub const MAX_USER_NAMES_PER_REQUEST: usize = 100;
+
+pub async fn get_user_names(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<UserNamesQuery>,
+) -> Result<Json<BTreeMap<Uuid, String>>, AccountError> {
+    claims_from_headers(&headers)?;
+    let ids: Vec<&str> = query.ids.split(',').collect();
+    if ids.len() > MAX_USER_NAMES_PER_REQUEST {
+        return Err(AccountError::Refused(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} user ids in one request, the most is {MAX_USER_NAMES_PER_REQUEST}",
+                ids.len()
+            ),
+        ));
+    }
+    let users = state
+        .db
+        .users_with_ids(&ids)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        users
+            .iter()
+            .filter_map(|user| Some((user.id, name_without_email(user)?.to_string())))
+            .collect(),
+    ))
 }
 
 pub async fn list_orgs(

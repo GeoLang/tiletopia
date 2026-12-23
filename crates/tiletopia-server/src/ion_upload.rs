@@ -13,8 +13,10 @@ use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_ingest::crs_detect::parse_epsg_code;
 use tiletopia_ingest::dxf_reader::drawing_unit;
+use tiletopia_ingest::splat_ply_reader::is_splat_ply;
 use uuid::Uuid;
 
+use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
@@ -22,7 +24,7 @@ use crate::db::{Database, ModelPlacement};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::ion_compat::{IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
-use crate::job_queue::{MERGED_MODELS_FILE, is_splat_capture, stored_input_path};
+use crate::job_queue::{MERGED_MODELS_FILE, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::upload::{lowercase_extension, slash_separated};
@@ -556,15 +558,24 @@ pub(crate) async fn remove_dir_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-async fn fail_upload(state: &AppState, mut asset: Asset, answer: IonError) -> IonError {
-    asset.status = AssetStatus::Error;
+async fn record_failed_upload(state: &AppState, mut asset: Asset, status: AssetStatus) {
+    asset.status = status;
     if let Err(error) = state.db.update_asset(&asset).await {
         tracing::error!("setting asset {} to error failed: {error}", asset.id);
     }
     if let Err(error) = remove_dir_if_present(&state.data_dir.join(asset.id.to_string())).await {
         tracing::error!("{error}");
     }
+}
+
+async fn fail_upload(state: &AppState, asset: Asset, answer: IonError) -> IonError {
+    record_failed_upload(state, asset, AssetStatus::Error).await;
     answer
+}
+
+async fn refuse_upload(state: &AppState, asset: Asset, failure: AssetFailure) -> IonError {
+    record_failed_upload(state, asset, failure.asset_status()).await;
+    bad_request(failure.to_string())
 }
 
 fn named_files<P: AsRef<Path>>(paths: &[P]) -> String {
@@ -594,7 +605,7 @@ async fn gather_source_files(
     staged: &[StoredFile],
     staging: &Path,
     unpack_dir: &Path,
-) -> Result<SourceFiles, IonError> {
+) -> Result<SourceFiles, AssetFailure> {
     if let [staged_file] = staged
         && is_zip_archive(&staged_file.path)
     {
@@ -608,7 +619,7 @@ async fn gather_source_files(
         let unpacked = tokio::task::spawn_blocking(move || unpack_zip(&zip_path, &destination))
             .await
             .expect("zip unpacking task panicked")
-            .map_err(|reason| bad_request(format!("{zip_name}: {reason}")))?;
+            .map_err(|failure| failure.prefixed(zip_name))?;
         return Ok(SourceFiles {
             directory: unpack_dir.to_path_buf(),
             relative_paths: unpacked.relative_paths,
@@ -626,7 +637,7 @@ async fn gather_source_files(
         })
         .collect();
     if relative_paths.iter().any(|path| is_zip_archive(path)) {
-        return Err(bad_request(format!(
+        return Err(AssetFailure::UploadedData(format!(
             "{} files were uploaded ({}): a zip must be the only file of its asset",
             relative_paths.len(),
             named_files(&relative_paths)
@@ -687,7 +698,7 @@ fn main_source_files<'a>(
     Ok(main_files)
 }
 
-fn list_merged_models(directory: &Path, main_files: &[&Path]) -> Result<(), String> {
+fn list_merged_models(directory: &Path, main_files: &[&Path]) -> Result<(), AssetFailure> {
     let model_files: Vec<String> = main_files
         .iter()
         .map(|path| slash_separated(path))
@@ -695,38 +706,43 @@ fn list_merged_models(directory: &Path, main_files: &[&Path]) -> Result<(), Stri
     // create_new refuses an uploaded file of the same name
     std::fs::File::create_new(directory.join(MERGED_MODELS_FILE))
         .and_then(|file| Ok(serde_json::to_writer(file, &model_files)?))
-        .map_err(|error| format!("{MERGED_MODELS_FILE}: {error}"))
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                AssetFailure::UploadedData(format!("{MERGED_MODELS_FILE}: {error}"))
+            }
+            _ => AssetFailure::Server(format!("{MERGED_MODELS_FILE}: {error}")),
+        })
 }
 
 fn check_main_file(
     source: &IonSource,
     main_path: &Path,
     placement: &ModelPlacement,
-) -> Result<(), String> {
+) -> Result<(), AssetFailure> {
     if lowercase_extension(main_path) == "dxf" {
         drawing_unit(main_path, None).map_err(|error| {
-            format!(
+            AssetFailure::UploadedData(format!(
                 "{error}. The units field is on POST /api/v1/assets, and ion's BIM_CAD options have none"
-            )
+            ))
         })?;
     }
     if source.asset_type != AssetType::PointCloud {
         return Ok(());
     }
 
-    let is_splat = is_splat_capture(main_path)?;
+    let is_splat = is_splat_ply(main_path)?;
     let has_position = placement.longitude.is_some();
     if is_splat && !has_position {
-        return Err(
+        return Err(AssetFailure::UploadedData(
             "a Gaussian splat PLY has no georeference, so POINT_CLOUD needs options.position for one"
                 .to_string(),
-        );
+        ));
     }
     if !is_splat && has_position {
-        return Err(
+        return Err(AssetFailure::UploadedData(
             "options.position places Gaussian splat PLY files, and a point cloud is placed by its CRS"
                 .to_string(),
-        );
+        ));
     }
     Ok(())
 }
@@ -821,13 +837,13 @@ async fn finish_upload(
     let unpack_dir = asset_dir.join(UNPACK_DIR);
     let sources = match gather_source_files(&staged, &staging, &unpack_dir).await {
         Ok(sources) => sources,
-        Err(answer) => return Err(fail_upload(&state, asset, answer).await),
+        Err(failure) => return Err(refuse_upload(&state, asset, failure).await),
     };
     let main_files = match main_source_files(source, &sources.relative_paths) {
         Ok(main_files) => main_files,
         Err(reason) => {
-            let answer = bad_request(reason);
-            return Err(fail_upload(&state, asset, answer).await);
+            let failure = AssetFailure::UploadedData(reason);
+            return Err(refuse_upload(&state, asset, failure).await);
         }
     };
     let file_name = named_files(&main_files);
@@ -842,20 +858,20 @@ async fn finish_upload(
                 &checked_directory.join(main_file),
                 &checked_placement,
             )
-            .map_err(|reason| format!("{}: {reason}", slash_separated(main_file)))
+            .map_err(|failure| failure.prefixed(slash_separated(main_file)))
         })
     })
     .await
     .expect("main file check task panicked");
-    if let Err(reason) = checked {
-        return Err(fail_upload(&state, asset, bad_request(reason)).await);
+    if let Err(failure) = checked {
+        return Err(refuse_upload(&state, asset, failure).await);
     }
 
     let main_path = if let [main_file] = main_files[..] {
         sources.directory.join(main_file)
     } else {
-        if let Err(reason) = list_merged_models(&sources.directory, &main_files) {
-            return Err(fail_upload(&state, asset, bad_request(reason)).await);
+        if let Err(failure) = list_merged_models(&sources.directory, &main_files) {
+            return Err(refuse_upload(&state, asset, failure).await);
         }
         sources.directory.join(MERGED_MODELS_FILE)
     };
@@ -907,8 +923,8 @@ async fn finish_upload(
     } = match prepared {
         Ok(prepared) => prepared,
         Err(reason) => {
-            let answer = bad_request(format!("{file_name}: {reason}"));
-            return Err(fail_upload(&state, asset, answer).await);
+            let failure = AssetFailure::UploadedData(format!("{file_name}: {reason}"));
+            return Err(refuse_upload(&state, asset, failure).await);
         }
     };
 

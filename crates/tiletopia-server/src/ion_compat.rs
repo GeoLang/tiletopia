@@ -105,6 +105,7 @@ fn ion_status(status: &crate::AssetStatus, awaiting_files: bool) -> String {
         crate::AssetStatus::Uploading if awaiting_files => "AWAITING_FILES".to_string(),
         crate::AssetStatus::Uploading => "NOT_STARTED".to_string(),
         crate::AssetStatus::Error => "ERROR".to_string(),
+        crate::AssetStatus::DataError => "DATA_ERROR".to_string(),
     }
 }
 
@@ -115,7 +116,7 @@ fn percent_complete(status: &crate::AssetStatus, running_job_progress: Option<f6
             running_job_progress.map_or(0, |progress| (progress * 100.0) as u8)
         }
         crate::AssetStatus::Uploading => 0,
-        crate::AssetStatus::Error => 0,
+        crate::AssetStatus::Error | crate::AssetStatus::DataError => 0,
     }
 }
 

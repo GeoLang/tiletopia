@@ -522,7 +522,6 @@ pub(crate) async fn submit_retile_job(
         .into_iter()
         .next();
 
-    // catalog assets have a job naming a dataset url and no input directory
     let first_input = input_file(data_dir, asset_id)
         .await
         .map_err(RetileError::ReadingInput)?

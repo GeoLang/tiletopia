@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use crate::asset_failure::AssetFailure;
 use crate::elevation::JOB_BUDGET_BYTES;
 
 // arcs held as 32-byte positions are up to 5.3 times their text, and the largest feature's stitched copy as much again
@@ -113,26 +114,26 @@ enum Geometry {
     },
 }
 
-pub(crate) fn write_geojson(topojson_path: &Path, geojson_path: &Path) -> Result<(), String> {
+pub(crate) fn write_geojson(topojson_path: &Path, geojson_path: &Path) -> Result<(), AssetFailure> {
     let size = std::fs::metadata(topojson_path)
         .map_err(|e| format!("could not read the TopoJSON: {e}"))?
         .len();
     let max_size = JOB_BUDGET_BYTES / BYTES_HELD_PER_TOPOJSON_BYTE;
     if size > max_size {
-        return Err(format!(
+        return Err(AssetFailure::UploadedData(format!(
             "the TopoJSON is {size} bytes, past the {max_size} bytes a job decodes"
-        ));
+        )));
     }
     let text = std::fs::read_to_string(topojson_path)
-        .map_err(|e| format!("could not read the TopoJSON: {e}"))?;
-    let mut topology: Topology =
-        serde_json::from_str(&text).map_err(|e| format!("not a TopoJSON topology: {e}"))?;
+        .map_err(|e| AssetFailure::from(e).prefixed("could not read the TopoJSON"))?;
+    let mut topology: Topology = serde_json::from_str(&text)
+        .map_err(|e| AssetFailure::UploadedData(format!("not a TopoJSON topology: {e}")))?;
     drop(text);
     if topology.kind != "Topology" {
-        return Err(format!(
+        return Err(AssetFailure::UploadedData(format!(
             "TopoJSON type {}: the top object of a TopoJSON is a Topology",
             topology.kind
-        ));
+        )));
     }
     if let Some(transform) = &topology.transform {
         decode_quantized_arcs(&mut topology.arcs, transform);
@@ -155,7 +156,7 @@ pub(crate) fn write_geojson(topojson_path: &Path, geojson_path: &Path) -> Result
                 kind: "Feature",
                 id: member.id.as_deref(),
                 properties: member.properties.as_deref(),
-                geometry: to_geojson(member, &topology)?,
+                geometry: to_geojson(member, &topology).map_err(AssetFailure::UploadedData)?,
             };
             if written_features > 0 {
                 output.write_all(b",").map_err(write_error)?;
@@ -166,7 +167,7 @@ pub(crate) fn write_geojson(topojson_path: &Path, geojson_path: &Path) -> Result
         }
     }
     output.write_all(b"]}").map_err(write_error)?;
-    output.flush().map_err(write_error)
+    Ok(output.flush().map_err(write_error)?)
 }
 
 fn decode_quantized_arcs(arcs: &mut [Vec<Position>], transform: &Transform) {

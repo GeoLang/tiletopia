@@ -9,16 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-23: `POST /api/v1/catalog/{id}/add`. It queued a dataset URL the job queue cannot read, so every job failed.
 - 2026-12-22: breaking: the `/api/v1/plugins/registry` routes, the `plugins` table, the `plugin-dylib` feature and `tiletopia_core::plugin`. The routes stored manifests and nothing ran a plugin. The `ConfigChange` audit action, which only these routes wrote, is gone too.
+
+### Added
+
+- 2026-12-23: `GET /api/v1/users/names?ids=` answers the display names of up to 100 users to a signed-in caller. Names that show an email address are left out.
 
 ### Changed
 
+- 2026-12-23: martin-core 0.20.
+- 2026-12-23: the Ion API reports `DATA_ERROR` when the upload is invalid or unsupported, and `ERROR` for other failures. `/api/v1/assets` still answers `error` for both.
 - 2026-12-22: several glTF, OBJ, FBX, DAE, DXF or CityGML files in one Ion upload are merged into one asset, where they answered 400. An IFC must still be the only model of its asset.
 - 2026-12-22: a zip may unpack to 4 GiB whatever its own size, where 100 times its size was the limit and a raster of mostly nodata was refused. Unpacking stops when the disk has under 1 GiB free.
 - 2026-12-22: `CompleteMultipartUpload` answers before it joins the parts and sends a space every 10 seconds until it is done, where a long join sent nothing and a proxy could close the request. `uploadComplete` answers 409 while a join is unfinished.
 
 ### Fixed
 
+- 2026-12-23: `tiletopia tile` tiles a Gaussian splat PLY as splats, placed by `--longitude` and `--latitude`. It wrote the centres as black points.
+- 2026-12-23: docs: a splat re-tile keeps its longitude and latitude, the reference said it did not.
 - 2026-12-22: `uploadComplete` carries on when its client disconnects, where the asset stayed in `AWAITING_FILES` for good.
 - 2026-12-22: a `TILETOPIA_JWT_SECRET` of only whitespace is refused at startup, where 32 or more spaces were accepted.
 

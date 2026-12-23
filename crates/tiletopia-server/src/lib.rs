@@ -8,6 +8,7 @@ pub mod alignment;
 pub mod analysis;
 pub mod analysis_tiles;
 pub mod api_keys;
+mod asset_failure;
 pub mod asset_tiles;
 pub mod audit;
 pub mod auth;
@@ -154,6 +155,7 @@ pub struct Asset {
     pub id: Uuid,
     pub name: String,
     pub asset_type: AssetType,
+    #[serde(serialize_with = "serialize_without_failure_cause")]
     pub status: AssetStatus,
     #[serde(serialize_with = "crate::rfc3339::serialize")]
     pub created_at: jiff::Timestamp,
@@ -212,6 +214,25 @@ pub enum AssetStatus {
     Tiling,
     Ready,
     Error,
+    #[serde(rename = "data_error")]
+    DataError,
+}
+
+impl AssetStatus {
+    pub(crate) fn without_failure_cause(&self) -> &Self {
+        match self {
+            // clients of /api/v1 poll until the status is ready or error
+            Self::DataError => &Self::Error,
+            status => status,
+        }
+    }
+}
+
+fn serialize_without_failure_cause<S: serde::Serializer>(
+    status: &AssetStatus,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    status.without_failure_cause().serialize(serializer)
 }
 
 /// Build the Axum router.
@@ -341,6 +362,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/assets/{id}/jobs", get(list_asset_jobs))
         .route("/api/v1/jobs/{id}", get(get_job_status))
         .route("/api/v1/users/me", get(users::get_me).put(users::update_me))
+        .route("/api/v1/users/names", get(users::get_user_names))
         .merge(asset_write_routes)
         .merge(annotation_write_routes)
         .merge(realtime_routes)
@@ -369,7 +391,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(analysis_tiles::analysis_tile_routes())
         .merge(premium_routes::geostatistics_routes())
         .merge(stories_api::story_routes())
-        .merge(catalog::add_dataset_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())
         .merge(elements::element_routes())

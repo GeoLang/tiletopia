@@ -1856,6 +1856,18 @@ impl Database {
         Ok(row.map(|r| row_to_user(&r)))
     }
 
+    pub async fn users_with_ids(&self, ids: &[&str]) -> Result<Vec<User>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, email, name, password_hash, role, org_id, created_at, last_login FROM users
+             WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::json!(ids).to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.iter().map(row_to_user).collect())
+    }
+
     pub async fn update_user(&self, user: &User) -> Result<(), sqlx::Error> {
         let id = user.id.to_string();
         let role = enum_to_str(&user.role);

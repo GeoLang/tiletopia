@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AssetType;
+use crate::asset_failure::AssetFailure;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES, TASK_MEMORY_BYTES};
@@ -22,6 +23,7 @@ use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
+use tiletopia_ingest::splat_ply_reader;
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 use tiletopia_store::TileStore;
@@ -84,7 +86,7 @@ fn asset_status_follows_job(asset: &crate::Asset) -> bool {
 
 fn settled_job(
     mut job: JobRecord,
-    outcome: Result<TiledAsset, String>,
+    outcome: Result<TiledAsset, AssetFailure>,
 ) -> (JobRecord, WebhookEvent) {
     job.completed_at = Some(jiff::Timestamp::now());
     match outcome {
@@ -97,13 +99,16 @@ fn settled_job(
         }
         Err(error) => {
             job.status = JobStatus::Failed;
-            job.error = Some(error);
+            job.error = Some(error.to_string());
             (job, WebhookEvent::JobFailed)
         }
     }
 }
 
-fn unrecorded_outcome_error(outcome: Result<TiledAsset, String>, failed_write: &str) -> String {
+fn unrecorded_outcome_error(
+    outcome: Result<TiledAsset, AssetFailure>,
+    failed_write: &str,
+) -> String {
     match outcome {
         Ok(tiled) => format!(
             "the job wrote {} tiles, but {failed_write}",
@@ -153,8 +158,8 @@ impl JobQueue {
 
     async fn run_tiler<Tiled: Send + 'static>(
         &self,
-        tiler: impl FnOnce() -> Result<Tiled, String> + Send + 'static,
-    ) -> Result<Tiled, String> {
+        tiler: impl FnOnce() -> Result<Tiled, AssetFailure> + Send + 'static,
+    ) -> Result<Tiled, AssetFailure> {
         let _tiling_lock = self.tiling_lock.lock().await;
         #[cfg(test)]
         let probe = Arc::clone(&self.tiler_overlap_probe);
@@ -172,7 +177,7 @@ impl JobQueue {
         job: &JobRecord,
         asset_dir: PathBuf,
         cancellation: CancellationToken,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, AssetFailure> {
         let node = self.node_odm.clone().ok_or_else(|| {
             format!(
                 "{NODE_ODM_URL_ENV} is not set, so there is no NodeODM to reconstruct the photo set"
@@ -208,8 +213,11 @@ impl JobQueue {
         .map_err(|error| error.to_string())??;
 
         let job = job.clone();
-        self.run_tiler(move || photogrammetry::tile_reconstruction(&job, &asset_dir, &cancellation))
-            .await
+        self.run_tiler(move || {
+            photogrammetry::tile_reconstruction(&job, &asset_dir, &cancellation)
+                .map_err(AssetFailure::Server)
+        })
+        .await
     }
 
     pub async fn fail_interrupted_jobs(&self) -> Result<u64, sqlx::Error> {
@@ -224,7 +232,7 @@ impl JobQueue {
             self.record_outcome(
                 job,
                 status_follows_job,
-                Err(INTERRUPTED_JOB_ERROR.to_string()),
+                Err(AssetFailure::Server(INTERRUPTED_JOB_ERROR.to_string())),
             )
             .await;
         }
@@ -275,22 +283,31 @@ impl JobQueue {
                         let reason = format!(
                             "writing the tiling status of asset {asset_id} failed: {error}"
                         );
-                        self.record_outcome(job, status_follows_job, Err(reason))
-                            .await;
+                        self.record_outcome(
+                            job,
+                            status_follows_job,
+                            Err(AssetFailure::Server(reason)),
+                        )
+                        .await;
                         return;
                     }
                 }
                 (asset.asset_type, status_follows_job)
             }
             Ok(None) => {
-                self.finish(job, Err(format!("asset {asset_id} is gone")))
-                    .await;
+                self.finish(
+                    job,
+                    Err(AssetFailure::Server(format!("asset {asset_id} is gone"))),
+                )
+                .await;
                 return;
             }
             Err(error) => {
                 self.finish(
                     job,
-                    Err(format!("reading asset {asset_id} failed: {error}")),
+                    Err(AssetFailure::Server(format!(
+                        "reading asset {asset_id} failed: {error}"
+                    ))),
                 )
                 .await;
                 return;
@@ -300,7 +317,7 @@ impl JobQueue {
 
         let asset_dir = self.data_dir.join(asset_id.to_string());
         if let Err(error) = element_store::remove_store(&asset_dir) {
-            self.record_outcome(job, status_follows_job, Err(error))
+            self.record_outcome(job, status_follows_job, Err(AssetFailure::Server(error)))
                 .await;
             return;
         }
@@ -349,9 +366,13 @@ impl JobQueue {
                         jar.as_deref(),
                     )
                 })
-                .map_err(|error| format!("could not start the tiling threads: {error}"))
+                .map_err(|error| {
+                    AssetFailure::Server(format!("could not start the tiling threads: {error}"))
+                })
                 .and_then(|tiled| tiled);
-                element_store::finish_build(&asset_dir, tiled.is_ok()).and(tiled)
+                element_store::finish_build(&asset_dir, tiled.is_ok())
+                    .map_err(AssetFailure::Server)
+                    .and(tiled)
             })
             .await;
         self.record_outcome(job, status_follows_job, outcome).await;
@@ -361,7 +382,7 @@ impl JobQueue {
         &self,
         job: JobRecord,
         status_follows_job: bool,
-        outcome: Result<TiledAsset, String>,
+        outcome: Result<TiledAsset, AssetFailure>,
     ) {
         let asset_id = job.asset_id;
         let asset = match self.db.get_asset(asset_id).await {
@@ -369,7 +390,7 @@ impl JobQueue {
             Err(error) => {
                 let read_failure = format!("reading asset {asset_id} failed: {error}");
                 let reason = unrecorded_outcome_error(outcome, &read_failure);
-                self.finish(job, Err(reason)).await;
+                self.finish(job, Err(AssetFailure::Server(reason))).await;
                 return;
             }
         };
@@ -382,7 +403,11 @@ impl JobQueue {
                     tracing::error!("Job {}: {error}", job.id);
                 }
             }
-            self.finish(job, Err(DELETED_ASSET_ERROR.to_string())).await;
+            self.finish(
+                job,
+                Err(AssetFailure::Server(DELETED_ASSET_ERROR.to_string())),
+            )
+            .await;
             return;
         };
 
@@ -431,14 +456,14 @@ impl JobQueue {
     async fn write_asset_outcome(
         &self,
         mut asset: crate::Asset,
-        outcome: Result<TiledAsset, String>,
-    ) -> Result<TiledAsset, String> {
+        outcome: Result<TiledAsset, AssetFailure>,
+    ) -> Result<TiledAsset, AssetFailure> {
         match &outcome {
             Ok(tiled) => {
                 asset.status = crate::AssetStatus::Ready;
                 asset.tile_count = tiled.tiles_written;
             }
-            Err(_) => asset.status = crate::AssetStatus::Error,
+            Err(failure) => asset.status = failure.asset_status(),
         }
         let Err(write_error) = self.db.update_asset(&asset).await else {
             return outcome;
@@ -456,18 +481,21 @@ impl JobQueue {
             "writing the status of asset {} failed: {write_error}",
             asset.id
         );
-        Err(unrecorded_outcome_error(outcome, &failed_write))
+        Err(AssetFailure::Server(unrecorded_outcome_error(
+            outcome,
+            &failed_write,
+        )))
     }
 
     /// Write the settled job back and tell the subscribers. Every tiling job
     /// ends here, so this is the one place the two job events are emitted from.
-    async fn finish(&self, job: JobRecord, outcome: Result<TiledAsset, String>) {
+    async fn finish(&self, job: JobRecord, outcome: Result<TiledAsset, AssetFailure>) {
         let (mut settled, mut event) = settled_job(job.clone(), outcome.clone());
         if let Err(write_error) = self.db.update_job(&settled).await {
             tracing::error!("Job {}: writing its outcome failed: {write_error}", job.id);
             let failed_write = format!("writing the job's outcome failed: {write_error}");
             let reason = unrecorded_outcome_error(outcome, &failed_write);
-            (settled, event) = settled_job(job, Err(reason));
+            (settled, event) = settled_job(job, Err(AssetFailure::Server(reason)));
             if let Err(write_error) = self.db.update_job(&settled).await {
                 tracing::error!(
                     "Job {}: it reads as running until the next restart, writing its failure failed too: {write_error}",
@@ -561,7 +589,7 @@ fn tile(
     asset_dir: &Path,
     bundle_dir: &Path,
     external_tiler_jar: Option<&Path>,
-) -> Result<TiledAsset, String> {
+) -> Result<TiledAsset, AssetFailure> {
     let input_path = Path::new(&job.input_path);
     let placement = &job.placement;
     let tiles_written = match asset_type {
@@ -572,7 +600,7 @@ fn tile(
                 .and_then(|e| e.to_str())
                 .unwrap_or_default()
                 .to_lowercase();
-            match tiler_for(&extension)? {
+            match tiler_for(&extension).map_err(AssetFailure::UploadedData)? {
                 Tiler::Native { source_is_z_up } => {
                     return tile_native(job, asset_dir, &extension, source_is_z_up);
                 }
@@ -606,9 +634,15 @@ fn tile(
             bundle_dir,
             placement.crs.as_deref(),
         )?,
-        AssetType::Imagery => return Err("imagery assets are not tiled".to_string()),
+        AssetType::Imagery => {
+            return Err(AssetFailure::Server(
+                "imagery assets are not tiled".to_string(),
+            ));
+        }
         AssetType::Czml => {
-            return Err("CZML assets are served as uploaded, not tiled".to_string());
+            return Err(AssetFailure::Server(
+                "CZML assets are served as uploaded, not tiled".to_string(),
+            ));
         }
     };
     Ok(TiledAsset {
@@ -617,44 +651,21 @@ fn tile(
     })
 }
 
-pub(crate) fn is_splat_capture(input_path: &Path) -> Result<bool, String> {
-    let is_ply = input_path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("ply"));
-    Ok(is_ply
-        && tiletopia_ingest::splat_ply_reader::is_splat_ply(input_path)
-            .map_err(|e| e.to_string())?)
-}
-
 fn tile_point_cloud_upload(
     input_path: &Path,
     asset_dir: &Path,
     placement: &ModelPlacement,
-) -> Result<u64, String> {
-    if is_splat_capture(input_path)? {
-        tile_splats(input_path, asset_dir, placement)
-    } else {
-        tile_point_cloud(input_path, asset_dir, placement.crs.as_deref())
+) -> Result<u64, AssetFailure> {
+    if !splat_ply_reader::is_splat_ply(input_path)? {
+        return tile_point_cloud(input_path, asset_dir, placement.crs.as_deref());
     }
-}
-
-fn tile_splats(
-    input_path: &Path,
-    asset_dir: &Path,
-    placement: &ModelPlacement,
-) -> Result<u64, String> {
     let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) else {
-        return Err(NO_SPLAT_PLACEMENT_ERROR.to_string());
+        return Err(AssetFailure::UploadedData(
+            NO_SPLAT_PLACEMENT_ERROR.to_string(),
+        ));
     };
-    let cloud = tiletopia_ingest::splat_ply_reader::read(input_path, JOB_BUDGET_BYTES)
-        .map_err(|e| e.to_string())?;
-    let root_transform = tiletopia_core::spatial::enu_to_ecef_matrix(
-        latitude.to_radians(),
-        longitude.to_radians(),
-        0.0,
-    );
-    let tiles = tiletopia_core::splat_tiler::tile_splats(&cloud, asset_dir, root_transform)
-        .map_err(|e| e.to_string())?;
+    let tiles =
+        splat_ply_reader::tile(input_path, longitude, latitude, JOB_BUDGET_BYTES, asset_dir)?;
     Ok(tiles as u64)
 }
 
@@ -672,16 +683,15 @@ fn tile_point_cloud(
     input_path: &Path,
     asset_dir: &Path,
     upload_crs: Option<&str>,
-) -> Result<u64, String> {
-    let fallback_source_epsg = point_cloud_upload_epsg(upload_crs)?;
+) -> Result<u64, AssetFailure> {
+    let fallback_source_epsg =
+        point_cloud_upload_epsg(upload_crs).map_err(AssetFailure::UploadedData)?;
     let scan = tiletopia_ingest::read_located_point_cloud(
         input_path,
         fallback_source_epsg,
         JOB_BUDGET_BYTES,
-    )
-    .map_err(|e| e.to_string())?;
-    let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, asset_dir)
-        .map_err(|e| e.to_string())?;
+    )?;
+    let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(scan, asset_dir)?;
     Ok(tiles as u64)
 }
 
@@ -799,6 +809,10 @@ pub(crate) fn read_model(
                     IngestError::TooLarge(reason) => {
                         IngestError::TooLarge(format!("{model_file}: {reason}"))
                     }
+                    IngestError::Io(error) => IngestError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("{model_file}: {error}"),
+                    )),
                     error => IngestError::ParseError(format!("{model_file}: {error}")),
                 }
             })?;
@@ -832,32 +846,36 @@ fn tile_native(
     asset_dir: &Path,
     extension: &str,
     source_is_z_up: bool,
-) -> Result<TiledAsset, String> {
+) -> Result<TiledAsset, AssetFailure> {
     let input_path = Path::new(&job.input_path);
     if extension == "ifc" {
-        let source = tiletopia_ingest::ifc_reader::mapped_ifc(input_path)
-            .map_err(|e| format!("could not read {}: {e}", input_path.display()))?;
+        let source = tiletopia_ingest::ifc_reader::mapped_ifc(input_path).map_err(|e| {
+            AssetFailure::from(e).prefixed(format!("could not read {}", input_path.display()))
+        })?;
         let source_len = u64::try_from(source.len()).unwrap_or(u64::MAX);
         let groups = tiletopia_ingest::ifc_split::group_count(
             source_len,
             TASK_MEMORY_BYTES / IFC_GEOMETRY_PEAK_PER_SOURCE_BYTE,
             MAX_IFC_PIECE_BYTES,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         if let Some(group_count) = groups {
             return tile_ifc_in_pieces(job, asset_dir, source, group_count, source_is_z_up);
         }
         return tile_ifc(job, asset_dir, &source, source_is_z_up, JOB_BUDGET_BYTES);
     }
 
-    let mut read = read_model(job, JOB_BUDGET_BYTES).map_err(|e| e.to_string())?;
+    let mut read = read_model(job, JOB_BUDGET_BYTES)?;
     if read.is_empty() {
-        return Err(format!("the {extension} holds no geometry"));
+        return Err(AssetFailure::UploadedData(format!(
+            "the {extension} holds no geometry"
+        )));
     }
     let (meshes, config) = match job.placement.crs.as_deref() {
         Some(crs) => {
             let epsg = tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
-                format!("crs {crs}: meshes take an EPSG code, such as EPSG:32632")
+                AssetFailure::UploadedData(format!(
+                    "crs {crs}: meshes take an EPSG code, such as EPSG:32632"
+                ))
             })?;
             turn_z_up(&mut read, source_is_z_up);
             let root_transform = crate::photogrammetry::placement::place_in_east_north_up(
@@ -867,7 +885,8 @@ fn tile_native(
                     east_offset: 0.0,
                     north_offset: 0.0,
                 },
-            )?;
+            )
+            .map_err(AssetFailure::UploadedData)?;
             let config = tiletopia_core::mesh_tiler::MeshTilingConfig {
                 root_transform: Some(root_transform),
                 content_y_up: true,
@@ -889,8 +908,7 @@ fn tile_native(
             )
         }
     };
-    let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)
-        .map_err(|e| e.to_string())?;
+    let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)?;
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: None,
@@ -903,7 +921,7 @@ fn tile_ifc(
     source: &[u8],
     source_is_z_up: bool,
     max_bytes_held: u64,
-) -> Result<TiledAsset, String> {
+) -> Result<TiledAsset, AssetFailure> {
     let mut origin = mesh_origin(Some(source), &job.placement)?;
     let mut complete_batch = None;
     let mut labels = None;
@@ -913,8 +931,10 @@ fn tile_ifc(
     let mut map_conversion = None;
     let mut saw_mesh = false;
 
-    let read =
-        tiletopia_ingest::ifc_reader::for_each_mesh_batch(source, max_bytes_held, |scan, batch| {
+    let read = tiletopia_ingest::ifc_reader::for_each_mesh_batch(
+        source,
+        max_bytes_held,
+        |scan, batch| {
             if batch.completes_the_model {
                 complete_batch = Some(batch);
                 return Ok(());
@@ -950,22 +970,21 @@ fn tile_ifc(
             batch_tiles
                 .as_mut()
                 .expect("the batch tileset is opened with the first batch")
-                .write_batch(&meshes)
-                .map_err(|error| tiletopia_ingest::IngestError::ParseError(error.to_string()))?;
+                .write_batch(&meshes)?;
             drop(meshes);
             Ok(())
-        })
-        .map_err(|error| error.to_string())?;
+        },
+    )?;
 
     if let Some(batch) = complete_batch {
         if batch.meshes.is_empty() {
             return Err(no_geometry("ifc", read.dropped.summary()));
         }
-        hashes.add(&batch.meshes)?;
-        let map_conversion = east_north_up_placement(&job.placement, source, &batch)
-            .map_err(|error| error.to_string())?;
-        let meshes = place_ifc_batch(map_conversion.as_ref(), batch.meshes)
-            .map_err(|error| error.to_string())?;
+        hashes
+            .add(&batch.meshes)
+            .map_err(AssetFailure::UploadedData)?;
+        let map_conversion = east_north_up_placement(&job.placement, source, &batch)?;
+        let meshes = place_ifc_batch(map_conversion.as_ref(), batch.meshes)?;
         if let Some(placement) = &map_conversion {
             origin = SitePlacement {
                 x_axis_from_east_radians: 0.0,
@@ -982,8 +1001,7 @@ fn tile_ifc(
             Some(&read.scan),
         )?;
         let config = mesh_tiling_config(job, &origin, source_is_z_up, "ifc");
-        let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)
-            .map_err(|error| error.to_string())?;
+        let stats = tiletopia_core::mesh_tiler::tile_meshes(&meshes, asset_dir, &config)?;
         return Ok(TiledAsset {
             tiles_written: stats.tile_count as u64,
             dropped_elements: read.dropped.summary(),
@@ -992,10 +1010,7 @@ fn tile_ifc(
     if !saw_mesh {
         return Err(no_geometry("ifc", read.dropped.summary()));
     }
-    let stats = batch_tiles
-        .expect("a batch was written")
-        .finish()
-        .map_err(|error| error.to_string())?;
+    let stats = batch_tiles.expect("a batch was written").finish()?;
     let mut store = element_store::ElementStoreBuilder::begin(asset_dir)?;
     store.note_mesh_hashes(hashes.finish());
     store.ingest(
@@ -1020,14 +1035,13 @@ fn tile_ifc_in_pieces(
     source: impl std::ops::Deref<Target = [u8]>,
     group_count: usize,
     source_is_z_up: bool,
-) -> Result<TiledAsset, String> {
+) -> Result<TiledAsset, AssetFailure> {
     // std::env::temp_dir can be RAM-backed, and the pieces together outgrow the source
     let split_dir = asset_dir.join(IFC_SPLIT_DIRECTORY);
     std::fs::create_dir_all(&split_dir)
         .map_err(|error| format!("could not create {}: {error}", split_dir.display()))?;
     let tiled = (|| {
-        let pieces = tiletopia_ingest::ifc_split::split_ifc(&source, &split_dir, group_count)
-            .map_err(|error| error.to_string())?;
+        let pieces = tiletopia_ingest::ifc_split::split_ifc(&source, &split_dir, group_count)?;
         drop(source);
         tile_split_pieces(job, asset_dir, &pieces, source_is_z_up)
     })();
@@ -1085,15 +1099,14 @@ fn tile_split_pieces(
     asset_dir: &Path,
     pieces: &[tiletopia_ingest::ifc_split::IfcPiece],
     source_is_z_up: bool,
-) -> Result<TiledAsset, String> {
+) -> Result<TiledAsset, AssetFailure> {
     if pieces.is_empty() {
         return Err(no_geometry("ifc", None));
     }
     let first = tiletopia_ingest::ifc_reader::mapped_ifc(&pieces[0].path)
         .map_err(|error| format!("could not read {}: {error}", pieces[0].path.display()))?;
     let mut origin = mesh_origin(Some(&first), &job.placement)?;
-    let map_conversion = map_conversion_of_unplaced_upload(&job.placement, &first)
-        .map_err(|error| error.to_string())?;
+    let map_conversion = map_conversion_of_unplaced_upload(&job.placement, &first)?;
     if let Some(placement) = &map_conversion {
         origin = SitePlacement {
             x_axis_from_east_radians: 0.0,
@@ -1150,11 +1163,9 @@ fn tile_split_pieces(
                 })
                 .collect();
             for handle in handles {
-                outcomes.push(
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("an IFC piece panicked".to_string())),
-                );
+                outcomes.push(handle.join().unwrap_or_else(|_| {
+                    Err(AssetFailure::Server("an IFC piece panicked".to_string()))
+                }));
             }
         });
     }
@@ -1168,12 +1179,10 @@ fn tile_split_pieces(
         if tiles.wrote_tileset {
             saw_tiles = true;
             let piece_dir = asset_dir.join(IFC_PIECE_DIRECTORY).join(index.to_string());
-            parent
-                .adopt_tileset(
-                    &piece_dir.join("tileset.json"),
-                    format!("{IFC_PIECE_DIRECTORY}/{index}/tileset.json"),
-                )
-                .map_err(|error| error.to_string())?;
+            parent.adopt_tileset(
+                &piece_dir.join("tileset.json"),
+                format!("{IFC_PIECE_DIRECTORY}/{index}/tileset.json"),
+            )?;
         }
     }
     if !saw_tiles {
@@ -1184,7 +1193,7 @@ fn tile_split_pieces(
         .into_inner()
         .map_err(|_| "the element store was poisoned".to_string())?
         .finish()?;
-    let stats = parent.finish().map_err(|error| error.to_string())?;
+    let stats = parent.finish()?;
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: join_dropped(&dropped),
@@ -1196,15 +1205,17 @@ fn tile_one_piece(
     piece_dir: &Path,
     max_bytes_held: u64,
     tiling: &SplitTiling,
-) -> Result<PieceTiles, String> {
+) -> Result<PieceTiles, AssetFailure> {
     let mut complete_meshes = None;
     let mut labels = None;
     let mut bounds = HashMap::new();
     let mut hashes = element_store::MeshHashes::default();
     let mut batch_tiles = None;
     let mut saw_mesh = false;
-    let read =
-        tiletopia_ingest::ifc_reader::for_each_mesh_batch(source, max_bytes_held, |scan, batch| {
+    let read = tiletopia_ingest::ifc_reader::for_each_mesh_batch(
+        source,
+        max_bytes_held,
+        |scan, batch| {
             if batch.completes_the_model {
                 complete_meshes = Some(batch.meshes);
                 return Ok(());
@@ -1216,7 +1227,7 @@ fn tile_one_piece(
                 labels = Some(element_labels(source, scan, model_origin(&tiling.origin))?);
             }
             let meshes = untiled_meshes(batch.meshes, &tiling.already_tiled)
-                .map_err(tiletopia_ingest::IngestError::ParseError)?;
+                .map_err(|reason| IngestError::Io(std::io::Error::other(reason)))?;
             if meshes.is_empty() {
                 return Ok(());
             }
@@ -1235,17 +1246,15 @@ fn tile_one_piece(
             batch_tiles
                 .as_mut()
                 .expect("the piece tileset opens with the first mesh")
-                .write_batch(&meshes)
-                .map_err(|error| tiletopia_ingest::IngestError::ParseError(error.to_string()))?;
+                .write_batch(&meshes)?;
             Ok(())
-        })
-        .map_err(|error| error.to_string())?;
+        },
+    )?;
 
     if let Some(meshes) = complete_meshes {
         let meshes = untiled_meshes(meshes, &tiling.already_tiled)?;
-        hashes.add(&meshes)?;
-        let mut meshes = place_ifc_batch(tiling.map_conversion.as_ref(), meshes)
-            .map_err(|error| error.to_string())?;
+        hashes.add(&meshes).map_err(AssetFailure::UploadedData)?;
+        let mut meshes = place_ifc_batch(tiling.map_conversion.as_ref(), meshes)?;
         remember_bounds(&meshes, &mut bounds);
         let locations = locations_of(&meshes, &tiling.origin);
         let mesh_labels = {
@@ -1269,8 +1278,7 @@ fn tile_one_piece(
             });
         }
         label_meshes(&mut meshes, &mesh_labels, &bounds);
-        tiletopia_core::mesh_tiler::tile_meshes(&meshes, piece_dir, &tiling.child_config)
-            .map_err(|error| error.to_string())?;
+        tiletopia_core::mesh_tiler::tile_meshes(&meshes, piece_dir, &tiling.child_config)?;
         return Ok(PieceTiles {
             wrote_tileset: true,
             dropped: read.dropped.summary(),
@@ -1298,10 +1306,7 @@ fn tile_one_piece(
             dropped: read.dropped.summary(),
         });
     }
-    batch_tiles
-        .expect("a piece batch was written")
-        .finish()
-        .map_err(|error| error.to_string())?;
+    batch_tiles.expect("a piece batch was written").finish()?;
     Ok(PieceTiles {
         wrote_tileset: true,
         dropped: read.dropped.summary(),
@@ -1347,13 +1352,13 @@ fn untiled_meshes(
     Ok(meshes)
 }
 
-fn no_geometry(extension: &str, dropped_elements: Option<String>) -> String {
-    match dropped_elements {
+fn no_geometry(extension: &str, dropped_elements: Option<String>) -> AssetFailure {
+    AssetFailure::UploadedData(match dropped_elements {
         Some(dropped_elements) => {
             format!("the {extension} holds no geometry: {dropped_elements}")
         }
         None => format!("the {extension} holds no geometry"),
-    }
+    })
 }
 
 fn model_origin(origin: &SitePlacement) -> tiletopia_ingest::ifc_elements::ModelOrigin {
@@ -1509,12 +1514,11 @@ fn with_x_axis_from_east(east_north_up: [f64; 16], x_axis_from_east_radians: f64
 fn mesh_origin(
     ifc_source: Option<&[u8]>,
     placement: &ModelPlacement,
-) -> Result<SitePlacement, String> {
+) -> Result<SitePlacement, AssetFailure> {
     if let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) {
         let x_axis_from_east_radians = ifc_source
             .map(tiletopia_ingest::ifc_reader::x_axis_from_east_radians)
-            .transpose()
-            .map_err(|e| e.to_string())?
+            .transpose()?
             .unwrap_or(0.0);
         return Ok(SitePlacement {
             longitude,
@@ -1525,13 +1529,14 @@ fn mesh_origin(
     }
 
     // an IFC is always tiled natively, so the jar is no answer for one
-    let source = ifc_source.ok_or(NO_PLACEMENT_ERROR)?;
+    let source =
+        ifc_source.ok_or_else(|| AssetFailure::UploadedData(NO_PLACEMENT_ERROR.to_string()))?;
 
-    tiletopia_ingest::ifc_reader::site_placement(source)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| {
-            "the IFC has no site coordinates, upload it with longitude and latitude".to_string()
-        })
+    tiletopia_ingest::ifc_reader::site_placement(source)?.ok_or_else(|| {
+        AssetFailure::UploadedData(
+            "the IFC has no site coordinates, upload it with longitude and latitude".to_string(),
+        )
+    })
 }
 
 /// The command that turns `input_dir` into 3D Tiles under `output_dir`.
@@ -1780,6 +1785,8 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap_err();
+            assert!(matches!(error, AssetFailure::Server(_)), "{error:?}");
+            let error = error.to_string();
             assert!(error.contains("TILETOPIA_MAGO_JAR"), "{extension}: {error}");
             assert!(!vector_dir.join("tileset.json").exists(), "{extension}");
         }
@@ -1928,7 +1935,8 @@ pub(crate) mod tests {
             &bundle_dir,
             None,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("$INSUNITS"), "{error}");
 
         tile(
@@ -2340,7 +2348,7 @@ pub(crate) mod tests {
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
             tile(&AssetType::Model, &job, &tiled_dir, &bundle_dir, None)
-                .and_then(|_| element_store::finish_build(&tiled_dir, true))
+                .and_then(|_| Ok(element_store::finish_build(&tiled_dir, true)?))
         })
         .await
         .unwrap()
@@ -2397,7 +2405,7 @@ pub(crate) mod tests {
             for asset_dir in &tiled_dirs {
                 element_store::finish_build(asset_dir, true)?;
             }
-            Ok::<(), String>(())
+            Ok::<(), AssetFailure>(())
         })
         .await
         .unwrap()
@@ -2590,7 +2598,9 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, None);
-        let error = tile_point_cloud(&input, &dir.path().join("asset"), Some("utm32")).unwrap_err();
+        let error = tile_point_cloud(&input, &dir.path().join("asset"), Some("utm32"))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("utm32"), "{error}");
     }
 
@@ -2664,7 +2674,9 @@ pub(crate) mod tests {
         write_fixture_las(&input, None);
         let asset_dir = dir.path().join("asset");
 
-        let error = tile_point_cloud(&input, &asset_dir, None).unwrap_err();
+        let error = tile_point_cloud(&input, &asset_dir, None)
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("upload it with crs"), "{error}");
         assert!(!asset_dir.join("tileset.json").exists());
@@ -2687,7 +2699,8 @@ pub(crate) mod tests {
             &dir.path().join("asset"),
             Some(UTM_32_NORTH_UPLOAD_CRS),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("6170931 points"), "{error}");
         assert!(error.contains("at most 6170930"), "{error}");
@@ -2797,8 +2810,9 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let error =
-            tile_point_cloud_upload(&input, &dir.path().join("asset"), &placement).unwrap_err();
+        let error = tile_point_cloud_upload(&input, &dir.path().join("asset"), &placement)
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("longitude and latitude"), "{error}");
     }

@@ -59,7 +59,7 @@ To check tiles against the decoders CesiumJS ships, write the fixtures with `TIL
 
 ### Gaussian splats
 
-A `.ply` upload is a Gaussian splat capture when its vertex element has any of `f_dc_0` to `f_dc_2`, `opacity`, `scale_0` to `scale_2`, `rot_0` to `rot_3` or an `f_rest_` property, the layout 3DGS training writes. Any other PLY tiles as a point cloud. A capture must be `binary_little_endian`, with `x`, `y`, `z` and all of those as `float`, and 0, 9, 24 or 45 `f_rest_` properties for spherical harmonics degree 0 to 3. The job fails naming a missing property, a NaN or infinite value, or a rotation of zero length. Other vertex properties, such as `nx`, are skipped.
+A `.ply` upload is a Gaussian splat capture when its vertex element has any of `f_dc_0` to `f_dc_2`, `opacity`, `scale_0` to `scale_2`, `rot_0` to `rot_3` or an `f_rest_` property, the layout 3DGS training writes. Any other PLY tiles as a point cloud. `tiletopia tile` makes the same check, and a capture there takes `--longitude` and `--latitude`. A capture must be `binary_little_endian`, with `x`, `y`, `z` and all of those as `float`, and 0, 9, 24 or 45 `f_rest_` properties for spherical harmonics degree 0 to 3. The job fails naming a missing property, a NaN or infinite value, or a rotation of zero length. Other vertex properties, such as `nx`, are skipped.
 
 A capture is placed like a mesh. Its `x`, `y` and `z` are metres east, north and up from the upload's `longitude` and `latitude` at height 0, and a capture without them fails naming them. `crs` is ignored. The spz library reads 3DGS PLY files as right, down, forward, so a capture trained in camera coordinates needs rotating to z up before upload.
 
@@ -149,7 +149,7 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, adding a catalog dataset, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, API key mint, revoke and delete, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create and token mint
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
 - `GET /api/v1/audit` reads the rows back newest first, instance-admin only, filtered by `user_id`, `action`, `resource_type`, `from`, `to` and `limit` (100 by default, 1000 at most)
@@ -184,10 +184,10 @@ Ion's upload flow runs against this server:
 - An asset's source is one zip, or any number of files uploaded under the prefix. A key's subdirectories are kept, so `textures/wall.png` is found by an OBJ or glTF above it. A key with an empty, `.` or `..` step or a backslash answers 403. A key that is a directory of another key, such as `a` beside `a/b`, answers 400 `ObjectKeyConflict`
 - The main file is the one file whose extension the source type takes. `.mtl`, `.bin`, textures and anything else are kept beside it, and `__MACOSX` is skipped. No such file answers 400. The main file's directory becomes the asset's input, so sidecars must sit in or below that directory
 - Several main files of `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD` or `CITYGML` are merged into one asset, as Ion does. They share the asset's `position` and keep the offsets their coordinates have. Their vertices and textures together stay under the memory limit of one tiling job. A model with no geometry fails the job. An IFC must be the only model of its asset. Several main files of any other source type answer 400 naming the first 20 and counting the rest
-- A zip may unpack to `MAX_UPLOAD_BYTES` (4 GiB), counted as the bytes are written, and may hold 10,000 entries. Unpacking stops with 400 when the data directory's disk has under 1 GiB free. A symbolic link, an absolute path, a `..` step, a zip uploaded beside other files, or a compression method other than stored and deflate answers 400. Every refusal at `uploadComplete` puts the asset in `ERROR`
+- A zip may unpack to `MAX_UPLOAD_BYTES` (4 GiB), counted as the bytes are written, and may hold 10,000 entries. Unpacking stops with 400 when the data directory's disk has under 1 GiB free. A symbolic link, an absolute path, a `..` step, a zip uploaded beside other files, or a compression method other than stored and deflate answers 400. Every one of these refusals puts the asset in `DATA_ERROR`, except the full disk, which puts it in `ERROR`
 - A zip of photos is not reconstructed on this route. `3D_CAPTURE` takes a mesh already built by photogrammetry, and Ion's own reconstruction options sit under `RASTER_IMAGERY` with type `3DTILES`, which this server refuses. Send photos to `POST /api/v1/assets`
 - `POST /v1/assets/{id}/uploadComplete` answers 204 and queues the tiling job. With no file uploaded it answers 400, and with a multipart upload whose parts are not joined yet it answers 409. The asset keeps waiting in both cases. It carries on if the client disconnects. An imagery asset is `COMPLETE` as soon as it answers
-- `status` is `AWAITING_FILES`, `NOT_STARTED`, `IN_PROGRESS`, `COMPLETE` or `ERROR`. `DATA_ERROR` is never reported
+- `status` is `AWAITING_FILES`, `NOT_STARTED`, `IN_PROGRESS`, `COMPLETE`, `DATA_ERROR` or `ERROR`. `DATA_ERROR` means the upload is invalid or unsupported here: a file that does not parse, is cut off, has no geometry, names no place on the earth or is past a size limit. `ERROR` is every other failure, such as a full disk, a restart, an expired upload or a failed mago run, whose cause mago does not report. A raster refused at `uploadComplete` is always `DATA_ERROR`, even when the server could not write its converted file. `/api/v1/assets` answers `error` for both
 - `percentComplete` is the running job's `progress` while `IN_PROGRESS`. Only a photo set reports progress, up to 90. Every other tiling job stays at 0 until it finishes and the asset reads 100
 - An upload with no `uploadComplete` 12 hours after its create call goes to `ERROR` and its files are deleted. At startup, any asset still `uploading` with no job and no upload credentials goes to `error`
 
@@ -271,9 +271,6 @@ These exist in the code or answer on a route, and do not do what their names say
 | Subsystem | State |
 |-----------|-------|
 | Implicit tiling | `tiletopia_core::implicit_tiling` has no caller. Tilesets are written with explicit children |
-| Catalog add | `POST /api/v1/catalog/{id}/add` queues a job whose input is the dataset URL, and the job queue only reads local files, so the job fails. `POST /api/v1/assets/{id}/tile` on that asset answers 404 naming the missing input |
-| Splat re-tile | `POST /api/v1/assets/{id}/tile` on a Gaussian splat capture queues a job without the upload's longitude and latitude, so the job fails naming them, as it does for a mesh |
-| Splat CLI | `tiletopia tile` reads a Gaussian splat PLY as a point cloud and writes its centres as black points |
 | DXF solids | A DXF upload with a known unit answers 201 whatever entities it holds. Its job fails on 3DSOLID, BODY or REGION, and skips 2D entities extruded by a thickness |
 | Global terrain below level 7 | `/api/v1/terrain/global/` answers levels 0 to 6 with the geoid surface and no relief, unless `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` names one global DEM |
 
@@ -296,9 +293,10 @@ cargo build --release --bin tiletopia --features martin    # adds vector tileset
 
 ```bash
 tiletopia tile --input scan.las --output ./tileset
+tiletopia tile --input capture.ply --output ./splats --longitude 7.4 --latitude 43.7
 ```
 
-`tile` reads point clouds only. Meshes, IFC and vector files tile through the server's job queue.
+`tile` reads point clouds and Gaussian splat captures only. Meshes, IFC and vector files tile through the server's job queue.
 
 ### Start the server
 
@@ -540,7 +538,7 @@ sqlite3 <data-dir>/tiletopia.db "UPDATE ion_id_counter SET last_ion_id = last_io
 - `TILETOPIA_OSM_BUILDINGS_CACHE_MB`: size cap of that directory, 1024 by default. Past it the oldest tiles are deleted. A value that is not a whole number above 0 refuses startup.
 - `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`: an Ion asset id that resolves to this tileset, with "© OpenStreetMap contributors" in `attributions`. New assets never take it, and startup is refused when an asset already holds it or when it equals `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`. `Cesium.createOsmBuildingsAsync()` asks for id 96188 in the CesiumJS 1.147 source, so with `96188` this tileset answers that request once `Cesium.Ion.defaultServer` points at this server.
 
-With the Overpass URL or the cache directory unset, every route answers 503 naming what is missing. A failed Overpass query answers 503 naming the URL, and nothing is cached for that tile.
+With the Overpass URL or the cache directory unset, every route answers 503 naming what is missing. A failed Overpass query answers 503 naming the URL, and nothing is cached for that tile. CesiumJS 1.148 does not request a failed tile again, so its buildings are missing until the page is reloaded.
 
 ```javascript
 Cesium.Ion.defaultServer = 'http://localhost:3000/'
@@ -620,6 +618,7 @@ tiletopia/
 | `GET` | `/api/v1/health` | Health check |
 | `POST` | `/api/v1/auth/signup` | Create a viewer account, returns a 24-hour JWT |
 | `POST` | `/api/v1/auth/login` | Exchange email and password for a 24-hour JWT |
+| `GET` | `/api/v1/users/names?ids={id},{id}` | Display names of up to 100 users, as `{"<id>": "<name>"}` |
 | `GET` | `/api/v1/assets` | List the caller's assets |
 | `POST` | `/api/v1/assets` | Upload an asset (multipart) |
 | `GET` | `/api/v1/assets/{id}` | Asset details |
@@ -721,6 +720,7 @@ On top of the role tier:
 | webhook deliveries | an event goes only to subscriptions whose creator may view the asset, by the asset's owner when the event is emitted and the creator's stored role. An event for an asset whose row is gone goes to admins only |
 | `POST`/`DELETE /api/v1/assets/{id}/annotations` | editor and owner of the asset, or admin. Deletes are scoped to the asset in the path. These serve the `gui/` dashboard. Viewtopia keeps annotations in Agora's live documents |
 | `POST /v1/assets/{id}/bcf/import`, `PUT`/`DELETE /v1/assets/{id}/bcf/topics/{guid}`, `POST /v1/assets/compare`, `POST /v1/assets/{id}/ids` | editor and owner of the asset, or admin. Another owner's asset answers 404, as on the reads |
+| `GET /api/v1/users/names` | any valid platform token, or a tool token with `tiletopia:read`. An agora share link session and an API key are refused. Ids match exactly, and an unknown id is left out. So is a user whose name has an `@` in it or is the account's email, because signup accepts any text as a name |
 | `GET /api/v1/assets`, `GET /v1/assets` | token required. Lists your own assets, admins see all |
 | `GET /api/v1/assets/{id}`, `/jobs`, `/annotations`, `GET /v1/assets/{id}`, `/endpoint`, `GET /api/v1/jobs/{id}` | owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/exports` | editor and owner of the asset, or admin |

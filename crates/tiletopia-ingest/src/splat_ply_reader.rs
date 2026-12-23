@@ -1,8 +1,11 @@
-use crate::IngestError;
+use crate::{IngestError, lowercase_extension};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
-use tiletopia_core::splat_tiler::{GaussianSplat, HIGHER_DEGREE_COEFFICIENT_COUNTS, SplatCloud};
+use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_core::splat_tiler::{
+    GaussianSplat, HIGHER_DEGREE_COEFFICIENT_COUNTS, SplatCloud, tile_splats,
+};
 
 const POSITION_PROPERTIES: [&str; 3] = ["x", "y", "z"];
 // 3dgs training writes these vertex properties besides position
@@ -103,6 +106,9 @@ fn open_header(path: &Path) -> Result<(PlyHeader, BufReader<File>), IngestError>
 }
 
 pub fn is_splat_ply(path: &Path) -> Result<bool, IngestError> {
+    if lowercase_extension(path).as_deref() != Some("ply") {
+        return Ok(false);
+    }
     let (header, _) = open_header(path)?;
     Ok(header.vertex_properties.iter().any(|property| {
         SPLAT_PROPERTIES.contains(&property.name.as_str())
@@ -304,4 +310,16 @@ pub fn read(path: &Path, max_bytes_held: u64) -> Result<SplatCloud, IngestError>
 
     tracing::info!("Read {} splats from {}", cloud.len(), path.display());
     Ok(cloud)
+}
+
+pub fn tile(
+    path: &Path,
+    longitude: f64,
+    latitude: f64,
+    max_bytes_held: u64,
+    output_dir: &Path,
+) -> Result<usize, IngestError> {
+    let cloud = read(path, max_bytes_held)?;
+    let root_transform = enu_to_ecef_matrix(latitude.to_radians(), longitude.to_radians(), 0.0);
+    Ok(tile_splats(&cloud, output_dir, root_transform)?)
 }

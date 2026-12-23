@@ -707,7 +707,7 @@ async fn a_geotiff_with_no_crs_is_refused_until_the_upload_names_one() {
 
     let asset_id = asset_id_of(&uploaded);
     let asset = state.db.get_asset(asset_id).await.unwrap().unwrap();
-    assert!(matches!(asset.status, AssetStatus::Error));
+    assert!(matches!(asset.status, AssetStatus::DataError));
 
     let response = editor_request(&state, "GET", &format!("/v1/assets/{asset_id}/endpoint")).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);

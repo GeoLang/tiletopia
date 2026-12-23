@@ -72,7 +72,7 @@ Each item below says whether it is done or still open.
 
 ### 2.6 Gaussian splats
 - **Done**: `tiletopia-core/src/splat_tiler.rs` tiles a 3DGS PLY, which `tiletopia-ingest/src/splat_ply_reader.rs` streams, into SPZ-compressed glTF with `KHR_gaussian_splatting` and `KHR_gaussian_splatting_compression_spz_2`, the pair the CesiumJS 1.147 source reads as splats, and no CesiumJS run has drawn them yet. A PLY upload with splat properties goes there, placed by longitude and latitude. Coarser tiles keep the splats with the largest opacity times area. Spherical harmonics up to degree 3 are kept. The job fits 4,805,821 splats at degree 3
-- **Left**: SPZ uploads, merged or enlarged splats at coarser levels, a re-tile that keeps the placement, and the CLI `tile` command
+- **Left**: SPZ uploads, and merged or enlarged splats at coarser levels
 - **Impact**: 3DGS captures stream to CesiumJS as they do from Ion
 
 ### 2.7 CAD and vector inputs
@@ -120,7 +120,7 @@ Each item below says whether it is done or still open.
 - **Left**: no story editor in the GUI
 
 ### 4.2 Curated open data catalog
-- **Current**: `catalog.rs` lists open datasets (Copernicus, SRTM, OSM and others) at `GET /api/v1/catalog`. `POST /api/v1/catalog/{id}/add` creates an asset and queues a job whose input is the dataset URL, and the job queue only reads local files, so that job fails. `POST /api/v1/assets/{id}/tile` on that asset answers 404
+- **Current**: `catalog.rs` lists open datasets (Copernicus, SRTM, OSM and others) at `GET /api/v1/catalog`. No route copies a dataset into an asset
 - **Need**: One-click add of curated datasets to your workspace that fetches the data
 - **Work**: Wire catalog to DEM downloader. Global terrain needs no download, see 2.2, and neither do global buildings, which `/api/v1/buildings/osm/` extrudes from an Overpass server per tile
 
@@ -134,7 +134,7 @@ Each item below says whether it is done or still open.
 
 ### 4.5 Self-hosted Ion API compatibility
 - **Current**: `/v1/assets`, `/v1/assets/{id}` and `/v1/assets/{id}/endpoint` answer, so asset id and endpoint resolution work. A terrain asset resolves to a bundle named after the asset id, which a DEM upload builds itself, and a CZML asset resolves to its document. `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` resolves one id to the global terrain and new assets never take it, so with that id set to 1 this server answers the endpoint request `createWorldTerrainAsync` makes in CesiumJS 1.147. `POST /v1/assets` answers an S3 location on this server and `POST /v1/assets/{id}/uploadComplete` queues the tiling job. `position` on `POINT_CLOUD` places a Gaussian splat PLY, and `BIM_CAD` takes a DXF that names its unit, since Ion's spec has no `units` option. A source is one zip or several files uploaded under the prefix. The file whose extension the source type takes is the main file, and several models other than an IFC are merged into one asset. Object keys keep their subdirectories. An IFC gets a per-asset element store, and `/v1/assets/{id}/elements` and `/tree` serve list with filter, get, search, aggregate with `groupBy`, properties and property-index, with GlobalIds as element ids and IFC's spatial tree mapped onto Ion's node kinds. `/v1/assets/{id}/section` answers each element's cross-section on an axis-aligned plane as polygons in the tileset's local frame, for a viewer to fill the section caps CesiumJS clipping planes leave open. These need a JWT that passes `may_view_asset`. The asset, endpoint, element and tree reads also take an API key with the `assets` permission in Ion's `access_token` query parameter, so `Ion.defaultServer` and `Ion.defaultAccessToken` are the two values an app changes
-- **Need**: the rest of Ion's contract: the other imagery layers in CesiumJS's layer picker, merging several IFCs, point clouds, rasters or vector files into one asset, reconstruction from photos under `RASTER_IMAGERY`, `DATA_ERROR`, the options that answer 400 today, element snap, distinct values per element property, and Ion's token API, while `/api/v1/api-keys` mints this server's credentials. The endpoint of the configured global terrain id needs no credential. `POST /v1/assets` and `POST /v1/assets/{id}/uploadComplete` (editor) are the only writes
+- **Need**: the rest of Ion's contract: the other imagery layers in CesiumJS's layer picker, merging several IFCs, point clouds, rasters or vector files into one asset, reconstruction from photos under `RASTER_IMAGERY`, the options that answer 400 today, element snap, distinct values per element property, and Ion's token API, while `/api/v1/api-keys` mints this server's credentials. The endpoint of the configured global terrain id needs no credential. `POST /v1/assets` and `POST /v1/assets/{id}/uploadComplete` (editor) are the only writes
 
 ---
 

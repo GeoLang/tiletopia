@@ -433,14 +433,6 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         action: AuditAction::Delete,
         resource_type: "story",
     },
-    // the row names the catalog dataset that was copied in, which the path
-    // carries; the asset it created is in the body
-    AuditedRoute {
-        method: "POST",
-        template: "/api/v1/catalog/{dataset_id}/add",
-        action: AuditAction::Create,
-        resource_type: "catalog_entry",
-    },
     AuditedRoute {
         method: "PUT",
         template: CALLER_IS_THE_RESOURCE,

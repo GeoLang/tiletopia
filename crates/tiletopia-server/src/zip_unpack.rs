@@ -1,7 +1,8 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::asset_failure::AssetFailure;
 use crate::upload::MAX_UPLOAD_BYTES;
 
 // zip holds every central directory record in memory, a few hundred bytes each
@@ -105,7 +106,7 @@ struct UnpackLimits {
     least_free_disk_bytes: u64,
 }
 
-pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<UnpackedZip, String> {
+pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<UnpackedZip, AssetFailure> {
     unpack_within(
         zip_path,
         destination,
@@ -120,28 +121,30 @@ fn unpack_within(
     zip_path: &Path,
     destination: &Path,
     limits: &UnpackLimits,
-) -> Result<UnpackedZip, String> {
-    let mut archive = open_zip(zip_path)?.archive;
+) -> Result<UnpackedZip, AssetFailure> {
+    let mut archive = open_zip(zip_path)
+        .map_err(AssetFailure::UploadedData)?
+        .archive;
     let entry_count = archive.len();
     if entry_count > MOST_ZIP_ENTRIES {
-        return Err(format!(
+        return Err(AssetFailure::UploadedData(format!(
             "the zip holds {entry_count} entries, more than the {MOST_ZIP_ENTRIES} allowed"
-        ));
+        )));
     }
     let mut relative_paths = Vec::new();
     let mut total_bytes = 0u64;
     for index in 0..entry_count {
         let mut entry = archive
             .by_index(index)
-            .map_err(|e| format!("zip entry {index}: {e}"))?;
-        let relative_path = enclosed_entry_path(&entry)?;
+            .map_err(|e| AssetFailure::UploadedData(format!("zip entry {index}: {e}")))?;
+        let relative_path = enclosed_entry_path(&entry).map_err(AssetFailure::UploadedData)?;
         if entry.is_dir() || is_macos_resource_fork(&relative_path) {
             continue;
         }
 
         let entry_name = entry
             .name()
-            .map_err(|e| format!("zip entry {index}: {e}"))?
+            .map_err(|e| AssetFailure::UploadedData(format!("zip entry {index}: {e}")))?
             .into_owned();
         let path = destination.join(&relative_path);
         if let Some(parent) = path.parent() {
@@ -152,26 +155,31 @@ fn unpack_within(
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|e| format!("{entry_name}: {e}"))?;
+            .map_err(|e| match e.kind() {
+                ErrorKind::AlreadyExists => {
+                    AssetFailure::UploadedData(format!("{entry_name}: {e}"))
+                }
+                _ => AssetFailure::Server(format!("{entry_name}: {e}")),
+            })?;
         loop {
             let free_disk_bytes =
                 fs4::available_space(destination).map_err(|e| format!("{entry_name}: {e}"))?;
             if free_disk_bytes < limits.least_free_disk_bytes {
-                return Err(format!(
+                return Err(AssetFailure::Server(format!(
                     "the server has {free_disk_bytes} bytes of free disk, and unpacking stops under {}",
                     limits.least_free_disk_bytes
-                ));
+                )));
             }
             let room_left = limits.most_bytes - total_bytes;
             let piece_bytes = BYTES_BETWEEN_DISK_CHECKS.min(room_left + 1);
             let copied = std::io::copy(&mut (&mut entry).take(piece_bytes), &mut file)
-                .map_err(|e| format!("{entry_name}: {e}"))?;
+                .map_err(|e| AssetFailure::from(e).prefixed(&entry_name))?;
             total_bytes += copied;
             if total_bytes > limits.most_bytes {
-                return Err(format!(
+                return Err(AssetFailure::UploadedData(format!(
                     "the zip unpacks to more than {} bytes",
                     limits.most_bytes
-                ));
+                )));
             }
             if copied == 0 {
                 break;
@@ -227,8 +235,32 @@ mod tests {
         let past = directory.path().join("past");
         let refusal = unpack_within(&zip_path, &past, &limits_of(unpacked_bytes as u64 - 1))
             .err()
-            .unwrap();
+            .unwrap()
+            .to_string();
         assert!(refusal.contains("unpacks to more than"), "{refusal}");
+    }
+
+    #[test]
+    fn a_header_that_understates_the_unpacked_size_does_not_get_past_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let unpacked_bytes: u32 = 1024 * 1024;
+        let zip_path = zip_of_zeros(directory.path(), unpacked_bytes as usize);
+        let mut bytes = std::fs::read(&zip_path).unwrap();
+        let true_size = unpacked_bytes.to_le_bytes();
+        let mut forged_fields = 0;
+        for start in 0..bytes.len() - 4 {
+            if bytes[start..start + 4] == true_size {
+                bytes[start..start + 4].copy_from_slice(&10u32.to_le_bytes());
+                forged_fields += 1;
+            }
+        }
+        assert_eq!(forged_fields, 2);
+        std::fs::write(&zip_path, bytes).unwrap();
+
+        let destination = directory.path().join("unpacked");
+        assert!(unpack_within(&zip_path, &destination, &limits_of(1000)).is_err());
+        let written = destination.join("zeros.tif").metadata().unwrap().len();
+        assert!(written <= 1001, "{written}");
     }
 
     #[test]
@@ -248,7 +280,8 @@ mod tests {
         .err()
         .unwrap();
 
-        assert!(refusal.contains("free disk"), "{refusal}");
+        assert!(refusal.to_string().contains("free disk"), "{refusal}");
+        assert!(matches!(refusal, AssetFailure::Server(_)));
         assert_eq!(destination.join("zeros.tif").metadata().unwrap().len(), 0);
     }
 }

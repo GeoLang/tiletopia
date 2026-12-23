@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tiletopia_terrain::global_dem::{TerrainTileCoord, sampled_terrain_tile};
 use uuid::Uuid;
 
+use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::LinkKey;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::terrain_api::{
@@ -351,13 +352,13 @@ pub(crate) fn write_dem_bundle(
     staging_dir: &std::path::Path,
     bundle_dir: &std::path::Path,
     upload_crs: Option<&str>,
-) -> Result<u64, String> {
+) -> Result<u64, AssetFailure> {
     let fallback_source_epsg = upload_crs
         .map(|crs| {
             tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
-                format!(
+                AssetFailure::UploadedData(format!(
                     "dem_crs_unsupported: crs {crs}: DEMs take an EPSG code, such as EPSG:32632"
-                )
+                ))
             })
         })
         .transpose()?;
@@ -365,8 +366,7 @@ pub(crate) fn write_dem_bundle(
         input_path,
         fallback_source_epsg,
         MAX_DEM_SAMPLES,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
 
     let write_failed =
         |error: std::io::Error| format!("writing the terrain bundle failed: {error}");
@@ -374,7 +374,7 @@ pub(crate) fn write_dem_bundle(
         Ok(tiles) => tiles,
         Err(error) => {
             let _ = std::fs::remove_dir_all(staging_dir);
-            return Err(write_failed(error));
+            return Err(write_failed(error).into());
         }
     };
 

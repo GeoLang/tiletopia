@@ -13,8 +13,7 @@ use std::path::Path;
 /// - Record A (1024 chars): metadata (name, corners, units, resolution, dimensions)
 /// - Record B (1024 chars each): one elevation profile per column
 pub fn read(path: &Path) -> Result<Heightmap, IngestError> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| IngestError::ParseError(format!("USGS DEM: cannot read file: {e}")))?;
+    let content = std::fs::read_to_string(path)?;
 
     if content.len() < 1024 {
         return Err(IngestError::ParseError(

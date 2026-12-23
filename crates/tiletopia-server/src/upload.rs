@@ -691,7 +691,7 @@ async fn finish_input(streamed_path: &Path, input_path: &Path) -> Result<u64, Up
 }
 
 fn unpack_single_ifc(zip_path: &Path, scratch_dir: &Path) -> Result<PathBuf, String> {
-    let unpacked = unpack_zip(zip_path, scratch_dir)?;
+    let unpacked = unpack_zip(zip_path, scratch_dir).map_err(|failure| failure.to_string())?;
     let ifc_entries: Vec<&PathBuf> = unpacked
         .relative_paths
         .iter()

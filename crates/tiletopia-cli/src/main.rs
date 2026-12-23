@@ -15,9 +15,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Tile a point cloud into 3D Tiles
+    /// Tile a point cloud or a Gaussian splat capture into 3D Tiles
     Tile {
-        /// Input point cloud: .las, .laz, .e57 or .ply
+        /// Input: .las, .laz, .e57 or .ply
         #[arg(short, long)]
         input: PathBuf,
 
@@ -28,6 +28,24 @@ enum Commands {
         /// Source CRS as an EPSG code, used when the file carries none
         #[arg(long)]
         crs: Option<String>,
+
+        /// Longitude of a Gaussian splat PLY's origin, in degrees
+        #[arg(
+            long,
+            requires = "latitude",
+            conflicts_with = "crs",
+            allow_negative_numbers = true
+        )]
+        longitude: Option<f64>,
+
+        /// Latitude of a Gaussian splat PLY's origin, in degrees
+        #[arg(
+            long,
+            requires = "longitude",
+            conflicts_with = "crs",
+            allow_negative_numbers = true
+        )]
+        latitude: Option<f64>,
     },
 
     /// Start the tile server
@@ -112,8 +130,41 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Tile { input, output, crs } => {
+        Commands::Tile {
+            input,
+            output,
+            crs,
+            longitude,
+            latitude,
+        } => {
             tracing::info!("Tiling {} → {}", input.display(), output.display());
+
+            let placement = longitude.zip(latitude);
+            if tiletopia_ingest::splat_ply_reader::is_splat_ply(&input)? {
+                let Some((longitude, latitude)) = placement else {
+                    anyhow::bail!(
+                        "{} is a Gaussian splat capture, which names no place on the earth: \
+                         pass --longitude and --latitude",
+                        input.display()
+                    );
+                };
+                let tiles = tiletopia_ingest::splat_ply_reader::tile(
+                    &input,
+                    longitude,
+                    latitude,
+                    u64::MAX,
+                    &output,
+                )?;
+                tracing::info!("Done! {tiles} tiles");
+                return Ok(());
+            }
+            if placement.is_some() {
+                anyhow::bail!(
+                    "{} is no Gaussian splat capture: --longitude and --latitude place only those, \
+                     and --crs places a point cloud",
+                    input.display()
+                );
+            }
 
             // Read source data
             let fallback_source_epsg = crs

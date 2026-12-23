@@ -202,7 +202,10 @@ async fn poll_until_settled(state: &Arc<AppState>, created: &Value) -> Value {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let asset = ion_asset(state, created).await;
-        let settled = matches!(asset["status"].as_str(), Some("COMPLETE" | "ERROR"));
+        let settled = matches!(
+            asset["status"].as_str(),
+            Some("COMPLETE" | "ERROR" | "DATA_ERROR")
+        );
         if settled || Instant::now() > deadline {
             worker.abort();
             return asset;
@@ -704,7 +707,7 @@ async fn a_file_the_source_type_does_not_take_fails_the_asset() {
         "{message}"
     );
 
-    assert_eq!(ion_asset(&state, &created).await["status"], "ERROR");
+    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
     assert!(!asset_dir(&state, &created).exists());
     let (status, body) = put_file(&state, &created, "ortho.tif", GDAL_COG).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -727,7 +730,7 @@ async fn two_source_files_fail_the_asset_naming_both() {
         message.contains("east.ply") && message.contains("west.ply"),
         "{message}"
     );
-    assert_eq!(ion_asset(&state, &created).await["status"], "ERROR");
+    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
 }
 
 #[tokio::test]
@@ -1141,7 +1144,7 @@ async fn assert_refused_naming(state: &Arc<AppState>, created: &Value, zip: &[u8
     for name in named {
         assert!(message.contains(name), "{name} is not in {message}");
     }
-    assert_eq!(ion_asset(state, created).await["status"], "ERROR");
+    assert_eq!(ion_asset(state, created).await["status"], "DATA_ERROR");
     assert!(!asset_dir(state, created).exists());
 }
 
@@ -1574,7 +1577,7 @@ async fn one_model_with_no_geometry_fails_the_merge_naming_it() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let settled = poll_until_settled(&state, &created).await;
-    assert_eq!(settled["status"], "ERROR", "{settled}");
+    assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
     let error = only_job(&state, &created).await.error.unwrap();
     assert!(error.contains("empty.obj"), "{error}");
 }
@@ -1691,7 +1694,7 @@ async fn a_unitless_dxf_is_refused_at_upload_complete_since_ion_has_no_units_opt
         message.contains("plan.dxf") && message.contains("$INSUNITS"),
         "{message}"
     );
-    assert_eq!(ion_asset(&state, &created).await["status"], "ERROR");
+    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
 }
 
 const SPLAT_PLY_PROPERTIES: [&str; 14] = [
@@ -1761,6 +1764,73 @@ async fn a_splat_ply_sent_with_a_position_tiles_at_that_position() {
 
     let settled = poll_until_settled(&state, &created).await;
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    let tileset_path = asset_dir(&state, &created).join("tileset.json");
+    let read_transform = || {
+        let tileset: Value =
+            serde_json::from_slice(&std::fs::read(&tileset_path).unwrap()).unwrap();
+        tileset["root"]["transform"].clone()
+    };
+    let expected = json!(tiletopia_core::spatial::enu_to_ecef_matrix(
+        43.7f64.to_radians(),
+        7.4f64.to_radians(),
+        0.0,
+    ));
+    assert_eq!(read_transform(), expected);
+
+    std::fs::remove_file(&tileset_path).unwrap();
+    let re_tile = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/assets/{}/tile",
+            created_asset_id(&created)
+        ))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&state, re_tile).await.0, StatusCode::ACCEPTED);
+    let job_queue = Arc::clone(&state.job_queue).start().await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !tileset_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    job_queue.abort();
+    assert_eq!(read_transform(), expected);
+}
+
+#[tokio::test]
+async fn data_the_tiling_job_cannot_read_ends_in_data_error_and_a_server_fault_in_error() {
+    let state = test_state().await;
+    let truncated = created_placed_point_cloud(&state).await;
+    let mut capture = splat_ply();
+    capture.truncate(capture.len() - 1);
+    let (status, _) = put_file(&state, &truncated, "capture.ply", &capture).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &truncated).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let settled = poll_until_settled(&state, &truncated).await;
+
+    assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
+    let request = Request::builder()
+        .uri(format!("/api/v1/assets/{}", created_asset_id(&truncated)))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes) = send(&state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let native: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(native["status"], "error");
+
+    let lost = created_placed_point_cloud(&state).await;
+    let (status, _) = put_file(&state, &lost, "capture.ply", &splat_ply()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &lost).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    std::fs::remove_file(asset_dir(&state, &lost).join("input/capture.ply")).unwrap();
+
+    let settled = poll_until_settled(&state, &lost).await;
+
+    assert_eq!(settled["status"], "ERROR", "{settled}");
 }
 
 #[tokio::test]
@@ -1778,7 +1848,7 @@ async fn a_splat_ply_without_a_position_is_refused_at_upload_complete() {
         message.contains("capture.ply") && message.contains("options.position"),
         "{message}"
     );
-    assert_eq!(ion_asset(&state, &created).await["status"], "ERROR");
+    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
     assert!(
         state
             .db
@@ -1801,7 +1871,7 @@ async fn a_position_on_a_point_cloud_that_is_no_splat_capture_is_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("options.position"), "{message}");
-    assert_eq!(ion_asset(&state, &created).await["status"], "ERROR");
+    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
 }
 
 #[tokio::test]

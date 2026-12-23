@@ -3002,105 +3002,29 @@ mod tests {
         assert!(status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN);
     }
 
-    // -- catalog dataset add auth --
-
-    async fn catalog_add(
-        state: &Arc<AppState>,
-        dataset_id: &str,
-        token: Option<&str>,
-    ) -> axum::response::Response {
-        let mut req = Request::builder()
-            .method("POST")
-            .uri(format!("/api/v1/catalog/{dataset_id}/add"))
-            .header("content-type", "application/json");
-        if let Some(t) = token {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        let body = serde_json::json!({
-            "name": "dem tile",
-            "bounds": { "west": 0.0, "south": 0.0, "east": 1.0, "north": 1.0 },
-        });
-        router(Arc::clone(state))
-            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+    #[tokio::test]
+    async fn re_tiling_an_asset_with_no_input_is_refused_naming_the_missing_input() {
+        let state = test_state().await;
+        let (editor_token, editor_id) =
+            bootstrap_editor_with_id(&state, "no-input-retile-editor@example.com").await;
+        let asset_id = uuid::Uuid::new_v4();
+        state
+            .db
+            .create_asset(&tiletopia_server::Asset {
+                id: asset_id,
+                name: "no input".to_string(),
+                asset_type: tiletopia_server::AssetType::PointCloud,
+                status: tiletopia_server::AssetStatus::Error,
+                created_at: jiff::Timestamp::now(),
+                tile_count: 0,
+                size_bytes: 0,
+                description: String::new(),
+                tags: Vec::new(),
+                owner_id: Some(editor_id),
+                tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+            })
             .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn catalog_add_anonymous_rejected() {
-        let state = test_state().await;
-        assert_eq!(
-            catalog_add(&state, "copernicus-dem-30", None)
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert!(state.db.list_assets().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn catalog_add_viewer_forbidden() {
-        let state = test_state().await;
-        let (viewer_token, _) = signup(&state, "catalog-viewer@example.com").await;
-        assert_eq!(
-            catalog_add(&state, "copernicus-dem-30", Some(&viewer_token))
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert!(state.db.list_assets().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn catalog_add_imagery_is_refused_and_creates_nothing() {
-        let state = test_state().await;
-        let editor_token = bootstrap_editor(&state, "catalog-imagery-editor@example.com").await;
-        let imagery_ids: Vec<String> = state
-            .catalog
-            .list(Some(&tiletopia_server::catalog::DatasetCategory::Imagery))
-            .into_iter()
-            .map(|dataset| dataset.id.clone())
-            .collect();
-        assert!(!imagery_ids.is_empty());
-
-        for dataset_id in imagery_ids {
-            let resp = catalog_add(&state, &dataset_id, Some(&editor_token)).await;
-            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{dataset_id}");
-            let message = String::from_utf8(body_bytes(resp).await).unwrap();
-            assert!(message.contains(&dataset_id), "{message}");
-        }
-        assert!(state.db.list_assets().await.unwrap().is_empty());
-        assert!(state.db.next_queued_job(&[]).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn catalog_add_editor_records_owner() {
-        let state = test_state().await;
-        let (editor_token, uid) =
-            bootstrap_editor_with_id(&state, "catalog-editor@example.com").await;
-        assert_eq!(
-            catalog_add(&state, "copernicus-dem-30", Some(&editor_token))
-                .await
-                .status(),
-            StatusCode::CREATED
-        );
-
-        let assets = state.db.list_assets().await.unwrap();
-        assert_eq!(assets.len(), 1);
-        assert_eq!(assets[0].owner_id.as_deref(), Some(uid.as_str()));
-    }
-
-    #[tokio::test]
-    async fn re_tiling_a_catalog_asset_is_refused_naming_the_missing_input() {
-        let state = test_state().await;
-        let editor_token = bootstrap_editor(&state, "catalog-retile-editor@example.com").await;
-        assert_eq!(
-            catalog_add(&state, "copernicus-dem-30", Some(&editor_token))
-                .await
-                .status(),
-            StatusCode::CREATED
-        );
-        let asset_id = state.db.list_assets().await.unwrap()[0].id;
+            .unwrap();
 
         let request = Request::builder()
             .method("POST")
@@ -3116,9 +3040,13 @@ mod tests {
             .unwrap();
         let message = String::from_utf8_lossy(&bytes);
         assert!(message.contains("no uploaded input"), "{message}");
-        assert_eq!(
-            state.db.list_jobs_for_asset(asset_id).await.unwrap().len(),
-            1
+        assert!(
+            state
+                .db
+                .list_jobs_for_asset(asset_id)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

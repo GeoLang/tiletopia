@@ -3,12 +3,11 @@
 //! Provides one-click access to global terrain, 3D buildings, satellite imagery,
 //! and community datasets without requiring any paid service subscriptions.
 
-use axum::{Extension, Router, extract::State, middleware, response::Json, routing::get};
+use axum::{Router, extract::State, response::Json, routing::get};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::audit::AuditedResource;
 
 /// A dataset available in the open catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,19 +34,6 @@ pub enum DatasetCategory {
     PointCloud,
     Vector,
     Weather,
-}
-
-impl DatasetCategory {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Terrain => "terrain",
-            Self::Buildings => "buildings",
-            Self::Imagery => "imagery",
-            Self::PointCloud => "pointcloud",
-            Self::Vector => "vector",
-            Self::Weather => "weather",
-        }
-    }
 }
 
 /// Data format/protocol.
@@ -91,12 +77,6 @@ pub enum CoverageScope {
 /// The open data catalog store.
 pub struct OpenDataCatalog {
     datasets: Vec<CatalogDataset>,
-}
-
-impl CatalogDataset {
-    pub fn category_str(&self) -> String {
-        self.category.as_str().to_string()
-    }
 }
 
 impl Default for OpenDataCatalog {
@@ -363,32 +343,9 @@ pub fn catalog_routes() -> Router<Arc<AppState>> {
         .route("/api/v1/catalog/{id}", get(get_dataset))
 }
 
-/// Additional catalog routes that need auth. Adding a dataset creates an asset
-/// and queues a job, so it sits on the Edit tier like the other create paths.
-pub fn add_dataset_routes() -> Router<Arc<AppState>> {
-    Router::new().route(
-        "/api/v1/catalog/{dataset_id}/add",
-        axum::routing::post(add_dataset).layer(middleware::from_fn(crate::users::require_editor)),
-    )
-}
-
 #[derive(Deserialize, Default)]
 struct CatalogQuery {
     category: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AddDatasetRequest {
-    bounds: Bounds,
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Bounds {
-    west: f64,
-    south: f64,
-    east: f64,
-    north: f64,
 }
 
 async fn list_datasets(
@@ -423,120 +380,6 @@ async fn get_dataset(
         .cloned()
         .map(Json)
         .ok_or(axum::http::StatusCode::NOT_FOUND)
-}
-
-/// Add a curated dataset to the user's workspace — creates an asset and starts a job.
-async fn add_dataset(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path(dataset_id): axum::extract::Path<String>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<AddDatasetRequest>,
-) -> Result<
-    (
-        axum::http::StatusCode,
-        Extension<AuditedResource>,
-        Json<serde_json::Value>,
-    ),
-    (axum::http::StatusCode, String),
-> {
-    // the route sits behind require_editor, so a valid token is always present
-    let owner_id = crate::users::claims_from_headers(&headers)
-        .map_err(|status| (status, String::new()))?
-        .sub;
-
-    let dataset = state.catalog.get(&dataset_id).cloned().ok_or_else(|| {
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            format!("no catalog dataset {dataset_id}"),
-        )
-    })?;
-
-    let asset_type = match dataset.category {
-        DatasetCategory::Terrain => crate::AssetType::Terrain,
-        DatasetCategory::Imagery => {
-            return Err((
-                axum::http::StatusCode::NOT_IMPLEMENTED,
-                format!(
-                    "{dataset_id}: catalog imagery is served from {}, and copying it into an asset is not implemented",
-                    dataset.url
-                ),
-            ));
-        }
-        DatasetCategory::PointCloud => crate::AssetType::PointCloud,
-        DatasetCategory::Buildings => crate::AssetType::Model,
-        _ => crate::AssetType::Model,
-    };
-
-    let asset_id = uuid::Uuid::new_v4();
-    let now = jiff::Timestamp::now();
-
-    let asset = crate::Asset {
-        id: asset_id,
-        name: req.name.clone(),
-        asset_type,
-        status: crate::AssetStatus::Tiling,
-        created_at: now,
-        tile_count: 0,
-        size_bytes: 0,
-        description: format!(
-            "From catalog: {} — bounds [{},{},{},{}]",
-            dataset.name, req.bounds.west, req.bounds.south, req.bounds.east, req.bounds.north
-        ),
-        tags: vec!["catalog".into(), dataset.category_str()],
-        owner_id: Some(owner_id),
-        tile_access: crate::asset_tiles::TileAccess::private(),
-    };
-
-    state.db.create_asset(&asset).await.map_err(|_| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "could not store the asset".to_string(),
-        )
-    })?;
-
-    let job_id = uuid::Uuid::new_v4();
-    let job = crate::db::JobRecord {
-        id: job_id,
-        asset_id,
-        status: crate::db::JobStatus::Queued,
-        progress: 0.0,
-        input_path: dataset.url.clone(),
-        output_format: format!("{:?}", dataset.format),
-        created_at: now,
-        started_at: None,
-        completed_at: None,
-        error: None,
-        points_processed: 0,
-        tiles_written: 0,
-        placement: crate::db::ModelPlacement::default(),
-        mesh_compression: tiletopia_core::glb_writer::MeshCompression::None,
-        texture_compression: Default::default(),
-        photogrammetry_preset: Default::default(),
-    };
-
-    state.db.create_job(&job).await.map_err(|_| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "could not queue the job".to_string(),
-        )
-    })?;
-
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Extension(AuditedResource(asset_id.to_string())),
-        Json(serde_json::json!({
-            "asset_id": asset_id,
-            "job_id": job_id,
-            "dataset": dataset.name,
-            "bounds": {
-                "west": req.bounds.west,
-                "south": req.bounds.south,
-                "east": req.bounds.east,
-                "north": req.bounds.north,
-            },
-            "status": "queued"
-        })),
-    ))
 }
 
 #[cfg(test)]

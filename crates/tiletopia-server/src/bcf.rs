@@ -306,7 +306,8 @@ async fn import_unpacked(
     let unpacked_dir = scratch.join(UNPACKED_DIR);
     let unpack_destination = unpacked_dir.clone();
     let archive = tokio::task::spawn_blocking(move || {
-        let unpacked = unpack_zip(&zip_path, &unpack_destination)?;
+        let unpacked =
+            unpack_zip(&zip_path, &unpack_destination).map_err(|failure| failure.to_string())?;
         read_archive(&unpack_destination, &unpacked.relative_paths)
     })
     .await

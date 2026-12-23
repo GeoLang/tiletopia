@@ -1087,6 +1087,7 @@ mod tests {
             "/api/v1/admin/users/8d1f/role",
             "/api/v1/orgs",
             "/api/v1/users/me",
+            "/api/v1/users/names",
             "/api/v1/assets",
             "/api/v1/assets/8d1f",
             "/api/v1/assets/8d1f/jobs",

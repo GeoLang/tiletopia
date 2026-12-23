@@ -107,7 +107,7 @@ argon2 = "0.6"
 cron = "0.15"
 
 # Martin tile serving (martin feature — MBTiles, PMTiles, PostGIS tile sources)
-martin-core = { version = "0.19", default-features = false, features = ["mbtiles", "pmtiles", "postgres"] }
+martin-core = { version = "0.20", default-features = false, features = ["mbtiles", "pmtiles", "postgres"] }
 martin-tile-utils = "0.9"
 tilejson = "0.4"
 # must be the object_store martin-core hands to pmtiles, or PmtilesSource::new rejects our store

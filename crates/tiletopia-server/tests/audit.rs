@@ -636,50 +636,6 @@ async fn story_writes_land_rows() {
     assert!(entries.iter().all(|entry| entry.user_id == "editor-1"));
 }
 
-/// Copying a catalog dataset in creates an asset and queues a job, so the row
-/// names the dataset that was copied. A viewer is refused and lands nothing.
-#[tokio::test]
-async fn adding_a_catalog_dataset_lands_a_row() {
-    let state = common::test_state().await;
-    let dataset_id = "srtm-90m";
-    let body = serde_json::json!({
-        "name": "the valley",
-        "bounds": {"west": 7.4, "south": 43.7, "east": 7.5, "north": 43.8},
-    });
-
-    let refused = send(
-        &state,
-        json_request(
-            "POST",
-            &format!("/api/v1/catalog/{dataset_id}/add"),
-            &common::token("viewer-1", "viewer"),
-            body.clone(),
-        ),
-    )
-    .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert_eq!(state.audit_log.count().await.unwrap(), 0);
-
-    let added = send(
-        &state,
-        json_request(
-            "POST",
-            &format!("/api/v1/catalog/{dataset_id}/add"),
-            &common::token("editor-1", "editor"),
-            body,
-        ),
-    )
-    .await;
-    assert_eq!(added.status, StatusCode::CREATED);
-
-    let entries = all_entries(&state).await;
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert_eq!(entries[0].action, AuditAction::Create);
-    assert_eq!(entries[0].resource_type, "catalog_entry");
-    assert_eq!(entries[0].resource_id, dataset_id);
-    assert_eq!(entries[0].user_id, "editor-1");
-}
-
 /// `/api/v1/users/me` names no id in its path, so the row names the caller, and
 /// it names the token's subject rather than anything in the body.
 #[tokio::test]

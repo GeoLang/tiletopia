@@ -2272,8 +2272,28 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg",
  "robust",
- "rstar",
+ "rstar 0.12.2",
  "sif-itree",
+]
+
+[[package]]
+name = "geo"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43cad1d88f3185936357649ac8f332585d859b2cda6725ba362afb1ccfc25452"
+dependencies = [
+ "float_next_after",
+ "geo-types",
+ "geographiclib-rs",
+ "i_overlay 9.3.0",
+ "log",
+ "num-traits",
+ "rand 0.10.5",
+ "rand_pcg",
+ "robust",
+ "rstar 0.14.0",
+ "sif-itree",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2294,7 +2314,8 @@ dependencies = [
  "approx",
  "num-traits",
  "rayon",
- "rstar",
+ "rstar 0.12.2",
+ "rstar 0.14.0",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2739,6 +2760,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2800,28 +2831,13 @@ dependencies = [
 
 [[package]]
 name = "hotpath"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c512d9810e0836ad7aae1ecc363a727a20e7d56e1d497433150a354f6ddaccee"
-dependencies = [
- "hotpath-macros 0.32.1",
-]
-
-[[package]]
-name = "hotpath"
 version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5652e0290d1c98497b65ca4205d2b8ae06868145ee46e27359f5ace137a00bc"
 dependencies = [
  "flume",
- "hotpath-macros 0.33.3",
+ "hotpath-macros",
 ]
-
-[[package]]
-name = "hotpath-macros"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1afbcca1689d57e341a886622a751f0893add180871306b99e8061fbe4361be"
 
 [[package]]
 name = "hotpath-macros"
@@ -2982,15 +2998,15 @@ name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
-dependencies = [
- "rayon",
-]
 
 [[package]]
 name = "i_key_sort"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "i_overlay"
@@ -3002,7 +3018,6 @@ dependencies = [
  "i_key_sort 0.10.3",
  "i_shape 1.18.0",
  "i_tree 0.18.0",
- "rayon",
 ]
 
 [[package]]
@@ -3015,6 +3030,7 @@ dependencies = [
  "i_key_sort 0.12.0",
  "i_shape 5.0.0",
  "i_tree 0.20.0",
+ "rayon",
 ]
 
 [[package]]
@@ -3934,9 +3950,9 @@ dependencies = [
 
 [[package]]
 name = "martin-core"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b48407102e50e26feb87853833542939aaa5f5baaba23291fa8aa0a38fdd769"
+checksum = "1a2ed5cf700a16b81db49c418e3fab39fcc5ba224d07cc3e85aff9043952dd0c"
 dependencies = [
  "arc-swap",
  "backon",
@@ -3946,7 +3962,7 @@ dependencies = [
  "deadpool-postgres",
  "futures",
  "geo-traits",
- "hotpath 0.33.3",
+ "hotpath",
  "humantime",
  "jiff",
  "martin-tile-utils",
@@ -3982,10 +3998,10 @@ version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3fadd975c27f49e1cec1dad31e184c8749c5991d1ee8491d85aac41d1064dec"
 dependencies = [
- "brotli 8.0.4",
+ "brotli 9.1.6",
  "bytes",
  "flate2",
- "hotpath 0.33.3",
+ "hotpath",
  "serde",
  "serde_json",
  "strum",
@@ -3995,18 +4011,18 @@ dependencies = [
 
 [[package]]
 name = "martin-tilegen"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8e2cb85fa5092a33aeb84d13403b331e2736f8c36f241e056cb46344c258711"
+checksum = "dafe7cee7f9aa3419af5492a1486accfb757458df97e02239c87f9a66418e6a7"
 dependencies = [
  "bytes",
  "bytestring",
  "cel",
  "flume",
- "geo",
+ "geo 0.34.0",
  "geo-traits",
  "geo-types",
- "hotpath 0.33.3",
+ "hotpath",
  "lasso",
  "map-tile-toolkit",
  "martin-tile-utils",
@@ -4074,7 +4090,7 @@ dependencies = [
  "flume",
  "fnv",
  "futures",
- "hotpath 0.33.3",
+ "hotpath",
  "indicatif",
  "itertools 0.15.0",
  "martin-tile-utils",
@@ -4252,9 +4268,9 @@ dependencies = [
 
 [[package]]
 name = "mlt-core"
-version = "0.24.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f92c59ea9e0120fc5d9c7b0b075e0b1eb178e01bebb5c73881ce77cc3c4e097d"
+checksum = "3f4466fe508040d90df081c1fbfe1a216cd1d4cf258b49ca4fd97c54a38affa1"
 dependencies = [
  "bitvec",
  "bytemuck",
@@ -4265,11 +4281,11 @@ dependencies = [
  "fast-mvt",
  "fastpfor",
  "fsst-rs",
- "geo",
+ "geo 0.34.0",
  "geo-types",
  "hex",
  "hilbert_2d",
- "hotpath 0.32.1",
+ "hotpath",
  "integer-encoding",
  "num-traits",
  "num_enum",
@@ -5879,8 +5895,20 @@ version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "421400d13ccfd26dfa5858199c30a5d76f9c54e0dba7575273025b43c5175dbb"
 dependencies = [
- "heapless",
+ "heapless 0.8.0",
  "num-traits",
+ "smallvec",
+]
+
+[[package]]
+name = "rstar"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d95c33d01e9acee7be3363f99e9ef88b1a587186e81e03843fbe39d77d9a0c1f"
+dependencies = [
+ "heapless 0.9.4",
+ "num-traits",
+ "ordered-float",
  "smallvec",
 ]
 
@@ -7188,7 +7216,7 @@ dependencies = [
  "flate2",
  "fs4",
  "futures",
- "geo",
+ "geo 0.33.1",
  "geoplumb",
  "gltf",
  "hmac 0.12.1",

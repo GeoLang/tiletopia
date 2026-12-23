@@ -239,7 +239,10 @@ pub fn tile_splats(
     root_transform: [f64; 16],
 ) -> io::Result<usize> {
     if cloud.is_empty() {
-        return Err(io::Error::other("the capture holds no splats"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the capture holds no splats",
+        ));
     }
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
@@ -329,11 +332,14 @@ fn write_node(
         });
     }
     if depth == MAXIMUM_DEPTH {
-        return Err(io::Error::other(format!(
-            "{} splats sit in one cell {} m across, more than the {MAXIMUM_SPLATS_PER_TILE} a tile holds",
-            indices.len(),
-            bounds.max_extent()
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} splats sit in one cell {} m across, more than the {MAXIMUM_SPLATS_PER_TILE} a tile holds",
+                indices.len(),
+                bounds.max_extent()
+            ),
+        ));
     }
 
     let octant_bounds = bounds.octants();
@@ -429,10 +435,13 @@ fn fractional_bits_for(largest_offset: f64) -> io::Result<u32> {
         .rev()
         .find(|bits| largest_offset * f64::from(1u32 << bits) <= LARGEST_FIXED_POINT)
         .ok_or_else(|| {
-            io::Error::other(format!(
-                "a tile reaches {largest_offset} m from its centre, past the \
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "a tile reaches {largest_offset} m from its centre, past the \
                  {LARGEST_FIXED_POINT} m spz positions reach"
-            ))
+                ),
+            )
         })
 }
 

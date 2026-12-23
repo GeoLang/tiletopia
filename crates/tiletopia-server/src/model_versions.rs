@@ -233,7 +233,7 @@ async fn tileset_revisions(
             "baseAssetId": version.base_asset_id,
             "versionNumber": version.version_number,
             "name": member.name,
-            "status": member.status,
+            "status": member.status.without_failure_cause(),
             "hasElementStore": element_store::store_path(&asset_dir).is_file(),
         }));
     }
@@ -332,7 +332,7 @@ pub async fn apply_retention(
         };
         match member.status {
             AssetStatus::Uploading | AssetStatus::Tiling => {}
-            AssetStatus::Error => {
+            AssetStatus::Error | AssetStatus::DataError => {
                 if kept_versions > 0 {
                     remove_version(db, data_dir, webhooks, &member).await?;
                 }
