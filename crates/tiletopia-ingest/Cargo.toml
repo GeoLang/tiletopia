@@ -3,7 +3,7 @@ name = "tiletopia-ingest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Format readers: LAS/LAZ, E57, PLY, GeoTIFF, DTED, HGT, USGS DEM, glTF, OBJ, FBX, DAE, DXF, CityGML, CityJSON, IFC"
+description = "Format readers: LAS/LAZ, E57, PLY, GeoTIFF, DTED, HGT, USGS DEM, glTF, OBJ, FBX, DAE, DXF, DWG, CityGML, CityJSON, IFC"
 
 [dependencies]
 tiletopia-core = { path = "../tiletopia-core", default-features = false }
@@ -33,6 +33,7 @@ flate2 = "1"
 # spz version 4 streams, in Rust so the browser builds need no C compiler
 ruzstd = "0.9"
 encoding_rs = "0.8"
+opendwg = "0.1.0"
 uuid = { workspace = true }
 # std::time::Instant::now panics in a browser
 web-time = "1.1"

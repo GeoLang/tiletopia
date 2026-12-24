@@ -19,6 +19,7 @@ use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::ModelPlacement;
+use crate::elevation::JOB_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
@@ -32,11 +33,11 @@ use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 use tiletopia_core::mesh_tiler::TextureCompression;
-use tiletopia_ingest::dxf_reader::DrawingUnit;
+use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     asc, img, gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
      jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -323,9 +324,9 @@ async fn store_upload(
             "{asset_name}: voxel_variables and time_step apply to nc and nc4 uploads"
         )));
     }
-    if units.is_some() && extension != "dxf" {
+    if units.is_some() && !is_drawing(&extension) {
         return Err(bad_request(format!(
-            "{asset_name}: units applies to dxf uploads"
+            "{asset_name}: units applies to dxf and dwg uploads"
         )));
     }
     let chooses_hosting = hosted_documents::may_host(&extension)
@@ -362,13 +363,13 @@ async fn store_upload(
         input_path
     };
 
-    if extension == "dxf" {
-        let dxf_path = input_path.clone();
+    if is_drawing(&extension) {
+        let drawing_path = input_path.clone();
         let checked = tokio::task::spawn_blocking(move || {
-            tiletopia_ingest::dxf_reader::drawing_unit(&dxf_path, units)
+            tiletopia_ingest::dxf_reader::drawing_unit(&drawing_path, JOB_BUDGET_BYTES, units)
         })
         .await
-        .expect("DXF unit check task panicked");
+        .expect("drawing unit check task panicked");
         checked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
@@ -813,7 +814,7 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
         "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" | "asc" | "flt" | "img" => {
             Some(AssetType::Terrain)
         }
-        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "zip" => {
+        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "dwg" | "zip" => {
             Some(AssetType::Model)
         }
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "gml" | "shp" | "gdb" => {
@@ -1041,7 +1042,7 @@ mod tests {
             );
         }
         for ext in [
-            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "dae", "dxf", "zip",
+            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "dae", "dxf", "dwg", "zip",
         ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),

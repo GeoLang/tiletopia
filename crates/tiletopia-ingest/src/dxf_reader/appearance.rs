@@ -9,6 +9,8 @@ const WHITE: [u8; 3] = [255; 3];
 const BRIGHTNESS_BY_SHADE: [f64; 5] = [255.0, 165.75, 127.5, 76.5, 38.25];
 const HUES: i32 = 24;
 
+pub(super) const LAYER_TRANSPARENCY_APPLICATION: &str = "AcCmTransparency";
+
 // the top byte of a transparency whose low byte is an alpha
 const ALPHA_VALUE: i64 = 2;
 
@@ -215,7 +217,7 @@ impl Layers {
                 420 => true_layer_color = Some(true_color(reader.integer(&group)?)),
                 1001 => application = group.value.trim().to_string(),
                 // autocad stores a layer's transparency in extended data, and only entities have a group 440
-                1071 if application == "AcCmTransparency" => {
+                1071 if application == LAYER_TRANSPARENCY_APPLICATION => {
                     // autocad writes 0 for a layer with no transparency
                     let value = reader.integer(&group)?;
                     if value >> 24 == ALPHA_VALUE {

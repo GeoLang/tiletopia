@@ -1,7 +1,10 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tiletopia_core::glb_writer::MeshCompression;
+use tiletopia_core::mesh_tiler::{MeshTilingConfig, TextureCompression, tile_meshes};
 use tiletopia_core::tiling_progress::TilingProgress;
+use tiletopia_ingest::dxf_reader::{self, DrawingUnit};
 use tiletopia_server::db::ModelPlacement;
 use tiletopia_server::reality_capture::CaptureUpload;
 
@@ -18,9 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Tile a point cloud, a photogrammetry mesh or a Gaussian splat capture into 3D Tiles
+    /// Tile a point cloud, a mesh, an AutoCAD drawing or a Gaussian splat capture into 3D Tiles
     Tile {
-        /// Input: .las, .laz, .e57, .ply, .spz, .obj, .gltf, .glb, or a folder of .obj, .gltf and .glb
+        /// Input: .las, .laz, .e57, .ply, .spz, .dxf, .dwg, .obj, .gltf, .glb, or a folder of .obj, .gltf and .glb
         #[arg(short, long)]
         input: PathBuf,
 
@@ -32,7 +35,7 @@ enum Commands {
         #[arg(long)]
         crs: Option<String>,
 
-        /// Longitude of a mesh's or a Gaussian splat capture's origin, in degrees
+        /// Longitude of the origin of a mesh, a drawing or a Gaussian splat capture, in degrees
         #[arg(
             long,
             requires = "latitude",
@@ -41,7 +44,7 @@ enum Commands {
         )]
         longitude: Option<f64>,
 
-        /// Latitude of a mesh's or a Gaussian splat capture's origin, in degrees
+        /// Latitude of the origin of a mesh, a drawing or a Gaussian splat capture, in degrees
         #[arg(
             long,
             requires = "longitude",
@@ -50,13 +53,17 @@ enum Commands {
         )]
         latitude: Option<f64>,
 
-        /// Geometry compression of a mesh: none, meshopt or draco
+        /// Geometry compression of a mesh or a drawing: none, meshopt or draco
         #[arg(long, default_value = "meshopt")]
         mesh_compression: String,
 
-        /// Texture compression of a mesh: none or ktx2
+        /// Texture compression of a mesh or a drawing: none or ktx2
         #[arg(long, default_value = "none")]
         texture_compression: String,
+
+        /// Unit of a drawing that names none, such as millimetres
+        #[arg(long)]
+        units: Option<String>,
     },
 
     /// Start the tile server
@@ -189,8 +196,26 @@ async fn main() -> anyhow::Result<()> {
             latitude,
             mesh_compression,
             texture_compression,
+            units,
         } => {
             tracing::info!("Tiling {} → {}", input.display(), output.display());
+
+            let mesh_compression: MeshCompression =
+                serde_json::from_value(serde_json::json!(mesh_compression))?;
+            let texture_compression: TextureCompression =
+                serde_json::from_value(serde_json::json!(texture_compression))?;
+            let extension = input
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let is_drawing = !input.is_dir() && dxf_reader::is_drawing(&extension);
+            if units.is_some() && !is_drawing {
+                anyhow::bail!(
+                    "{} is no drawing: --units applies to those",
+                    input.display()
+                );
+            }
 
             if input.is_dir() || tiletopia_capture::takes(&input) {
                 let model_files = model_files_under(&input)?;
@@ -215,8 +240,8 @@ async fn main() -> anyhow::Result<()> {
                             units: None,
                         },
                     },
-                    serde_json::from_value(serde_json::json!(mesh_compression))?,
-                    serde_json::from_value(serde_json::json!(texture_compression))?,
+                    mesh_compression,
+                    texture_compression,
                     &output,
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -225,6 +250,34 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let placement = longitude.zip(latitude);
+            if is_drawing {
+                let Some((longitude, latitude)) = placement else {
+                    anyhow::bail!(
+                        "{} is a drawing, which names no place on the earth: pass --longitude and \
+                         --latitude",
+                        input.display()
+                    );
+                };
+                let unit = units.as_deref().map(DrawingUnit::named).transpose()?;
+                let meshes: Vec<_> = dxf_reader::read(&input, u64::MAX, unit)?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                let config = MeshTilingConfig {
+                    root_transform: Some(tiletopia_core::spatial::enu_to_ecef_matrix(
+                        latitude.to_radians(),
+                        longitude.to_radians(),
+                        0.0,
+                    )),
+                    content_y_up: true,
+                    mesh_compression,
+                    texture_compression,
+                    ..Default::default()
+                };
+                let stats = tile_meshes(&meshes, &output, &config)?;
+                tracing::info!("Done! {} tiles", stats.tile_count);
+                return Ok(());
+            }
             if tiletopia_ingest::splat_reader::is_splat_capture(&input)? {
                 let Some((longitude, latitude)) = placement else {
                     anyhow::bail!(
@@ -246,8 +299,8 @@ async fn main() -> anyhow::Result<()> {
             }
             if placement.is_some() {
                 anyhow::bail!(
-                    "{} is a point cloud: --longitude and --latitude place meshes and Gaussian splats, \
-                     and --crs places a point cloud",
+                    "{} is a point cloud: --longitude and --latitude place meshes, drawings and Gaussian \
+                     splats, and --crs places a point cloud",
                     input.display()
                 );
             }

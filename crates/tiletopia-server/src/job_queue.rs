@@ -1018,8 +1018,8 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         "fbx" => mesh(false),
         // dae_reader converts the file's up_axis to y up
         "dae" => mesh(false),
-        // dxf world coordinates are z up
-        "dxf" => mesh(true),
+        // autocad world coordinates are z up
+        "dxf" | "dwg" => mesh(true),
         "gml" => mesh(true),
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "shp" | "gdb" => {
             Ok(Tiler::Vector)
@@ -1138,7 +1138,7 @@ fn read_model_file(
             )));
         }
     }
-    if lowercase_extension(path) != "dxf" {
+    if !tiletopia_ingest::dxf_reader::is_drawing(&lowercase_extension(path)) {
         return tiletopia_ingest::read_mesh(path, max_bytes_held);
     }
     let upload_unit = upload_unit
@@ -2195,6 +2195,7 @@ pub(crate) mod tests {
         assert_eq!(tiler_for("fbx").unwrap(), Y_UP);
         assert_eq!(tiler_for("dae").unwrap(), Y_UP);
         assert_eq!(tiler_for("dxf").unwrap(), Z_UP);
+        assert_eq!(tiler_for("dwg").unwrap(), Z_UP);
         assert_eq!(tiler_for("gml").unwrap(), Z_UP);
         for extension in [
             "geojson", "json", "topojson", "gpkg", "kml", "kmz", "shp", "gdb",

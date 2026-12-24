@@ -1752,6 +1752,41 @@ async fn a_dxf_that_names_its_unit_tiles_under_bim_cad() {
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
 }
 
+fn dwg_with_insunits(unit_code: i16) -> Vec<u8> {
+    use opendwg::object::{EntityCommon, Line};
+    let mut drawing = opendwg::Drawing::new();
+    drawing.header.insunits = unit_code;
+    let mut wall = Line::new([0.0; 3], [1000.0, 0.0, 0.0]);
+    wall.thickness = 2500.0;
+    let (layer, model_space) = (drawing.header.clayer, drawing.model_space());
+    drawing
+        .add_entity(model_space, EntityCommon::new(layer), wall.into())
+        .unwrap();
+    drawing.to_bytes().unwrap()
+}
+
+#[tokio::test]
+async fn a_dwg_tiles_under_bim_cad_only_when_it_names_its_unit() {
+    const MILLIMETRES_INSUNITS: i16 = 4;
+    let state = test_state().await;
+    let created = created_placed_bim_model(&state).await;
+    let dwg = dwg_with_insunits(MILLIMETRES_INSUNITS);
+    let (status, _) = put_file(&state, &created, "plan.dwg", &dwg).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+
+    let created = created_placed_bim_model(&state).await;
+    let (status, _) = put_file(&state, &created, "plan.dwg", &dwg_with_insunits(0)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("$INSUNITS"), "{message}");
+}
+
 #[tokio::test]
 async fn a_unitless_dxf_is_refused_at_upload_complete_since_ion_has_no_units_option() {
     let state = test_state().await;

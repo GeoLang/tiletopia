@@ -1,10 +1,10 @@
 use super::appearance::Appearance;
-use super::object_to_world;
+use super::{dwg, object_to_world};
 use crate::IngestError;
 use crate::fbx_reader::Affine;
 use encoding_rs::{Encoding, UTF_8};
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind};
 use std::path::Path;
 
 const BINARY_DXF_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\0";
@@ -46,6 +46,7 @@ impl Default for EntityAttributes {
 #[derive(Clone, Copy)]
 enum GroupFormat {
     Text,
+    TextOfDwg,
     Binary { one_byte_codes: bool },
 }
 
@@ -56,9 +57,31 @@ pub(super) struct GroupReader<R> {
     position: usize,
     held: Option<Group>,
     encoding: Option<&'static Encoding>,
+    dwg_handle: String,
+    pub source_bytes_held: u64,
 }
 
-pub(super) fn open_groups(path: &Path) -> Result<GroupReader<BufReader<File>>, IngestError> {
+pub(super) fn is_dwg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dwg"))
+}
+
+pub(super) fn open_groups(
+    path: &Path,
+    max_bytes_held: u64,
+) -> Result<GroupReader<Box<dyn BufRead>>, IngestError> {
+    if is_dwg(path) {
+        let text = dwg::as_dxf(path, max_bytes_held)?;
+        return Ok(GroupReader {
+            source_bytes_held: text.len() as u64,
+            source: Box::new(Cursor::new(text)),
+            format: GroupFormat::TextOfDwg,
+            position: 0,
+            held: None,
+            encoding: Some(UTF_8),
+            dwg_handle: String::new(),
+        });
+    }
     let mut source = BufReader::new(File::open(path)?);
     let mut format = GroupFormat::Text;
     let mut position = 0;
@@ -71,11 +94,13 @@ pub(super) fn open_groups(path: &Path) -> Result<GroupReader<BufReader<File>>, I
         };
     }
     Ok(GroupReader {
-        source,
+        source: Box::new(source),
         format,
         position,
         held: None,
         encoding: Some(UTF_8),
+        dwg_handle: String::new(),
+        source_bytes_held: 0,
     })
 }
 
@@ -128,7 +153,7 @@ impl<R: BufRead> GroupReader<R> {
             return Ok(Some(group));
         }
         match self.format {
-            GroupFormat::Text => self.next_text_group(),
+            GroupFormat::Text | GroupFormat::TextOfDwg => self.next_text_group(),
             GroupFormat::Binary { one_byte_codes } => self.next_binary_group(one_byte_codes),
         }
     }
@@ -144,6 +169,9 @@ impl<R: BufRead> GroupReader<R> {
         let value = self
             .read_line()?
             .ok_or_else(|| self.error(format!("group code {code} has no value")))?;
+        if code == 5 && matches!(self.format, GroupFormat::TextOfDwg) {
+            self.dwg_handle.clone_from(&value);
+        }
         Ok(Some(Group { code, value }))
     }
 
@@ -351,10 +379,11 @@ impl<R: BufRead> GroupReader<R> {
     }
 
     pub(super) fn error(&self, message: String) -> IngestError {
-        let unit = match self.format {
-            GroupFormat::Text => "line",
-            GroupFormat::Binary { .. } => "byte",
+        let place = match self.format {
+            GroupFormat::Text => format!("DXF line {}", self.position),
+            GroupFormat::TextOfDwg => format!("DWG object {}", self.dwg_handle),
+            GroupFormat::Binary { .. } => format!("DXF byte {}", self.position),
         };
-        IngestError::ParseError(format!("DXF {unit} {}: {message}", self.position))
+        IngestError::ParseError(format!("{place}: {message}"))
     }
 }

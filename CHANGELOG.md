@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: DWG drawings, AutoCAD 2000 to 2018, tile like the same drawing as DXF.
+- 2026-12-23: `tiletopia tile` takes DXF and DWG drawings, with `--units` for one that names no unit.
 - 2026-12-23: OBJ, glTF and GLB captures tile from disk, with many files and textures in one asset, in about 340 MB of memory. Files too large for one job's memory go the same way.
 - 2026-12-23: `3D_CAPTURE` is placed by `inputCrs`, or by the `metadata.xml` the photogrammetry software wrote.
 - 2026-12-23: `tiletopia tile` takes an OBJ, glTF or GLB, or a folder of them.

@@ -319,7 +319,9 @@ struct CreateAssetArguments {
         description = "EPSG code of the coordinates, such as EPSG:32617, for a point cloud, mesh or raster that does not name one."
     )]
     crs: Option<String>,
-    #[schemars(description = "Unit of a DXF that does not name one, such as metre or foot.")]
+    #[schemars(
+        description = "Unit of a DXF or DWG that does not name one, such as metre or foot."
+    )]
     units: Option<String>,
     #[schemars(
         description = "Model this file is the next version of, as an asset number or UUID."
@@ -1068,7 +1070,7 @@ impl TiletopiaTools {
                 "longitude": "degrees, together with latitude, to place a model without its own position",
                 "latitude": "degrees",
                 "crs": "EPSG code of the coordinates, when the file does not name one",
-                "units": "unit of a DXF that does not name one",
+                "units": "unit of a DXF or DWG that does not name one",
                 "base_asset_id": "the model this file is the next version of",
             },
             "next": "The answer has the asset's UUID in id. Give it to wait_for_asset.",

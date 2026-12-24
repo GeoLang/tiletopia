@@ -1,10 +1,11 @@
 mod appearance;
+mod dwg;
 mod extrusion;
 mod groups;
 
 use self::appearance::{Appearance, Layers, ResolvedAppearance, table_key};
 use self::extrusion::{BulgeVertex, FlatPolyline};
-use self::groups::{EntityAttributes, Group, GroupReader, is_end_of_section, open_groups};
+use self::groups::{EntityAttributes, Group, GroupReader, is_dwg, is_end_of_section, open_groups};
 use crate::fbx_reader::Affine;
 use crate::ifc_reader::bytes_held_by_mesh;
 use crate::{BYTES_HELD_PER_VERTEX, IngestError, MeshData};
@@ -96,8 +97,11 @@ impl DrawingUnit {
     }
 }
 
-fn declared_unit(path: &Path) -> Result<Option<DrawingUnit>, IngestError> {
-    let mut reader = open_groups(path)?;
+fn declared_unit(path: &Path, max_bytes_held: u64) -> Result<Option<DrawingUnit>, IngestError> {
+    if is_dwg(path) {
+        return DrawingUnit::coded(dwg::insertion_units(path, max_bytes_held)?);
+    }
+    let mut reader = open_groups(path, max_bytes_held)?;
     while let Some(group) = reader.next_group()? {
         // group 999 is a comment, allowed between sections
         if group.code == 999 {
@@ -122,21 +126,26 @@ fn declared_unit(path: &Path) -> Result<Option<DrawingUnit>, IngestError> {
     Ok(None)
 }
 
+pub fn is_drawing(extension: &str) -> bool {
+    matches!(extension, "dxf" | "dwg")
+}
+
 pub fn drawing_unit(
     path: &Path,
+    max_bytes_held: u64,
     upload_unit: Option<DrawingUnit>,
 ) -> Result<DrawingUnit, IngestError> {
-    match (declared_unit(path)?, upload_unit) {
+    match (declared_unit(path, max_bytes_held)?, upload_unit) {
         (Some(declared), None) => Ok(declared),
         (None, Some(upload)) => Ok(upload),
         (Some(declared), Some(upload)) if declared.code == upload.code => Ok(declared),
         (Some(declared), Some(upload)) => Err(IngestError::ParseError(format!(
-            "the DXF's $INSUNITS is {}, and the units field says {}: send no units field, \
+            "the drawing's $INSUNITS is {}, and the units field says {}: send no units field, \
              or the drawing's own unit",
             declared.name, upload.name
         ))),
         (None, None) => Err(IngestError::ParseError(
-            "the DXF's $INSUNITS names no unit: upload it with a units field, such as \
+            "the drawing's $INSUNITS names no unit: upload it with a units field, such as \
              units=millimetres"
                 .to_string(),
         )),
@@ -148,10 +157,11 @@ pub fn read(
     max_bytes_held: u64,
     upload_unit: Option<DrawingUnit>,
 ) -> Result<Vec<MeshData>, IngestError> {
-    let unit = drawing_unit(path, upload_unit)?;
-    let mut reader = open_groups(path)?;
+    let unit = drawing_unit(path, max_bytes_held, upload_unit)?;
+    let mut reader = open_groups(path, max_bytes_held)?;
     let mut stored = StoredEntities {
         max_bytes_held,
+        bytes: reader.source_bytes_held,
         ..StoredEntities::default()
     };
     let drawing = read_drawing(&mut reader, &mut stored)?;
@@ -209,7 +219,7 @@ pub fn read(
             *skipped.entry(kind).or_default() += count;
         }
         return Err(IngestError::ParseError(format!(
-            "the DXF has no 3D geometry: no 3DFACE, polyface or polygon mesh POLYLINE, MESH or 2D \
+            "the drawing has no 3D geometry: no 3DFACE, polyface or polygon mesh POLYLINE, MESH or 2D \
              entity with a thickness is drawn in model space. Skipped: {}. Invisible or in paper \
              space: {}. On layers that are off or frozen: {}",
             describe(&skipped),
@@ -272,7 +282,7 @@ impl StoredEntities {
             .saturating_add(self.bytes);
         if bytes > self.max_bytes_held {
             return Err(IngestError::TooLarge(format!(
-                "the DXF's surfaces take {bytes} bytes, past the {} byte limit",
+                "the drawing's surfaces take {bytes} bytes, past the {} byte limit",
                 self.max_bytes_held
             )));
         }
@@ -918,7 +928,7 @@ impl<'a> Placement<'a> {
                 continue;
             }
             return Err(IngestError::ParseError(format!(
-                "the DXF holds a {kind}, an ACIS solid whose geometry is SAT or SAB modeler data \
+                "the drawing holds a {kind}, an ACIS solid whose geometry is SAT or SAB modeler data \
                  and is not read: export the drawing with its solids converted to meshes"
             )));
         }
@@ -943,7 +953,7 @@ impl<'a> Placement<'a> {
                 .get(&table_key(&insert.block_name))
                 .ok_or_else(|| {
                     IngestError::ParseError(format!(
-                        "INSERT names block {}, which the DXF does not define",
+                        "INSERT names block {}, which the drawing does not define",
                         insert.block_name
                     ))
                 })?;
@@ -963,7 +973,7 @@ impl<'a> Placement<'a> {
                     self.placed_blocks += 1;
                     if self.placed_blocks > MAX_BLOCK_PLACEMENTS {
                         return Err(IngestError::ParseError(format!(
-                            "DXF INSERTs place more than {MAX_BLOCK_PLACEMENTS} blocks"
+                            "INSERTs place more than {MAX_BLOCK_PLACEMENTS} blocks"
                         )));
                     }
                     let block_transform =
@@ -1020,7 +1030,7 @@ impl<'a> Placement<'a> {
         self.placed_bytes += bytes_held_by_mesh(&mesh);
         if self.stored_bytes + self.placed_bytes > self.max_bytes_held {
             return Err(IngestError::TooLarge(format!(
-                "the DXF's surfaces take {} bytes and its {} drawn features at least {} more, past \
+                "the drawing's surfaces take {} bytes and its {} drawn features at least {} more, past \
                  the {} byte limit",
                 self.stored_bytes,
                 self.meshes.len() + 1,

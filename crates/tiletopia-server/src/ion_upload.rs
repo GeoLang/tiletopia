@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_ingest::crs_detect::parse_epsg_code;
-use tiletopia_ingest::dxf_reader::drawing_unit;
+use tiletopia_ingest::dxf_reader::{drawing_unit, is_drawing};
 use tiletopia_ingest::splat_reader::is_splat_capture;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::{Database, ModelPlacement};
+use crate::elevation::JOB_BUDGET_BYTES;
 use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
@@ -109,7 +110,7 @@ static ION_SOURCES: [IonSource; 14] = [
         source_type: "BIM_CAD",
         ion_type: "3DTILES",
         asset_type: AssetType::Model,
-        extensions: &["ifc", "gltf", "glb", "obj", "dxf"],
+        extensions: &["ifc", "gltf", "glb", "obj", "dxf", "dwg"],
         options: BIM_CAD_OPTIONS,
     },
     IonSource {
@@ -843,8 +844,8 @@ fn check_main_file(
     tiling: &IonTiling,
     is_merged: bool,
 ) -> Result<(), AssetFailure> {
-    if lowercase_extension(main_path) == "dxf" {
-        drawing_unit(main_path, None).map_err(|error| {
+    if is_drawing(&lowercase_extension(main_path)) {
+        drawing_unit(main_path, JOB_BUDGET_BYTES, None).map_err(|error| {
             AssetFailure::UploadedData(format!(
                 "{error}. The units field is on POST /api/v1/assets, and ion's BIM_CAD options have none"
             ))
