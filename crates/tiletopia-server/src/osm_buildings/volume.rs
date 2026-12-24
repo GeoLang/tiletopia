@@ -394,7 +394,7 @@ fn long_side(ring: &[Point]) -> Option<Point> {
         .map(side)
         .max_by(|a, b| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y)))?;
     let length = longest.x.hypot(longest.y);
-    (length > 0.0).then(|| [longest.x / length, longest.y / length])
+    (length > 0.0).then_some([longest.x / length, longest.y / length])
 }
 
 fn clipped(convex: &[Point], crease: &Crease, keep: f64) -> Vec<Point> {

@@ -1395,7 +1395,7 @@ mod tests {
             point[0] += 100.0;
             point[1] += 50.0;
         }
-        for triangle in indices.as_mut_slice().as_chunks_mut::<3>().0 {
+        for triangle in indices.as_chunks_mut::<3>().0 {
             triangle.swap(0, 1);
         }
         assert!((mesh_volume(&positions, &indices).unwrap() - 6.0).abs() < 1.0e-6);
