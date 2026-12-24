@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use axum::http::StatusCode;
 use sqlx::Row;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::AppState;
 use crate::asset_files::files_below;
 use crate::db::{Database, parse_uuid};
 use crate::element_store;
@@ -59,6 +62,52 @@ pub async fn live_tiling(
         asset_id,
         directory: tilings_of_asset(data_dir, asset_id).join(id.to_string()),
     }))
+}
+
+pub(crate) async fn tiled_assets(db: &Database) -> Result<HashSet<Uuid>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM assets WHERE tiling_id IS NOT NULL")
+        .fetch_all(&db.pool)
+        .await?;
+    ids.iter().map(|id| parse_uuid(id)).collect()
+}
+
+pub(crate) async fn read_live_file(
+    state: &AppState,
+    asset_id: Uuid,
+    path: &Path,
+) -> Result<Vec<u8>, StatusCode> {
+    let mut missing_from = None;
+    loop {
+        let tiling = live_tiling(&state.db, &state.data_dir, asset_id)
+            .await
+            .map_err(|error| {
+                tracing::error!("reading the tiling of asset {asset_id} failed: {error}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if missing_from == Some(tiling.id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        match tokio::fs::read(tiling.directory.join(path)).await {
+            Ok(contents) => return Ok(contents),
+            // a new tiling can replace this one and remove its folder before the read
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_from = Some(tiling.id);
+            }
+            Err(error) => {
+                tracing::error!(
+                    "reading {} of asset {asset_id} failed: {error}",
+                    path.display()
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
 }
 
 pub(crate) async fn live_tiling_bytes(db: &Database, asset_id: Uuid) -> Result<u64, sqlx::Error> {
@@ -194,9 +243,12 @@ async fn remove_tiling(
 }
 
 async fn replaced_tilings(db: &Database) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    // a running job reads its base terrain until it ends
     sqlx::query(
         "SELECT id, asset_id FROM tilings WHERE is_settled = 1 AND NOT EXISTS \
-         (SELECT 1 FROM assets WHERE assets.id = tilings.asset_id AND assets.tiling_id = tilings.id)",
+         (SELECT 1 FROM assets WHERE assets.id = tilings.asset_id AND assets.tiling_id = tilings.id) \
+         AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.status = 'running' \
+         AND json_extract(jobs.source_options, '$.base_terrain.Asset') = tilings.asset_id)",
     )
     .fetch_all(&db.pool)
     .await?
@@ -230,6 +282,14 @@ pub(crate) async fn sweep(db: &Database, data_dir: &Path) {
 pub(crate) mod seeded {
     use super::*;
     use crate::{Asset, AssetStatus, AssetType};
+
+    pub(crate) fn tiling_in(directory: &Path) -> LiveTiling {
+        LiveTiling {
+            id: Uuid::new_v4(),
+            asset_id: Uuid::new_v4(),
+            directory: directory.to_path_buf(),
+        }
+    }
 
     pub(crate) async fn database(directory: &Path) -> Database {
         let url = format!("sqlite://{}?mode=rwc", directory.join("test.db").display());

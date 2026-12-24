@@ -866,7 +866,7 @@ impl Database {
         job_id: Uuid,
         tiles_written: u64,
     ) -> Result<(), sqlx::Error> {
-        // terrain and imagery jobs have no tilings row
+        // imagery jobs have no tilings row
         sqlx::query(
             "UPDATE assets SET status = ?, tile_count = ?, \
              tiling_id = COALESCE((SELECT id FROM tilings WHERE id = ?), tiling_id) WHERE id = ?",

@@ -21,7 +21,7 @@ use crate::terrain_api::{AvailableRange, TERRAIN_GRID_SIZE};
 use crate::terrain_bundle::{
     BundleLayer, DEM_PEAK_BYTES_PER_SAMPLE, MAX_BUNDLE_LEVEL, UNCOVERED_GROUND_ELEVATION_METRES,
     WORLD_BOUNDS, bundle_write_failed, dem_upload_epsg, global_water_mask, level_of_spacing,
-    replace_bundle, sample_spacing_degrees, write_bundle_layer, write_bundle_tile,
+    sample_spacing_degrees, write_bundle_layer, write_bundle_tile,
 };
 use crate::upload::lowercase_extension;
 
@@ -731,8 +731,7 @@ fn write_merged_tile(
 
 pub(crate) fn write_merged_dem_bundle(
     paths: &[PathBuf],
-    staging_dir: &Path,
-    bundle_dir: &Path,
+    output_dir: &Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
     meaning: &DemMeaning<'_>,
@@ -760,7 +759,7 @@ pub(crate) fn write_merged_dem_bundle(
         )));
     }
 
-    std::fs::create_dir_all(staging_dir).map_err(bundle_write_failed)?;
+    std::fs::create_dir_all(output_dir).map_err(bundle_write_failed)?;
     let unreached: Vec<TerrainTileCoord> = plan
         .files_of_tile
         .iter()
@@ -776,9 +775,9 @@ pub(crate) fn write_merged_dem_bundle(
         .par_iter()
         .try_for_each(|coord| -> Result<(), AssetFailure> {
             match &meaning.base {
-                Some(TerrainSurface::Bundle(bundle)) => bundle.link_tile(coord, staging_dir)?,
+                Some(TerrainSurface::Bundle(bundle)) => bundle.link_tile(coord, output_dir)?,
                 Some(TerrainSurface::Global(_)) | None => {
-                    write_merged_tile(staging_dir, coord, &OpenTile::new(meaning), meaning)?;
+                    write_merged_tile(output_dir, coord, &OpenTile::new(meaning), meaning)?;
                 }
             }
             Ok(written_unreached.finish(1)?)
@@ -830,7 +829,7 @@ pub(crate) fn write_merged_dem_bundle(
                     if !is_last_file {
                         return Ok(Some((tile_key(coord), tile)));
                     }
-                    write_merged_tile(staging_dir, coord, &tile, meaning)?;
+                    write_merged_tile(output_dir, coord, &tile, meaning)?;
                     Ok(None)
                 })
                 .collect::<Result<Vec<_>, AssetFailure>>()?;
@@ -879,8 +878,7 @@ pub(crate) fn write_merged_dem_bundle(
         has_water_masks: !matches!(meaning.water_from, WaterFrom::Nothing),
         attribution: credits.join(", "),
     };
-    write_bundle_layer(staging_dir, layer).map_err(bundle_write_failed)?;
-    replace_bundle(staging_dir, bundle_dir)?;
+    write_bundle_layer(output_dir, layer).map_err(bundle_write_failed)?;
     Ok(plan.files_of_tile.len() as u64)
 }
 

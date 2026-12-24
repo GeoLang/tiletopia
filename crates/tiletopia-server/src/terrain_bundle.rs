@@ -6,7 +6,6 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::sync::Arc;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_terrain::global_dem::{TerrainMesh, TerrainTileCoord};
@@ -24,7 +23,8 @@ use crate::terrain_api::{
     AvailableRange, TERRAIN_GRID_SIZE, TERRAIN_TILE_VERSION, TerrainLayerInfo,
     encode_quantized_mesh,
 };
-use crate::{AppState, http_cache::CachePolicy, may_view_asset, users};
+use crate::tilings::{read_live_file, tiled_assets};
+use crate::{AppState, AssetType, http_cache::CachePolicy, may_view_asset, users};
 
 /// Directory under the data dir that holds every bundle.
 const BUNDLE_ROOT: &str = "terrain_bundles";
@@ -90,23 +90,25 @@ async fn list_bundles(
         .contains_key(header::AUTHORIZATION)
         .then(|| users::claims_from_headers(&headers))
         .transpose()?;
-    let viewable_asset_ids: HashSet<Uuid> = match &claims {
-        None => HashSet::new(),
-        Some(claims) => state
-            .db
-            .list_assets()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .into_iter()
-            .filter(|asset| may_view_asset(claims, asset.owner_id.as_deref()))
-            .map(|asset| asset.id)
-            .collect(),
-    };
-    // asset_bundle_dir names a DEM upload's bundle after its asset id
-    names.retain(|name| match Uuid::parse_str(name) {
-        Ok(asset_id) => viewable_asset_ids.contains(&asset_id),
-        Err(_) => true,
-    });
+    if let Some(claims) = &claims {
+        let server_error = |error: sqlx::Error| {
+            tracing::error!("listing the terrain assets failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        let tiled = tiled_assets(&state.db).await.map_err(server_error)?;
+        let assets = state.db.list_assets().await.map_err(server_error)?;
+        names.extend(
+            assets
+                .into_iter()
+                .filter(|asset| {
+                    asset.asset_type == AssetType::Terrain
+                        && tiled.contains(&asset.id)
+                        && may_view_asset(claims, asset.owner_id.as_deref())
+                })
+                .map(|asset| asset.id.to_string()),
+        );
+    }
+    names.sort();
 
     let policy = if claims.is_some() {
         CachePolicy::no_cache()
@@ -134,11 +136,12 @@ async fn bundle_names(root: &std::path::Path) -> std::io::Result<Vec<String>> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if is_bundle_name(&name) && entry.path().join(LAYER_JSON).is_file() {
+        // names that are uuids are assets, and their tiles are in no bundle directory
+        let is_asset = Uuid::parse_str(&name).is_ok();
+        if !is_asset && is_bundle_name(&name) && entry.path().join(LAYER_JSON).is_file() {
             names.push(name);
         }
     }
-    names.sort();
     Ok(names)
 }
 
@@ -147,10 +150,7 @@ async fn bundle_layer_json(
     link_key: Option<Extension<LinkKey>>,
     Path(bundle): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let dir = bundle_dir(&state, &bundle)?;
-    let raw = tokio::fs::read(dir.join(LAYER_JSON))
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let raw = read_bundle_file(&state, &bundle, std::path::Path::new(LAYER_JSON)).await?;
     let mut layer: Value = serde_json::from_slice(&raw).map_err(|error| {
         tracing::warn!("terrain bundle {bundle}: layer.json is not JSON: {error}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -162,7 +162,7 @@ async fn bundle_layer_json(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
     if layer.get("available").is_none() {
-        layer["available"] = derive_availability(&dir).await;
+        layer["available"] = derive_availability(&bundle_dir(&state, &bundle)?).await;
     }
 
     let policy = match link_key {
@@ -179,16 +179,14 @@ async fn bundle_tile(
     Query(query): Query<ExtensionQuery>,
     request_headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let dir = bundle_dir(&state, &bundle)?;
     let y: u32 = y
         .strip_suffix(".terrain")
         .unwrap_or(&y)
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    let bytes = tokio::fs::read(tile_path(&dir, z, x, y))
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let path = tile_path(std::path::Path::new(""), z, x, y);
+    let bytes = read_bundle_file(&state, &bundle, &path).await?;
 
     let policy = match link_key {
         Some(_) => CachePolicy::asset_tile(),
@@ -222,17 +220,6 @@ pub(crate) fn tile_path(
         .join(format!("{y}.terrain"))
 }
 
-/// Whether a bundle by this name is on disk with the layer.json
-/// CesiumTerrainProvider asks for first.
-pub(crate) async fn bundle_exists(state: &AppState, bundle: &str) -> bool {
-    let Ok(dir) = bundle_dir(state, bundle) else {
-        return false;
-    };
-    tokio::fs::try_exists(dir.join(LAYER_JSON))
-        .await
-        .unwrap_or(false)
-}
-
 /// Directory of a bundle, or a refusal for a name that is not one path segment
 /// of ordinary characters. Axum hands back a percent-decoded segment, so `..`
 /// can arrive here even though the router never matches a slash.
@@ -243,8 +230,18 @@ fn bundle_dir(state: &AppState, bundle: &str) -> Result<std::path::PathBuf, Stat
     Ok(state.data_dir.join(BUNDLE_ROOT).join(bundle))
 }
 
-pub(crate) fn asset_bundle_dir(data_dir: &std::path::Path, asset_id: Uuid) -> std::path::PathBuf {
-    data_dir.join(BUNDLE_ROOT).join(asset_id.to_string())
+async fn read_bundle_file(
+    state: &AppState,
+    bundle: &str,
+    path: &std::path::Path,
+) -> Result<Vec<u8>, StatusCode> {
+    let dir = bundle_dir(state, bundle)?;
+    match Uuid::parse_str(bundle) {
+        Ok(asset_id) => read_live_file(state, asset_id, path).await,
+        Err(_) => tokio::fs::read(dir.join(path))
+            .await
+            .map_err(|_| StatusCode::NOT_FOUND),
+    }
 }
 
 fn is_bundle_name(bundle: &str) -> bool {
@@ -364,8 +361,7 @@ pub(crate) const WORLD_BOUNDS: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
 
 pub(crate) fn write_dem_bundle(
     input_path: &std::path::Path,
-    staging_dir: &std::path::Path,
-    bundle_dir: &std::path::Path,
+    output_dir: &std::path::Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
     water_from: Option<&GlobalGround>,
@@ -377,9 +373,7 @@ pub(crate) fn write_dem_bundle(
         max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE,
     )?;
     progress.reach(0.2)?;
-    let tiles = write_tile_tree(&dem, staging_dir, water_from, &progress.part(0.2..1.0))?;
-    replace_bundle(staging_dir, bundle_dir)?;
-    Ok(tiles)
+    write_tile_tree(&dem, output_dir, water_from, &progress.part(0.2..1.0))
 }
 
 pub(crate) fn dem_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, AssetFailure> {
@@ -396,19 +390,6 @@ pub(crate) fn dem_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, A
 
 pub(crate) fn bundle_write_failed(error: std::io::Error) -> AssetFailure {
     AssetFailure::Server(format!("writing the terrain bundle failed: {error}"))
-}
-
-pub(crate) fn replace_bundle(
-    staging_dir: &std::path::Path,
-    bundle_dir: &std::path::Path,
-) -> Result<(), AssetFailure> {
-    crate::tiling_output::while_files_are_replaced(|| {
-        // remove_dir_all fails on a directory that does not exist
-        std::fs::create_dir_all(bundle_dir)?;
-        std::fs::remove_dir_all(bundle_dir)?;
-        std::fs::rename(staging_dir, bundle_dir)
-    })
-    .map_err(bundle_write_failed)
 }
 
 pub(crate) fn write_bundle_tile(
@@ -490,9 +471,6 @@ fn write_tile_tree(
     water_from: Option<&GlobalGround>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(bundle_write_failed)?;
-    }
     std::fs::create_dir_all(dir).map_err(bundle_write_failed)?;
 
     let levels: Vec<Vec<TerrainTileCoord>> = (0..=deepest_level(dem))

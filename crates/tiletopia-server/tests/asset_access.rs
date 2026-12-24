@@ -454,10 +454,17 @@ fn write_file(path: std::path::PathBuf, contents: &[u8]) {
     std::fs::write(path, contents).unwrap();
 }
 
-fn seed_bundle(state: &Arc<AppState>, name: &str) {
-    let dir = state.data_dir.join("terrain_bundles").join(name);
+fn write_bundle(dir: &std::path::Path) {
     write_file(dir.join("layer.json"), BUNDLE_LAYER_JSON.as_bytes());
     write_file(dir.join("0/0/0.terrain"), b"tile bytes");
+}
+
+fn seed_bundle(state: &Arc<AppState>, name: &str) {
+    write_bundle(&state.data_dir.join("terrain_bundles").join(name));
+}
+
+async fn seed_tiled_terrain(state: &Arc<AppState>, asset_id: Uuid) {
+    write_bundle(&common::seed_live_tiling(state, asset_id).await);
 }
 
 const TILESET: &str = r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/0.pnts"},"children":[
@@ -531,7 +538,7 @@ async fn seed_tile_assets(state: &Arc<AppState>) -> TileAssets {
     let imagery = upload(state, "ortho.tif", GDAL_COG).await;
     let czml = upload(state, "scene.czml", CZML_DOCUMENT).await;
     let (terrain, _) = seed_asset(state, Some(OWNER), AssetType::Terrain).await;
-    seed_bundle(state, &terrain.to_string());
+    seed_tiled_terrain(state, terrain).await;
     TileAssets {
         tiled,
         imagery,
@@ -647,7 +654,7 @@ async fn an_assets_tiles_open_for_its_key_its_owner_and_an_admin_only() {
 async fn a_percent_encoded_or_unhyphenated_asset_id_does_not_skip_the_check() {
     let state = test_state().await;
     let (terrain, _) = seed_asset(&state, Some(OWNER), AssetType::Terrain).await;
-    seed_bundle(&state, &terrain.to_string());
+    seed_tiled_terrain(&state, terrain).await;
     let name = terrain.to_string();
     let encoded: String = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
     for spelling in [
@@ -961,11 +968,13 @@ async fn the_bundle_list_is_scoped_by_owner_and_keeps_operator_bundles() {
     let (other_bundle, _) = seed_asset(&state, Some(OTHER), AssetType::Terrain).await;
     let (ownerless_bundle, _) = seed_asset(&state, None, AssetType::Terrain).await;
     let no_row_bundle = Uuid::new_v4();
+    for asset_id in [owner_bundle, other_bundle, ownerless_bundle] {
+        seed_tiled_terrain(&state, asset_id).await;
+    }
+    let (untiled, _) = seed_asset(&state, Some(OWNER), AssetType::Terrain).await;
     for name in [
         "alps".to_string(),
-        owner_bundle.to_string(),
-        other_bundle.to_string(),
-        ownerless_bundle.to_string(),
+        untiled.to_string(),
         no_row_bundle.to_string(),
     ] {
         seed_bundle(&state, &name);
@@ -998,6 +1007,11 @@ async fn the_bundle_list_is_scoped_by_owner_and_keeps_operator_bundles() {
     assert_eq!(
         get(&state, uri, Some("not-a-token")).await.status,
         StatusCode::UNAUTHORIZED
+    );
+    let by_hand = format!("/api/v1/terrain/bundles/{untiled}/layer.json");
+    assert_eq!(
+        get(&state, &by_hand, Some(&owner_token())).await.status,
+        StatusCode::NOT_FOUND
     );
 }
 

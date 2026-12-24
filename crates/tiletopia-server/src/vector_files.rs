@@ -747,7 +747,7 @@ mod tests {
         let placement = ModelPlacement::default();
         let progress = TilingProgress::unreported();
         let terrain = TerrainAccess {
-            data_dir: dir.path().to_path_buf(),
+            base_tiling: None,
             global_ground: None,
         };
         let error = tile(

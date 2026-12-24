@@ -786,7 +786,7 @@ async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
     assert!(
         !state
             .data_dir
-            .join("terrain_bundles")
+            .join("tilings")
             .join(asset_id.to_string())
             .exists()
     );
@@ -796,10 +796,7 @@ async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
 async fn a_retile_rebuilds_the_bundle_and_leaves_no_staging_behind() {
     let state = started_state().await;
     let asset_id = uploaded_and_tiled(&state, "N47E011.hgt", &hgt_ramp(), None).await;
-    let bundle_dir = state
-        .data_dir
-        .join("terrain_bundles")
-        .join(asset_id.to_string());
+    let bundle_dir = common::live_tileset_dir(&state, asset_id).await;
     let stray = bundle_dir.join("stray-file");
     std::fs::write(&stray, b"from the earlier bundle").unwrap();
 
@@ -813,13 +810,14 @@ async fn a_retile_rebuilds_the_bundle_and_leaves_no_staging_behind() {
     .await;
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
 
-    assert!(!stray.exists());
-    assert!(bundle_dir.join("layer.json").is_file());
+    let rebuilt = common::live_tileset_dir(&state, asset_id).await;
+    assert!(!rebuilt.join("stray-file").exists());
+    assert!(rebuilt.join("layer.json").is_file());
     assert!(
         !state
             .data_dir
             .join(asset_id.to_string())
-            .join("terrain_staging")
+            .join("tiling-in-progress")
             .exists()
     );
 }
@@ -856,7 +854,7 @@ async fn deleting_the_asset_takes_its_bundle_with_it() {
     assert!(
         !state
             .data_dir
-            .join("terrain_bundles")
+            .join("tilings")
             .join(asset_id.to_string())
             .exists()
     );
@@ -934,4 +932,119 @@ async fn an_uploaded_dem_takes_its_water_mask_from_global_terrain() {
     );
     let tile = decode_tile(&response_bytes(anonymous_get(&state, &uri).await).await);
     assert_eq!(tile.water_mask.unwrap(), [255]);
+}
+
+async fn tile_again(state: &Arc<AppState>, asset_id: Uuid) -> JobRecord {
+    let response = editor_request(state, "POST", &format!("/api/v1/assets/{asset_id}/tile")).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let job: serde_json::Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    settled_job(state, job["id"].as_str().unwrap().parse().unwrap()).await
+}
+
+async fn wait_for_one_tiling(state: &Arc<AppState>, asset_id: Uuid) -> String {
+    let deadline = std::time::Instant::now() + JOB_DEADLINE;
+    loop {
+        let tilings: Vec<String> = sqlx::query_scalar("SELECT id FROM tilings WHERE asset_id = ?")
+            .bind(asset_id.to_string())
+            .fetch_all(&state.db.pool)
+            .await
+            .unwrap();
+        if let [tiling] = tilings.as_slice() {
+            return tiling.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "{tilings:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_re_tile_leaves_the_old_terrain_served() {
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "N47E011.hgt", &hgt_ramp(), None).await;
+    let root = terrain_root(&state, asset_id).await;
+    let before = layer_json(&state, &root).await;
+    let live = common::live_tileset_dir(&state, asset_id).await;
+    let input = state
+        .data_dir
+        .join(asset_id.to_string())
+        .join("input/N47E011.hgt");
+    std::fs::write(input, "no longer a DEM").unwrap();
+
+    let job = tile_again(&state, asset_id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(common::live_tileset_dir(&state, asset_id).await, live);
+    assert_eq!(layer_json(&state, &root).await, before);
+    fetch_tile(&state, &root, &deepest_tile_at(&before, 11.5, 47.5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_tiling_switches_while_terrain_is_read_and_removes_the_old_folder() {
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "N47E011.hgt", &hgt_ramp(), None).await;
+    let root = terrain_root(&state, asset_id).await;
+    let coord = Arc::new(deepest_tile_at(
+        &layer_json(&state, &root).await,
+        11.5,
+        47.5,
+    ));
+    let first = common::live_tileset_dir(&state, asset_id).await;
+    let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (state, root) = (Arc::clone(&state), root.clone());
+            let (coord, is_done) = (Arc::clone(&coord), Arc::clone(&is_done));
+            tokio::spawn(async move {
+                while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    layer_json(&state, &root).await;
+                    fetch_tile(&state, &root, &coord).await;
+                }
+            })
+        })
+        .collect();
+
+    let mut newest = String::new();
+    for _ in 0..5 {
+        let job = tile_again(&state, asset_id).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+        newest = job.id.to_string();
+        let live = common::live_tileset_dir(&state, asset_id).await;
+        assert!(live.ends_with(&newest));
+    }
+    is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    for reader in readers {
+        reader.await.unwrap();
+    }
+
+    assert_eq!(wait_for_one_tiling(&state, asset_id).await, newest);
+    assert!(!first.exists());
+    assert!(!state.data_dir.join("terrain_bundles").exists());
+}
+
+#[tokio::test]
+async fn a_terrain_path_stays_in_the_folder() {
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "N47E011.hgt", &hgt_ramp(), None).await;
+    let live = common::live_tileset_dir(&state, asset_id).await;
+    std::fs::create_dir(state.data_dir.join("terrain_bundles")).unwrap();
+    for directory in [live.parent().unwrap(), state.data_dir.as_path()] {
+        std::fs::write(directory.join("private.txt"), "private").unwrap();
+        std::fs::write(directory.join("layer.json"), "private").unwrap();
+    }
+    let bundles = "/api/v1/terrain/bundles";
+    for uri in [
+        format!("{bundles}/{asset_id}/0/0/..%2F..%2F..%2Fprivate.txt"),
+        format!("{bundles}/{asset_id}/..%2F../0/private.txt"),
+        format!("{bundles}/{asset_id}%2F../layer.json"),
+        format!("{bundles}/{asset_id}%2F..%2F..%2F../layer.json"),
+        format!("{bundles}/%2E%2E/layer.json"),
+    ] {
+        let response = editor_request(&state, "GET", &uri).await;
+        assert!(
+            response.status().is_client_error(),
+            "{uri}: {}",
+            response.status()
+        );
+        assert_ne!(response_bytes(response).await, b"private", "{uri}");
+    }
 }

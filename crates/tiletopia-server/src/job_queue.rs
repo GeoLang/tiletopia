@@ -22,6 +22,7 @@ use crate::photogrammetry::{
 };
 use crate::reality_capture;
 use crate::source_options::SourceOptions;
+use crate::terrain_bundle::LAYER_JSON;
 use crate::terrain_mosaic::DemMeaning;
 use crate::tiling_output::{self, JobProgress, TILESET_FILE, has_finished_layer, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
@@ -322,7 +323,6 @@ impl JobQueue {
             failed: 0,
         };
         tilings::settle_all(&self.db).await?;
-        tilings::sweep(&self.db, &self.data_dir).await;
         for QueuedJob { job, starts, .. } in self.db.running_jobs().await? {
             let asset_dir = self.data_dir.join(job.asset_id.to_string());
             if let Err(error) = tiling_output::remove_unfinished_tiles(&asset_dir) {
@@ -348,6 +348,7 @@ impl JobQueue {
                 .await;
             recovered.failed += 1;
         }
+        tilings::sweep(&self.db, &self.data_dir).await;
         Ok(recovered)
     }
 
@@ -510,6 +511,7 @@ impl JobQueue {
         is_cancelled: bool,
     ) -> Result<TiledAsset, AssetFailure> {
         let published = match outcome {
+            Ok(_) if is_cancelled => Err(AssetFailure::Cancelled),
             Ok(tiled) => self
                 .publish(job, &asset_dir)
                 .await
@@ -538,7 +540,7 @@ impl JobQueue {
         tokio::task::spawn_blocking(move || element_store::finish_build(&built, true))
             .await
             .map_err(|error| error.to_string())??;
-        if staged.join(TILESET_FILE).exists() {
+        if staged.join(TILESET_FILE).exists() || staged.join(LAYER_JSON).exists() {
             return tilings::put_in_place(&self.db, &self.data_dir, staged, job.asset_id, job.id)
                 .await;
         }
@@ -562,13 +564,15 @@ impl JobQueue {
         progress: &Arc<JobProgress>,
     ) -> Result<TiledAsset, AssetFailure> {
         let asset_dir = self.data_dir.join(job.asset_id.to_string());
-        let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, job.asset_id);
         let tiling_job = job_with_input_in_asset_dir(job, &asset_dir);
         let jar = self.external_tiler_jar.clone();
-        let terrain = TerrainAccess {
-            data_dir: self.data_dir.clone(),
-            global_ground: self.global_ground.clone(),
-        };
+        let terrain = TerrainAccess::of(
+            &self.db,
+            &self.data_dir,
+            self.global_ground.clone(),
+            &job.placement.source_options,
+        )
+        .await?;
         let cancellation = place.cancellation.clone();
         let progress = Arc::clone(progress);
         self.run_tiler(move || {
@@ -586,7 +590,6 @@ impl JobQueue {
                     &tiling_job,
                     &TilingRun {
                         output_dir: &tiling_dir(&asset_dir),
-                        bundle_dir: &bundle_dir,
                         external_tiler_jar: jar.as_deref(),
                         memory_bytes,
                         terrain: &terrain,
@@ -615,13 +618,10 @@ impl JobQueue {
             }
         };
         let Some(asset) = asset else {
-            // tilers still writing when the delete route removed these directories recreate them
+            // tilers still writing when the delete route removed this directory recreate it
             let asset_dir = self.data_dir.join(asset_id.to_string());
-            let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, asset_id);
-            for dir in [asset_dir, bundle_dir] {
-                if let Err(error) = remove_dir_if_present(&dir).await {
-                    tracing::error!("Job {}: {error}", job.id);
-                }
+            if let Err(error) = remove_dir_if_present(&asset_dir).await {
+                tracing::error!("Job {}: {error}", job.id);
             }
             self.finish(
                 job,
@@ -882,7 +882,6 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
 
 struct TilingRun<'a> {
     output_dir: &'a Path,
-    bundle_dir: &'a Path,
     external_tiler_jar: Option<&'a Path>,
     memory_bytes: u64,
     terrain: &'a TerrainAccess,
@@ -931,7 +930,6 @@ fn tile(
             }
         }
         AssetType::Terrain => {
-            let staging_dir = run.output_dir.join("terrain");
             let crs = placement.crs.as_deref();
             let converted_dir = run.output_dir.join("converted-dems");
             let dems = raster_files::readable_dems(
@@ -943,8 +941,7 @@ fn tile(
             let tiles_written = match dems.as_slice() {
                 [dem] if has_plain_heights => terrain_bundle::write_dem_bundle(
                     dem,
-                    &staging_dir,
-                    run.bundle_dir,
+                    run.output_dir,
                     crs,
                     run.memory_bytes,
                     run.terrain.global_ground.as_ref(),
@@ -952,8 +949,7 @@ fn tile(
                 )?,
                 dems => terrain_mosaic::write_merged_dem_bundle(
                     dems,
-                    &staging_dir,
-                    run.bundle_dir,
+                    run.output_dir,
                     crs,
                     run.memory_bytes,
                     &DemMeaning::of(&placement.source_options, run.terrain)?,
@@ -2139,14 +2135,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::elevation::TASK_MEMORY_BYTES;
 
-    fn run_into<'a>(output_dir: &'a Path, bundle_dir: &'a Path) -> TilingRun<'a> {
+    fn run_into(output_dir: &Path) -> TilingRun<'_> {
         static NO_TERRAIN: TerrainAccess = TerrainAccess {
-            data_dir: PathBuf::new(),
+            base_tiling: None,
             global_ground: None,
         };
         TilingRun {
             output_dir,
-            bundle_dir,
             external_tiler_jar: None,
             memory_bytes: JOB_BUDGET_BYTES,
             terrain: &NO_TERRAIN,
@@ -2249,7 +2244,6 @@ pub(crate) mod tests {
     #[test]
     fn a_mesh_and_a_vector_job_tile_natively_and_extruded_polygons_need_the_external_tiler() {
         let dir = tempfile::tempdir().unwrap();
-        let bundle_dir = dir.path().join("bundle");
 
         let mesh = dir.path().join("cube.obj");
         std::fs::write(&mesh, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
@@ -2257,7 +2251,7 @@ pub(crate) mod tests {
         tile(
             &AssetType::Model,
             &dxf_job(&mesh, None),
-            &run_into(&mesh_dir, &bundle_dir),
+            &run_into(&mesh_dir),
         )
         .unwrap();
         assert!(mesh_dir.join("tileset.json").exists());
@@ -2273,7 +2267,7 @@ pub(crate) mod tests {
         let tiled = tile(
             &AssetType::Vector,
             &dxf_job(&flat, None),
-            &run_into(&flat_dir, &bundle_dir),
+            &run_into(&flat_dir),
         )
         .unwrap();
         assert_eq!(tiled.tiles_written, 1);
@@ -2292,7 +2286,7 @@ pub(crate) mod tests {
             let error = tile(
                 &AssetType::Vector,
                 &dxf_job(&vector, None),
-                &run_into(&vector_dir, &bundle_dir),
+                &run_into(&vector_dir),
             )
             .unwrap_err();
             assert!(matches!(error, AssetFailure::Server(_)), "{error:?}");
@@ -2365,12 +2359,11 @@ pub(crate) mod tests {
         let input = dir.path().join("face.dxf");
         std::fs::write(&input, UNITLESS_TRIANGLE_DXF).unwrap();
         let asset_dir = dir.path().join("asset");
-        let bundle_dir = dir.path().join("bundle");
 
         let error = tile(
             &AssetType::Model,
             &dxf_job(&input, None),
-            &run_into(&asset_dir, &bundle_dir),
+            &run_into(&asset_dir),
         )
         .unwrap_err()
         .to_string();
@@ -2379,7 +2372,7 @@ pub(crate) mod tests {
         tile(
             &AssetType::Model,
             &dxf_job(&input, Some("millimetres")),
-            &run_into(&asset_dir, &bundle_dir),
+            &run_into(&asset_dir),
         )
         .unwrap();
         let json = std::fs::read_to_string(asset_dir.join("tileset.json")).unwrap();
@@ -2403,7 +2396,7 @@ pub(crate) mod tests {
         let tiled = tile(
             &AssetType::Model,
             &dxf_job(&input, Some("millimetres")),
-            &run_into(&dir.path().join("asset"), &dir.path().join("bundle")),
+            &run_into(&dir.path().join("asset")),
         )
         .unwrap();
         let dropped = tiled.dropped_elements.unwrap();
@@ -2595,14 +2588,11 @@ pub(crate) mod tests {
         job.placement = ModelPlacement::default();
         let asset_dir = dir.path().join("asset");
         let tiled_dir = asset_dir.clone();
-        let bundle_dir = dir.path().join("bundle");
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
-        tokio::task::spawn_blocking(move || {
-            tile(&AssetType::Model, &job, &run_into(&tiled_dir, &bundle_dir))
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::task::spawn_blocking(move || tile(&AssetType::Model, &job, &run_into(&tiled_dir)))
+            .await
+            .unwrap()
+            .unwrap();
 
         let tileset: serde_json::Value =
             serde_json::from_slice(&std::fs::read(asset_dir.join("tileset.json")).unwrap())
@@ -2753,7 +2743,7 @@ pub(crate) mod tests {
                 &source,
                 true,
                 batch_bytes,
-                &run_into(&tiled_dir, &tiled_dir),
+                &run_into(&tiled_dir),
             )
         })
         .await
@@ -2802,10 +2792,9 @@ pub(crate) mod tests {
         let job = unplaced_job_reading(dir.path(), &ifc);
         let asset_dir = dir.path().join("asset");
         let tiled_dir = asset_dir.clone();
-        let bundle_dir = dir.path().join("bundle");
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
-            tile(&AssetType::Model, &job, &run_into(&tiled_dir, &bundle_dir))
+            tile(&AssetType::Model, &job, &run_into(&tiled_dir))
                 .and_then(|_| Ok(element_store::finish_build(&tiled_dir, true)?))
         })
         .await
@@ -2887,7 +2876,7 @@ pub(crate) mod tests {
         let tiled_dirs = asset_dirs.clone();
         // the element store calls tokio's Handle::block_on, which panics on a runtime worker thread
         tokio::task::spawn_blocking(move || {
-            let [one_read, batches, pieces] = tiled_dirs.each_ref().map(|dir| run_into(dir, dir));
+            let [one_read, batches, pieces] = tiled_dirs.each_ref().map(|dir| run_into(dir));
             tile_ifc(&job, &source, true, JOB_BUDGET_BYTES, &one_read)?;
             tile_ifc(&job, &source, true, one_element_bytes, &batches)?;
             tile_ifc_in_pieces(&job, source, 2, true, &pieces)?;
@@ -3047,7 +3036,7 @@ pub(crate) mod tests {
         write_fixture_las(&input, epsg);
         let asset_dir = dir.join("asset");
         let placement = placed_by_crs(upload_crs);
-        tile_point_cloud(&[input], &placement, &run_into(&asset_dir, &asset_dir)).unwrap();
+        tile_point_cloud(&[input], &placement, &run_into(&asset_dir)).unwrap();
         asset_dir
     }
 
@@ -3107,7 +3096,7 @@ pub(crate) mod tests {
         let input = dir.path().join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, None);
         let placement = placed_by_crs(Some("utm32"));
-        let error = tile_point_cloud(&[input], &placement, &run_into(dir.path(), dir.path()))
+        let error = tile_point_cloud(&[input], &placement, &run_into(dir.path()))
             .unwrap_err()
             .to_string();
         assert!(error.contains("utm32"), "{error}");
@@ -3183,13 +3172,9 @@ pub(crate) mod tests {
         write_fixture_las(&input, None);
         let asset_dir = dir.path().join("asset");
 
-        let error = tile_point_cloud(
-            &[input],
-            &placed_by_crs(None),
-            &run_into(&asset_dir, &asset_dir),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = tile_point_cloud(&[input], &placed_by_crs(None), &run_into(&asset_dir))
+            .unwrap_err()
+            .to_string();
 
         assert!(error.contains("upload it with crs"), "{error}");
         assert!(!asset_dir.join("tileset.json").exists());
@@ -3210,7 +3195,7 @@ pub(crate) mod tests {
         let error = tile_point_cloud(
             &[input],
             &placed_by_crs(Some(UTM_32_NORTH_UPLOAD_CRS)),
-            &run_into(dir.path(), dir.path()),
+            &run_into(dir.path()),
         )
         .unwrap_err()
         .to_string();
@@ -3270,12 +3255,7 @@ pub(crate) mod tests {
         .unwrap();
         let asset_dir = dir.path().join("asset");
 
-        tile_point_cloud_upload(
-            &input,
-            &geocentric_placement(),
-            &run_into(&asset_dir, &asset_dir),
-        )
-        .unwrap();
+        tile_point_cloud_upload(&input, &geocentric_placement(), &run_into(&asset_dir)).unwrap();
 
         assert!(asset_dir.join("tiles/root.pnts").exists());
         assert!(!asset_dir.join("tiles/root.glb").exists());
@@ -3293,7 +3273,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir, &asset_dir)).unwrap();
+        tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir)).unwrap();
 
         assert!(asset_dir.join("tiles/root.glb").exists());
         assert!(!asset_dir.join("tiles/root.pnts").exists());
@@ -3327,7 +3307,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let error = tile_point_cloud_upload(&input, &placement, &run_into(dir.path(), dir.path()))
+        let error = tile_point_cloud_upload(&input, &placement, &run_into(dir.path()))
             .unwrap_err()
             .to_string();
 

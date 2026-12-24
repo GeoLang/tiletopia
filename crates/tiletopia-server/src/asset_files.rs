@@ -1,11 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use tiletopia_capture::LEAST_FREE_DISK_BYTES;
+use uuid::Uuid;
 
 use crate::hosted_documents::DOCUMENT_DIRECTORY;
 use crate::offline_export::tileset_files;
-use crate::terrain_bundle::asset_bundle_dir;
-use crate::tiling_output::linked_files;
 use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 use crate::upload::slash_separated;
 use crate::{AppState, Asset, AssetStatus, AssetType, imagery};
@@ -61,22 +60,18 @@ pub(crate) struct HostedFiles {
     pub(crate) tiling: Option<LiveTiling>,
 }
 
-async fn live_tileset_files(state: &AppState, asset: &Asset) -> Result<HostedFiles, String> {
-    let read_failed =
-        |error: String| format!("reading the files of asset {} failed: {error}", asset.id);
-    let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
+async fn listed_files(
+    asset_id: Uuid,
+    list: impl FnOnce() -> std::io::Result<Vec<AssetFile>> + Send + 'static,
+) -> Result<Vec<AssetFile>, String> {
+    let files = tokio::task::spawn_blocking(list)
         .await
-        .map_err(|error| read_failed(error.to_string()))?
-        .ok_or_else(|| format!("asset {} has no files to copy", asset.id))?;
-    let directory = tiling.directory.clone();
-    let listed = tokio::task::spawn_blocking(move || tileset_files(&directory))
-        .await
-        .map_err(|error| format!("listing the files stopped: {error}"))?;
-    refuse_replaced_tiling(&state.db, Some(&tiling)).await?;
-    Ok(HostedFiles {
-        files: listed.map_err(|error| read_failed(error.to_string()))?,
-        tiling: Some(tiling),
-    })
+        .map_err(|error| format!("listing the files stopped: {error}"))?
+        .map_err(|error| format!("reading the files of asset {asset_id} failed: {error}"))?;
+    if files.is_empty() {
+        return Err(format!("asset {asset_id} has no files to copy"));
+    }
+    Ok(files)
 }
 
 pub(crate) async fn hosted_files(
@@ -84,41 +79,44 @@ pub(crate) async fn hosted_files(
     asset: &Asset,
     staging: &Path,
 ) -> Result<HostedFiles, String> {
-    let has_tileset = matches!(
-        asset.asset_type,
-        AssetType::PointCloud | AssetType::Model | AssetType::Vector | AssetType::Voxels
-    );
-    if has_tileset {
-        return live_tileset_files(state, asset).await;
-    }
-    if asset.asset_type == AssetType::Imagery {
-        imagery::write_tms_tiles(state, asset, staging).await?;
-    } else {
-        let asset_dir = state.data_dir.join(asset.id.to_string());
-        let bundle_dir = asset_bundle_dir(&state.data_dir, asset.id);
-        let asset_type = asset.asset_type.clone();
-        let links = staging.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            linked_files(
-                || match asset_type {
-                    AssetType::Terrain => files_below(&bundle_dir),
-                    AssetType::Czml => files_below(&asset_dir.join("input")),
-                    _ => files_below(&asset_dir.join(DOCUMENT_DIRECTORY)),
-                },
-                &links,
-            )
-        })
-        .await
-        .map_err(|error| format!("listing the files stopped: {error}"))?
-        .map_err(|error| format!("reading the files of asset {} failed: {error}", asset.id))?;
-    }
-    let files = files_below(staging)
-        .map_err(|error| format!("reading the files of asset {} failed: {error}", asset.id))?;
-    if files.is_empty() {
-        return Err(format!("asset {} has no files to copy", asset.id));
-    }
+    let asset_dir = state.data_dir.join(asset.id.to_string());
+    let directory = match asset.asset_type {
+        AssetType::Imagery => {
+            imagery::write_tms_tiles(state, asset, staging).await?;
+            staging.to_path_buf()
+        }
+        AssetType::Czml => asset_dir.join("input"),
+        AssetType::Kml | AssetType::Geojson => asset_dir.join(DOCUMENT_DIRECTORY),
+        AssetType::Terrain
+        | AssetType::PointCloud
+        | AssetType::Model
+        | AssetType::Vector
+        | AssetType::Voxels => {
+            let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
+                .await
+                .map_err(|error| {
+                    format!("reading the tiling of asset {} failed: {error}", asset.id)
+                })?
+                .ok_or_else(|| format!("asset {} has no files to copy", asset.id))?;
+            let directory = tiling.directory.clone();
+            let is_terrain = asset.asset_type == AssetType::Terrain;
+            let files = listed_files(asset.id, move || {
+                if is_terrain {
+                    files_below(&directory)
+                } else {
+                    tileset_files(&directory)
+                }
+            })
+            .await;
+            refuse_replaced_tiling(&state.db, Some(&tiling)).await?;
+            return Ok(HostedFiles {
+                files: files?,
+                tiling: Some(tiling),
+            });
+        }
+    };
     Ok(HostedFiles {
-        files,
+        files: listed_files(asset.id, move || files_below(&directory)).await?,
         tiling: None,
     })
 }

@@ -14,7 +14,6 @@ use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
 
 use crate::asset_files::{AssetFile, files_below};
 use crate::job_queue::IFC_PIECE_DIRECTORY;
-use crate::tiling_output::linked_files;
 
 /// The CesiumJS build the viewer page falls back to when the bundle carries no
 /// copy of the library.
@@ -70,7 +69,13 @@ pub fn export_offline_viewer(
     std::fs::create_dir_all(output_dir)?;
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
-    linked_files(|| tileset_files(tileset_dir), &tiles_dir)?;
+    for file in tileset_files(tileset_dir)? {
+        let link = tiles_dir.join(&file.name);
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::hard_link(&file.path, link)?;
+    }
 
     let carries_cesium = match &config.cesium_build_dir {
         Some(build) if build.is_dir() => {

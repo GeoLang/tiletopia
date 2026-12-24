@@ -34,6 +34,7 @@ use crate::job_queue::{
 use crate::offline_export::tileset_files;
 use crate::photogrammetry::placement::{Georeference, place_in_east_north_up, to_east_north_up};
 use crate::raster_files;
+use crate::source_options::SourceOptions;
 use crate::terrain_mosaic::{DemMeaning, MergedDems};
 use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 use crate::{AppState, Asset, AssetStatus, AssetType};
@@ -80,6 +81,17 @@ impl ClipSource {
         match self {
             Self::Meshes { tiling, .. } => Some(tiling.clone()),
             _ => None,
+        }
+    }
+
+    pub(crate) fn source_options(&self) -> SourceOptions {
+        match self {
+            Self::Meshes { source, .. } => source.job.placement.source_options.clone(),
+            Self::DrapedTerrain {
+                heights: TerrainHeights::Upload { placement, .. },
+                ..
+            } => placement.source_options.clone(),
+            _ => SourceOptions::default(),
         }
     }
 }
@@ -446,6 +458,7 @@ fn terrain_grid(area: &ClipArea, spacing: [f64; 2]) -> TerrainGrid {
 fn sampled_heights(
     state: &AppState,
     heights: &TerrainHeights,
+    terrain: &TerrainAccess,
     area: &ClipArea,
     staging: &Path,
 ) -> Result<(TerrainGrid, Vec<Option<f64>>), AssetFailure> {
@@ -462,8 +475,7 @@ fn sampled_heights(
                 &staging.join("converted-dems"),
                 JOB_BUDGET_BYTES,
             )?;
-            let terrain = state.terrain_access();
-            let meaning = DemMeaning::of(&placement.source_options, &terrain)?;
+            let meaning = DemMeaning::of(&placement.source_options, terrain)?;
             let dems =
                 MergedDems::open(&files, placement.crs.as_deref(), meaning, JOB_BUDGET_BYTES)?;
             let grid = terrain_grid(area, dems.finest_spacing_degrees());
@@ -546,12 +558,13 @@ fn terrain_mesh(
 fn clip_terrain(
     state: &AppState,
     heights: &TerrainHeights,
+    terrain: &TerrainAccess,
     picture: WindowPicture,
     area: &ClipArea,
     output: &ClipOutput,
 ) -> Result<(), AssetFailure> {
     let frame = ClipFrame::of(area);
-    let (grid, sampled) = sampled_heights(state, heights, area, output.staging)?;
+    let (grid, sampled) = sampled_heights(state, heights, terrain, area, output.staging)?;
     let whole = terrain_mesh(&grid, &sampled, area, &frame, picture);
     let clipped = MeshClipper {
         area,
@@ -625,7 +638,8 @@ pub(crate) async fn write_clip(
     };
     let build_slot = state.elevation_store.build_slot().await;
     let db = std::sync::Arc::clone(&state.db);
-    let tiling = source.tiling();
+    let terrain = state.terrain_access(&source.source_options()).await?;
+    let read_tilings = [source.tiling(), terrain.base_tiling.clone()];
     let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         let output = ClipOutput {
@@ -634,25 +648,23 @@ pub(crate) async fn write_clip(
             path: &path,
         };
         match &source {
-            ClipSource::Meshes { source, tiling } => clip_meshes(
-                source,
-                &tiling.directory,
-                &state.terrain_access(),
-                &area,
-                &output,
-            ),
+            ClipSource::Meshes { source, tiling } => {
+                clip_meshes(source, &tiling.directory, &terrain, &area, &output)
+            }
             ClipSource::PointCloud { job } => clip_point_cloud(job, &area, &output),
             ClipSource::Splats { path, position } => {
                 clip_splats(path, position.as_ref(), &area, &output)
             }
             ClipSource::DrapedTerrain { heights, .. } => {
                 let picture = picture.expect("the imagery of a draped terrain was rendered above");
-                clip_terrain(&state, heights, picture, &area, &output)
+                clip_terrain(&state, heights, &terrain, picture, &area, &output)
             }
         }
     })
     .await
     .map_err(|error| AssetFailure::Server(format!("the clip stopped: {error}")))?;
-    refuse_replaced_tiling(&db, tiling.as_ref()).await?;
+    for tiling in &read_tilings {
+        refuse_replaced_tiling(&db, tiling.as_ref()).await?;
+    }
     written
 }

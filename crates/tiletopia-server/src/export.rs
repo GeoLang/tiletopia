@@ -19,8 +19,8 @@ use crate::db::Database;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::job_queue::{MERGED_FILES_LIST, main_files};
 use crate::offline_export::tileset_files;
-use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
-use crate::tiling_output::linked_files;
+use crate::terrain_bundle::LAYER_JSON;
+use crate::tiling_output::TILESET_FILE;
 use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 
 /// Export format options.
@@ -288,16 +288,16 @@ impl ExportEngine {
         data_dir: &std::path::Path,
     ) -> Result<std::path::PathBuf, String> {
         let tiling = match job.format {
-            ExportFormat::Tiles3DZip | ExportFormat::OfflineViewer => {
-                live_tiling(db, data_dir, job.asset_id)
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "reading the tiling of asset {} failed: {error}",
-                            job.asset_id
-                        )
-                    })?
-            }
+            ExportFormat::Tiles3DZip
+            | ExportFormat::OfflineViewer
+            | ExportFormat::TerrainBundle => live_tiling(db, data_dir, job.asset_id)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "reading the tiling of asset {} failed: {error}",
+                        job.asset_id
+                    )
+                })?,
             _ => None,
         };
         let encoded = Self::encode(job, output_dir, data_dir, tiling.as_ref());
@@ -337,7 +337,7 @@ impl ExportEngine {
             }
             ExportFormat::TerrainBundle => {
                 let path = output_dir.join("terrain.zip");
-                write_terrain_bundle(&path, output_dir, data_dir, job.asset_id)?;
+                write_terrain_bundle(&path, tiling, job.asset_id)?;
                 path
             }
             ExportFormat::OfflineViewer => {
@@ -536,26 +536,23 @@ fn write_las(path: &std::path::Path, cloud: &PointsForExport) -> Result<(), Stri
 
 fn write_terrain_bundle(
     path: &std::path::Path,
-    output_dir: &std::path::Path,
-    data_dir: &std::path::Path,
+    tiling: Option<&LiveTiling>,
     asset_id: Uuid,
 ) -> Result<(), String> {
-    let bundle_dir = asset_bundle_dir(data_dir, asset_id);
-    if !bundle_dir.join(LAYER_JSON).is_file() {
-        return Err(format!(
-            "asset {asset_id} has no terrain to export: it has no DEM, or its DEM could not be \
-             tiled. GET /api/v1/assets/{asset_id}/jobs reports the tiling job"
-        ));
-    }
-    let links = output_dir.join("tiles");
-    let files = linked_files(|| files_below(&bundle_dir), &links)
-        .map_err(|e| format!("Read error: {e}"))?;
-    zip_files(&files, path, |_| Ok(()))?;
-    std::fs::remove_dir_all(&links).map_err(|e| format!("Write error: {e}"))
+    let bundle = tiling
+        .filter(|tiling| tiling.directory.join(LAYER_JSON).is_file())
+        .ok_or_else(|| {
+            format!(
+                "asset {asset_id} has no terrain to export: it has no DEM, or its DEM could not \
+                 be tiled. GET /api/v1/assets/{asset_id}/jobs reports the tiling job"
+            )
+        })?;
+    zip_tree(&bundle.directory, path)
 }
 
 fn tileset_dir(tiling: Option<&LiveTiling>, asset_id: Uuid) -> Result<&std::path::Path, String> {
     tiling
+        .filter(|tiling| tiling.directory.join(TILESET_FILE).is_file())
         .map(|tiling| tiling.directory.as_path())
         .ok_or_else(|| {
             format!(

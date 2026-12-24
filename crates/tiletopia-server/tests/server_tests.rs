@@ -319,17 +319,21 @@ mod tests {
         layer_json: serde_json::Value,
     ) -> std::path::PathBuf {
         let dir = data_dir.join("terrain_bundles").join(name);
-        std::fs::create_dir_all(&dir).unwrap();
+        write_terrain_bundle(&dir, layer_json);
+        dir
+    }
+
+    fn write_terrain_bundle(dir: &std::path::Path, layer_json: serde_json::Value) {
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
             dir.join("layer.json"),
             serde_json::to_vec(&layer_json).unwrap(),
         )
         .unwrap();
-        write_bundle_tile(&dir, 0, 0, 0, gzipped(BUNDLE_TILE_BODY));
-        write_bundle_tile(&dir, 0, 1, 0, BUNDLE_TILE_BODY.to_vec());
-        write_bundle_tile(&dir, 1, 2, 1, BUNDLE_TILE_BODY.to_vec());
-        write_bundle_tile(&dir, 1, 3, 1, BUNDLE_TILE_BODY.to_vec());
-        dir
+        write_bundle_tile(dir, 0, 0, 0, gzipped(BUNDLE_TILE_BODY));
+        write_bundle_tile(dir, 0, 1, 0, BUNDLE_TILE_BODY.to_vec());
+        write_bundle_tile(dir, 1, 2, 1, BUNDLE_TILE_BODY.to_vec());
+        write_bundle_tile(dir, 1, 3, 1, BUNDLE_TILE_BODY.to_vec());
     }
 
     fn bundle_layer_json() -> serde_json::Value {
@@ -2336,7 +2340,8 @@ mod tests {
     async fn ion_endpoint_for_terrain_points_at_a_bundle_cesium_can_load() {
         let state = test_state().await;
         let id = seed_asset(&state, tiletopia_server::AssetType::Terrain).await;
-        seed_terrain_bundle(&state.data_dir, &id.to_string(), bundle_layer_json());
+        let dir = crate::common::seed_live_tiling(&state, id).await;
+        write_terrain_bundle(&dir, bundle_layer_json());
 
         let (status, body) = ion_endpoint(&state, id).await;
         assert_eq!(status, StatusCode::OK);
@@ -2376,8 +2381,8 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let message = body["message"].as_str().unwrap();
         assert!(
-            message.contains("terrain_bundles") && message.contains(&id.to_string()),
-            "{message} does not name the bundle the operator has to put there"
+            message.contains(&format!("/api/v1/assets/{id}/jobs")),
+            "{message} does not name the job"
         );
     }
 

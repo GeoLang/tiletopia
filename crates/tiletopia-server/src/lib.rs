@@ -204,11 +204,17 @@ impl AppState {
         )
     }
 
-    pub(crate) fn terrain_access(&self) -> base_terrain::TerrainAccess {
-        base_terrain::TerrainAccess {
-            data_dir: self.data_dir.clone(),
-            global_ground: self.global_terrain.ground(),
-        }
+    pub(crate) async fn terrain_access(
+        &self,
+        options: &source_options::SourceOptions,
+    ) -> Result<base_terrain::TerrainAccess, String> {
+        base_terrain::TerrainAccess::of(
+            &self.db,
+            &self.data_dir,
+            self.global_terrain.ground(),
+            options,
+        )
+        .await
     }
 }
 
@@ -645,7 +651,6 @@ pub(crate) async fn remove_asset(
     // Remove asset directory
     let asset_dir = state.data_dir.join(id.to_string());
     let _ = tokio::fs::remove_dir_all(&asset_dir).await;
-    let _ = tokio::fs::remove_dir_all(terrain_bundle::asset_bundle_dir(&state.data_dir, id)).await;
 
     state
         .webhooks
@@ -708,37 +713,7 @@ async fn asset_file(
     if path.contains("..") || path.contains('\0') {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut missing_from = None;
-    let data = loop {
-        let tiling = tilings::live_tiling(&state.db, &state.data_dir, id)
-            .await
-            .map_err(|error| {
-                tracing::error!("reading the tiling of asset {id} failed: {error}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        if missing_from == Some(tiling.id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        match tokio::fs::read(tiling.directory.join(path)).await {
-            Ok(data) => break data,
-            // a new tiling can replace this one and remove its folder before the read
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::IsADirectory
-                        | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                missing_from = Some(tiling.id);
-            }
-            Err(error) => {
-                tracing::error!("reading {path} of asset {id} failed: {error}");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        }
-    };
+    let data = tilings::read_live_file(state, id, std::path::Path::new(path)).await?;
     if !path.ends_with(".json") {
         return Ok(data);
     }

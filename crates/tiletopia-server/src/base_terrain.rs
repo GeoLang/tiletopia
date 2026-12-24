@@ -4,17 +4,42 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tiletopia_terrain::global_dem::TerrainTileCoord;
+use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
+use crate::db::Database;
 use crate::global_terrain::GlobalGround;
 use crate::quantized_mesh_extensions::{VERTEX_NORMALS, WATER_MASK_SIDE, WaterMask};
-use crate::source_options::BaseTerrain;
-use crate::terrain_bundle::{LAYER_JSON, MAX_BUNDLE_LEVEL, asset_bundle_dir, tile_path};
+use crate::source_options::{BaseTerrain, SourceOptions};
+use crate::terrain_bundle::{LAYER_JSON, MAX_BUNDLE_LEVEL, tile_path};
+use crate::tilings::{LiveTiling, live_tiling};
 
 #[derive(Clone)]
 pub(crate) struct TerrainAccess {
-    pub(crate) data_dir: PathBuf,
+    pub(crate) base_tiling: Option<LiveTiling>,
     pub(crate) global_ground: Option<GlobalGround>,
+}
+
+impl TerrainAccess {
+    pub(crate) async fn of(
+        db: &Database,
+        data_dir: &Path,
+        global_ground: Option<GlobalGround>,
+        options: &SourceOptions,
+    ) -> Result<Self, String> {
+        let base_tiling = match options.base_terrain {
+            Some(BaseTerrain::Asset(asset_id)) => {
+                live_tiling(db, data_dir, asset_id).await.map_err(|error| {
+                    format!("reading the tiling of asset {asset_id} failed: {error}")
+                })?
+            }
+            Some(BaseTerrain::Global) | None => None,
+        };
+        Ok(Self {
+            base_tiling,
+            global_ground,
+        })
+    }
 }
 
 pub(crate) enum TerrainSurface {
@@ -35,11 +60,13 @@ impl TerrainSurface {
                 .clone()
                 .map(Self::Global)
                 .ok_or_else(|| AssetFailure::Server(NO_GLOBAL_TERRAIN.to_string())),
-            BaseTerrain::Asset(asset_id) => {
-                TerrainBundle::open(&asset_bundle_dir(&access.data_dir, *asset_id))
-                    .map(Self::Bundle)
-                    .map_err(AssetFailure::UploadedData)
-            }
+            BaseTerrain::Asset(asset_id) => access
+                .base_tiling
+                .as_ref()
+                .ok_or_else(|| no_tiles_to_read(*asset_id))
+                .and_then(TerrainBundle::open)
+                .map(Self::Bundle)
+                .map_err(AssetFailure::UploadedData),
         }
     }
 
@@ -86,6 +113,10 @@ impl TerrainSurface {
     }
 }
 
+pub(crate) fn no_tiles_to_read(asset_id: Uuid) -> String {
+    format!("the base terrain {asset_id}: it has no tiles to read heights from")
+}
+
 fn unreadable(reason: &str) -> AssetFailure {
     AssetFailure::Server(format!("the base terrain could not be read: {reason}"))
 }
@@ -94,6 +125,7 @@ fn unreadable(reason: &str) -> AssetFailure {
 type MeshOfTile = HashMap<(u32, u32, u32), Option<Arc<TileMesh>>>;
 
 pub(crate) struct TerrainBundle {
+    asset_id: Uuid,
     dir: PathBuf,
     deepest_level: u32,
     credit: String,
@@ -107,10 +139,14 @@ pub(crate) const BYTES_HELD_BY_A_BASE_TERRAIN: u64 = 64 * 1024 * 1024;
 const MOST_COPIED_TILES: usize = 100_000;
 
 impl TerrainBundle {
-    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
-        let refused = |reason: String| format!("the base terrain {}: {reason}", bundle_name(dir));
-        let layer = std::fs::read(dir.join(LAYER_JSON))
-            .map_err(|_| refused("it has no tiles to read heights from".to_string()))?;
+    pub(crate) fn open(tiling: &LiveTiling) -> Result<Self, String> {
+        let LiveTiling {
+            asset_id,
+            directory: dir,
+            ..
+        } = tiling;
+        let refused = |reason: String| format!("the base terrain {asset_id}: {reason}");
+        let layer = std::fs::read(dir.join(LAYER_JSON)).map_err(|_| no_tiles_to_read(*asset_id))?;
         let layer: serde_json::Value = serde_json::from_slice(&layer)
             .map_err(|error| refused(format!("its {LAYER_JSON} is not JSON: {error}")))?;
         for (field, expected) in [("projection", "EPSG:4326"), ("scheme", "tms")] {
@@ -129,7 +165,8 @@ impl TerrainBundle {
             .as_array()
             .is_some_and(|names| names.iter().any(|name| name == VERTEX_NORMALS));
         Ok(Self {
-            dir: dir.to_path_buf(),
+            asset_id: *asset_id,
+            dir: dir.clone(),
             deepest_level,
             credit: layer["attribution"]
                 .as_str()
@@ -149,7 +186,7 @@ impl TerrainBundle {
                     if tiles.len() > MOST_COPIED_TILES {
                         return Err(AssetFailure::UploadedData(format!(
                             "the base terrain {} has over {MOST_COPIED_TILES} tiles, the most that are copied into a terrain made on top of one",
-                            bundle_name(&self.dir)
+                            self.asset_id
                         )));
                     }
                 }
@@ -184,10 +221,7 @@ impl TerrainBundle {
             Some(tile) => Some(Arc::new(TileMesh::decode(&tile).ok_or_else(|| {
                 unreadable(&format!(
                     "tile {}/{}/{} of {} is damaged",
-                    coord.zoom,
-                    coord.x,
-                    coord.y,
-                    bundle_name(&self.dir)
+                    coord.zoom, coord.x, coord.y, self.asset_id
                 ))
             })?)),
         };
@@ -223,15 +257,13 @@ impl TerrainBundle {
                 .ok_or_else(|| {
                     unreadable(&format!(
                         "tile {zoom}/{}/{} of {} has a hole at {longitude}, {latitude}",
-                        coord.x,
-                        coord.y,
-                        bundle_name(&self.dir)
+                        coord.x, coord.y, self.asset_id
                     ))
                 });
         }
         Err(unreadable(&format!(
             "{} has no tile at {longitude}, {latitude}",
-            bundle_name(&self.dir)
+            self.asset_id
         )))
     }
 
@@ -271,13 +303,6 @@ impl TerrainBundle {
         }
         Ok(None)
     }
-}
-
-fn bundle_name(dir: &Path) -> String {
-    dir.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn numbered_entries(dir: &Path, suffix: &str) -> Result<Vec<(u32, PathBuf)>, AssetFailure> {
@@ -491,7 +516,7 @@ mod tests {
         };
         let root = |x| TerrainTileCoord { zoom: 0, x, y: 0 };
         write_bundle(dir.path(), &[root(0), root(1), deep()]);
-        let bundle = TerrainBundle::open(dir.path()).unwrap();
+        let bundle = TerrainBundle::open(&crate::tilings::seeded::tiling_in(dir.path())).unwrap();
         assert_eq!(bundle.tiles().unwrap().len(), 3);
 
         let [west, south, east, north] = deep().bounds();

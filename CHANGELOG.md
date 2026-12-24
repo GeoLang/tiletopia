@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-24: breaking: the tiles of an uploaded DEM go to `<data-dir>/tilings/{asset_id}/{job_id}/` too. A prebuilt bundle in a directory named after an asset id is no longer served, any other name is. A job keeps the base terrain it started with when that terrain is tiled again meanwhile, where missing tiles gave it coarser heights before.
 - 2026-12-24: breaking: the 3D tiles of a job go to `<data-dir>/tilings/{asset_id}/{job_id}/`, and a re-tile switches to them at once. A data directory from before has to be created again. An archive, export or clip of an asset that is tiled again meanwhile fails and says to send the request again. A tile file that cannot be read answers 500, and only a missing one 404. The `tiletopia-store` crate is gone.
 - 2026-12-23: `inputCrs` on a point cloud overrides the CRS in the file, as Ion does.
 - 2026-12-23: an OBJ uploaded as `3D_CAPTURE` is read as z up, as Ion does.
@@ -110,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-24: a job cancelled while it writes its last tiles ends as `cancelled` and leaves the old tiles served. It could end as `done` with the new ones.
 - 2026-12-23: merged imagery that is tiled again is drawn from its new files.
 - 2026-12-23: whole numbers past 2^53 in vector attributes lost digits. Their property is text now.
 - 2026-12-23: refused tokens and database errors had an empty body. They answer `{"error": reason}`, and database errors are logged.

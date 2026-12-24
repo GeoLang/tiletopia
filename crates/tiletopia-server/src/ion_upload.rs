@@ -21,7 +21,7 @@ use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
-use crate::base_terrain::TerrainBundle;
+use crate::base_terrain::{TerrainBundle, no_tiles_to_read};
 use crate::db::{Database, ModelPlacement};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
@@ -38,7 +38,7 @@ use crate::s3_import::{
 use crate::source_options::{BaseTerrain, HeightReference, SourceOptions};
 use crate::source_sets::with_geodatabases_as_one_file;
 use crate::story_content::check_length;
-use crate::terrain_bundle::asset_bundle_dir;
+use crate::tilings::{live_tiling, refuse_replaced_tiling};
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
 use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
@@ -443,11 +443,19 @@ async fn checked_base_terrain(
             "{BASE_TERRAIN_OPTION} {ion_id}: the asset is no terrain"
         )));
     }
-    let bundle_dir = asset_bundle_dir(&state.data_dir, asset.id);
-    tokio::task::spawn_blocking(move || TerrainBundle::open(&bundle_dir))
+    let refused = |reason: String| bad_request(format!("{BASE_TERRAIN_OPTION} {ion_id}: {reason}"));
+    let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
         .await
-        .expect("base terrain check task panicked")
-        .map_err(|reason| bad_request(format!("{BASE_TERRAIN_OPTION} {ion_id}: {reason}")))?;
+        .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?
+        .ok_or_else(|| refused(no_tiles_to_read(asset.id)))?;
+    let opened = tiling.clone();
+    let checked = tokio::task::spawn_blocking(move || TerrainBundle::open(&opened).map(drop))
+        .await
+        .expect("base terrain check task panicked");
+    refuse_replaced_tiling(&state.db, Some(&tiling))
+        .await
+        .and(checked)
+        .map_err(refused)?;
     Ok(BaseTerrain::Asset(asset.id))
 }
 

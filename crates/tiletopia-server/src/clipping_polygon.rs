@@ -340,6 +340,28 @@ async fn create_clipping_polygon(
     Ok((StatusCode::OK, Extension(audited), Json(answer)))
 }
 
+async fn written_polygon(
+    state: &AppState,
+    source: ClipSource,
+    options: ClippingPolygonOptions,
+    name: String,
+    directory: PathBuf,
+) -> Result<u64, AssetFailure> {
+    let terrain = state.terrain_access(&source.source_options()).await?;
+    let read_tilings = [source.tiling(), terrain.base_tiling.clone()];
+    let build_slot = state.elevation_store.build_slot().await;
+    let written = tokio::task::spawn_blocking(move || {
+        let _build_slot = build_slot;
+        write_document(&source, &terrain, options, &name, &directory)
+    })
+    .await
+    .map_err(|error| AssetFailure::Server(format!("the clipping polygon stopped: {error}")))?;
+    for tiling in &read_tilings {
+        refuse_replaced_tiling(&state.db, tiling.as_ref()).await?;
+    }
+    written
+}
+
 async fn run_clipping_polygon(
     state: Arc<AppState>,
     mut asset: Asset,
@@ -349,24 +371,7 @@ async fn run_clipping_polygon(
 ) {
     let asset_dir: PathBuf = state.data_dir.join(asset.id.to_string());
     let directory = asset_dir.join(DOCUMENT_DIRECTORY);
-    let name = asset.name.clone();
-    let terrain = state.terrain_access();
-    let tiling = source.tiling();
-    let build_slot = state.elevation_store.build_slot().await;
-    let written = tokio::task::spawn_blocking(move || {
-        let _build_slot = build_slot;
-        write_document(&source, &terrain, options, &name, &directory)
-    })
-    .await
-    .unwrap_or_else(|error| {
-        Err(AssetFailure::Server(format!(
-            "the clipping polygon stopped: {error}"
-        )))
-    });
-    let written = match refuse_replaced_tiling(&state.db, tiling.as_ref()).await {
-        Ok(()) => written,
-        Err(reason) => Err(AssetFailure::Server(reason)),
-    };
+    let written = written_polygon(&state, source, options, asset.name.clone(), directory).await;
 
     job.completed_at = Some(Timestamp::now());
     match written {

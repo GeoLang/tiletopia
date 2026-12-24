@@ -29,7 +29,7 @@ use crate::osm_buildings::OsmBuildings;
 use crate::world_imagery::WorldImagery;
 use crate::{
     AppState, AssetType, czml, global_terrain, hosted_documents, imagery, ion_upload,
-    may_modify_asset, may_view_asset, osm_buildings, terrain_bundle, users, world_imagery,
+    may_modify_asset, may_view_asset, osm_buildings, tilings::live_tiling, users, world_imagery,
 };
 
 // ─── Ion-format response types ───────────────────────────────────────────────
@@ -355,11 +355,14 @@ async fn get_endpoint(
         // read as a pre-metadata heightmap layer, and every tile 404s after.
         AssetType::Terrain => {
             let bundle = asset.id.to_string();
-            if !terrain_bundle::bundle_exists(&state, &bundle).await {
+            let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
+                .await
+                .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?;
+            if tiling.is_none() {
                 return Err(ion_error(
                     StatusCode::NOT_FOUND,
                     format!(
-                        "terrain asset {bundle} has no terrain to serve, its status is {status:?}: GET /api/v1/assets/{bundle}/jobs reports the job of a DEM upload, otherwise put a quantized-mesh bundle at <data-dir>/terrain_bundles/{bundle}/",
+                        "terrain asset {bundle} has no terrain to serve, its status is {status:?}: GET /api/v1/assets/{bundle}/jobs reports its tiling job",
                         status = asset.status,
                     ),
                 ));

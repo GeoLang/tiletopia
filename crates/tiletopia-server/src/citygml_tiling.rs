@@ -547,7 +547,7 @@ mod tests {
         let ground = Ground {
             east_north_up_to_ecef: &[0.0; 16],
             surface: Some(TerrainSurface::Bundle(
-                TerrainBundle::open(dir.path()).unwrap(),
+                TerrainBundle::open(&crate::tilings::seeded::tiling_in(dir.path())).unwrap(),
             )),
         };
         let places: Vec<[f64; 3]> = (0..1200)
@@ -569,7 +569,7 @@ mod tests {
         }
         .east_north_up_to_ecef();
         let terrain = TerrainAccess {
-            data_dir: std::path::PathBuf::new(),
+            base_tiling: None,
             global_ground: None,
         };
 

@@ -2424,10 +2424,7 @@ async fn two_abutting_dems_make_one_terrain_with_no_drop_between_them() {
     )
     .await;
 
-    let bundle = state
-        .data_dir
-        .join("terrain_bundles")
-        .join(created_asset_id(&created).to_string());
+    let bundle = tileset_dir(&state, &created).await;
     let layer: Value =
         serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap();
     let to_degrees = tiletopia_core::crs::Transformer::new(
@@ -2678,10 +2675,7 @@ async fn ascii_grids_and_floating_point_rasters_merge_into_one_terrain_and_one_i
         assert_eq!(asset["status"], "COMPLETE", "{:?}", jobs[0].error);
         let bounds: Vec<f64> = match ion_type {
             "TERRAIN" => {
-                let bundle = state
-                    .data_dir
-                    .join("terrain_bundles")
-                    .join(created_asset_id(&created).to_string());
+                let bundle = tileset_dir(&state, &created).await;
                 let layer: Value =
                     serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap())
                         .unwrap();
@@ -2736,10 +2730,7 @@ async fn merged_dems_have_normals_that_match_across_tiles_and_a_water_mask() {
     )
     .await;
 
-    let bundle = state
-        .data_dir
-        .join("terrain_bundles")
-        .join(created_asset_id(&created).to_string());
+    let bundle = tileset_dir(&state, &created).await;
     let layer: Value =
         serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap();
     assert_eq!(
@@ -2951,13 +2942,6 @@ fn city_gml(srs_name: &str, corner: &str, ring_attributes: &str) -> String {
     )
 }
 
-fn terrain_bundle(state: &AppState, created: &Value) -> std::path::PathBuf {
-    state
-        .data_dir
-        .join("terrain_bundles")
-        .join(created_asset_id(created).to_string())
-}
-
 fn layer_of(bundle: &std::path::Path) -> Value {
     serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap()
 }
@@ -3047,7 +3031,7 @@ async fn a_dem_in_feet_on_a_base_terrain_covers_it_and_shows_it_in_voids_and_out
     )
     .await;
 
-    let bundle = terrain_bundle(&state, &created);
+    let bundle = tileset_dir(&state, &created).await;
     let covered = f64::from(FEET) * METRES_PER_FOOT;
     let below = f64::from(BASE_HEIGHT_METRES);
     for (x, y, expected) in [
@@ -3082,7 +3066,7 @@ async fn a_water_mask_from_the_dem_marks_its_samples_at_sea_level() {
     )
     .await;
 
-    let bundle = terrain_bundle(&state, &created);
+    let bundle = tileset_dir(&state, &created).await;
     let layer = layer_of(&bundle);
     assert_eq!(
         layer["extensions"],
@@ -3236,6 +3220,283 @@ async fn a_clamped_city_model_stands_on_its_base_terrain() {
         );
         assert!((highest - lowest - 10.0).abs() < 0.01, "{highest} {lowest}");
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn json_answer(state: &Arc<AppState>, request: Request<Body>) -> (StatusCode, Value) {
+    let (status, body) = send(state, request).await;
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[cfg(target_os = "linux")]
+struct HeldTiles(Vec<std::fs::File>);
+
+#[cfg(target_os = "linux")]
+impl HeldTiles {
+    fn below(bundle: &std::path::Path) -> Self {
+        // linux sends SIGIO when a leased file is opened, and that ends a process that does not ignore it
+        unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+        let tiles: Vec<std::fs::File> = files_of(bundle)
+            .iter()
+            .filter(|(name, _)| name.extension().is_some_and(|name| name == "terrain"))
+            .map(|(name, _)| std::fs::File::open(bundle.join(name)).unwrap())
+            .collect();
+        for tile in &tiles {
+            set_lease(tile, libc::F_WRLCK).unwrap();
+        }
+        assert!(!tiles.is_empty(), "{} has no tiles", bundle.display());
+        Self(tiles)
+    }
+
+    async fn wait_for_a_read(&self) {
+        use std::os::fd::AsRawFd;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // F_GETLEASE answers another type than F_WRLCK while an open waits for the lease
+        while self
+            .0
+            .iter()
+            .all(|tile| unsafe { libc::fcntl(tile.as_raw_fd(), libc::F_GETLEASE) } == libc::F_WRLCK)
+        {
+            assert!(Instant::now() < deadline, "no base terrain tile was read");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HeldTiles {
+    fn drop(&mut self) {
+        for tile in &self.0 {
+            // linux ends a lease itself after lease-break-time, 45 seconds by default
+            let _ = set_lease(tile, libc::F_UNLCK);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_lease(tile: &std::fs::File, kind: libc::c_int) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    match unsafe { libc::fcntl(tile.as_raw_fd(), libc::F_SETLEASE, kind) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn files_of(directory: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path).unwrap();
+            pending.extend(entries.map(|entry| entry.unwrap().path()));
+        } else {
+            let name = path.strip_prefix(directory).unwrap().to_path_buf();
+            files.push((name, std::fs::read(path).unwrap()));
+        }
+    }
+    files
+}
+
+#[cfg(target_os = "linux")]
+async fn let_every_job_end(state: &AppState) {
+    // placed_upload stops the worker, which can be before it ends its job
+    state.job_queue.recover_interrupted_jobs().await.unwrap();
+    let worker = Arc::clone(&state.job_queue).start().await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !state.db.queued_jobs().await.unwrap().is_empty()
+        || !state.db.running_jobs().await.unwrap().is_empty()
+    {
+        assert!(Instant::now() < deadline, "a job did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    worker.abort();
+    let _ = worker.await;
+    state.job_queue.recover_interrupted_jobs().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn sweep_tilings(state: &AppState) {
+    // every delete sweeps
+    tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, Uuid::new_v4())
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn model_on(base: &Value) -> (Value, String) {
+    let corner = format!("{} {} 91", RASTER_WEST + 300.0, RASTER_NORTH - 300.0);
+    let options = json!({
+        "sourceType": "CITYGML",
+        "geometryCompression": "NONE",
+        "clampToTerrain": true,
+        "baseTerrainId": base["assetMetadata"]["id"],
+    });
+    let gml = city_gml("srsName=\"urn:ogc:def:crs:EPSG::32632\"", &corner, "");
+    (options, gml)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_reads_the_base_terrain_it_started_with_to_its_end() {
+    let state = test_state().await;
+    let base = flat_base_terrain(&state).await;
+    let (options, gml) = model_on(&base);
+    let expected = placed_upload(&state, options.clone(), ("a.gml", gml.as_bytes())).await;
+    let_every_job_end(&state).await;
+    let expected = root_transform(&state, &expected).await;
+    let started_with = tileset_dir(&state, &base).await;
+    let held = HeldTiles::below(&started_with);
+    let job = {
+        let state = Arc::clone(&state);
+        tokio::spawn(
+            async move { placed_upload(&state, options, ("house.gml", gml.as_bytes())).await },
+        )
+    };
+    held.wait_for_a_read().await;
+
+    common::seed_live_tiling(&state, created_asset_id(&base)).await;
+    sweep_tilings(&state).await;
+    assert!(started_with.join("layer.json").exists());
+    drop(held);
+
+    let created = job.await.unwrap();
+    assert_eq!(root_transform(&state, &created).await, expected);
+    let_every_job_end(&state).await;
+    assert!(!started_with.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_on_a_base_terrain_that_is_tiled_again_meanwhile_fails() {
+    let state = test_state().await;
+    let base = flat_base_terrain(&state).await;
+    let (options, gml) = model_on(&base);
+    let created = placed_upload(&state, options, ("house.gml", gml.as_bytes())).await;
+    let_every_job_end(&state).await;
+    let ion_id = &created["assetMetadata"]["id"];
+    let [west, south, east, north] = [9.0f64, 45.0, 9.1, 45.2].map(f64::to_radians);
+    let clip = json!({
+        "name": "clip",
+        "assetIds": [ion_id],
+        "type": "CLIP_LATITUDE_LONGITUDE_RECTANGLE",
+        "format": "TILESET",
+        "clipRegion": [west, south, east, north],
+    });
+    for (uri, body, error_of_the_copy) in [
+        (
+            "/v1/archives",
+            clip,
+            "SELECT error FROM ion_archives WHERE error IS NOT NULL",
+        ),
+        (
+            "/v1/assets/clipping-polygon",
+            json!({ "assetId": ion_id }),
+            "SELECT error FROM jobs WHERE output_format = 'geojson' AND error IS NOT NULL",
+        ),
+    ] {
+        let read_first = tileset_dir(&state, &base).await;
+        let files = files_of(&read_first);
+        let held = HeldTiles::below(&read_first);
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", editor()))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, answer) = json_answer(&state, request).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        held.wait_for_a_read().await;
+
+        let next = common::seed_live_tiling(&state, created_asset_id(&base)).await;
+        for (name, contents) in files {
+            let path = next.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        sweep_tilings(&state).await;
+        assert!(!read_first.exists());
+        drop(held);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error: String = loop {
+            let error = sqlx::query_scalar(error_of_the_copy)
+                .fetch_optional(&state.db.pool)
+                .await;
+            if let Some(error) = error.unwrap() {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "{uri} ended with no error");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(error.contains("tiled again"), "{uri}: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_re_tile_leaves_the_old_terrain_served() {
+    use tiletopia_server::db::JobStatus;
+
+    let state = test_state().await;
+    let base = flat_base_terrain(&state).await;
+    let heights = vec![1000.0; (RASTER_SIDE * RASTER_SIDE) as usize];
+    let dem = utm_raster::<tiff::encoder::colortype::Gray32Float>(RASTER_WEST + 320.0, &heights);
+    let options = json!({
+        "sourceType": "RASTER_TERRAIN",
+        "baseTerrainId": base["assetMetadata"]["id"],
+    });
+    let created = placed_upload(&state, options, ("top.tif", &dem)).await;
+    let asset_id = created_asset_id(&created);
+    let live = tileset_dir(&state, &created).await;
+    let held = HeldTiles::below(&tileset_dir(&state, &base).await);
+    let request = |method: &str, uri: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", editor()))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let re_tile = request("POST", format!("/api/v1/assets/{asset_id}/tile"));
+    let (status, job) = json_answer(&state, re_tile).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    let _worker = Arc::clone(&state.job_queue).start().await;
+    held.wait_for_a_read().await;
+
+    let cancel = request(
+        "POST",
+        format!("/api/v1/jobs/{}/cancel", job["id"].as_str().unwrap()),
+    );
+    assert_eq!(json_answer(&state, cancel).await.0, StatusCode::ACCEPTED);
+    drop(held);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let job = state
+            .db
+            .list_jobs_for_asset(asset_id)
+            .await
+            .unwrap()
+            .remove(0);
+        if job.status == JobStatus::Cancelled {
+            break;
+        }
+        assert_eq!(job.status, JobStatus::Running, "{:?}", job.error);
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(tileset_dir(&state, &created).await, live);
+    let layer = request(
+        "GET",
+        format!("/api/v1/terrain/bundles/{asset_id}/layer.json"),
+    );
+    let (status, layer) = json_answer(&state, layer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(layer["format"], "quantized-mesh-1.0");
 }
 
 // z up positions of an uncompressed tile in the frame of its tileset
