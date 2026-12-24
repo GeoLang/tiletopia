@@ -29,6 +29,9 @@ ifc-lite-processing = { workspace = true }
 memmap2 = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = "2"
+flate2 = "1"
+# spz version 4 streams, in Rust so the browser builds need no C compiler
+ruzstd = "0.9"
 uuid = { workspace = true }
 # std::time::Instant::now panics in a browser
 web-time = "1.1"
@@ -37,5 +40,3 @@ web-time = "1.1"
 tempfile = "3"
 # writes the small FBX documents the fbx_reader tests read back
 fbxcel = { version = "0.9", features = ["tree", "writer"] }
-# unpacks the spz payload of the splat tiles the round trip test reads back
-flate2 = "1"

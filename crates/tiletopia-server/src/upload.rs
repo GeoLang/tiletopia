@@ -33,7 +33,7 @@ use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_ingest::dxf_reader::DrawingUnit;
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
-pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, tif, tiff, hgt, dt0, dt1, dt2, \
+pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
      gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, topojson, gpkg, kml, gml, czml, jpg, jpeg, png, jp2, j2k, nc, nc4, zip";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -768,7 +768,7 @@ async fn read_degrees(
 pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
     let ext = lowercase_extension(Path::new(name));
     match ext.as_str() {
-        "las" | "laz" | "e57" | "ply" => Some(AssetType::PointCloud),
+        "las" | "laz" | "e57" | "ply" | "spz" => Some(AssetType::PointCloud),
         "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" => Some(AssetType::Terrain),
         "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "zip" => {
             Some(AssetType::Model)
@@ -981,7 +981,7 @@ mod tests {
 
     #[test]
     fn every_accepted_extension_maps_to_its_asset_type() {
-        for ext in ["las", "laz", "e57", "ply"] {
+        for ext in ["las", "laz", "e57", "ply", "spz"] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),
                 Some(AssetType::PointCloud)

@@ -1,14 +1,14 @@
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::Path;
-use tiletopia_core::splat_tiler::{MAXIMUM_SPLATS_PER_TILE, tile_splats};
-use tiletopia_core::tiling_progress::TilingProgress;
-use tiletopia_ingest::splat_ply_reader;
+use tiletopia_core::splat_tiler::MAXIMUM_SPLATS_PER_TILE;
+use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
+use tiletopia_ingest::splat_reader;
 
 const GRID: [usize; 3] = [40, 40, 25];
 const SPACING_METRES: f64 = 0.25;
 const ORIGIN: [f64; 3] = [100.0, -50.0, 20.0];
-const READ_BUDGET_BYTES: u64 = 1 << 30;
+const MAXIMUM_SPLATS: u64 = 50_000;
 // KHR_gaussian_splatting: diffuse colour is the dc coefficient times this plus 0.5
 const SPHERICAL_HARMONIC_DEGREE_0: f64 = 0.282_094_791_773_878;
 // spz stores 0.15 times the dc coefficient
@@ -24,7 +24,6 @@ const ROTATION_TOLERANCE: f64 = 3e-3;
 const OPACITY_TOLERANCE: f64 = 0.5 / 255.0 + 1e-6;
 const COLOR_TOLERANCE: f64 = SPHERICAL_HARMONIC_DEGREE_0 * 0.5 / (SPZ_COLOR_SCALE * 255.0) + 1e-6;
 const HIGHER_DEGREE_TOLERANCE: f64 = 0.5 / 128.0 + 1e-6;
-const LOG_OPACITY_TIMES_AREA_TOLERANCE: f64 = 1e-4;
 const BOX_TOLERANCE_METRES: f64 = 1e-9;
 // KHR_gaussian_splatting cuts the ellipse kernel off at a Mahalanobis distance of 3
 const KERNEL_CUTOFF_SIGMAS: f64 = 3.0;
@@ -274,12 +273,6 @@ fn extent_radius(splat: &DecodedSplat) -> f64 {
     KERNEL_CUTOFF_SIGMAS * splat.linear_scale.into_iter().fold(0.0, f64::max)
 }
 
-fn log_opacity_times_area(splat: &DecodedSplat) -> f64 {
-    let mut scales = splat.linear_scale;
-    scales.sort_by(f64::total_cmp);
-    (splat.opacity * scales[1] * scales[2]).ln()
-}
-
 #[test]
 fn a_splat_ply_round_trips_through_spz_tiles() {
     let dir = tempfile::tempdir().unwrap();
@@ -293,18 +286,14 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
         .collect();
     assert_eq!(input_by_cell.len(), inputs.len());
 
-    assert!(splat_ply_reader::is_splat_ply(&ply).unwrap());
-    let cloud =
-        splat_ply_reader::read(&ply, READ_BUDGET_BYTES, &TilingProgress::unreported()).unwrap();
+    assert!(splat_reader::is_splat_capture(&ply).unwrap());
     let output = dir.path().join("tiles");
-    let root_transform = tiletopia_core::spatial::enu_to_ecef_matrix(0.5, 0.2, 0.0);
-    tile_splats(
-        &cloud,
-        &output,
-        root_transform,
-        &TilingProgress::unreported(),
-    )
-    .unwrap();
+    tile(&ply, &output).unwrap();
+    let written: Vec<_> = std::fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
 
     let tileset: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output.join("tileset.json")).unwrap())
@@ -317,10 +306,8 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
     collect_tiles(&tileset["root"], &mut visits);
 
     let mut found_cells: HashMap<[i64; 3], usize> = HashMap::new();
-    let mut root_ranks = Vec::new();
-    let mut root_cells = HashSet::new();
-    let mut leaf_ranks: HashMap<[i64; 3], f64> = HashMap::new();
-    for (tile_index, visit) in visits.iter().enumerate() {
+    let mut root_splats = Vec::new();
+    for visit in &visits {
         let tile = decode_tile(&output.join(&visit.uri));
         let gltf = &tile.gltf;
         let splat_extensions = serde_json::json!([
@@ -361,6 +348,9 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
                 splat.position,
                 visit.uri
             );
+            if visit.geometric_error > 0.0 {
+                continue;
+            }
             let cell = grid_cell(splat.position);
             let input = input_by_cell[&cell];
             let input_position = input.position.map(f64::from);
@@ -377,15 +367,7 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
                 radius,
                 BOX_TOLERANCE_METRES
             ));
-            if tile_index == 0 {
-                root_ranks.push(log_opacity_times_area(splat));
-                root_cells.insert(cell);
-            }
-            if visit.geometric_error > 0.0 {
-                continue;
-            }
             *found_cells.entry(cell).or_default() += 1;
-            leaf_ranks.insert(cell, log_opacity_times_area(splat));
 
             for (axis, input_coordinate) in input_position.iter().enumerate() {
                 assert!(
@@ -422,6 +404,9 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
                 }
             }
         }
+        if visit.uri == visits[0].uri {
+            root_splats = tile.splats;
+        }
     }
 
     assert_eq!(found_cells.len(), inputs.len());
@@ -431,14 +416,377 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
         visits[0].geometric_error > 0.0,
         "the root is not a coarser level"
     );
-    assert_eq!(root_ranks.len(), MAXIMUM_SPLATS_PER_TILE);
-    let lowest_kept_rank = root_ranks.iter().copied().fold(f64::INFINITY, f64::min);
-    let highest_dropped_rank = leaf_ranks
+    assert_eq!(root_splats.len(), MAXIMUM_SPLATS_PER_TILE);
+    let mean_position = |positions: &[[f64; 3]]| {
+        [0, 1, 2].map(|axis| {
+            positions.iter().map(|position| position[axis]).sum::<f64>() / positions.len() as f64
+        })
+    };
+    let input_positions: Vec<_> = inputs
         .iter()
-        .filter(|(cell, _)| !root_cells.contains(*cell))
-        .map(|(_, rank)| *rank)
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(lowest_kept_rank + LOG_OPACITY_TIMES_AREA_TOLERANCE >= highest_dropped_rank);
+        .map(|splat| splat.position.map(f64::from))
+        .collect();
+    let root_positions: Vec<_> = root_splats.iter().map(|splat| splat.position).collect();
+    for (merged, input) in mean_position(&root_positions)
+        .into_iter()
+        .zip(mean_position(&input_positions))
+    {
+        assert!((merged - input).abs() < SPACING_METRES, "{merged} {input}");
+    }
+}
+
+fn tile(capture: &Path, output: &Path) -> Result<usize, tiletopia_ingest::IngestError> {
+    splat_reader::tile(
+        capture,
+        7.4,
+        43.7,
+        MAXIMUM_SPLATS,
+        output,
+        &TilingProgress::unreported(),
+    )
+}
+
+#[test]
+fn a_stopped_tiling_ends_at_its_next_report_and_leaves_no_work_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let ply = dir.path().join("capture.ply");
+    let rows: Vec<Vec<f32>> = input_splats().iter().map(InputSplat::ply_row).collect();
+    write_binary_ply(&ply, &PLY_PROPERTIES, &rows);
+    let output = dir.path().join("tiles");
+    let reports = std::sync::Mutex::new(Vec::new());
+    let report = |fraction: f64| {
+        reports.lock().unwrap().push(fraction);
+        if fraction > 0.5 {
+            Err(TilingStopped)
+        } else {
+            Ok(())
+        }
+    };
+
+    let error = splat_reader::tile(
+        &ply,
+        7.4,
+        43.7,
+        MAXIMUM_SPLATS,
+        &output,
+        &TilingProgress::new(&report),
+    )
+    .unwrap_err();
+
+    assert!(error.to_string().contains("stopped"), "{error}");
+    let reports = reports.into_inner().unwrap();
+    assert!(reports.is_sorted(), "{reports:?}");
+    assert_eq!(
+        reports.iter().filter(|fraction| **fraction > 0.5).count(),
+        1
+    );
+    assert!(!output.join("splat_work").exists());
+    assert!(!output.join("tileset.json").exists());
+}
+
+#[test]
+fn an_infinite_opacity_is_an_opaque_splat() {
+    let dir = tempfile::tempdir().unwrap();
+    let ply = dir.path().join("capture.ply");
+    let mut splat = input_splats().swap_remove(0);
+    splat.opacity_logit = f32::INFINITY;
+    write_binary_ply(&ply, &PLY_PROPERTIES, &[splat.ply_row()]);
+    assert_eq!(tile_one_leaf(&ply).splats[0].opacity, 1.0);
+
+    splat.opacity_logit = f32::NAN;
+    write_binary_ply(&ply, &PLY_PROPERTIES, &[splat.ply_row()]);
+    let error = tile_error(&ply);
+    assert!(error.contains("opacity is NaN"), "{error}");
+}
+
+fn tile_error(capture: &Path) -> String {
+    tile(capture, &capture.with_extension("out"))
+        .unwrap_err()
+        .to_string()
+}
+
+struct TiledCapture {
+    root_transform: Vec<f64>,
+    splats: Vec<DecodedSplat>,
+}
+
+fn tile_one_leaf(capture: &Path) -> TiledCapture {
+    let output = capture.with_extension("out");
+    tile(capture, &output).unwrap();
+    let tileset: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("tileset.json")).unwrap()).unwrap();
+    let mut splats = decode_tile(&output.join("tiles/root.glb")).splats;
+    splats.sort_by(|a, b| a.position[0].total_cmp(&b.position[0]));
+    TiledCapture {
+        root_transform: serde_json::from_value(tileset["root"]["transform"].clone()).unwrap(),
+        splats,
+    }
+}
+
+const SPZ_POSITION_STEP: f64 = 1.0 / 4096.0;
+const SPZ_FIXED_POSITIONS: [[i32; 3]; 2] = [[-4096, 8192, 1], [4097, -2, 12288]];
+const SPZ_ALPHAS: [u8; 2] = [255, 51];
+const SPZ_SCALES: [u8; 6] = [80, 96, 112, 100, 101, 102];
+const COORDINATE_SYSTEM_EXTENSION: u32 = 0xadbe_0003;
+const SPZ_DEGREE_4_COEFFICIENTS: usize = 72;
+
+fn spz_columns(version: u32) -> Vec<Vec<u8>> {
+    let positions = SPZ_FIXED_POSITIONS
+        .iter()
+        .flatten()
+        .flat_map(|fixed| fixed.to_le_bytes()[..3].to_vec())
+        .collect();
+    // a quarter turn about x, then no turn
+    let rotations = if version == 2 {
+        vec![218, 128, 128, 128, 128, 128]
+    } else {
+        let quarter_turn = (3u32 << 30) | (511 << 20);
+        let no_turn = 3u32 << 30;
+        [quarter_turn, no_turn]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    };
+    let coefficients = (0..2 * SPZ_DEGREE_4_COEFFICIENTS)
+        .map(|value| value as u8)
+        .collect();
+    vec![
+        positions,
+        SPZ_ALPHAS.to_vec(),
+        vec![128; 6],
+        SPZ_SCALES.to_vec(),
+        rotations,
+        coefficients,
+    ]
+}
+
+fn coordinate_system_record(number: u32) -> Vec<u8> {
+    [COORDINATE_SYSTEM_EXTENSION, 4, number]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+fn write_spz(path: &Path, version: u32, splat_count: u32, extensions: &[u8]) {
+    let mut header: Vec<u8> = [SPZ_MAGIC, version, splat_count]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let columns = spz_columns(version);
+    let flags = if extensions.is_empty() { 0 } else { 2 };
+    header.extend([4, 12, flags, 0]);
+    if version < 4 {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        encoder.write_all(&header).unwrap();
+        encoder.write_all(&columns.concat()).unwrap();
+        encoder.write_all(extensions).unwrap();
+        encoder.finish().unwrap();
+        return;
+    }
+    header[15] = columns.len() as u8;
+    header.extend((32 + extensions.len() as u32).to_le_bytes());
+    header.extend([0; 12]);
+    header.extend(extensions);
+    let streams: Vec<Vec<u8>> = columns
+        .iter()
+        .map(|column| {
+            ruzstd::encoding::compress_to_vec(
+                column.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            )
+        })
+        .collect();
+    for (stream, column) in streams.iter().zip(&columns) {
+        header.extend((stream.len() as u64).to_le_bytes());
+        header.extend((column.len() as u64).to_le_bytes());
+    }
+    header.extend(streams.concat());
+    std::fs::write(path, header).unwrap();
+}
+
+#[test]
+fn spz_versions_2_3_and_4_keep_their_splats_and_point_y_up() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in [2, 3, 4] {
+        let capture = dir.path().join(format!("version{version}.spz"));
+        write_spz(&capture, version, 2, &[]);
+        assert!(splat_reader::is_splat_capture(&capture).unwrap());
+
+        let tiled = tile_one_leaf(&capture);
+
+        assert_eq!(tiled.splats.len(), 2);
+        for (index, splat) in tiled.splats.iter().enumerate() {
+            let expected =
+                SPZ_FIXED_POSITIONS[index].map(|fixed| f64::from(fixed) * SPZ_POSITION_STEP);
+            assert_eq!(splat.position, expected, "version {version}");
+            assert_eq!(splat.opacity, f64::from(SPZ_ALPHAS[index]) / 255.0);
+            for axis in 0..3 {
+                let expected = (f64::from(SPZ_SCALES[index * 3 + axis]) / 16.0 - 10.0).exp();
+                assert_eq!(splat.linear_scale[axis], expected);
+            }
+            let turn = if index == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                0.0
+            };
+            // spz 2 stores a component in steps of 1/127.5
+            assert!(
+                (splat.rotation_xyzw[0] - turn).abs() < 0.005,
+                "version {version}"
+            );
+            let expected: Vec<f64> = (0..45)
+                .map(|value| {
+                    let stored = (index * SPZ_DEGREE_4_COEFFICIENTS + value) as f64;
+                    (stored - 128.0) / 128.0
+                })
+                .collect();
+            assert_eq!(splat.higher_degree, expected, "version {version}");
+        }
+        let east_north_up = tiletopia_core::spatial::enu_to_ecef_matrix(
+            43.7f64.to_radians(),
+            7.4f64.to_radians(),
+            0.0,
+        );
+        for row in 0..3 {
+            let [east, north, up] = [0, 4, 8].map(|column| east_north_up[column + row]);
+            assert_eq!(tiled.root_transform[row], east);
+            assert_eq!(tiled.root_transform[4 + row], up);
+            assert_eq!(tiled.root_transform[8 + row], -north);
+        }
+    }
+}
+
+#[test]
+fn an_spz_coordinate_system_turns_the_tileset_or_is_refused_when_left_handed() {
+    const Z_UP: u32 = 12;
+    const LEFT_HANDED_UNITY: u32 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    for version in [3, 4] {
+        let z_up = dir.path().join(format!("z_up{version}.spz"));
+        write_spz(&z_up, version, 2, &coordinate_system_record(Z_UP));
+        let expected = tiletopia_core::spatial::enu_to_ecef_matrix(
+            43.7f64.to_radians(),
+            7.4f64.to_radians(),
+            0.0,
+        );
+        assert_eq!(tile_one_leaf(&z_up).root_transform, expected);
+
+        let mirrored = dir.path().join(format!("mirrored{version}.spz"));
+        write_spz(
+            &mirrored,
+            version,
+            2,
+            &coordinate_system_record(LEFT_HANDED_UNITY),
+        );
+        let error = tile_error(&mirrored);
+        assert!(error.contains("RUF is left handed"), "{error}");
+    }
+}
+
+#[test]
+fn an_spz_that_names_more_splats_than_it_holds_or_a_job_takes_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.spz");
+    for version in [3, 4] {
+        write_spz(&capture, version, 3, &[]);
+        let error = tile_error(&capture);
+        assert!(error.contains("bytes"), "{error}");
+        assert!(!capture.with_extension("out").join("splat_work").exists());
+
+        write_spz(&capture, version, u32::MAX, &[]);
+        let error = tile_error(&capture);
+        assert!(error.contains("4294967295 splats"), "{error}");
+    }
+
+    write_spz(&capture, 4, 2, &[]);
+    let mut cut_off = std::fs::read(&capture).unwrap();
+    cut_off.truncate(cut_off.len() - 20);
+    std::fs::write(&capture, cut_off).unwrap();
+    tile_error(&capture);
+}
+
+#[test]
+fn a_compressed_ply_is_read_through_its_chunk_bounds() {
+    const SPLATS: usize = 300;
+    let mut bytes = String::from(
+        "ply\nformat binary_little_endian 1.0\ncomment Generated by SuperSplat 2.5.0\nelement chunk 2\n",
+    );
+    for bound in ["min", "max"] {
+        for name in [
+            "x", "y", "z", "scale_x", "scale_y", "scale_z", "r", "g", "b",
+        ] {
+            bytes += &format!("property float {bound}_{name}\n");
+        }
+    }
+    bytes += &format!("element vertex {SPLATS}\n");
+    for name in ["position", "rotation", "scale", "color"] {
+        bytes += &format!("property uint packed_{name}\n");
+    }
+    bytes += &format!("element sh {SPLATS}\n");
+    for property in 0..9 {
+        bytes += &format!("property uchar f_rest_{property}\n");
+    }
+    bytes += "end_header\n";
+    let mut bytes = bytes.into_bytes();
+    for chunk in 0..2 {
+        let start = 1000.0 * chunk as f32;
+        let min = [start, -10.0, 0.0, -8.0, -8.0, -8.0, 0.0, 0.0, 0.0];
+        let max = [start + 2047.0, 10.0, 20.47, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0];
+        bytes.extend(
+            min.iter()
+                .chain(&max)
+                .flat_map(|bound: &f32| bound.to_le_bytes()),
+        );
+    }
+    for splat in 0..SPLATS as u32 {
+        let position = (splat % 256 * 2) << 21 | 1023 << 11 | 100;
+        let largest_is_the_scalar = 0;
+        let quarter_turn_about_x = largest_is_the_scalar << 30 | 1023 << 20 | 512 << 10 | 512;
+        let scale = 2047 << 21;
+        let color = 0xff00_ff33u32;
+        for packed in [position, quarter_turn_about_x, scale, color] {
+            bytes.extend(packed.to_le_bytes());
+        }
+    }
+    for _ in 0..SPLATS {
+        bytes.extend([0, 255, 128, 100, 101, 102, 103, 104, 105]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.compressed.ply");
+    std::fs::write(&capture, &bytes).unwrap();
+    assert!(splat_reader::is_splat_capture(&capture).unwrap());
+
+    let splats = tile_one_leaf(&capture).splats;
+
+    assert_eq!(splats.len(), SPLATS);
+    let last = &splats[SPLATS - 1];
+    let last_east = 1000.0 + 43.0 * 2.0;
+    assert!(
+        splats
+            .iter()
+            .any(|splat| (splat.position[0] - last_east).abs() < 1e-3)
+    );
+    assert!((last.position[1] - 10.0).abs() < 1e-3);
+    assert!((last.position[2] - 1.0).abs() < 1e-3);
+    assert_eq!(last.linear_scale[0], 1.0);
+    assert!((last.linear_scale[1] - (-8f64).exp()).abs() < 1e-9);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    assert!((last.rotation_xyzw[0] - half).abs() < 2e-3);
+    assert!((last.rotation_xyzw[3] - half).abs() < 2e-3);
+    assert!((last.color[0] - 0.5).abs() < COLOR_TOLERANCE);
+    assert!(last.color[1].abs() < COLOR_TOLERANCE);
+    assert!((last.color[2] - 1.0).abs() < COLOR_TOLERANCE);
+    assert_eq!(last.opacity, 0.2);
+    // f_rest is channel major, so the second coefficient's red is the second byte
+    assert_eq!(last.higher_degree[0], -1.0);
+    assert_eq!(last.higher_degree[3], 127.0 / 128.0);
+    assert!((last.higher_degree[6] - 0.5 / 256.0 * 8.0).abs() < HIGHER_DEGREE_TOLERANCE);
+
+    bytes.truncate(bytes.len() - 1);
+    std::fs::write(&capture, &bytes).unwrap();
+    let error = tile_error(&capture);
+    assert!(error.contains("the file ends at splat 299"), "{error}");
 }
 
 #[test]
@@ -446,7 +794,7 @@ fn an_ordinary_ply_is_no_splat_capture() {
     let dir = tempfile::tempdir().unwrap();
     let ply = dir.path().join("scan.ply");
     write_binary_ply(&ply, &["x", "y", "z", "nx", "ny", "nz"], &[vec![1.0; 6]]);
-    assert!(!splat_ply_reader::is_splat_ply(&ply).unwrap());
+    assert!(!splat_reader::is_splat_capture(&ply).unwrap());
 }
 
 #[test]
@@ -459,11 +807,7 @@ fn a_splat_ply_missing_a_property_fails_naming_it() {
         .collect();
     write_binary_ply(&ply, &properties, &[vec![0.5; properties.len()]]);
 
-    assert!(splat_ply_reader::is_splat_ply(&ply).unwrap());
-    let error = match splat_ply_reader::read(&ply, READ_BUDGET_BYTES, &TilingProgress::unreported())
-    {
-        Ok(_) => panic!("a splat PLY without rot_2 was read"),
-        Err(error) => error.to_string(),
-    };
+    assert!(splat_reader::is_splat_capture(&ply).unwrap());
+    let error = tile_error(&ply);
     assert!(error.contains("rot_2"), "{error}");
 }

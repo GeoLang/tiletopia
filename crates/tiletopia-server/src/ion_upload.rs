@@ -13,7 +13,7 @@ use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_ingest::crs_detect::parse_epsg_code;
 use tiletopia_ingest::dxf_reader::drawing_unit;
-use tiletopia_ingest::splat_ply_reader::is_splat_ply;
+use tiletopia_ingest::splat_reader::is_splat_capture;
 use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
@@ -72,8 +72,8 @@ static ION_SOURCES: [IonSource; 11] = [
         source_type: "POINT_CLOUD",
         ion_type: "3DTILES",
         asset_type: AssetType::PointCloud,
-        extensions: &["las", "laz", "e57", "ply"],
-        options: &["inputCrs", "position"],
+        extensions: &["las", "laz", "e57", "ply", "spz"],
+        options: &["inputCrs", "position", "gaussianSplats"],
     },
     IonSource {
         source_type: "3D_MODEL",
@@ -158,6 +158,7 @@ pub struct IonTiling {
     pub placement: ModelPlacement,
     pub mesh_compression: MeshCompression,
     pub texture_compression: TextureCompression,
+    pub gaussian_splats: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +203,7 @@ struct IonSourceOptions {
     input_crs: Option<String>,
     geometry_compression: Option<String>,
     texture_format: Option<String>,
+    gaussian_splats: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -383,6 +385,7 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
         },
         mesh_compression,
         texture_compression,
+        gaussian_splats: options.gaussian_splats,
     })
 }
 
@@ -712,7 +715,7 @@ fn main_source_files<'a>(
 fn check_main_file(
     source: &IonSource,
     main_path: &Path,
-    placement: &ModelPlacement,
+    tiling: &IonTiling,
     is_merged: bool,
 ) -> Result<(), AssetFailure> {
     if lowercase_extension(main_path) == "dxf" {
@@ -723,29 +726,39 @@ fn check_main_file(
         })?;
     }
     if source.asset_type == AssetType::Voxels {
-        return check_file(main_path, &VoxelOptions::default(), placement)
+        return check_file(main_path, &VoxelOptions::default(), &tiling.placement)
             .map_err(AssetFailure::UploadedData);
     }
     if source.asset_type != AssetType::PointCloud {
         return Ok(());
     }
 
-    let is_splat = is_splat_ply(main_path)?;
+    let is_splat = is_splat_capture(main_path)?;
     if is_splat && is_merged {
         return Err(AssetFailure::UploadedData(
-            "a Gaussian splat PLY must be the only source file of its asset".to_string(),
+            "a Gaussian splat capture must be the only source file of its asset".to_string(),
         ));
     }
-    let has_position = placement.longitude.is_some();
+    let has_position = tiling.placement.longitude.is_some();
+    if tiling
+        .gaussian_splats
+        .is_some_and(|expected| expected != is_splat)
+    {
+        let found = if is_splat { "is" } else { "is not" };
+        return Err(AssetFailure::UploadedData(format!(
+            "options.gaussianSplats is {}, and the file {found} a Gaussian splat capture",
+            !is_splat
+        )));
+    }
     if is_splat && !has_position {
         return Err(AssetFailure::UploadedData(
-            "a Gaussian splat PLY has no georeference, so POINT_CLOUD needs options.position for one"
+            "a Gaussian splat capture has no georeference, so POINT_CLOUD needs options.position for one"
                 .to_string(),
         ));
     }
     if !is_splat && has_position {
         return Err(AssetFailure::UploadedData(
-            "options.position places Gaussian splat PLY files, and a point cloud is placed by its CRS"
+            "options.position places Gaussian splat captures, and a point cloud is placed by its CRS"
                 .to_string(),
         ));
     }
@@ -853,13 +866,13 @@ async fn finish_upload(
 
     let checked_files: Vec<PathBuf> = main_files.iter().map(|path| path.to_path_buf()).collect();
     let checked_directory = sources.directory.clone();
-    let checked_placement = upload.tiling.placement.clone();
+    let checked_tiling = upload.tiling.clone();
     let checked = tokio::task::spawn_blocking(move || {
         checked_files.iter().try_for_each(|main_file| {
             check_main_file(
                 source,
                 &checked_directory.join(main_file),
-                &checked_placement,
+                &checked_tiling,
                 checked_files.len() > 1,
             )
             .map_err(|failure| failure.prefixed(slash_separated(main_file)))

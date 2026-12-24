@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: an `.spz` of version 2, 3 or 4 and a SuperSplat compressed PLY tile as Gaussian splats, on both upload routes and in `tiletopia tile`.
+- 2026-12-23: `POINT_CLOUD` takes Ion's `gaussianSplats` option.
 - 2026-12-23: every tiling job reports progress, and `percentComplete` follows it.
 - 2026-12-23: `POST /api/v1/jobs/{id}/cancel` cancels a tiling job, with the job status `cancelled` and the webhook event `job.cancelled`.
 - 2026-12-23: several point clouds, rasters, DEMs or vector files of one format in one Ion upload become one asset.
@@ -34,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: coarser Gaussian splat tiles hold merged splats and have an eighth of the geometric error. CesiumJS draws up to 27 times fewer splats of a capture of 6 million.
+- 2026-12-23: Gaussian splat tiling sorts on disk, so 12 million splats at degree 3 take 46 MB of memory. A server job takes 100 million at most.
 - 2026-12-23: a job interrupted by a restart is queued again, up to three starts, where it failed.
 - 2026-12-23: a re-tile serves the old tiles until the new ones are done.
 - 2026-12-23: mago's heap is three quarters of its job's memory, 256 MiB by default, where it was a quarter of the machine's.
@@ -53,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: a splat PLY with infinite opacity is read as opaque. The job refused it.
 - 2026-12-23: memory freed by a tiling job goes back to the system. Fifty small jobs could end a 1 GiB container.
 - 2026-12-23: `tiletopia tile` tiles a Gaussian splat PLY as splats, placed by `--longitude` and `--latitude`. It wrote the centres as black points.
 - 2026-12-23: docs: a splat re-tile keeps its longitude and latitude, the reference said it did not.

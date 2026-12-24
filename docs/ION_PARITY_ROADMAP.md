@@ -11,7 +11,7 @@ Tiletopia has **real, working** code for:
 - CesiumJS/deck.gl/MapLibre web viewer with asset management
 - meshopt simplification for mesh LODs, meshopt or Draco geometry compression and KTX2 textures on mesh tiles
 - Voxel tiling (netCDF → octree → `EXT_primitive_voxels` .glb)
-- Gaussian splat tiling (3DGS PLY → octree with coarser levels → SPZ-compressed `KHR_gaussian_splatting` .glb)
+- Gaussian splat tiling (3DGS PLY, compressed PLY or SPZ → octree with merged coarser levels → SPZ-compressed `KHR_gaussian_splatting` .glb)
 - CLI: `tile`, `serve`, `info`, `validate`, `set-role`, `edge`
 
 Each item below says whether it is done or still open.
@@ -69,8 +69,8 @@ Each item below says whether it is done or still open.
 - **Impact**: Pix4D/RealityCapture/Metashape output → 3D Tiles
 
 ### 2.6 Gaussian splats
-- **Done**: `tiletopia-core/src/splat_tiler.rs` tiles a 3DGS PLY, which `tiletopia-ingest/src/splat_ply_reader.rs` streams, into SPZ-compressed glTF with `KHR_gaussian_splatting` and `KHR_gaussian_splatting_compression_spz_2`, the pair the CesiumJS 1.147 source reads as splats, and no CesiumJS run has drawn them yet. A PLY upload with splat properties goes there, placed by longitude and latitude. Coarser tiles keep the splats with the largest opacity times area. Spherical harmonics up to degree 3 are kept. The job fits 4,805,821 splats at degree 3
-- **Left**: SPZ uploads, and merged or enlarged splats at coarser levels
+- **Done**: PLY, compressed PLY and SPZ versions 2 to 4, tiled out of core to SPZ-compressed glTF. Coarser tiles hold splats merged as in Kerbl et al. 2024
+- **Left**: training from photos, and heading, height and scale of a capture
 - **Impact**: 3DGS captures stream to CesiumJS as they do from Ion
 
 ### 2.7 CAD and vector inputs

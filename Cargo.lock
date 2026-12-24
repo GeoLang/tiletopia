@@ -7410,6 +7410,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rayon",
  "rustc-hash",
+ "ruzstd",
  "serde",
  "serde_json",
  "tempfile",

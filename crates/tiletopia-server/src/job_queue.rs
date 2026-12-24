@@ -27,7 +27,7 @@ use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureC
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
-use tiletopia_ingest::splat_ply_reader;
+use tiletopia_ingest::splat_reader;
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 use tiletopia_store::TileStore;
@@ -38,6 +38,9 @@ const NO_PLACEMENT_ERROR: &str = "the native mesh tiler has no coordinates for t
 
 const NO_SPLAT_PLACEMENT_ERROR: &str = "the splat tiler has no coordinates for this capture: \
      upload it with longitude and latitude";
+
+// a small spz can name billions of splats, and this many take 16 GB of temporary disk
+const MAXIMUM_SPLATS_PER_JOB: u64 = 100_000_000;
 
 const INPUT_GONE_ERROR: &str =
     "the server restarted during this job and its input is gone, upload the asset again";
@@ -773,7 +776,6 @@ const LEAST_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
 // a geometry read peaks near ten times the IFC size
 const MODEL_PEAK_PER_SOURCE_BYTE: u64 = 10;
 const VECTOR_PEAK_PER_SOURCE_BYTE: u64 = 20;
-const SPLAT_TILE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
 
 fn stored_bytes(files: &[PathBuf]) -> u64 {
     files
@@ -790,12 +792,10 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
     };
     match asset_type {
         AssetType::PointCloud => {
-            let is_splat = files
-                .first()
-                .is_some_and(|path| splat_ply_reader::is_splat_ply(path).unwrap_or(false));
-            if is_splat {
-                // a packed splat is smaller than its PLY record at every degree
-                return stored_bytes(&files) + SPLAT_TILE_BUFFER_BYTES;
+            if let [file] = files.as_slice()
+                && splat_reader::is_splat_capture(file).unwrap_or(false)
+            {
+                return splat_reader::bytes_held_by_tiling(file);
             }
             tiletopia_ingest::bytes_held_by_point_cloud_tiling(&files).unwrap_or(0)
         }
@@ -897,7 +897,7 @@ fn tile_point_cloud_upload(
     run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
     let is_merged = lowercase_extension(input_path) == MERGED_FILES_EXTENSION;
-    if is_merged || !splat_ply_reader::is_splat_ply(input_path)? {
+    if is_merged || !splat_reader::is_splat_capture(input_path)? {
         return tile_point_cloud(&main_files(input_path)?, placement.crs.as_deref(), run);
     }
     let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) else {
@@ -905,11 +905,11 @@ fn tile_point_cloud_upload(
             NO_SPLAT_PLACEMENT_ERROR.to_string(),
         ));
     };
-    let tiles = splat_ply_reader::tile(
+    let tiles = splat_reader::tile(
         input_path,
         longitude,
         latitude,
-        run.memory_bytes,
+        MAXIMUM_SPLATS_PER_JOB,
         run.output_dir,
         &run.progress,
     )?;

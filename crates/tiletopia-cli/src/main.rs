@@ -18,7 +18,7 @@ struct Cli {
 enum Commands {
     /// Tile a point cloud or a Gaussian splat capture into 3D Tiles
     Tile {
-        /// Input: .las, .laz, .e57 or .ply
+        /// Input: .las, .laz, .e57, .ply or .spz
         #[arg(short, long)]
         input: PathBuf,
 
@@ -30,7 +30,7 @@ enum Commands {
         #[arg(long)]
         crs: Option<String>,
 
-        /// Longitude of a Gaussian splat PLY's origin, in degrees
+        /// Longitude of a Gaussian splat capture's origin, in degrees
         #[arg(
             long,
             requires = "latitude",
@@ -39,7 +39,7 @@ enum Commands {
         )]
         longitude: Option<f64>,
 
-        /// Latitude of a Gaussian splat PLY's origin, in degrees
+        /// Latitude of a Gaussian splat capture's origin, in degrees
         #[arg(
             long,
             requires = "longitude",
@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("Tiling {} → {}", input.display(), output.display());
 
             let placement = longitude.zip(latitude);
-            if tiletopia_ingest::splat_ply_reader::is_splat_ply(&input)? {
+            if tiletopia_ingest::splat_reader::is_splat_capture(&input)? {
                 let Some((longitude, latitude)) = placement else {
                     anyhow::bail!(
                         "{} is a Gaussian splat capture, which names no place on the earth: \
@@ -150,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
                         input.display()
                     );
                 };
-                let tiles = tiletopia_ingest::splat_ply_reader::tile(
+                let tiles = tiletopia_ingest::splat_reader::tile(
                     &input,
                     longitude,
                     latitude,

@@ -1,5 +1,6 @@
 mod common;
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1795,6 +1796,80 @@ async fn a_splat_ply_sent_with_a_position_tiles_at_that_position() {
     }
     job_queue.abort();
     assert_eq!(read_transform(), expected);
+}
+
+fn splat_spz() -> Vec<u8> {
+    const SPZ_MAGIC: u32 = 0x5053_474e;
+    let mut spz: Vec<u8> = [SPZ_MAGIC, 3, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    spz.extend([0, 12, 0, 0]);
+    let position = [0; 9];
+    let alpha_color_and_scale = [255, 128, 128, 128, 100, 100, 100];
+    let no_turn = (3u32 << 30).to_le_bytes();
+    spz.extend(position);
+    spz.extend(alpha_color_and_scale);
+    spz.extend(no_turn);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&spz).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn an_spz_sent_as_a_gaussian_splat_point_cloud_tiles() {
+    let state = test_state().await;
+    let (status, created) = create(
+        &state,
+        json!({
+            "name": "capture",
+            "type": "3DTILES",
+            "options": {
+                "sourceType": "POINT_CLOUD",
+                "position": [7.4, 43.7, 0.0],
+                "gaussianSplats": true,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, _) = put_file(&state, &created, "capture.spz", &splat_spz()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    assert!(asset_dir(&state, &created).join("tiles/root.glb").exists());
+}
+
+#[tokio::test]
+async fn a_gaussian_splats_option_that_does_not_match_the_file_is_refused() {
+    let state = test_state().await;
+    for (expected, file) in [
+        (true, PLY_FIXTURE.as_bytes().to_vec()),
+        (false, splat_ply()),
+    ] {
+        let (status, created) = create(
+            &state,
+            json!({
+                "name": "capture",
+                "type": "3DTILES",
+                "options": { "sourceType": "POINT_CLOUD", "gaussianSplats": expected },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let (status, _) = put_file(&state, &created, "capture.ply", &file).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = upload_complete(&state, &created).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("options.gaussianSplats"), "{message}");
+    }
 }
 
 #[tokio::test]
