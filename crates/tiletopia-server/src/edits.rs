@@ -755,6 +755,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         };
         let ElementTriangles { positions, indices } = triangles_of(&[mesh], "wall");
         assert_eq!(positions.len(), 9);
@@ -777,6 +778,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 

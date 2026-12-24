@@ -223,6 +223,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 

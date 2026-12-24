@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: binary DXF uploads tile, from R12 on.
+- 2026-12-23: DXF colours, transparency and layer states. Hidden, invisible and paper space entities are left out.
+- 2026-12-23: DXF lines, polylines, circles, arcs, solids and traces with a thickness are extruded.
+- 2026-12-23: DXF features have `layer`, `handle`, `entity_type` and `block`, and are drawn from both sides.
 - 2026-12-23: an `.spz` of version 2, 3 or 4 and a SuperSplat compressed PLY tile as Gaussian splats, on both upload routes and in `tiletopia tile`.
 - 2026-12-23: `POINT_CLOUD` takes Ion's `gaussianSplats` option.
 - 2026-12-23: every tiling job reports progress, and `percentComplete` follows it.
@@ -57,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: a DXF polygon mesh whose row and column counts overflow is refused. The job never ended.
 - 2026-12-23: a splat PLY with infinite opacity is read as opaque. The job refused it.
 - 2026-12-23: memory freed by a tiling job goes back to the system. Fifty small jobs could end a 1 GiB container.
 - 2026-12-23: `tiletopia tile` tiles a Gaussian splat PLY as splats, placed by `--longitude` and `--latitude`. It wrote the centres as black points.

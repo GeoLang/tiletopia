@@ -231,6 +231,7 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
                 class: None,
                 storey: None,
                 element_color: None,
+                drawing: None,
             });
         }
     }
@@ -409,6 +410,7 @@ mod tests {
                 height: 8,
             }),
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -445,6 +447,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: Some([1.0, 0.0, 0.0, 1.0]),
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -474,6 +477,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,

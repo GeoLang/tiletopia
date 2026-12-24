@@ -7395,6 +7395,7 @@ dependencies = [
  "dae-parser",
  "e57",
  "earcutr",
+ "encoding_rs",
  "fbxcel",
  "fbxcel-dom",
  "flate2",

@@ -5832,6 +5832,7 @@ f 1 2 4\nf 1 3 2\n";
                 height: 50,
             }),
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,

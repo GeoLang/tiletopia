@@ -588,6 +588,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 
@@ -622,6 +623,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 
@@ -648,6 +650,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         };
         let drawing = drawing_of(vec![slab], Axis::Z, None, false);
         assert!(

@@ -188,7 +188,15 @@ fn resize_mesh(mesh: &mut MeshData, axis_factors: [f64; 3]) {
 }
 
 pub fn bytes_held_by_mesh(mesh: &MeshData) -> u64 {
-    let text_bytes = mesh.name.len() + mesh.asset_id.as_ref().map_or(0, String::len);
+    let drawing_bytes = mesh.drawing.as_ref().map_or(0, |drawing| {
+        std::mem::size_of_val(drawing.as_ref())
+            + drawing.layer.len()
+            + drawing.handle.as_ref().map_or(0, String::len)
+            + drawing.entity_type.len()
+            + drawing.block.as_ref().map_or(0, String::len)
+    });
+    let text_bytes =
+        mesh.name.len() + mesh.asset_id.as_ref().map_or(0, String::len) + drawing_bytes;
     let texture_bytes = mesh
         .material
         .as_ref()
@@ -260,6 +268,7 @@ fn meshes_of_styled_parts(
             class: None,
             storey: None,
             element_color: Some(color),
+            drawing: None,
         };
         append_part(&mut mesh, &part.mesh);
         meshes.push(mesh);

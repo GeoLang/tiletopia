@@ -38,6 +38,15 @@ pub struct MeshData {
     pub base_color_factor: Option<[f32; 4]>,
     pub texture: Option<TextureData>,
     pub element_color: Option<[u8; 4]>,
+    pub drawing: Option<Box<DrawingProperties>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawingProperties {
+    pub layer: String,
+    pub handle: Option<String>,
+    pub entity_type: String,
+    pub block: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +74,29 @@ struct WeldedGeometry {
 /// The `EXT_structural_metadata` class and property the tiler writes asset ids
 /// under. The viewer joins a picked feature on this property.
 const ASSET_CLASS_NAME: &str = "asset";
-const FEATURE_COLUMN_NAMES: [&str; 3] = ["asset_id", "class", "storey"];
+const FEATURE_COLUMN_NAMES: [&str; 7] = [
+    "asset_id",
+    "class",
+    "storey",
+    "layer",
+    "handle",
+    "entity_type",
+    "block",
+];
+const OPTIONAL_FEATURE_COLUMNS: [&str; 2] = ["handle", "block"];
 
 impl MeshData {
-    fn feature_columns(&self) -> [&Option<String>; FEATURE_COLUMN_NAMES.len()] {
-        [&self.asset_id, &self.class, &self.storey]
+    fn feature_columns(&self) -> [Option<&str>; FEATURE_COLUMN_NAMES.len()] {
+        let drawing = self.drawing.as_deref();
+        [
+            self.asset_id.as_deref(),
+            self.class.as_deref(),
+            self.storey.as_deref(),
+            drawing.map(|drawing| drawing.layer.as_str()),
+            drawing.and_then(|drawing| drawing.handle.as_deref()),
+            drawing.map(|drawing| drawing.entity_type.as_str()),
+            drawing.and_then(|drawing| drawing.block.as_deref()),
+        ]
     }
 
     fn vertex_colors(&self) -> VertexColors {
@@ -545,6 +572,7 @@ struct MaterialGroup {
     colors: Vec<[u8; 4]>,
     vertex_colors: VertexColors,
     shading: Shading,
+    double_sided: bool,
     base_color_factor: Option<[f32; 4]>,
     texture: Option<TextureData>,
     elements: Vec<GroupElement>,
@@ -613,6 +641,8 @@ fn group_by_material(meshes: &[MeshData]) -> Vec<MaterialGroup> {
                     colors: Vec::new(),
                     vertex_colors: mesh.vertex_colors(),
                     shading,
+                    // a drawing's faces and extruded lines are open surfaces seen from both sides
+                    double_sided: mesh.drawing.is_some(),
                     base_color_factor: mesh.base_color_factor,
                     texture: mesh.texture.clone(),
                     elements: Vec::new(),
@@ -636,7 +666,7 @@ fn group_by_material(meshes: &[MeshData]) -> Vec<MaterialGroup> {
                 .extend(std::iter::repeat_n(feature_id, positions.len()));
             group.feature_rows.push(
                 mesh.feature_columns()
-                    .map(|value| value.clone().unwrap_or_default()),
+                    .map(|value| value.unwrap_or_default().to_string()),
             );
         }
         if let Some(color) = mesh.element_color {
@@ -962,6 +992,7 @@ impl MaterialGroup {
         if self.base_color_factor != mesh.base_color_factor
             || self.vertex_colors != mesh.vertex_colors()
             || self.shading != shading
+            || self.double_sided != mesh.drawing.is_some()
         {
             return false;
         }
@@ -1536,7 +1567,16 @@ fn tile_feature_table(
             let has_a_value = values.iter().any(|value| !value.is_empty());
             has_a_value.then(|| MetadataProperty {
                 name: name.to_string(),
-                values: MetadataValues::String(values),
+                values: if OPTIONAL_FEATURE_COLUMNS.contains(name) {
+                    MetadataValues::OptionalString(
+                        values
+                            .into_iter()
+                            .map(|value| (!value.is_empty()).then_some(value))
+                            .collect(),
+                    )
+                } else {
+                    MetadataValues::String(values)
+                },
             })
         })
         .collect();
@@ -1674,6 +1714,7 @@ fn direct_glb_mesh(
             feature_ids: None,
             texture: None,
             base_color_factor: group.base_color_factor,
+            double_sided: group.double_sided,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -1739,6 +1780,7 @@ fn direct_glb_mesh(
         feature_ids,
         texture,
         base_color_factor: group.base_color_factor,
+        double_sided: group.double_sided,
         node_translation: Some(node_translation),
         instanced_meshes: Vec::new(),
         edge_visibility: None,
@@ -2164,6 +2206,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
             base_color_factor: None,
             texture: None,
         }
@@ -2202,6 +2245,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
             base_color_factor: None,
             texture: None,
         }
@@ -2531,6 +2575,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
             base_color_factor: None,
             texture: None,
         };
@@ -2564,6 +2609,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
             base_color_factor: None,
             texture: None,
         };
@@ -2595,6 +2641,7 @@ mod tests {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
             base_color_factor: None,
             texture: None,
         }
@@ -2613,13 +2660,17 @@ mod tests {
     }
 
     fn asset_ids(json: &serde_json::Value, views: &[Vec<u8>]) -> Vec<String> {
+        feature_column(json, views, "asset_id")
+    }
+
+    fn feature_column(json: &serde_json::Value, views: &[Vec<u8>], name: &str) -> Vec<String> {
         let table = &json["extensions"]["EXT_structural_metadata"]["propertyTables"][0];
         assert_eq!(table["class"], "asset");
-        let property = &table["properties"]["asset_id"];
-        let values = &views[property["values"].as_u64().expect("asset_id values") as usize];
+        let property = &table["properties"][name];
+        let values = &views[property["values"].as_u64().expect("column values") as usize];
         let offsets_view = property["stringOffsets"]
             .as_u64()
-            .expect("asset_id string offsets") as usize;
+            .expect("column string offsets") as usize;
         let offsets: Vec<u32> = bytemuck::pod_collect_to_vec(views[offsets_view].as_slice());
         offsets
             .windows(2)
@@ -2659,6 +2710,37 @@ mod tests {
             .collect();
         tables.sort_unstable();
         assert_eq!(tables, [["asset-a"], ["asset-b"]]);
+    }
+
+    #[test]
+    fn drawing_properties_reach_the_feature_table_and_empty_columns_are_left_out() {
+        let mut meshes = [triangle_at(0.0, None), triangle_at(10.0, None)];
+        for (mesh, (layer, handle)) in meshes.iter_mut().zip([("Walls", Some("2F")), ("0", None)]) {
+            mesh.drawing = Some(Box::new(DrawingProperties {
+                layer: layer.to_string(),
+                handle: handle.map(str::to_string),
+                entity_type: "LINE".to_string(),
+                block: None,
+            }));
+        }
+
+        let written = write_tileset(&meshes, &MeshTilingConfig::default());
+        let (json, views) = written.glb(&written.tileset.root);
+
+        assert_eq!(feature_column(&json, &views, "layer"), ["Walls", "0"]);
+        assert_eq!(feature_column(&json, &views, "handle"), ["2F", ""]);
+        let schema = &json["extensions"]["EXT_structural_metadata"]["schema"];
+        let columns = &schema["classes"]["asset"]["properties"];
+        assert_eq!(columns["handle"]["noData"], "");
+        assert_eq!(columns["layer"]["noData"], serde_json::Value::Null);
+        assert_eq!(
+            feature_column(&json, &views, "entity_type"),
+            ["LINE", "LINE"]
+        );
+        let table = &json["extensions"]["EXT_structural_metadata"]["propertyTables"][0];
+        assert_eq!(json["materials"][0]["doubleSided"], true);
+        assert_eq!(table["properties"]["block"], serde_json::Value::Null);
+        assert_eq!(table["properties"]["asset_id"], serde_json::Value::Null);
     }
 
     #[test]
@@ -3172,6 +3254,7 @@ mod tests {
             feature_ids: None,
             texture: Some(tex),
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -3999,6 +4082,7 @@ mod tests {
             feature_ids: Some(feature_ids),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,

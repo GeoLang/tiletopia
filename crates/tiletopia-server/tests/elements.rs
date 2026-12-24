@@ -99,6 +99,7 @@ fn wall_mesh() -> MeshData {
         class: None,
         storey: None,
         element_color: None,
+        drawing: None,
         base_color_factor: None,
         texture: None,
     }

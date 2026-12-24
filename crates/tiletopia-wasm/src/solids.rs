@@ -201,6 +201,7 @@ impl ModelSolids {
             class: solid.size.ifc_class.clone(),
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 }

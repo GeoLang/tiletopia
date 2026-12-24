@@ -480,6 +480,7 @@ impl MaterialGroup {
             class: None,
             storey: None,
             element_color: None,
+            drawing: None,
         }
     }
 }

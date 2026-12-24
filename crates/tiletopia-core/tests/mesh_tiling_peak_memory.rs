@@ -70,6 +70,7 @@ fn grid_mesh(quads_per_side: u32) -> MeshData {
         class: None,
         storey: None,
         element_color: None,
+        drawing: None,
         base_color_factor: None,
         texture: None,
     }

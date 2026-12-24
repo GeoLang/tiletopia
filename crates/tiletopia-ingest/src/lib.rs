@@ -29,6 +29,7 @@ pub mod usgs_dem_reader;
 
 use thiserror::Error;
 use tiletopia_core::crs::{CrsDef, PointCloudRoute};
+use tiletopia_core::mesh_tiler::DrawingProperties;
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 
@@ -161,6 +162,7 @@ pub struct MeshData {
     pub class: Option<String>,
     pub storey: Option<String>,
     pub element_color: Option<[u8; 4]>,
+    pub drawing: Option<Box<DrawingProperties>>,
 }
 
 /// The single material a `MeshData` is painted with.
@@ -197,6 +199,7 @@ impl From<MeshData> for tiletopia_core::mesh_tiler::MeshData {
             class: mesh.class,
             storey: mesh.storey,
             element_color: mesh.element_color,
+            drawing: mesh.drawing,
             base_color_factor,
             texture: texture.map(|texture| tiletopia_core::glb_writer::TextureData {
                 image_data: texture.image_data,

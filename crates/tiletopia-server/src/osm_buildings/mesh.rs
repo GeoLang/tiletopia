@@ -376,6 +376,7 @@ fn features_mesh(features: &[Feature], centre: [f64; 3]) -> GlbMesh {
         feature_ids: Some(feature_ids),
         texture: None,
         base_color_factor: None,
+        double_sided: false,
         node_translation: Some(z_up_to_y_up(centre)),
         instanced_meshes: Vec::new(),
         edge_visibility: None,

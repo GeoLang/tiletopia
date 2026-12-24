@@ -1824,6 +1824,7 @@ fn meshes_for_element_locations(bounds: HashMap<String, ElementBounds>) -> Vec<T
             base_color_factor: None,
             texture: None,
             element_color: None,
+            drawing: None,
         })
         .collect()
 }

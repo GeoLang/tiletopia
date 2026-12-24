@@ -68,6 +68,7 @@ pub struct GlbMesh {
     /// glTF `baseColorFactor`, RGBA. Written as a material of its own when the
     /// mesh has no texture.
     pub base_color_factor: Option<[f32; 4]>,
+    pub double_sided: bool,
     pub node_translation: Option<[f64; 3]>,
     pub instanced_meshes: Vec<InstancedMesh>,
     pub edge_visibility: Option<EdgeVisibility>,
@@ -466,7 +467,11 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
     let mut samplers_json = Vec::new();
     let mut materials_json = Vec::new();
     let has_vertex_colors = vertex_colors(mesh).next().is_some();
-    if mesh.texture.is_some() || mesh.base_color_factor.is_some() || has_vertex_colors {
+    if mesh.texture.is_some()
+        || mesh.base_color_factor.is_some()
+        || has_vertex_colors
+        || mesh.double_sided
+    {
         let mut pbr = serde_json::json!({
             "metallicFactor": 0.0,
             "roughnessFactor": 1.0
@@ -514,6 +519,9 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
         if vertex_colors(mesh).any(|color| color[3] < u8::MAX) {
             // gltf draws alpha only under BLEND or MASK, its default OPAQUE ignores it
             material["alphaMode"] = serde_json::json!("BLEND");
+        }
+        if mesh.double_sided {
+            material["doubleSided"] = serde_json::json!(true);
         }
         materials_json.push(material);
         primitive["material"] = serde_json::json!(0);
@@ -1887,6 +1895,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -1930,6 +1939,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -1974,6 +1984,7 @@ mod tests {
             feature_ids: Some(vec![0, 1, 1]),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2072,6 +2083,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2095,6 +2107,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2118,6 +2131,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2157,6 +2171,7 @@ mod tests {
             feature_ids: Some(vec![0, 1, 2]),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2209,6 +2224,7 @@ mod tests {
             feature_ids: Some(feature_ids),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2436,6 +2452,7 @@ mod tests {
             feature_ids: Some(vec![0, 1]),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2501,6 +2518,7 @@ mod tests {
             feature_ids: Some(vec![0, 1]),
             texture: None,
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2547,6 +2565,7 @@ mod tests {
                 height: 2,
             }),
             base_color_factor: None,
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,
@@ -2608,6 +2627,7 @@ mod tests {
             feature_ids: None,
             texture: None,
             base_color_factor: Some([0.25, 0.5, 0.75, 1.0]),
+            double_sided: false,
             node_translation: None,
             instanced_meshes: Vec::new(),
             edge_visibility: None,

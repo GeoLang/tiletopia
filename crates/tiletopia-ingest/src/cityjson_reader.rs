@@ -109,6 +109,7 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
                 class: None,
                 storey: None,
                 element_color: None,
+                drawing: None,
             });
         }
     }

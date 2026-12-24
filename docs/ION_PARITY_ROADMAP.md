@@ -74,8 +74,8 @@ Each item below says whether it is done or still open.
 - **Impact**: 3DGS captures stream to CesiumJS as they do from Ion
 
 ### 2.7 CAD and vector inputs
-- **Done**: ASCII DXF tiles natively from 3DFACE, polyface and polygon mesh POLYLINE, MESH and nested INSERT blocks, scaled by `$INSUNITS`. TopoJSON is decoded to GeoJSON for mago-3d-tiler. CZML is stored, served as uploaded, and resolves through the Ion endpoint as type `CZML`, the way Ion hosts CZML without tiling
-- **Left**: binary DXF, ACIS solids (3DSOLID, BODY, REGION), 2D entities extruded by a thickness, DXF colours, DWG, DGN and RVT. KML and GeoJSON hosted as uploaded, which Ion also offers
+- **Done**: Text and binary DXF tile natively from 3DFACE, polyface and polygon mesh POLYLINE, MESH, 2D entities with a thickness and nested INSERT blocks, scaled by `$INSUNITS`, with colours, layer states and a layer, handle, entity type and block per feature. TopoJSON is decoded to GeoJSON for mago-3d-tiler. CZML is stored, served as uploaded, and resolves through the Ion endpoint as type `CZML`, the way Ion hosts CZML without tiling
+- **Left**: ACIS solids (3DSOLID, BODY, REGION) in DXF, polyline widths, DWG, DGN and RVT. KML and GeoJSON hosted as uploaded, which Ion also offers
 - **Impact**: CAD drawings and CZML scenes from Ion workflows load without conversion
 
 ---
