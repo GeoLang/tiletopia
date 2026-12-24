@@ -244,6 +244,16 @@ struct Property {
     kind: PropertyKind,
 }
 
+// javascript numbers are f64, and Number.MAX_SAFE_INTEGER is the last whole number before some are skipped
+const MOST_EXACT_WHOLE_NUMBER: u64 = (1 << 53) - 1;
+
+fn has_every_digit_in_f64(value: &Value) -> bool {
+    let whole = value
+        .as_u64()
+        .or_else(|| value.as_i64().map(i64::unsigned_abs));
+    whole.is_none_or(|whole| whole <= MOST_EXACT_WHOLE_NUMBER)
+}
+
 fn property_kind(layer: &VectorLayer, column: usize) -> PropertyKind {
     let values = || {
         layer
@@ -253,7 +263,11 @@ fn property_kind(layer: &VectorLayer, column: usize) -> PropertyKind {
     };
     let has_null = values().any(Value::is_null);
     let has_value = !values().all(Value::is_null);
-    if has_value && values().all(|value| value.is_number() || value.is_null()) {
+    // cesiumjs reads INT64 as BigInt, which its styles neither compare nor add, but they do compare text
+    if has_value
+        && values().all(|value| value.is_number() || value.is_null())
+        && values().all(has_every_digit_in_f64)
+    {
         return PropertyKind::Number { has_null };
     }
     if has_value && values().all(Value::is_boolean) {
@@ -1023,6 +1037,37 @@ mod tests {
             let placed = translation[axis] + f64::from(offsets[axis]);
             assert!((placed - expected[axis]).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn whole_numbers_past_what_f64_counts_are_text_with_every_digit() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |number: i64| {
+            let parcel = json!(9_007_199_254_740_992i64 + number);
+            let owner = json!(9_007_199_254_740_990i64 + number);
+            let area = json!(1e300);
+            feature(point([7.0, 47.0]), vec![parcel, owner, area])
+        };
+        let layer = VectorLayer {
+            name: "parcels".to_string(),
+            property_names: ["parcel", "owner", "area"].map(String::from).to_vec(),
+            features: vec![row(0), row(1)],
+        };
+
+        tile_vector_layers(&[layer], dir.path(), &TilingProgress::unreported()).unwrap();
+
+        let tile = ReadTile::open(&dir.path().join("tiles/0.glb"));
+        let metadata = &tile.document["extensions"]["EXT_structural_metadata"];
+        let schema = &metadata["schema"]["classes"]["layer_0"]["properties"];
+        assert_eq!(schema["parcel"]["type"], "STRING", "{schema}");
+        assert_eq!(schema["owner"]["componentType"], "FLOAT64");
+        assert_eq!(schema["area"]["componentType"], "FLOAT64");
+        let table = &metadata["propertyTables"][0]["properties"];
+        let mut parcels = tile.view(&table["parcel"]["values"]).to_vec();
+        parcels.sort_unstable();
+        let mut expected = b"90071992547409929007199254740993".to_vec();
+        expected.sort_unstable();
+        assert_eq!(parcels, expected);
     }
 
     #[test]

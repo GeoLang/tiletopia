@@ -1,6 +1,6 @@
 use axum::{
     Router,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Json, Response},
@@ -16,9 +16,10 @@ use crate::dxf_export::mesh_source;
 use crate::edits::{lock_asset_for_edit, replace_file};
 use crate::element_query::{parse_aggregation_keys, parse_filter, parse_group_by, parse_search};
 use crate::element_store::{
-    self, EditableProperty, ElementPropertyView, LoadedProperty, MAX_GROUPS, MAX_TREE_CHILDREN,
-    PropertyStoreError, aggregate_elements, aggregate_groups, count_element_groups, get_element,
-    list_elements, list_property_names, load_property, open_store, property_index_status,
+    self, DistinctPropertyValues, EditableProperty, ElementPropertyView, LoadedProperty,
+    MAX_GROUPS, MAX_TREE_CHILDREN, PropertyStoreError, RowWindow, aggregate_elements,
+    aggregate_groups, count_element_groups, get_element, has_property, list_elements,
+    list_property_names, list_property_values, load_property, open_store, property_index_status,
     search_elements, store_edited_property, tree_children, tree_path,
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
@@ -37,12 +38,26 @@ const MAX_PROPERTY_LIMIT: i64 = 1000;
 // every open store runs on its own sqlite worker thread
 static OPEN_STORE_SLOTS: Semaphore = Semaphore::const_new(16);
 
+// ion serves some asset routes without /v1, and cesiumjs calls /ecef and /snap that way
+pub(crate) const ION_PATH_PREFIXES: [&str; 2] = ["/v1", ""];
+
+fn property_routes() -> Router<Arc<AppState>> {
+    ION_PATH_PREFIXES
+        .into_iter()
+        .fold(Router::new(), |routes, prefix| {
+            let path = format!("{prefix}/assets/{{id}}/elements/properties");
+            routes
+                .route(&path, get(properties))
+                .route(&format!("{path}/values"), get(typed_property_values))
+                .route(&format!("{path}/{{property_name}}"), get(property_values))
+        })
+}
+
 pub fn element_routes() -> Router<Arc<AppState>> {
-    Router::new()
+    property_routes()
         .route("/v1/assets/{id}/elements", get(list))
         .route("/v1/assets/{id}/elements/search", get(search))
         .route("/v1/assets/{id}/elements/aggregate", get(aggregate))
-        .route("/v1/assets/{id}/elements/properties", get(properties))
         .route(
             "/v1/assets/{id}/elements/property-index",
             get(property_index),
@@ -64,6 +79,14 @@ pub(crate) fn element_error(
     (
         status,
         Json(json!({ "code": code, "message": message.into() })),
+    )
+}
+
+pub(crate) fn element_not_found(asset_id: &str, element_id: &str) -> IonError {
+    element_error(
+        StatusCode::NOT_FOUND,
+        "ELEMENT_NOT_FOUND",
+        format!("asset {asset_id} has no element {element_id}"),
     )
 }
 
@@ -103,11 +126,10 @@ pub(crate) fn store_error(error: sqlx::Error) -> IonError {
 
 pub(crate) struct ReadableStore {
     pub(crate) connection: SqliteConnection,
-    ion_id: i64,
     slot: SemaphorePermit<'static>,
 }
 
-async fn run_past_disconnect<T, Statements>(
+pub(crate) async fn run_past_disconnect<T, Statements>(
     store: ReadableStore,
     statements: impl FnOnce(SqliteConnection) -> Statements,
 ) -> Result<T, IonError>
@@ -181,7 +203,7 @@ pub(crate) async fn open_readable_store(
     id: &str,
 ) -> Result<ReadableStore, IonError> {
     let reader = reader.map_err(unauthorized)?;
-    let (asset, ion_id) = readable_asset(state, &reader, id).await?;
+    let (asset, _) = readable_asset(state, &reader, id).await?;
 
     let slot = OPEN_STORE_SLOTS
         .acquire()
@@ -192,11 +214,7 @@ pub(crate) async fn open_readable_store(
         .await
         .map_err(store_error)?
         .ok_or_else(|| no_element_store(id, &asset.status))?;
-    Ok(ReadableStore {
-        connection,
-        ion_id,
-        slot,
-    })
+    Ok(ReadableStore { connection, slot })
 }
 
 pub(crate) fn no_element_store(id: &str, status: &AssetStatus) -> IonError {
@@ -283,13 +301,7 @@ async fn get_one(
             .await
             .map_err(store_error)?
             .map(Json)
-            .ok_or_else(|| {
-                element_error(
-                    StatusCode::NOT_FOUND,
-                    "ELEMENT_NOT_FOUND",
-                    format!("asset {id} has no element {element_id}"),
-                )
-            })
+            .ok_or_else(|| element_not_found(&id, &element_id))
     })
     .await
 }
@@ -388,60 +400,199 @@ async fn aggregate(
 }
 
 #[derive(Debug, Deserialize)]
-struct PropertiesParameters {
+struct PageParameters {
     limit: Option<String>,
     page: Option<String>,
+    top: Option<String>,
+    #[serde(rename = "continuationToken")]
+    continuation_token: Option<String>,
+}
+
+// ion's openapi.yaml pages properties by number, and cesiumjs follows a continuationToken
+enum PropertyPage {
+    Numbered { limit: i64, page: i64 },
+    AfterToken { top: i64, offset: i64 },
+}
+
+impl PropertyPage {
+    fn parsed(parameters: &PageParameters) -> Result<Self, IonError> {
+        if parameters.top.is_some() || parameters.continuation_token.is_some() {
+            return Ok(Self::AfterToken {
+                top: bounded_integer("top", parameters.top.as_deref(), DEFAULT_TOP, MAX_TOP)?,
+                offset: continuation_position(parameters.continuation_token.as_deref())?,
+            });
+        }
+        Ok(Self::Numbered {
+            limit: bounded_integer(
+                "limit",
+                parameters.limit.as_deref(),
+                DEFAULT_PROPERTY_LIMIT,
+                MAX_PROPERTY_LIMIT,
+            )?,
+            page: bounded_integer(
+                "page",
+                parameters.page.as_deref(),
+                1,
+                i64::MAX / MAX_PROPERTY_LIMIT,
+            )?,
+        })
+    }
+
+    fn rows(&self) -> RowWindow {
+        match *self {
+            Self::Numbered { limit, page } => RowWindow {
+                limit,
+                offset: (page - 1) * limit,
+            },
+            Self::AfterToken { top, offset } => RowWindow { limit: top, offset },
+        }
+    }
+
+    fn answer(
+        &self,
+        state: &AppState,
+        path: &str,
+        items: Vec<serde_json::Value>,
+        total: i64,
+    ) -> Result<Response, IonError> {
+        let RowWindow { limit, offset } = self.rows();
+        let has_more = offset.saturating_add(limit) < total;
+        let mut body = json!({ "items": items, "total": total });
+        let Self::Numbered { page, .. } = *self else {
+            if has_more {
+                body["continuationToken"] = json!((offset + limit).to_string());
+            }
+            return Ok(Json(body).into_response());
+        };
+
+        let page_link = |target: i64, relation: &str| {
+            format!(
+                "<{}{path}?limit={limit}&page={target}>; rel=\"{relation}\"",
+                state.ion_base_url
+            )
+        };
+        let mut links = Vec::new();
+        if page > 1 {
+            links.push(page_link(page - 1, "prev"));
+        }
+        if has_more {
+            links.push(page_link(page + 1, "next"));
+        }
+        let mut response = Json(body).into_response();
+        if !links.is_empty() {
+            let value = HeaderValue::from_str(&links.join(", "))
+                .map_err(|error| internal_error("property link header failed", error))?;
+            response.headers_mut().insert(header::LINK, value);
+        }
+        Ok(response)
+    }
 }
 
 async fn properties(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     reader: Result<AssetReader, StatusCode>,
-    Query(parameters): Query<PropertiesParameters>,
+    OriginalUri(uri): OriginalUri,
+    Query(parameters): Query<PageParameters>,
 ) -> Result<Response, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
-    let ion_id = store.ion_id;
-    let limit = bounded_integer(
-        "limit",
-        parameters.limit.as_deref(),
-        DEFAULT_PROPERTY_LIMIT,
-        MAX_PROPERTY_LIMIT,
-    )?;
-    let page = bounded_integer(
-        "page",
-        parameters.page.as_deref(),
-        1,
-        i64::MAX / MAX_PROPERTY_LIMIT,
-    )?;
-
+    let page = PropertyPage::parsed(&parameters)?;
+    let window = page.rows();
     let (names, total) = run_past_disconnect(store, move |mut connection| async move {
-        list_property_names(&mut connection, limit, (page - 1) * limit)
+        list_property_names(&mut connection, window)
             .await
             .map_err(store_error)
     })
     .await?;
+    let items = names
+        .into_iter()
+        .map(|property| {
+            // the yaml's field is name, and cesiumjs reads propertyKey
+            json!({ "name": property.name, "propertyKey": property.name, "type": property.value_type })
+        })
+        .collect();
+    page.answer(&state, uri.path(), items, total)
+}
 
-    let page_link = |target: i64, relation: &str| {
-        format!(
-            "<{}/v1/assets/{ion_id}/elements/properties?limit={limit}&page={target}>; rel=\"{relation}\"",
-            state.ion_base_url
-        )
+async fn values_page(
+    store: ReadableStore,
+    property_key: String,
+    distinct: DistinctPropertyValues,
+    window: RowWindow,
+) -> Result<(Vec<ElementPropertyView>, i64), IonError> {
+    run_past_disconnect(store, move |mut connection| async move {
+        let (values, total) =
+            list_property_values(&mut connection, &property_key, distinct, window)
+                .await
+                .map_err(store_error)?;
+        if total == 0
+            && !has_property(&mut connection, &property_key)
+                .await
+                .map_err(store_error)?
+        {
+            return Err(invalid_parameter(format!(
+                "no element has the property {property_key}"
+            )));
+        }
+        Ok((values, total))
+    })
+    .await
+}
+
+async fn property_values(
+    State(state): State<Arc<AppState>>,
+    Path((id, property_name)): Path<(String, String)>,
+    reader: Result<AssetReader, StatusCode>,
+    OriginalUri(uri): OriginalUri,
+    Query(parameters): Query<PageParameters>,
+) -> Result<Response, IonError> {
+    let store = open_readable_store(&state, reader, &id).await?;
+    let page = PropertyPage::parsed(&parameters)?;
+    let distinct = DistinctPropertyValues::OfEveryType;
+    let (values, total) = values_page(store, property_name, distinct, page.rows()).await?;
+    let items = values.into_iter().map(|view| view.value).collect();
+    page.answer(&state, uri.path(), items, total)
+}
+
+#[derive(Debug, Deserialize)]
+struct TypedValuesParameters {
+    #[serde(rename = "propertyKey")]
+    property_key: Option<String>,
+    #[serde(rename = "type")]
+    value_type: Option<String>,
+    top: Option<String>,
+    #[serde(rename = "continuationToken")]
+    continuation_token: Option<String>,
+}
+
+async fn typed_property_values(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    reader: Result<AssetReader, StatusCode>,
+    OriginalUri(uri): OriginalUri,
+    Query(parameters): Query<TypedValuesParameters>,
+) -> Result<Response, IonError> {
+    let store = open_readable_store(&state, reader, &id).await?;
+    let property_key = parameters
+        .property_key
+        .ok_or_else(|| invalid_parameter("propertyKey is required"))?;
+    let distinct = match parameters.value_type.as_deref() {
+        Some("string") => DistinctPropertyValues::Texts,
+        Some("number") => DistinctPropertyValues::NumbersWithUnits,
+        Some("boolean") => DistinctPropertyValues::Booleans,
+        _ => {
+            return Err(invalid_parameter(
+                "type is required, one of string, number and boolean",
+            ));
+        }
     };
-    let mut links = Vec::new();
-    if page > 1 {
-        links.push(page_link(page - 1, "prev"));
-    }
-    if page * limit < total {
-        links.push(page_link(page + 1, "next"));
-    }
-
-    let mut response = Json(json!({ "items": names, "total": total })).into_response();
-    if !links.is_empty() {
-        let value = HeaderValue::from_str(&links.join(", "))
-            .map_err(|error| internal_error("property link header failed", error))?;
-        response.headers_mut().insert(header::LINK, value);
-    }
-    Ok(response)
+    let page = PropertyPage::AfterToken {
+        top: bounded_integer("top", parameters.top.as_deref(), DEFAULT_TOP, MAX_TOP)?,
+        offset: continuation_position(parameters.continuation_token.as_deref())?,
+    };
+    let (values, total) = values_page(store, property_key, distinct, page.rows()).await?;
+    let items = values.into_iter().map(|view| json!(view)).collect();
+    page.answer(&state, uri.path(), items, total)
 }
 
 async fn property_index(
@@ -514,11 +665,7 @@ async fn parents(
             .await
             .map_err(store_error)?;
         if path.is_empty() {
-            return Err(element_error(
-                StatusCode::NOT_FOUND,
-                "ELEMENT_NOT_FOUND",
-                format!("asset {id} has no element {element_id}"),
-            ));
+            return Err(element_not_found(&id, &element_id));
         }
         Ok::<_, IonError>(Json(json!({ "path": path })))
     })
@@ -562,11 +709,7 @@ async fn update_property(
 
     let found = match loaded {
         LoadedProperty::NoElement => {
-            return Err(element_error(
-                StatusCode::NOT_FOUND,
-                "ELEMENT_NOT_FOUND",
-                format!("asset {id} has no element {element_id}"),
-            ));
+            return Err(element_not_found(&id, &element_id));
         }
         LoadedProperty::NoProperty => {
             return Err(element_error(
@@ -784,7 +927,6 @@ mod tests {
             });
         let store = ReadableStore {
             connection,
-            ion_id: 1,
             slot: TEST_SLOTS.acquire().await.unwrap(),
         };
 

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: the distinct values of an element property, in Ion's and CesiumJS's form.
+- 2026-12-23: Ion's snap route, which CesiumJS's `IonSnapService` calls, on an IFC element's edges, arcs and faces.
+- 2026-12-23: `GET /v1/assets/{id}/ecef`, the model's ECEF transform.
 - 2026-12-23: DWG drawings, AutoCAD 2000 to 2018, tile like the same drawing as DXF.
 - 2026-12-23: `tiletopia tile` takes DXF and DWG drawings, with `--units` for one that names no unit.
 - 2026-12-23: OBJ, glTF and GLB captures tile from disk, with many files and textures in one asset, in about 340 MB of memory. Files too large for one job's memory go the same way.
@@ -96,6 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: merged imagery that is tiled again is drawn from its new files.
+- 2026-12-23: whole numbers past 2^53 in vector attributes lost digits. Their property is text now.
+- 2026-12-23: refused tokens and database errors had an empty body. They answer `{"error": reason}`, and database errors are logged.
 - 2026-12-23: asset names with markup ran as HTML in the dashboard's asset list.
 - 2026-12-23: a rename during a tiling job was lost when the job finished.
 - 2026-12-23: Armenia and Azerbaijan are land in global terrain when the coarse DEM is set. GLO-30 has no cells there.

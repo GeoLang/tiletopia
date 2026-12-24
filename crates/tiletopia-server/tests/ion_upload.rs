@@ -2762,3 +2762,83 @@ async fn merged_dems_have_normals_that_match_across_tiles_and_a_water_mask() {
         "{shared_edges} shared edges, {bent_edges} over rough ground"
     );
 }
+
+#[tokio::test]
+async fn merged_imagery_tiled_again_is_drawn_from_its_new_files() {
+    let state = test_state().await;
+    let of_one_colour = |west: f64, colour: [u8; 3]| {
+        let samples = colour.repeat((RASTER_SIDE * RASTER_SIDE) as usize);
+        utm_raster::<tiff::encoder::colortype::RGB8>(west, &samples)
+    };
+    let east = RASTER_WEST + f64::from(RASTER_SIDE) * RASTER_PIXEL_METRES;
+    let created = completed_merge(
+        &state,
+        "IMAGERY",
+        "RASTER_IMAGERY",
+        &[
+            ("west.tif", of_one_colour(RASTER_WEST, [200, 0, 0])),
+            ("east.tif", of_one_colour(east, [0, 200, 0])),
+        ],
+    )
+    .await;
+    let id = created_asset_id(&created);
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(asset_dir(&state, &created).join("imagery/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let bounds: Vec<f64> = serde_json::from_value(manifest["bounds_degrees"].clone()).unwrap();
+    let (longitude, latitude) = (
+        bounds[0] + (bounds[2] - bounds[0]) / 4.0,
+        (bounds[1] + bounds[3]) / 2.0,
+    );
+    let zoom = 14;
+    let world = f64::from(1u32 << zoom) * 256.0;
+    let column = (longitude + 180.0) / 360.0 * world;
+    let row = (1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * world;
+    let west_pixel = async || {
+        let uri = format!(
+            "/api/v1/assets/{id}/imagery/{zoom}/{}/{}.png",
+            (column / 256.0) as u32,
+            (row / 256.0) as u32
+        );
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", editor()))
+            .body(Body::empty())
+            .unwrap();
+        let (status, png) = send(&state, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let tile = image::load_from_memory(&png).unwrap().to_rgba8();
+        tile.get_pixel((column % 256.0) as u32, (row % 256.0) as u32)
+            .0
+    };
+    assert_eq!(west_pixel().await, [200, 0, 0, 255]);
+
+    let first_job = only_job(&state, &created).await;
+    let west = asset_dir(&state, &created)
+        .join(&first_job.input_path)
+        .with_file_name("west.tif");
+    assert!(west.is_file(), "{}", west.display());
+    std::fs::write(&west, of_one_colour(RASTER_WEST, [0, 0, 200])).unwrap();
+    let re_tile = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/assets/{id}/tile"))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&state, re_tile).await.0, StatusCode::ACCEPTED);
+    let worker = Arc::clone(&state.job_queue).start().await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let newest = state.db.list_jobs_for_asset(id).await.unwrap().remove(0);
+        if newest.status == tiletopia_server::db::JobStatus::Done {
+            assert_ne!(newest.id, first_job.id);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", newest.error);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    worker.abort();
+
+    assert_eq!(west_pixel().await, [0, 0, 200, 255]);
+}

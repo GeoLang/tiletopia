@@ -10,7 +10,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{AuthenticatedClaims, request_token, verify_token_with_secret};
+use crate::auth::{
+    AuthenticatedClaims, RefusedWithReason, request_token, verify_token_with_secret,
+};
 use crate::db::Database;
 use crate::users::{AccountError, User, UserRole, jwt_secret};
 
@@ -137,7 +139,7 @@ pub(crate) async fn drop_ended_credentials(
     State(state): State<Arc<AppState>>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, RefusedWithReason> {
     let Some(token) = request_token(request.headers(), request.uri()).map(str::to_owned) else {
         return Ok(next.run(request).await);
     };

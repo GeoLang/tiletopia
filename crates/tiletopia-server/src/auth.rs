@@ -300,7 +300,17 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         | ["v1", "assets", _, "elements"]
         | ["v1", "assets", _, "elements", _]
         | ["v1", "assets", _, "tree", "children" | "parents"]
+        | ["v1", "assets", _, "elements", "properties", _]
+        | ["assets", _, "elements", "properties"]
+        | ["assets", _, "elements", "properties", _]
+        | ["v1", "assets", _, "ecef"]
+        | ["assets", _, "ecef"]
             if read_only =>
+        {
+            AnyOf(&[Scope::AssetsRead])
+        }
+        ["v1", "assets", _, "elements", _, "snap"] | ["assets", _, "elements", _, "snap"]
+            if *method == Method::POST =>
         {
             AnyOf(&[Scope::AssetsRead])
         }
@@ -560,7 +570,10 @@ async fn is_keyed_tileset_read(
         .db
         .tileset_of_source(source_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|error| {
+            tracing::error!("reading the tileset of source {source_id} failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     Ok(tileset.is_some_and(|tileset| tileset.tile_key.is_in_query(uri)))
 }
 
@@ -606,6 +619,26 @@ fn is_global_layer_endpoint(state: &AppState, method: &Method, path: &str) -> bo
     )
 }
 
+pub struct RefusedWithReason(StatusCode);
+
+impl From<StatusCode> for RefusedWithReason {
+    fn from(status: StatusCode) -> Self {
+        Self(status)
+    }
+}
+
+impl IntoResponse for RefusedWithReason {
+    fn into_response(self) -> Response {
+        let reason = match self.0 {
+            StatusCode::UNAUTHORIZED => "the request has no valid token",
+            StatusCode::FORBIDDEN => "the token does not allow this request",
+            StatusCode::NOT_FOUND => "not found",
+            _ => "the server could not read its database or its settings, see its log",
+        };
+        (self.0, Json(serde_json::json!({ "error": reason }))).into_response()
+    }
+}
+
 /// Auth middleware — validates the JWT in the Authorization header, or the API
 /// key `presented_api_key` finds.
 ///
@@ -616,7 +649,7 @@ pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, RefusedWithReason> {
     // explicit opt-out wins, so "disabled" means the same thing here as it does
     // at startup even when a secret happens to be present
     if auth_disabled() {
@@ -1039,12 +1072,28 @@ mod tests {
             "/v1/assets/42/elements/search",
             "/v1/assets/42/tree/children",
             "/v1/assets/42/tree/parents",
+            "/v1/assets/42/ecef",
+            "/assets/42/ecef",
+            "/v1/assets/42/elements/properties/values",
+            "/assets/42/elements/properties",
+            "/assets/42/elements/properties/Pset_WallCommon.FireRating",
         ] {
             assert_eq!(
                 route_access(&Method::GET, path),
                 RouteAccess::AnyOf(&[Scope::AssetsRead]),
                 "{path}"
             );
+        }
+        for path in [
+            "/v1/assets/42/elements/2O2Fr$t4X7Zf8NOew3FLOH/snap",
+            "/assets/42/elements/2O2Fr$t4X7Zf8NOew3FLOH/snap",
+        ] {
+            assert_eq!(
+                route_access(&Method::POST, path),
+                RouteAccess::AnyOf(&[Scope::AssetsRead]),
+                "{path}"
+            );
+            assert_eq!(route_access(&Method::GET, path), RouteAccess::None);
         }
         assert_eq!(
             route_access(&Method::GET, "/v1/assets"),

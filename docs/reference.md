@@ -37,7 +37,7 @@ IFC tiles carry CAD edges through `EXT_mesh_primitive_edge_visibility` with ever
 
 Vector files are GeoJSON (`.geojson`, `.json`), TopoJSON, GeoPackage, KML, KMZ, and a zip of shapefiles or Esri file geodatabases. The native tiler writes their points, lines and polygons as vector 3D Tiles, the encoding CesiumJS 1.142 and later draws: glTF points, line strips with `KHR_mesh_primitive_restart` and triangles with `EXT_mesh_polygon`, marked with `3DTILES_content_gltf_vector` in the tileset. Those three extensions are drafts. An older CesiumJS draws the points and the polygon triangles, and refuses a tile that holds more than one line.
 
-- Each layer is one glTF node with the layer's name: a feature class, a GeoPackage table, a KML folder, or the file itself. Every attribute is a property of the feature, and so is the `id` of a GeoJSON feature. A number is `FLOAT64`, and a null number is `noData`. A null string reads as an empty string. A property id has only ASCII letters, digits and underscores, so `Größe` has the id `Gr__e`, and its `name` keeps the original.
+- Each layer is one glTF node with the layer's name: a feature class, a GeoPackage table, a KML folder, or the file itself. Every attribute is a property of the feature, and so is the `id` of a GeoJSON feature. A number is `FLOAT64`, and a null number is `noData`. A property with a whole number past 9,007,199,254,740,991 is text on every feature of its layer, because `FLOAT64` would change its digits and a CesiumJS style cannot compare `INT64`. A null string reads as an empty string. A property id has only ASCII letters, digits and underscores, so `Größe` has the id `Gr__e`, and its `name` keeps the original.
 - Every feature is in one tile. The largest are in the root, and the rest go to the quarter they are centred in once a tile has 5,000 features or 30,000 vertices.
 - Features lie on the ellipsoid. Heights in the file are not read. `Cesium3DTileset.fromUrl(url, { scene, heightReference: Cesium.HeightReference.CLAMP_TO_TERRAIN })` drapes lines and polygons over terrain from CesiumJS 1.145. A polygon hundreds of kilometres wide is made of flat triangles that pass below the globe, so it needs that option too.
 - A shapefile is placed by its `.prj`, a geodatabase or GeoPackage by the CRS each layer names, and a GeoJSON by its `crs` member, or else as longitude and latitude. The `crs` field names the CRS of a file with none, and it overrides a GeoJSON's.
@@ -384,6 +384,10 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 | `GET /v1/assets/{id}/elements/search?search=` | Best matches over the GlobalId, name, class and property values, 50 a page, with `total` counting every match |
 | `GET /v1/assets/{id}/elements/aggregate` | Count, min, max, avg, sum and units of `aggregations` over `filter`, per `groupBy` value when it is sent |
 | `GET /v1/assets/{id}/elements/properties` | Every property key and its type |
+| `GET /v1/assets/{id}/elements/properties/{key}` | The distinct values of one property, with `total` |
+| `GET /v1/assets/{id}/elements/properties/values?propertyKey=&type=` | The same values of one `type`, `string`, `number` or `boolean`, as `{value, displayValue, units}` |
+| `POST /v1/assets/{id}/elements/{elementId}/snap` | The point of the element's geometry a cursor snaps to, see [Snapping](#snapping) |
+| `GET /v1/assets/{id}/ecef` | `ecefTransform`, the four rows of the matrix from the model's metres to ECEF |
 | `GET /v1/assets/{id}/elements/property-index` | `Completed`, and what the extraction dropped or repaired |
 | `GET /v1/assets/{id}/tree/children?nodeKey=` | Children of a node in the spatial tree |
 | `GET /v1/assets/{id}/tree/parents?elementId=` | The path from the root to an element |
@@ -392,13 +396,15 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `PUT .../properties` takes `{ "key", "value" }` and writes that value into the existing `IfcPropertySingleValue` or quantity in the IFC, and into the same sqlite row. When other elements share that value or its set, the value is written into copies only this element uses, and the other elements keep the old value. An editor or admin who may modify the asset can change any property on it. A viewer cannot. The write refuses a derived value, a value defined on the element's type, a missing property, and a value whose kind does not match the stored one. Geometry stays as it is, and the asset is not re-tiled
 - An IFC large enough that one geometry read, at ten times the file size, would pass the job's memory is split into smaller IFC files before it is meshed. A wall stays with its opening and door. Each file is tiled on its own, and a model that fits one read still uses one tileset
 - An `IfcBuildingStorey` carries `baseHeight` in `tree/children` and `elements/{elementId}`: metres above the WGS84 ellipsoid, the frame of `location.center.height`. It is the origin of the storey's `ObjectPlacement`, resolved through every `IfcLocalPlacement` it is relative to and converted from the project length unit, then placed on the ellipsoid the way the model's meshes are, through the map conversion for a model whose vertices are each moved through it. IFC makes `Elevation` informational and the placement authoritative, so neither `Elevation` nor the building's `ElevationOfRefHeight` moves it. A storey with no `ObjectPlacement` takes its `Elevation` above the origin of its building's placement, and `property-index` counts it under `storey_height_from_elevation`. A storey with no placement and no `Elevation` or no building counts under `storey_without_height`, one whose placement does not resolve counts under `unresolved_storey_placement`, one with no placement whose building's placement does not resolve counts under `unresolved_building_placement`, and none of these has a `baseHeight`. No other element has one
+- `ecef`, `snap` and the `elements/properties` routes answer without `/v1` as well. Ion's API description has the property routes there, and CesiumJS 1.148.1 calls `ecef` and `snap` there
+- `elements/properties` and `elements/properties/{key}` take `limit`, up to 1000, and `page`, with `next` and `prev` in the `Link` header. They take `top` and `continuationToken` instead, as `elements/properties/values` does, the form CesiumJS's `listProperties` and `listPropertyValues` send. A key no element has answers 400. A number stored with two units is one value on `{key}` and two on `values`
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
-- The `GET` routes take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
+- The `GET` routes and `snap` take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`
 
-CesiumJS 1.147's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an access token. With a JWT, build the service from a `Resource` that has the header:
+CesiumJS 1.148.1's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an access token. With a JWT, build the service from a `Resource` that has the header:
 
 ```js
 const resource = new Cesium.Resource({
@@ -407,6 +413,45 @@ const resource = new Cesium.Resource({
 });
 const elements = new Cesium.IonAssetElementService({ assetId, resource });
 ```
+
+#### Snapping
+
+`snap` is Ion's experimental route, and CesiumJS 1.148.1's `IonSnapService` calls it:
+
+```js
+const options = { server: `${origin}/`, accessToken };
+const snapper = await Cesium.IonSnapService.fromAssetId(assetId, options);
+const snap = await snapper.snap({
+  elementId: encodeURIComponent(feature.getProperty("asset_id")),
+  testPoint: scene.pickPosition(cursor),
+  camera: scene.camera,
+  canvasWidth: scene.canvas.clientWidth,
+  canvasHeight: scene.canvas.clientHeight,
+});
+```
+
+An IFC's solids reach the server as triangles, and the tiling job stores each element's triangles and edges in `elements.sqlite`. So the words mean this here:
+
+- An edge is a line where two faces meet at 30° or more, or where a face ends. A triangle's side inside a flat face is no edge, and neither is a fold under 30°, which is how a curved face is drawn. Straight pieces in a row are one edge from corner to corner. Points closer than 0.1 mm are one point
+- An arc is three or more pieces in a row, each turning by less than 30°, whose ends lie on one circle within 0.1 mm
+- A circle under 1 m in radius is drawn with eight sides, which are eight edges. They lie up to 8 percent of the radius inside the circle
+
+| `snapMode` | Snaps to |
+|---|---|
+| 1, nearest, the default | The nearest edge within `snapAperture`, otherwise the surface |
+| 2, key point | The nearest end or middle of any edge of the element. A full circle has none |
+| 4, midpoint | The middle of the nearest edge, halfway along an arc. A full circle has none |
+| 8, centre | The centre of the arc within `snapAperture`, or of the polygon with five or more equal sides that a small circle is drawn as. Otherwise the centre of area of the flat face at the point |
+| 32, bisector | Halfway along the whole line of edges that go on into each other with turns under 30° |
+| 64, intersection | The nearest place where another edge of the same element meets or crosses the nearest edge |
+
+16, origin, answers 400, because triangles have no origin, and so does any other number. The request has one element, so an intersection with another element cannot be asked for.
+
+- `testPoint` is the cursor and `closePoint`, by default the same, is the point distances are measured from. `worldToView` goes from the model's metres, the frame `ecef` maps to ECEF, to pixels, as four rows. With it, `snapAperture` is in pixels, and an edge behind the element's own faces is left out. An edge behind another element is not, because the server reads one element. Without it, or with the identity, `snapAperture` is in metres. Without `snapAperture` any distance is near enough
+- The answer has `snapPoint`, `hitPoint`, `normal` in the model's frame, and `geomType`, `parentGeomType` and `heat` in iTwin.js's numbers. `geomType` is 2 for a straight edge, 4 for an arc and 5 for the surface. `heat` is 2 when `snapPoint` is within the aperture and 1 when it is not. `curve` is `{lineSegment: [start, end]}` or `{arc: {center, radius, start, middle, end}}`, with points in degrees
+- An element without geometry, one farther than the aperture, or a mode with no point on it answers 400 with `No snap possible` in the message, which CesiumJS turns into `undefined`
+- After an [edit](#model-coordination) a snap answers the geometry its preview draws. An edit whose element is too large for a preview keeps the old geometry until the next tiling
+- Each snap counts as a request against an access token's rate limit, so a page that snaps on every mouse move needs `pro` or `enterprise`
 
 ### Model coordination
 
@@ -1166,7 +1211,7 @@ curl -X POST https://tiles.example.com/v2/tokens \
 | Scope | Opens |
 |---|---|
 | `assets:list`, `assets:limited-list` | `GET /v1/assets`. The limited scope lists only the assets in `assetIds` |
-| `assets:read` | `GET` on `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`, and the asset's tiles |
+| `assets:read` | `GET` on `/v1/assets/{id}`, `/endpoint`, `/elements`, `/ecef` and `/tree`, `POST` on an element's `/snap`, and the asset's tiles |
 | `assets:write` | `POST /v1/assets`, `/v1/assets/clipping-polygon`, `uploadComplete`, `PATCH`, `DELETE` and labels on an asset |
 | `labels:read`, `labels:write` | `/v1/labels` |
 | `profile:read` | the profile fields of `/v1/me` |

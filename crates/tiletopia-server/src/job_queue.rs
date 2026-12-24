@@ -1325,8 +1325,8 @@ fn tile_ifc(
     let mut bounds = HashMap::new();
     let mut hashes = element_store::MeshHashes::default();
     let mut batch_tiles = None;
+    let mut batch_store = None;
     let mut map_conversion = None;
-    let mut saw_mesh = false;
 
     let read = tiletopia_ingest::ifc_reader::for_each_mesh_batch(
         source,
@@ -1340,7 +1340,6 @@ fn tile_ifc(
             if batch.meshes.is_empty() {
                 return Ok(());
             }
-            saw_mesh = true;
             if batch_tiles.is_none() {
                 map_conversion = east_north_up_placement(&job.placement, source, &batch)?;
                 if let Some(placement) = &map_conversion {
@@ -1353,6 +1352,9 @@ fn tile_ifc(
                     output_dir,
                     mesh_tiling_config(job, &origin, source_is_z_up, "ifc"),
                 ));
+                let store =
+                    element_store::ElementStoreBuilder::begin(output_dir, model_origin(&origin));
+                batch_store = Some(store.map_err(IngestError::ElementRefused)?);
             }
             if labels.is_none() {
                 labels = Some(element_labels(source, scan, model_origin(&origin))?);
@@ -1362,6 +1364,11 @@ fn tile_ifc(
                 .map_err(tiletopia_ingest::IngestError::ParseError)?;
             let mut meshes = place_ifc_batch(map_conversion.as_ref(), batch.meshes)?;
             remember_bounds(&meshes, &mut bounds);
+            batch_store
+                .as_mut()
+                .expect("the element store is opened with the first batch")
+                .add_meshes(&meshes)
+                .map_err(IngestError::ElementRefused)?;
             if let Some(labels) = &labels {
                 label_meshes(&mut meshes, labels, &bounds);
             }
@@ -1410,16 +1417,14 @@ fn tile_ifc(
             dropped_elements: read.dropped.summary(),
         });
     }
-    if !saw_mesh {
+    let (Some(batch_tiles), Some(mut store)) = (batch_tiles, batch_store) else {
         return Err(no_geometry("ifc", read.dropped.summary()));
-    }
-    let stats = batch_tiles.expect("a batch was written").finish()?;
-    let mut store = element_store::ElementStoreBuilder::begin(output_dir)?;
+    };
+    let stats = batch_tiles.finish()?;
     store.note_mesh_hashes(hashes.finish());
     store.ingest(
         source,
         &locations_of(&meshes_for_element_locations(bounds), &origin),
-        model_origin(&origin),
         map_conversion.as_ref(),
         &read.scan,
     )?;
@@ -1524,12 +1529,13 @@ fn tile_split_pieces(
     let mut child_config = parent_config.clone();
     child_config.root_transform = None;
     let mut parent = MeshBatchTiles::new(output_dir, parent_config);
+    let store = element_store::ElementStoreBuilder::begin(output_dir, model_origin(&origin))?;
     let tiling = SplitTiling {
         origin,
         map_conversion,
         child_config,
         already_tiled: Mutex::new(HashSet::new()),
-        store: Mutex::new(element_store::ElementStoreBuilder::begin(output_dir)?),
+        store: Mutex::new(store),
     };
     let piece_bytes = pieces
         .iter()
@@ -1659,6 +1665,12 @@ fn tile_one_piece(
                 .map_err(tiletopia_ingest::IngestError::ParseError)?;
             let mut meshes = place_ifc_batch(tiling.map_conversion.as_ref(), meshes)?;
             remember_bounds(&meshes, &mut bounds);
+            tiling
+                .store
+                .lock()
+                .map_err(|_| "the element store was poisoned".to_string())
+                .and_then(|mut store| store.add_meshes(&meshes))
+                .map_err(IngestError::ElementRefused)?;
             if let Some(labels) = &labels {
                 label_meshes(&mut meshes, labels, &bounds);
             }
@@ -1681,11 +1693,11 @@ fn tile_one_piece(
                 .store
                 .lock()
                 .map_err(|_| "the element store was poisoned".to_string())?;
+            store.add_meshes(&meshes)?;
             store.note_mesh_hashes(hashes.finish());
             store.ingest(
                 source,
                 &locations,
-                model_origin(&tiling.origin),
                 tiling.map_conversion.as_ref(),
                 &read.scan,
             )?
@@ -1719,7 +1731,6 @@ fn tile_one_piece(
         store.ingest(
             source,
             &locations,
-            model_origin(&tiling.origin),
             tiling.map_conversion.as_ref(),
             &read.scan,
         )?;
@@ -1804,14 +1815,7 @@ fn mesh_tiling_config(
     // the tileset's frame is the ENU one the root transform names, so a z-up
     // source rotates the written glTF only
     tiletopia_core::mesh_tiler::MeshTilingConfig {
-        root_transform: Some(with_x_axis_from_east(
-            tiletopia_core::spatial::enu_to_ecef_matrix(
-                origin.latitude.to_radians(),
-                origin.longitude.to_radians(),
-                origin.elevation,
-            ),
-            origin.x_axis_from_east_radians,
-        )),
+        root_transform: Some(model_to_ecef(model_origin(origin))),
         content_y_up: source_is_z_up,
         mesh_compression: job.mesh_compression,
         texture_compression: job.texture_compression,
@@ -1922,6 +1926,17 @@ fn meshes_for_element_locations(bounds: HashMap<String, ElementBounds>) -> Vec<T
             drawing: None,
         })
         .collect()
+}
+
+pub(crate) fn model_to_ecef(origin: tiletopia_ingest::ifc_elements::ModelOrigin) -> [f64; 16] {
+    with_x_axis_from_east(
+        tiletopia_core::spatial::enu_to_ecef_matrix(
+            origin.latitude.to_radians(),
+            origin.longitude.to_radians(),
+            origin.height,
+        ),
+        origin.x_axis_from_east_radians,
+    )
 }
 
 fn with_x_axis_from_east(east_north_up: [f64; 16], x_axis_from_east_radians: f64) -> [f64; 16] {
@@ -2701,8 +2716,38 @@ pub(crate) mod tests {
             .collect()
     }
 
+    async fn middle_of_the_top_of_0002(asset_dir: &Path) -> [f64; 3] {
+        use tiletopia_ingest::mesh_snap::{SnapMode, SnapRequest};
+        let mut store = element_store::open_store(asset_dir)
+            .await
+            .unwrap()
+            .expect("an element store");
+        let mesh = element_store::load_snap_mesh(&mut store, "0002")
+            .await
+            .unwrap()
+            .expect("a mesh");
+        let to_ecef = model_to_ecef(element_store::model_origin(&mut store).await.unwrap());
+        // the frames of the three tilings differ by a turn around up, and this point is on that axis
+        let above = [0.0, 0.0, 100.0];
+        let snap = mesh
+            .snap(&SnapRequest {
+                mode: SnapMode::Center,
+                test_point: above,
+                close_point: above,
+                world_to_view: None,
+                aperture: None,
+            })
+            .expect("a snap");
+        std::array::from_fn(|row| {
+            to_ecef[12 + row]
+                + (0..3)
+                    .map(|column| to_ecef[4 * column + row] * snap.point[column])
+                    .sum::<f64>()
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_read_batches_and_pieces_hash_each_element_alike() {
+    async fn one_read_batches_and_pieces_store_each_element_alike() {
         let dir = tempfile::tempdir().unwrap();
         let job = unplaced_job_reading(dir.path(), &two_boxes_ifc(20.0));
         let source = std::fs::read(&job.input_path).unwrap();
@@ -2755,6 +2800,17 @@ pub(crate) mod tests {
         );
         assert_eq!(stored_mesh_hashes(&asset_dirs[1]).await, one_read);
         assert_eq!(stored_mesh_hashes(&asset_dirs[2]).await, one_read);
+
+        let one_read = middle_of_the_top_of_0002(&asset_dirs[0]).await;
+        for asset_dir in &asset_dirs[1..] {
+            let middle = middle_of_the_top_of_0002(asset_dir).await;
+            for axis in 0..3 {
+                assert!(
+                    (middle[axis] - one_read[axis]).abs() < LEAST_PLACEMENT_TOLERANCE_METRES,
+                    "{middle:?} {one_read:?}"
+                );
+            }
+        }
     }
 
     #[test]

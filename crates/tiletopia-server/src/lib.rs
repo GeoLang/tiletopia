@@ -37,6 +37,7 @@ pub mod drawing;
 pub mod dxf_export;
 pub mod edits;
 pub(crate) mod element_query;
+pub mod element_snap;
 pub mod element_store;
 pub mod elements;
 pub mod elevation;
@@ -242,7 +243,10 @@ pub(crate) async fn viewable_asset(
         .db
         .get_asset(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            tracing::error!("reading asset {id} failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .filter(|asset| may_view_asset(claims, asset.owner_id.as_deref()))
         .ok_or(StatusCode::NOT_FOUND)
 }
@@ -463,6 +467,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(asset_exports::asset_export_routes())
         .merge(clipping_polygon::clipping_polygon_routes())
         .merge(elements::element_routes())
+        .merge(element_snap::snap_routes())
         .merge(bcf::bcf_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())
@@ -843,13 +848,16 @@ async fn get_job_status(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
-) -> Result<Json<db::JobRecord>, StatusCode> {
+) -> Result<Json<db::JobRecord>, auth::RefusedWithReason> {
     let claims = users::claims_from_headers(&headers)?;
     let job = state
         .db
         .get_job(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            tracing::error!("reading job {id} failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
     viewable_asset(&state, job.asset_id, &claims).await?;
     Ok(Json(job))

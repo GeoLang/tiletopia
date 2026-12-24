@@ -2,7 +2,8 @@ use crate::element_query::{ElementFilter, GroupBy};
 use crate::users::to_hex;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use serde::Serialize;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous};
 use sqlx::{ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqliteConnection};
@@ -16,6 +17,7 @@ use tiletopia_ingest::ifc_elements::{
     PropertyValue, element_locations, extract_elements, extract_elements_from_scan,
 };
 use tiletopia_ingest::ifc_reader::MapConversionPlacement;
+use tiletopia_ingest::mesh_snap::SnapMesh;
 
 const STORE_FILE_NAME: &str = "elements.sqlite";
 const BUILDING_FILE_NAME: &str = "elements.sqlite.building";
@@ -63,7 +65,15 @@ const SCHEMA: &[&str] = &[
         tokenize = 'unicode61 remove_diacritics 2'
     )",
     "CREATE TABLE warnings (name TEXT PRIMARY KEY, count INTEGER NOT NULL)",
-    "CREATE TABLE build (requested_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE TABLE element_meshes (global_id TEXT PRIMARY KEY, mesh BLOB NOT NULL)",
+    "CREATE TABLE build (
+        requested_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        longitude REAL NOT NULL,
+        latitude REAL NOT NULL,
+        height REAL NOT NULL,
+        x_axis_from_east_radians REAL NOT NULL
+    )",
 ];
 
 const INDEXES: &[&str] = &[
@@ -187,8 +197,20 @@ impl MeshHashes {
     }
 }
 
+fn snap_mesh_of<'a>(parts: impl Iterator<Item = (&'a [[f64; 3]], &'a [u32])>) -> SnapMesh {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for (part_positions, part_indices) in parts {
+        let first = positions.len() as u32;
+        positions.extend_from_slice(part_positions);
+        indices.extend(part_indices.iter().map(|index| first + index));
+    }
+    SnapMesh::new(&positions, &indices)
+}
+
 struct StoreWriter {
     connection: SqliteConnection,
+    origin: ModelOrigin,
     mesh_hashes: HashMap<String, String>,
     pending: Vec<ExtractedElement>,
     pending_property_rows: usize,
@@ -199,6 +221,7 @@ struct StoreWriter {
 impl StoreWriter {
     async fn create(
         path: &Path,
+        origin: ModelOrigin,
         mesh_hashes: HashMap<String, String>,
     ) -> Result<Self, sqlx::Error> {
         // the build file is thrown away on any failure, so it needs no journal
@@ -215,6 +238,7 @@ impl StoreWriter {
         sqlx::query("BEGIN").execute(&mut connection).await?;
         Ok(Self {
             connection,
+            origin,
             mesh_hashes,
             pending: Vec::with_capacity(ELEMENTS_PER_FLUSH),
             pending_property_rows: 0,
@@ -233,6 +257,38 @@ impl StoreWriter {
         self.pending_property_rows += element.properties.len();
         self.pending_text_bytes += element.text_bytes();
         self.pending.push(element);
+    }
+
+    async fn insert_meshes(&mut self, meshes: &[MeshData]) -> Result<(), sqlx::Error> {
+        let mut by_element: BTreeMap<&str, Vec<&MeshData>> = BTreeMap::new();
+        for mesh in meshes {
+            if let Some(element_id) = mesh.asset_id.as_deref() {
+                by_element.entry(element_id).or_default().push(mesh);
+            }
+        }
+        let elements: Vec<(&str, Vec<&MeshData>)> = by_element.into_iter().collect();
+        for flushed in elements.chunks(ELEMENTS_PER_FLUSH) {
+            let rows: Vec<(&str, Vec<u8>)> = flushed
+                .par_iter()
+                .map(|(element_id, parts)| {
+                    let parts = parts
+                        .iter()
+                        .map(|part| (part.positions.as_slice(), part.indices.as_slice()));
+                    (*element_id, snap_mesh_of(parts))
+                })
+                .filter(|(_, mesh)| !mesh.is_empty())
+                .map(|(element_id, mesh)| (element_id, mesh.to_bytes()))
+                .collect();
+            for (element_id, mesh) in rows {
+                // two elements of a file can have one GlobalId, and get_element answers the first of them
+                sqlx::query("INSERT OR IGNORE INTO element_meshes (global_id, mesh) VALUES (?, ?)")
+                    .bind(element_id.to_string())
+                    .bind(mesh)
+                    .execute(&mut self.connection)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn insert_elements(
@@ -340,9 +396,13 @@ impl StoreWriter {
                 .execute(&mut self.connection)
                 .await?;
         }
-        sqlx::query("INSERT INTO build (requested_at, updated_at) VALUES (?, ?)")
+        sqlx::query("INSERT INTO build VALUES (?, ?, ?, ?, ?, ?)")
             .bind(crate::rfc3339::format(requested_at))
             .bind(crate::rfc3339::format(jiff::Timestamp::now()))
+            .bind(self.origin.longitude)
+            .bind(self.origin.latitude)
+            .bind(self.origin.height)
+            .bind(self.origin.x_axis_from_east_radians)
             .execute(&mut self.connection)
             .await?;
         for statement in INDEXES {
@@ -383,7 +443,10 @@ pub fn build_store_and_label_meshes(
     let requested_at = jiff::Timestamp::now();
 
     let mut writer = runtime
-        .block_on(StoreWriter::create(&building, mesh_hashes))
+        .block_on(StoreWriter::create(&building, origin, mesh_hashes))
+        .map_err(write_failure)?;
+    runtime
+        .block_on(writer.insert_meshes(&meshes))
         .map_err(write_failure)?;
     let mut mesh_labels: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut on_element = |element: ExtractedElement| {
@@ -441,13 +504,13 @@ pub struct ElementStoreBuilder {
 }
 
 impl ElementStoreBuilder {
-    pub fn begin(asset_dir: &Path) -> Result<Self, String> {
+    pub fn begin(asset_dir: &Path, origin: ModelOrigin) -> Result<Self, String> {
         std::fs::create_dir_all(asset_dir)
             .map_err(|error| format!("could not create {}: {error}", asset_dir.display()))?;
         let building = asset_dir.join(BUILDING_FILE_NAME);
         remove_file_if_present(&building)?;
         let writer = tokio::runtime::Handle::current()
-            .block_on(StoreWriter::create(&building, HashMap::new()))
+            .block_on(StoreWriter::create(&building, origin, HashMap::new()))
             .map_err(write_failure)?;
         Ok(Self {
             writer,
@@ -461,15 +524,21 @@ impl ElementStoreBuilder {
         self.writer.mesh_hashes.extend(hashes);
     }
 
+    pub fn add_meshes(&mut self, meshes: &[MeshData]) -> Result<(), String> {
+        tokio::runtime::Handle::current()
+            .block_on(self.writer.insert_meshes(meshes))
+            .map_err(write_failure)
+    }
+
     pub fn ingest(
         &mut self,
         source: &[u8],
         locations: &HashMap<String, ElementLocation>,
-        origin: ModelOrigin,
         east_north_up_placement: Option<&MapConversionPlacement>,
         scan: &IfcScan,
     ) -> Result<HashMap<String, (String, Option<String>)>, String> {
         let runtime = tokio::runtime::Handle::current();
+        let origin = self.writer.origin;
         let mut labels = HashMap::new();
         let mut on_element = |element: ExtractedElement| {
             if !self.seen.insert(element.express_id) {
@@ -531,7 +600,7 @@ pub fn finish_build(asset_dir: &Path, tiling_succeeded: bool) -> Result<(), Stri
     std::fs::rename(&building, store_path(asset_dir)).map_err(describe)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeographicPoint {
     pub longitude: f64,
     pub latitude: f64,
@@ -635,10 +704,9 @@ pub struct AggregationGroup {
     pub aggregations: Vec<Aggregation>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PropertyName {
     pub name: String,
-    #[serde(rename = "type")]
     pub value_type: String,
 }
 
@@ -927,6 +995,11 @@ pub async fn delete_stored_element(
             .execute(&mut *connection)
             .await
             .map_err(PropertyStoreError::Database)?;
+        sqlx::query("DELETE FROM element_meshes WHERE global_id = ?")
+            .bind(global_id)
+            .execute(&mut *connection)
+            .await
+            .map_err(PropertyStoreError::Database)?;
         sqlx::query("DELETE FROM element_search WHERE rowid = ?")
             .bind(identity.element_row)
             .execute(&mut *connection)
@@ -946,6 +1019,7 @@ pub async fn insert_stored_proxy(
     asset_dir: &Path,
     express_id: i64,
     global_id: &str,
+    mesh: &SnapMesh,
 ) -> Result<(), PropertyStoreError> {
     rewrite_store_copy(asset_dir, async move |connection| {
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM elements WHERE global_id = ?")
@@ -985,7 +1059,32 @@ pub async fn insert_stored_proxy(
         .execute(&mut *connection)
         .await
         .map_err(PropertyStoreError::Database)?;
-        Ok(())
+        replace_mesh(connection, global_id, mesh).await
+    })
+    .await
+}
+
+async fn replace_mesh(
+    connection: &mut SqliteConnection,
+    global_id: &str,
+    mesh: &SnapMesh,
+) -> Result<(), PropertyStoreError> {
+    sqlx::query("INSERT OR REPLACE INTO element_meshes (global_id, mesh) VALUES (?, ?)")
+        .bind(global_id)
+        .bind(mesh.to_bytes())
+        .execute(connection)
+        .await
+        .map(drop)
+        .map_err(PropertyStoreError::Database)
+}
+
+pub async fn store_mesh(
+    asset_dir: &Path,
+    global_id: &str,
+    mesh: &SnapMesh,
+) -> Result<(), PropertyStoreError> {
+    rewrite_store_copy(asset_dir, async move |connection| {
+        replace_mesh(connection, global_id, mesh).await
     })
     .await
 }
@@ -1357,10 +1456,15 @@ pub async fn aggregate_groups(
     Ok(groups)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RowWindow {
+    pub limit: i64,
+    pub offset: i64,
+}
+
 pub async fn list_property_names(
     connection: &mut SqliteConnection,
-    limit: i64,
-    offset: i64,
+    window: RowWindow,
 ) -> Result<(Vec<PropertyName>, i64), sqlx::Error> {
     const DISTINCT_NAMES: &str = "SELECT DISTINCT key, CASE \
          WHEN value_number IS NOT NULL THEN 'number' \
@@ -1377,9 +1481,9 @@ pub async fn list_property_names(
     let mut page = QueryBuilder::<Sqlite>::new("");
     page.push(DISTINCT_NAMES)
         .push(" ORDER BY key, value_type LIMIT ")
-        .push_bind(limit)
+        .push_bind(window.limit)
         .push(" OFFSET ")
-        .push_bind(offset);
+        .push_bind(window.offset);
     let rows = page.build().fetch_all(&mut *connection).await?;
     let mut names = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -1389,6 +1493,106 @@ pub async fn list_property_names(
         });
     }
     Ok((names, total))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DistinctPropertyValues {
+    OfEveryType,
+    Texts,
+    NumbersWithUnits,
+    Booleans,
+}
+
+impl DistinctPropertyValues {
+    fn select(self) -> &'static str {
+        match self {
+            Self::OfEveryType => {
+                "SELECT DISTINCT value_text, value_number, value_boolean, NULL AS units \
+                 FROM properties WHERE key = "
+            }
+            Self::Texts => {
+                "SELECT DISTINCT value_text, NULL AS value_number, NULL AS value_boolean, \
+                 NULL AS units FROM properties WHERE value_text IS NOT NULL AND key = "
+            }
+            Self::NumbersWithUnits => {
+                "SELECT DISTINCT NULL AS value_text, value_number, NULL AS value_boolean, units \
+                 FROM properties WHERE value_number IS NOT NULL AND key = "
+            }
+            Self::Booleans => {
+                "SELECT DISTINCT NULL AS value_text, NULL AS value_number, value_boolean, \
+                 NULL AS units FROM properties WHERE value_boolean IS NOT NULL AND key = "
+            }
+        }
+    }
+}
+
+pub async fn has_property(
+    connection: &mut SqliteConnection,
+    key: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM properties WHERE key = ?)")
+        .bind(key.to_string())
+        .fetch_one(connection)
+        .await
+}
+
+pub async fn list_property_values(
+    connection: &mut SqliteConnection,
+    key: &str,
+    distinct: DistinctPropertyValues,
+    window: RowWindow,
+) -> Result<(Vec<ElementPropertyView>, i64), sqlx::Error> {
+    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) AS total FROM (");
+    count
+        .push(distinct.select())
+        .push_bind(key.to_string())
+        .push(")");
+    let total: i64 = count
+        .build()
+        .fetch_one(&mut *connection)
+        .await?
+        .try_get("total")?;
+
+    let mut page = QueryBuilder::<Sqlite>::new(distinct.select());
+    page.push_bind(key.to_string())
+        .push(" ORDER BY value_text, value_number, value_boolean, units LIMIT ")
+        .push_bind(window.limit)
+        .push(" OFFSET ")
+        .push_bind(window.offset);
+    let rows = page.build().fetch_all(&mut *connection).await?;
+    let values = rows.iter().map(property_view).collect::<Result<_, _>>()?;
+    Ok((values, total))
+}
+
+pub async fn model_origin(connection: &mut SqliteConnection) -> Result<ModelOrigin, sqlx::Error> {
+    let build =
+        sqlx::query("SELECT longitude, latitude, height, x_axis_from_east_radians FROM build")
+            .fetch_one(connection)
+            .await?;
+    Ok(ModelOrigin {
+        longitude: build.try_get("longitude")?,
+        latitude: build.try_get("latitude")?,
+        height: build.try_get("height")?,
+        x_axis_from_east_radians: build.try_get("x_axis_from_east_radians")?,
+        model_point: [0.0; 3],
+    })
+}
+
+pub async fn load_snap_mesh(
+    connection: &mut SqliteConnection,
+    global_id: &str,
+) -> Result<Option<SnapMesh>, sqlx::Error> {
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT mesh FROM element_meshes WHERE global_id = ?")
+            .bind(global_id.to_string())
+            .fetch_optional(connection)
+            .await?;
+    stored
+        .map(|bytes| {
+            SnapMesh::from_bytes(&bytes)
+                .ok_or_else(|| sqlx::Error::Decode("the element's mesh is damaged".into()))
+        })
+        .transpose()
 }
 
 pub async fn property_index_status(
@@ -1622,9 +1826,19 @@ mod tests {
     #[tokio::test]
     async fn pending_text_fills_the_writer_before_its_row_counts_do() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = StoreWriter::create(&dir.path().join("store.sqlite"), HashMap::new())
-            .await
-            .unwrap();
+        let mut writer = StoreWriter::create(
+            &dir.path().join("store.sqlite"),
+            ModelOrigin {
+                longitude: 0.0,
+                latitude: 0.0,
+                height: 0.0,
+                x_axis_from_east_radians: 0.0,
+                model_point: [0.0; 3],
+            },
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
         let element_with_name_bytes = |bytes: usize| ExtractedElement {
             express_id: 1,
             global_id: "id".to_string(),

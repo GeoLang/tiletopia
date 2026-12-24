@@ -17,6 +17,7 @@ use tiletopia_ingest::ifc_edit::{
 };
 use tiletopia_ingest::ifc_elements::element_parent;
 use tiletopia_ingest::ifc_reader::map_conversion_placement;
+use tiletopia_ingest::mesh_snap::SnapMesh;
 use tiletopia_ingest::{IngestError, MeshData};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -25,10 +26,11 @@ use crate::db::JobRecord;
 use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::element_store::{
     PropertyStoreError, StoredElementId, delete_stored_element, insert_stored_proxy, open_store,
-    store_parent, stored_element_id,
+    store_mesh, store_parent, stored_element_id,
 };
 use crate::elements::{
-    element_error, invalid_parameter, no_element_store, permitted_asset, server_failure,
+    element_error, element_not_found, invalid_parameter, no_element_store, permitted_asset,
+    server_failure,
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::past_disconnect::run_past_disconnect;
@@ -164,7 +166,7 @@ struct Applied {
 }
 
 enum StoreChange {
-    None,
+    Mesh,
     Delete,
     Insert,
     Parent(Option<i64>),
@@ -290,7 +292,7 @@ async fn post_edit(
             restore_file(&path, Some(&previous)).await;
             return Err(server_failure("the edit preview could not be saved", error));
         }
-        if let Err(error) = apply_store(&asset_dir, &applied).await {
+        if let Err(error) = apply_store(&asset_dir, &applied, preview).await {
             restore_file(&path, Some(&previous)).await;
             restore_file(&edits_path, previous_edits.as_deref()).await;
             return Err(error);
@@ -320,7 +322,7 @@ async fn load_identity(
         .await
         .map_err(|error| server_failure("the element store could not be read", error))?
         .map(Some)
-        .ok_or_else(|| missing_element(asset_id, element_id))
+        .ok_or_else(|| element_not_found(asset_id, element_id))
 }
 
 async fn read_preview(
@@ -371,9 +373,22 @@ fn stored_record(applied: &Applied, preview: Option<&Preview>, drawn: bool) -> O
 async fn apply_store(
     asset_dir: &Path,
     applied: &Applied,
+    preview: Option<Preview>,
 ) -> Result<(), crate::ion_compat::IonError> {
+    let mesh = match preview {
+        Some(preview) => tokio::task::spawn_blocking(move || {
+            SnapMesh::new(&points_of(&preview.positions), &preview.indices)
+        })
+        .await
+        .map_err(|error| server_failure("the edited mesh could not be read", error))?,
+        None => SnapMesh::default(),
+    };
     match applied.store {
-        StoreChange::None => Ok(()),
+        // the tiles keep an element drawn as it was when its edit has no preview
+        StoreChange::Mesh if mesh.is_empty() => Ok(()),
+        StoreChange::Mesh => store_mesh(asset_dir, &applied.element_id, &mesh)
+            .await
+            .map_err(stored_edit_failure),
         StoreChange::Delete => delete_stored_element(asset_dir, &applied.element_id)
             .await
             .map(|_| ())
@@ -382,7 +397,7 @@ async fn apply_store(
             let express_id = applied.express_id.ok_or_else(|| {
                 server_failure("the added element has no id", "missing express id")
             })?;
-            insert_stored_proxy(asset_dir, express_id, &applied.element_id)
+            insert_stored_proxy(asset_dir, express_id, &applied.element_id, &mesh)
                 .await
                 .map_err(stored_edit_failure)
         }
@@ -487,7 +502,7 @@ fn geometry(bytes: Vec<u8>, element_id: &str, kind: &'static str) -> Applied {
         hide_original: true,
         read_back: true,
         fallback: None,
-        store: StoreChange::None,
+        store: StoreChange::Mesh,
     }
 }
 
@@ -570,7 +585,7 @@ fn refused(asset_id: &str, error: &EditFailure) -> crate::ion_compat::IonError {
         EditFailure::Io(error) => server_failure("the edit could not be written", error),
         EditFailure::Refused(error) => {
             let (status, code) = match error {
-                EditError::MissingElement => return missing_element(asset_id, "that element"),
+                EditError::MissingElement => return element_not_found(asset_id, "that element"),
                 EditError::TooLarge | EditError::InvalidMesh | EditError::InvalidValue => {
                     return invalid_parameter(error.to_string());
                 }
@@ -641,14 +656,6 @@ pub(crate) fn writing_path(path: &Path) -> std::io::Result<PathBuf> {
             )
         })?;
     Ok(path.with_file_name(format!(".{file_name}.{}.writing", Uuid::new_v4())))
-}
-
-fn missing_element(asset_id: &str, element_id: &str) -> crate::ion_compat::IonError {
-    element_error(
-        StatusCode::NOT_FOUND,
-        "ELEMENT_NOT_FOUND",
-        format!("asset {asset_id} has no element {element_id}"),
-    )
 }
 
 fn not_ifc(asset_id: &str, extension: &str) -> crate::ion_compat::IonError {
@@ -791,7 +798,7 @@ mod tests {
             hide_original,
             read_back: true,
             fallback: None,
-            store: StoreChange::None,
+            store: StoreChange::Mesh,
         }
     }
 

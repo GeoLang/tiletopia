@@ -1005,9 +1005,9 @@ async fn properties_list_names_and_types_with_a_next_link() {
     let all = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/properties")).await;
     let items = all["items"].as_array().unwrap();
     assert_eq!(all["total"].as_u64().unwrap() as usize, items.len());
-    assert!(items.contains(&json!({ "name": "Qto_WallBaseQuantities.Length", "type": "number" })));
-    assert!(items.contains(&json!({ "name": "Pset_WallCommon.FireRating", "type": "string" })));
-    assert!(items.contains(&json!({ "name": "Pset_WallCommon.IsExternal", "type": "boolean" })));
+    assert!(items.contains(&json!({ "name": "Qto_WallBaseQuantities.Length", "propertyKey": "Qto_WallBaseQuantities.Length", "type": "number" })));
+    assert!(items.contains(&json!({ "name": "Pset_WallCommon.FireRating", "propertyKey": "Pset_WallCommon.FireRating", "type": "string" })));
+    assert!(items.contains(&json!({ "name": "Pset_WallCommon.IsExternal", "propertyKey": "Pset_WallCommon.IsExternal", "type": "boolean" })));
 
     let response = router(Arc::clone(&state))
         .oneshot(
@@ -1025,6 +1025,93 @@ async fn properties_list_names_and_types_with_a_next_link() {
     let link = response.headers()["link"].to_str().unwrap();
     assert!(link.ends_with("rel=\"next\""), "{link}");
     assert!(link.contains("limit=1&page=2"), "{link}");
+
+    let mut names = Vec::new();
+    let mut position = String::new();
+    loop {
+        let uri = format!("/v1/assets/{ion_id}/elements/properties?top=4{position}");
+        let page = owner_get(&state, &uri).await;
+        assert_eq!(page["total"], all["total"]);
+        names.extend(page["items"].as_array().unwrap().clone());
+        let Some(token) = page["continuationToken"].as_str() else {
+            break;
+        };
+        position = format!("&continuationToken={token}");
+    }
+    assert_eq!(&names, items);
+}
+
+#[tokio::test]
+async fn property_values_are_distinct_and_paged_both_ways() {
+    let state = test_state().await;
+    let ion_id = small_building(&state).await;
+
+    for prefix in ["/assets", "/v1/assets"] {
+        let route = format!("{prefix}/{ion_id}/elements/properties");
+        for (key, expected) in [
+            ("Spatial.Storey", json!(["Level 1", "Level 2"])),
+            ("Qto_WallBaseQuantities.Length", json!([2500.0, 4000.0])),
+            ("Pset_WallCommon.IsExternal", json!([true])),
+        ] {
+            let values = owner_get(&state, &format!("{route}/{key}")).await;
+            assert_eq!(values["items"], expected, "{key}");
+            assert_eq!(values["total"], expected.as_array().unwrap().len());
+        }
+
+        let second_page = format!("{route}/Spatial.Storey?limit=1&page=2");
+        let request = Request::builder()
+            .uri(&second_page)
+            .header(
+                "authorization",
+                format!("Bearer {}", token(OWNER, "viewer")),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = router(Arc::clone(&state)).oneshot(request).await.unwrap();
+        let link = response.headers()["link"].to_str().unwrap().to_string();
+        assert!(
+            link.contains(&format!(
+                "{route}/Spatial.Storey?limit=1&page=1>; rel=\"prev\""
+            )),
+            "{link}"
+        );
+        assert!(!link.contains("next"), "{link}");
+        assert_eq!(
+            owner_get(&state, &second_page).await["items"],
+            json!(["Level 2"])
+        );
+
+        let unknown = format!("{route}/No.Such");
+        let (status, body) = get_as(&state, &unknown, Some(&token(OWNER, "viewer"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "INVALID_PARAMETER");
+    }
+
+    // cesiumjs 1.148.1 IonAssetElementService.listPropertyValues
+    let route = format!("/v1/assets/{ion_id}/elements/properties/values");
+    let lengths = format!("{route}?propertyKey=Qto_WallBaseQuantities.Length&type=number&top=1");
+    let first = owner_get(&state, &lengths).await;
+    assert_eq!(
+        first["items"],
+        json!([{ "displayValue": "2500 mm", "value": 2500.0, "units": "mm" }])
+    );
+    let position = first["continuationToken"].as_str().unwrap();
+    let last = owner_get(&state, &format!("{lengths}&continuationToken={position}")).await;
+    assert_eq!(last["items"][0]["value"], 4000.0);
+    assert_eq!(last["continuationToken"], Value::Null);
+    let as_text = format!("{route}?propertyKey=Qto_WallBaseQuantities.Length&type=string");
+    assert_eq!(owner_get(&state, &as_text).await["items"], json!([]));
+    for query in [
+        "propertyKey=Spatial.Storey",
+        "type=string",
+        "propertyKey=Spatial.Storey&type=text",
+        "propertyKey=No.Such&type=string",
+        "propertyKey=Spatial.Storey&type=string&top=0",
+    ] {
+        let uri = format!("{route}?{query}");
+        let (status, body) = get_as(&state, &uri, Some(&token(OWNER, "viewer"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
 }
 
 #[tokio::test]
@@ -1133,6 +1220,9 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
         "elements/search?search=wall".to_string(),
         "elements/aggregate?groupBy=@storey".to_string(),
         "elements/properties".to_string(),
+        "elements/properties/Spatial.Storey".to_string(),
+        "elements/properties/values?propertyKey=Spatial.Storey&type=string".to_string(),
+        "ecef".to_string(),
         "elements/property-index".to_string(),
         "tree/children".to_string(),
         format!("tree/parents?elementId={}", encoded(OUTER_WALL)),
@@ -1589,4 +1679,136 @@ async fn an_editor_writes_a_property_into_the_ifc_and_the_store() {
     )
     .await;
     assert_eq!(stale["total"], 0);
+}
+
+async fn post_snap(
+    state: &Arc<AppState>,
+    uri: &str,
+    bearer: Option<&str>,
+    body: String,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method("POST").uri(uri);
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", format!("Bearer {bearer}"));
+    }
+    let response = router(Arc::clone(state))
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, json_body(&bytes))
+}
+
+fn ecef_of(point: &Value) -> [f64; 3] {
+    let number = |name: &str| point[name].as_f64().unwrap();
+    tiletopia_core::spatial::geodetic_to_ecef(
+        number("latitude").to_radians(),
+        number("longitude").to_radians(),
+        number("height"),
+    )
+}
+
+#[tokio::test]
+async fn a_snap_answers_the_edge_of_the_uploaded_wall_in_cesiumjs_shape() {
+    let state = test_state().await;
+    let (_, ion_id) = upload_and_tile(&state).await;
+    let owner = token(OWNER, "viewer");
+
+    let frame = owner_get(&state, &format!("/assets/{ion_id}/ecef")).await;
+    let rows: [[f64; 4]; 4] = serde_json::from_value(frame["ecefTransform"].clone()).unwrap();
+    assert_eq!(rows[3], [0.0, 0.0, 0.0, 1.0]);
+    let geographic = |[x, y, z]: [f64; 3]| {
+        let ecef = std::array::from_fn(|axis| {
+            let row = rows[axis];
+            row[0] * x + row[1] * y + row[2] * z + row[3]
+        });
+        let (latitude, longitude, height) = tiletopia_ingest::ifc_elements::ecef_to_geodetic(ecef);
+        json!({
+            "longitude": longitude.to_degrees(),
+            "latitude": latitude.to_degrees(),
+            "height": height,
+        })
+    };
+    let assert_at = |answered: &Value, local: [f64; 3]| {
+        let (answered, expected) = (ecef_of(answered), ecef_of(&geographic(local)));
+        for axis in 0..3 {
+            assert!(
+                (answered[axis] - expected[axis]).abs() < 1e-3,
+                "{answered:?} is not {expected:?}"
+            );
+        }
+    };
+
+    // the wall is 2 m along x, 1 m along y and 3 m high, with its middle on the origin
+    let near_top_front = [0.6, -0.5, 2.9];
+    let ask = |mode: i64, aperture: f64| {
+        json!({
+            "testPoint": geographic(near_top_front),
+            "snapMode": mode,
+            "snapAperture": aperture,
+        })
+        .to_string()
+    };
+    for uri in [
+        format!("/assets/{ion_id}/elements/uploadedwall/snap"),
+        format!("/v1/assets/{ion_id}/elements/uploadedwall/snap"),
+    ] {
+        let (status, edge) = post_snap(&state, &uri, Some(&owner), ask(1, 0.2)).await;
+        assert_eq!(status, StatusCode::OK, "{edge}");
+        assert_eq!(edge["status"], 0);
+        assert_eq!(
+            [&edge["heat"], &edge["geomType"], &edge["parentGeomType"]],
+            [2, 2, 4]
+        );
+        assert_at(&edge["snapPoint"], [0.6, -0.5, 3.0]);
+        assert_eq!(edge["hitPoint"], edge["snapPoint"]);
+        assert!((edge["normal"]["y"].as_f64().unwrap() + 1.0).abs() < 1e-6);
+        let mut ends = edge["curve"]["lineSegment"].as_array().unwrap().clone();
+        ends.sort_by(|left, right| {
+            let longitude = |point: &Value| point["longitude"].as_f64().unwrap();
+            longitude(left).total_cmp(&longitude(right))
+        });
+        assert_at(&ends[0], [-1.0, -0.5, 3.0]);
+        assert_at(&ends[1], [1.0, -0.5, 3.0]);
+
+        let (_, surface) = post_snap(&state, &uri, Some(&owner), ask(1, 0.05)).await;
+        assert_eq!(surface["geomType"], 5, "{surface}");
+        assert_eq!(surface["curve"], Value::Null);
+        assert_at(&surface["snapPoint"], near_top_front);
+
+        let (_, middle) = post_snap(&state, &uri, Some(&owner), ask(4, 0.2)).await;
+        assert_eq!(middle["heat"], 1, "{middle}");
+        assert_at(&middle["snapPoint"], [0.0, -0.5, 3.0]);
+
+        let far = json!({ "testPoint": geographic([50.0, 0.0, 0.0]), "snapAperture": 1.0 });
+        let (status, none) = post_snap(&state, &uri, Some(&owner), far.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(none["code"], "BadRequest");
+        let message = none["message"].as_str().unwrap();
+        assert!(message.contains("No snap possible"), "{message}");
+
+        let (status, empty) = post_snap(&state, &uri, Some(&owner), String::new()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(empty["message"], "Request body is required");
+    }
+
+    let of_element =
+        |element: &str| format!("/v1/assets/{ion_id}/elements/{}/snap", encoded(element));
+    let (status, body) = post_snap(&state, &of_element("nosuch"), Some(&owner), ask(1, 1.0)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "ELEMENT_NOT_FOUND");
+    let storey = of_element("uploadedstorey");
+    let (status, body) = post_snap(&state, &storey, Some(&owner), ask(1, 1.0)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let wall = of_element("uploadedwall");
+    let (status, _) = post_snap(&state, &wall, None, ask(1, 1.0)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let stranger = token("someone-else", "viewer");
+    let (status, body) = post_snap(&state, &wall, Some(&stranger), ask(1, 1.0)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "ResourceNotFound");
 }

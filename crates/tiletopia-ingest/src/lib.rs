@@ -17,6 +17,7 @@ pub mod ifc_reader;
 pub mod ifc_split;
 pub mod las_reader;
 pub mod mesh_section;
+pub mod mesh_snap;
 pub mod obj_reader;
 pub mod ply_reader;
 mod splat_compressed_ply_reader;

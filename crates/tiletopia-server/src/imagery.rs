@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use axum::{
     Extension, Router,
@@ -184,6 +185,18 @@ impl ImageryManifest {
 
 pub(crate) fn tile_template(id: Uuid) -> String {
     format!("/api/v1/assets/{id}/imagery/{{z}}/{{x}}/{{y}}.png")
+}
+
+async fn manifest_written_at(data_dir: &FilePath, id: Uuid) -> Result<Option<SystemTime>, String> {
+    let path = data_dir.join(id.to_string()).join(MANIFEST_FILE);
+    match tokio::fs::metadata(&path)
+        .await
+        .and_then(|manifest| manifest.modified())
+    {
+        Ok(written_at) => Ok(Some(written_at)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 pub(crate) async fn read_manifest(
@@ -2104,9 +2117,15 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
     })
 }
 
+struct OpenImageryLayer {
+    asset_id: Uuid,
+    manifest_written_at: SystemTime,
+    layer: Arc<ImageryLayer>,
+}
+
 #[derive(Default)]
 pub struct ImageryLayers {
-    open: Mutex<Vec<(Uuid, Arc<ImageryLayer>)>>,
+    open: Mutex<Vec<OpenImageryLayer>>,
 }
 
 impl ImageryLayers {
@@ -2114,13 +2133,13 @@ impl ImageryLayers {
         ImageryLayers::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<(Uuid, Arc<ImageryLayer>)>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<OpenImageryLayer>> {
         // poisoned lists still contain only whole Arcs
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn forget(&self, id: Uuid) {
-        self.lock().retain(|(open_id, _)| *open_id != id);
+        self.lock().retain(|open| open.asset_id != id);
     }
 
     async fn get_or_open(
@@ -2128,7 +2147,11 @@ impl ImageryLayers {
         id: Uuid,
         data_dir: &FilePath,
     ) -> Result<Option<Arc<ImageryLayer>>, String> {
-        if let Some(layer) = self.find(id) {
+        // read before the manifest, so a tiling published in between is opened by the next request
+        let Some(manifest_written_at) = manifest_written_at(data_dir, id).await? else {
+            return Ok(None);
+        };
+        if let Some(layer) = self.find(id, manifest_written_at) {
             return Ok(Some(layer));
         }
         let Some(manifest) = read_manifest(data_dir, id).await? else {
@@ -2139,23 +2162,28 @@ impl ImageryLayers {
             .await
             .expect("imagery layer task panicked")
             .map_err(|e| e.to_string())?;
+        if let Some(opened_meanwhile) = self.find(id, manifest_written_at) {
+            return Ok(Some(opened_meanwhile));
+        }
         let layer = Arc::new(layer);
         let mut open = self.lock();
-        if let Some((_, existing)) = open.iter().find(|(open_id, _)| *open_id == id) {
-            return Ok(Some(Arc::clone(existing)));
-        }
+        open.retain(|open| open.asset_id != id);
         if open.len() >= MAX_OPEN_LAYERS {
             open.remove(0);
         }
-        open.push((id, Arc::clone(&layer)));
+        open.push(OpenImageryLayer {
+            asset_id: id,
+            manifest_written_at,
+            layer: Arc::clone(&layer),
+        });
         Ok(Some(layer))
     }
 
-    fn find(&self, id: Uuid) -> Option<Arc<ImageryLayer>> {
+    fn find(&self, id: Uuid, manifest_written_at: SystemTime) -> Option<Arc<ImageryLayer>> {
         self.lock()
             .iter()
-            .find(|(open_id, _)| *open_id == id)
-            .map(|(_, layer)| Arc::clone(layer))
+            .find(|open| open.asset_id == id && open.manifest_written_at == manifest_written_at)
+            .map(|open| Arc::clone(&open.layer))
     }
 }
 

@@ -176,7 +176,7 @@ fn plane_cut(mesh: &MeshData, axis: usize, position: f64) -> PlaneCut {
 }
 
 // ifc-lite stores positions as f32, whose spacing stays under 0.1 mm within 1 km of a mesh's origin
-const WELD_DISTANCE_METRES: f64 = 1e-4;
+pub(crate) const WELD_DISTANCE_METRES: f64 = 1e-4;
 
 #[derive(Default)]
 struct WeldedPoints {
@@ -395,11 +395,11 @@ struct CutPlane {
     bitangent: [f64; 3],
 }
 
-fn dot(left: [f64; 3], right: [f64; 3]) -> f64 {
+pub(crate) fn dot(left: [f64; 3], right: [f64; 3]) -> f64 {
     left.iter().zip(right).map(|(one, other)| one * other).sum()
 }
 
-fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     [
         left[1] * right[2] - left[2] * right[1],
         left[2] * right[0] - left[0] * right[2],
@@ -407,11 +407,11 @@ fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn sub(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+pub(crate) fn sub(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| left[axis] - right[axis])
 }
 
-fn scale(vector: [f64; 3], factor: f64) -> [f64; 3] {
+pub(crate) fn scale(vector: [f64; 3], factor: f64) -> [f64; 3] {
     std::array::from_fn(|axis| vector[axis] * factor)
 }
 

@@ -1782,6 +1782,22 @@ async fn parent_path(state: &Arc<AppState>, ion_id: i64, element_id: &str) -> Ve
         .collect()
 }
 
+async fn snapped_longitude(state: &Arc<AppState>, ion_id: i64, center: &Value) -> f64 {
+    let mut far_west = center.clone();
+    far_west["longitude"] = json!(center["longitude"].as_f64().unwrap() - 1e-3);
+    let body = json!({ "testPoint": far_west, "snapMode": 2 });
+    let answer = send_json(
+        state,
+        "POST",
+        &format!("/v1/assets/{ion_id}/elements/{KEPT_WALL}/snap"),
+        OWNER,
+        &body,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.json());
+    answer.json()["snapPoint"]["longitude"].as_f64().unwrap()
+}
+
 #[tokio::test]
 async fn edits_move_delete_and_relate_elements_and_the_volume_reads_the_mesh() {
     let state = test_state().await;
@@ -1809,6 +1825,9 @@ async fn edits_move_delete_and_relate_elements_and_the_volume_reads_the_mesh() {
     let empty = owner_get(&state, &format!("/v1/assets/{ion_id}/element-edits")).await;
     assert_eq!(empty["edits"], json!([]));
 
+    let kept = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/{KEPT_WALL}")).await;
+    let above = &kept["location"]["center"];
+    let first_corner = snapped_longitude(&state, ion_id, above).await;
     let moved = post_edit(
         &state,
         ion_id,
@@ -1817,6 +1836,10 @@ async fn edits_move_delete_and_relate_elements_and_the_volume_reads_the_mesh() {
     .await;
     assert_eq!(moved.status, StatusCode::OK, "{}", moved.json());
     assert_eq!(moved.json()["drawn"], true);
+    let metres_east = (snapped_longitude(&state, ion_id, above).await - first_corner).to_radians()
+        * 6_378_137.0
+        * above["latitude"].as_f64().unwrap().to_radians().cos();
+    assert!((metres_east - 1.0).abs() < 0.01, "{metres_east}");
     let source = std::fs::read_to_string(&model.input_path).unwrap();
     assert!(
         source.contains("IFCCARTESIANPOINT((1.0,0.0,0.0))"),
