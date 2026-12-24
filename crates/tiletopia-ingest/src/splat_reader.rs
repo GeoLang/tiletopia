@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_core::splat_store::SplatCollector;
 use tiletopia_core::splat_tiler::tile_splats;
 use tiletopia_core::tiling_progress::TilingProgress;
 
@@ -59,6 +60,40 @@ pub fn bytes_held_by_tiling(path: &Path) -> u64 {
     }
 }
 
+struct CollectedCapture {
+    collector: SplatCollector,
+    axes: AxisDirections,
+}
+
+fn collect(
+    path: &Path,
+    maximum_splats: u64,
+    output_dir: &Path,
+    reading: &TilingProgress<'_>,
+) -> Result<CollectedCapture, IngestError> {
+    if lowercase_extension(path).as_deref() == Some("spz") {
+        let capture = splat_spz_reader::read(path, maximum_splats, output_dir, reading)?;
+        return Ok(CollectedCapture {
+            collector: capture.collector,
+            axes: capture.axes,
+        });
+    }
+    let mut reader = BufReader::new(File::open(path)?);
+    let header = splat_ply_reader::read_header(path, &mut reader)?;
+    let is_compressed = header
+        .element("vertex")
+        .is_some_and(splat_compressed_ply_reader::is_compressed_vertex);
+    let collector = if is_compressed {
+        splat_compressed_ply_reader::read(path, &header, maximum_splats, output_dir, reading)?
+    } else {
+        splat_ply_reader::read(path, &header, reader, maximum_splats, output_dir, reading)?
+    };
+    Ok(CollectedCapture {
+        collector,
+        axes: SPLAT_PLY_AXES,
+    })
+}
+
 pub fn tile(
     path: &Path,
     longitude: f64,
@@ -67,23 +102,8 @@ pub fn tile(
     output_dir: &Path,
     progress: &TilingProgress<'_>,
 ) -> Result<usize, IngestError> {
-    let reading = progress.part(0.0..0.3);
-    let (collector, axes) = if lowercase_extension(path).as_deref() == Some("spz") {
-        let capture = splat_spz_reader::read(path, maximum_splats, output_dir, &reading)?;
-        (capture.collector, capture.axes)
-    } else {
-        let mut reader = BufReader::new(File::open(path)?);
-        let header = splat_ply_reader::read_header(path, &mut reader)?;
-        let is_compressed = header
-            .element("vertex")
-            .is_some_and(splat_compressed_ply_reader::is_compressed_vertex);
-        let collector = if is_compressed {
-            splat_compressed_ply_reader::read(path, &header, maximum_splats, output_dir, &reading)?
-        } else {
-            splat_ply_reader::read(path, &header, reader, maximum_splats, output_dir, &reading)?
-        };
-        (collector, SPLAT_PLY_AXES)
-    };
+    let CollectedCapture { collector, axes } =
+        collect(path, maximum_splats, output_dir, &progress.part(0.0..0.3))?;
     let capture = collector.sort(&progress.part(0.3..0.5))?;
     let root_transform = root_transform(longitude, latitude, axes);
     Ok(tile_splats(
@@ -91,6 +111,34 @@ pub fn tile(
         output_dir,
         root_transform,
         &progress.part(0.5..1.0),
+    )?)
+}
+
+pub fn tile_splats_inside(
+    path: &Path,
+    longitude: f64,
+    latitude: f64,
+    maximum_splats: u64,
+    output_dir: &Path,
+    contains_ecef: impl Fn([f64; 3]) -> bool,
+) -> Result<usize, IngestError> {
+    let progress = TilingProgress::unreported();
+    let CollectedCapture { collector, axes } =
+        collect(path, maximum_splats, output_dir, &progress)?;
+    let to_ecef = root_transform(longitude, latitude, axes);
+    let kept = collector.retain(|[x, y, z]| {
+        contains_ecef([0, 1, 2].map(|row| {
+            to_ecef[row] * x + to_ecef[row + 4] * y + to_ecef[row + 8] * z + to_ecef[row + 12]
+        }))
+    })?;
+    if kept.is_empty() {
+        return Ok(0);
+    }
+    Ok(tile_splats(
+        &kept.sort(&progress)?,
+        output_dir,
+        to_ecef,
+        &progress,
     )?)
 }
 

@@ -425,6 +425,7 @@ async fn apply_assignments(
             );
             return Ok(());
         }
+        crate::archives::remove_files_without_rows(state).await;
     }
     if let Some(org_id) = identity.org_id
         && !state.db.join_org(user_id, org_id, OrgRole::Member).await?

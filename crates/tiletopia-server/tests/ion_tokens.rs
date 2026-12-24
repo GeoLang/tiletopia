@@ -213,6 +213,30 @@ async fn every_scope_opens_its_routes_and_no_others() {
             None,
         ),
         ("catalog:read", "GET", "/api/v1/catalog".into(), None),
+        ("archives:read", "GET", "/v1/archives".into(), None),
+        ("archives:read", "GET", format!("{asset}/archives"), None),
+        (
+            "archives:write",
+            "POST",
+            "/v1/archives".into(),
+            Some(json!({"assetIds": [ion_id], "type": "FULL", "format": "ZIP"})),
+        ),
+        (
+            "archives:write",
+            "POST",
+            format!("{asset}/archives"),
+            Some(json!({"format": "ZIP"})),
+        ),
+        ("exports:read", "GET", format!("{asset}/exports"), None),
+        (
+            "exports:write",
+            "POST",
+            format!("{asset}/exports"),
+            Some(json!({
+                "type": "S3", "bucket": "nobody-listens", "endpoint": "http://127.0.0.1:9",
+                "accessKey": "key", "secretAccessKey": "secret",
+            })),
+        ),
     ];
     let mut scopes: Vec<&str> = routes.iter().map(|(scope, ..)| *scope).collect();
     scopes.push("profile:read");
@@ -394,6 +418,234 @@ async fn asset_ids_limit_reads_lists_writes_and_tiles() {
     )
     .await;
     assert!(names(&read(&state, "/v1/assets", &lists_nothing).await).is_empty());
+}
+
+async fn finished_archive(state: &Arc<AppState>, login: &str, ion_id: i64) -> i64 {
+    let body = json!({ "assetIds": [ion_id], "type": "FULL", "format": "ZIP" });
+    let created = call(state, "POST", "/v1/archives", login, Some(body)).await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let archive_id = created.body["id"].as_i64().unwrap();
+    let uri = format!("/v1/archives/{archive_id}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let archive = read(state, &uri, login).await.body;
+        if archive["status"] == "COMPLETE" {
+            return archive_id;
+        }
+        assert!(
+            archive["status"] != "ERROR" && std::time::Instant::now() < deadline,
+            "{archive}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn asset_ids_limit_archives_and_exports() {
+    let state = test_state().await;
+    let editor = account(&state, UserRole::Editor).await;
+    let stranger = account(&state, UserRole::Editor).await;
+    let (_, named) = asset_of(&state, editor.id, "named").await;
+    let (_, other) = asset_of(&state, editor.id, "other").await;
+    let (_, foreign) = asset_of(&state, stranger.id, "foreign").await;
+    let of_named = finished_archive(&state, &editor.login, named).await;
+    let of_other = finished_archive(&state, &editor.login, other).await;
+    let of_both = finished_archive(&state, &editor.login, named).await;
+    sqlx::query("UPDATE ion_archives SET asset_ids = ? WHERE id = ?")
+        .bind(json!([named, other]).to_string())
+        .bind(of_both)
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+    let of_stranger = finished_archive(&state, &stranger.login, foreign).await;
+
+    let scopes = json!([
+        "archives:read",
+        "archives:write",
+        "exports:read",
+        "exports:write",
+        "assets:write"
+    ]);
+    let grant = json!({ "scopes": scopes, "assetIds": [named] });
+    let (_, limited) = made(&state, &editor.login, grant).await;
+    let (_, unlimited) = made(&state, &editor.login, json!({ "scopes": scopes })).await;
+
+    let listed = read(&state, "/v1/archives", &limited).await;
+    let ids: Vec<i64> = listed.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|archive| archive["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [of_named]);
+    for (token, archive_id, status) in [
+        (&limited, of_named, StatusCode::OK),
+        (&limited, of_other, StatusCode::NOT_FOUND),
+        (&limited, of_both, StatusCode::NOT_FOUND),
+        (&limited, of_stranger, StatusCode::NOT_FOUND),
+        (&unlimited, of_other, StatusCode::OK),
+        (&unlimited, of_stranger, StatusCode::NOT_FOUND),
+        (&stranger.login, of_named, StatusCode::NOT_FOUND),
+    ] {
+        for uri in [
+            format!("/v1/archives/{archive_id}"),
+            format!("/v1/archives/{archive_id}/download"),
+        ] {
+            assert_eq!(read(&state, &uri, token).await.status, status, "{uri}");
+        }
+    }
+    for archive_id in [of_other, of_both, of_stranger] {
+        let uri = format!("/v1/archives/{archive_id}");
+        let deleted = call(&state, "DELETE", &uri, &limited, None).await;
+        assert_eq!(deleted.status, StatusCode::NOT_FOUND);
+    }
+
+    let archive_of = |ion_id: i64| json!({ "assetIds": [ion_id], "type": "FULL", "format": "ZIP" });
+    let export = json!({
+        "type": "S3", "bucket": "nobody-listens", "endpoint": "http://127.0.0.1:9",
+        "accessKey": "key", "secretAccessKey": "secret",
+    });
+    for (ion_id, status) in [
+        (named, StatusCode::OK),
+        (other, StatusCode::NOT_FOUND),
+        (foreign, StatusCode::NOT_FOUND),
+    ] {
+        for (uri, body) in [
+            ("/v1/archives".to_string(), archive_of(ion_id)),
+            (
+                format!("/v1/assets/{ion_id}/archives"),
+                json!({ "format": "ZIP" }),
+            ),
+            (format!("/v1/assets/{ion_id}/exports"), export.clone()),
+        ] {
+            let created = call(&state, "POST", &uri, &limited, Some(body)).await;
+            assert_eq!(created.status, status, "{uri} {ion_id}: {}", created.body);
+        }
+        let exports = read(&state, &format!("/v1/assets/{ion_id}/exports"), &limited).await;
+        assert_eq!(exports.status, status);
+    }
+
+    let import = json!({
+        "name": "n", "type": "3DTILES", "options": { "sourceType": "POINT_CLOUD" },
+        "from": {
+            "type": "S3", "bucket": "nobody-listens", "endpoint": "http://127.0.0.1:9",
+            "credentials": { "accessKey": "key", "secretAccessKey": "secret" }, "keys": ["a.las"],
+        },
+    });
+    for (uri, body) in [
+        ("/v1/assets", import),
+        ("/v1/assets/clipping-polygon", json!({ "assetId": named })),
+    ] {
+        let refused = call(&state, "POST", uri, &limited, Some(body)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn archives_need_their_scope_and_never_read_a_token_from_the_query() {
+    let state = test_state().await;
+    let editor = account(&state, UserRole::Editor).await;
+    let (_, ion_id) = asset_of(&state, editor.id, "house").await;
+    let archive_id = finished_archive(&state, &editor.login, ion_id).await;
+    let archive = format!("/v1/archives/{archive_id}");
+    let of_asset = format!("/v1/assets/{ion_id}/archives/{archive_id}");
+    let reads = [
+        archive.clone(),
+        format!("{archive}/download"),
+        of_asset.clone(),
+        format!("{of_asset}/download"),
+    ];
+    let mut tokens = std::collections::HashMap::new();
+    for scope in [
+        "archives:read",
+        "archives:write",
+        "assets:read",
+        "assets:write",
+    ] {
+        let (_, token) = made(&state, &editor.login, json!({ "scopes": [scope] })).await;
+        for uri in &reads {
+            let expected = match scope {
+                "archives:read" => StatusCode::OK,
+                _ => StatusCode::FORBIDDEN,
+            };
+            assert_eq!(
+                read(&state, uri, &token).await.status,
+                expected,
+                "{scope} {uri}"
+            );
+        }
+        tokens.insert(scope, token);
+    }
+    for scope in ["archives:read", "assets:write"] {
+        for (method, uri) in [
+            ("PATCH", &archive),
+            ("DELETE", &archive),
+            ("DELETE", &of_asset),
+        ] {
+            let body = (method == "PATCH").then(|| json!({ "name": "renamed" }));
+            let refused = call(&state, method, uri, &tokens[scope], body).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::FORBIDDEN,
+                "{scope} {method} {uri}"
+            );
+        }
+    }
+
+    let in_query = format!(
+        "{archive}/download?access_token={}",
+        tokens["archives:read"]
+    );
+    let refused = send(
+        &state,
+        Call {
+            method: "GET",
+            uri: &in_query,
+            bearer: None,
+            referer: None,
+            body: None,
+        },
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+    let deleted = call(&state, "DELETE", &of_asset, &tokens["archives:write"], None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(&state, &archive, &editor.login).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn archives_go_with_the_account_that_made_them() {
+    let state = test_state().await;
+    let editor = account(&state, UserRole::Editor).await;
+    let stranger = account(&state, UserRole::Editor).await;
+    let admin = account(&state, UserRole::Admin).await;
+    let (_, ion_id) = asset_of(&state, editor.id, "house").await;
+    let (_, foreign) = asset_of(&state, stranger.id, "barn").await;
+    let deleted = finished_archive(&state, &editor.login, ion_id).await;
+    let kept = finished_archive(&state, &stranger.login, foreign).await;
+    let directory = |archive_id: i64| state.data_dir.join(format!("ion_archives/{archive_id}"));
+    assert!(directory(deleted).exists());
+
+    let removed = call(
+        &state,
+        "DELETE",
+        &format!("/api/v1/admin/users/{}", editor.id),
+        &admin.login,
+        None,
+    )
+    .await;
+
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert!(!directory(deleted).exists());
+    assert!(directory(kept).exists());
+    let listed = read(&state, "/v1/archives", &admin.login).await;
+    let items = listed.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], kept);
 }
 
 #[tokio::test]

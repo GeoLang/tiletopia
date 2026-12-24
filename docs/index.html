@@ -166,7 +166,8 @@
 <tr><td>Accounts</td><td>Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML</td><td>Teams with owners and members. SAML when self-hosted</td></tr>
 <tr><td>Stories</td><td>Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor</td><td>Stories</td></tr>
 <tr><td>Access tokens</td><td>Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once</td><td>Scopes, chosen assets and allowed URLs, managed through the token API</td></tr>
-<tr><td>Copies of an asset</td><td>Zip of the 3D Tiles, or of an offline viewer</td><td>Zip archive, or export to your S3 bucket</td></tr>
+<tr><td>Copies of an asset</td><td>Zip archive, export to an S3 bucket, or a zip with an offline viewer. Clips by rectangle or polygon, as 3D Tiles or GLB. Splats clip to 3D Tiles only, global buildings do not clip</td><td>Zip archive, export to your S3 bucket or Azure storage, clips by rectangle as 3D Tiles or GLB</td></tr>
+<tr><td>Uploads from cloud storage</td><td>Amazon S3 and other S3 services</td><td>Amazon S3, Azure and Sketchfab</td></tr>
 <tr><td>MCP server</td><td>At <code>/mcp</code> with 23 tools, with a login or an access token. No OAuth sign-in</td><td>Hosted, since 2026-10-12, with OAuth sign-in</td></tr>
 <tr><td>Self-hosting</td><td>AGPL-3.0 binary or Docker image</td><td>Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team</td></tr>
 <tr><td>Presence, cursors, chat</td><td>WebSocket relay</td><td>Not found in Ion's docs</td></tr>

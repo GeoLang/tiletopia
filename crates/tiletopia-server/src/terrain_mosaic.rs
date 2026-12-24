@@ -280,6 +280,85 @@ fn read_outlines(
     Ok(outlines)
 }
 
+pub(crate) struct MergedDems {
+    outlines: Vec<DemOutline>,
+    fallback_source_epsg: Option<u32>,
+    max_samples: u64,
+    finest_spacing_degrees: [f64; 2],
+}
+
+impl MergedDems {
+    pub(crate) fn open(
+        paths: &[PathBuf],
+        upload_crs: Option<&str>,
+        max_bytes_held: u64,
+    ) -> Result<Self, AssetFailure> {
+        let fallback_source_epsg = dem_upload_epsg(upload_crs)?;
+        let max_samples = max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE;
+        let mut finest_spacing_degrees = [f64::INFINITY; 2];
+        let mut outlines = Vec::with_capacity(paths.len());
+        for path in paths {
+            let dem = PlacedDem::read(path, fallback_source_epsg, max_samples)?;
+            let [west, south, east, north] = dem.bounds_degrees;
+            let spacing = [
+                (east - west) / (dem.width() - 1) as f64,
+                (north - south) / (dem.height() - 1) as f64,
+            ];
+            for axis in 0..2 {
+                finest_spacing_degrees[axis] = finest_spacing_degrees[axis].min(spacing[axis]);
+            }
+            outlines.push(DemOutline {
+                path: path.clone(),
+                bounds: dem.bounds_degrees,
+                spacing: sample_spacing_degrees(dem.bounds_degrees, dem.width(), dem.height()),
+            });
+        }
+        Ok(Self {
+            outlines,
+            fallback_source_epsg,
+            max_samples,
+            finest_spacing_degrees,
+        })
+    }
+
+    pub(crate) fn finest_spacing_degrees(&self) -> [f64; 2] {
+        self.finest_spacing_degrees
+    }
+
+    pub(crate) fn elevations(
+        &self,
+        longitudes_and_latitudes: &[[f64; 2]],
+    ) -> Result<Vec<Option<f64>>, AssetFailure> {
+        let mut samples = vec![MergedSample::UNCOVERED; longitudes_and_latitudes.len()];
+        for outline in &self.outlines {
+            let [west, south, east, north] = outline.reached_bounds();
+            let is_reached = longitudes_and_latitudes
+                .iter()
+                .any(|[longitude, latitude]| {
+                    (west..=east).contains(longitude) && (south..=north).contains(latitude)
+                });
+            if !is_reached {
+                continue;
+            }
+            let dem = PlacedDem::read(&outline.path, self.fallback_source_epsg, self.max_samples)?;
+            for (sample, [longitude, latitude]) in samples.iter_mut().zip(longitudes_and_latitudes)
+            {
+                if let Some(found) = dem.sample(*longitude, *latitude) {
+                    sample.add(&found, outline.spacing as f32);
+                }
+            }
+        }
+        Ok(samples
+            .iter()
+            .map(|sample| {
+                sample
+                    .covers_its_ground()
+                    .then_some(f64::from(sample.elevation))
+            })
+            .collect())
+    }
+}
+
 fn add_file_to_tile(
     samples: &mut [MergedSample],
     coord: &TerrainTileCoord,

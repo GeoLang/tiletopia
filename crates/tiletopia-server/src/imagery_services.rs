@@ -64,11 +64,11 @@ fn xml_response(content_type: &str, body: String) -> Response {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct TileLimits {
-    min_row: u32,
-    max_row: u32,
-    min_col: u32,
-    max_col: u32,
+pub(crate) struct TileLimits {
+    pub(crate) min_row: u32,
+    pub(crate) max_row: u32,
+    pub(crate) min_col: u32,
+    pub(crate) max_col: u32,
 }
 
 impl TileLimits {
@@ -77,7 +77,7 @@ impl TileLimits {
     }
 }
 
-fn tile_limits(footprint: &Bbox, z: u8) -> TileLimits {
+pub(crate) fn tile_limits(footprint: &Bbox, z: u8) -> TileLimits {
     let tiles = 1u32 << z;
     let tile_side = 2.0 * WEB_MERCATOR_EXTENT / f64::from(tiles);
     let last = f64::from(tiles - 1);
@@ -437,25 +437,25 @@ async fn tms_tile_map(
     Path(id): Path<Uuid>,
 ) -> Result<Response, Refusal> {
     let (asset, manifest) = imagery_asset(&state, id).await?;
+    let tms_url = format!("{}/tms", imagery_url(&state.ion_base_url, id));
     Ok(xml_response(
         "text/xml",
-        tile_map_document(&state.ion_base_url, &link_key, id, &asset.name, &manifest),
+        tile_map_document(&asset.name, &manifest, |z| {
+            link_key.tms_tile_set_url(&tms_url, z)
+        }),
     ))
 }
 
-fn tile_map_document(
-    ion_base_url: &str,
-    link_key: &LinkKey,
-    id: Uuid,
+pub(crate) fn tile_map_document(
     name: &str,
     manifest: &ImageryManifest,
+    tile_set_href: impl Fn(u8) -> String,
 ) -> String {
     let title = escape(name);
-    let tms_url = format!("{}/tms", imagery_url(ion_base_url, id));
     let footprint = manifest.mercator_footprint();
     let tile_sets: String = (0..=manifest.max_zoom)
         .map(|z| {
-            let href = link_key.tms_tile_set_url(&tms_url, z);
+            let href = tile_set_href(z);
             format!(
                 r#"    <TileSet href="{href}" units-per-pixel="{}" order="{z}"/>
 "#,

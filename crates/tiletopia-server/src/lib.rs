@@ -9,7 +9,11 @@ pub mod allowed_urls;
 pub mod analysis;
 pub mod analysis_tiles;
 pub mod api_keys;
+pub mod archives;
+mod asset_clip;
+pub mod asset_exports;
 mod asset_failure;
+mod asset_files;
 pub(crate) mod asset_listing;
 pub mod asset_tiles;
 pub mod audit;
@@ -19,6 +23,8 @@ pub(crate) mod bcf_xml;
 pub mod catalog;
 pub mod change_reports;
 pub mod cicd;
+mod clip_area;
+pub mod clipping_polygon;
 pub mod cog;
 pub(crate) mod crs_search;
 pub mod czml;
@@ -32,6 +38,7 @@ pub mod elements;
 pub mod elevation;
 pub mod export;
 mod external_tiler;
+mod footprint;
 pub mod geoprocessing;
 pub mod geostatistics;
 pub mod global_terrain;
@@ -68,6 +75,8 @@ mod raster_files;
 pub mod realtime;
 pub(crate) mod request_limits;
 pub mod rfc3339;
+pub mod s3_client;
+mod s3_import;
 pub mod scheduler;
 pub(crate) mod scratch_files;
 mod section;
@@ -122,6 +131,7 @@ pub struct AppState {
     /// [`tiletopia_terrain::dem_cache::srtm_base_url_from_env`].
     pub srtm_base_url: String,
     pub ion_base_url: String,
+    pub s3_private_hosts: platform_webhook::PrivateHosts,
     pub staged_upload_ledgers: ion_s3_endpoint::StagedLedgers,
     pub job_queue: Arc<job_queue::JobQueue>,
     pub realtime: realtime::RealtimeState,
@@ -438,6 +448,9 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())
+        .merge(archives::archive_routes())
+        .merge(asset_exports::asset_export_routes())
+        .merge(clipping_polygon::clipping_polygon_routes())
         .merge(elements::element_routes())
         .merge(bcf::bcf_routes())
         .merge(change_reports::change_report_routes())

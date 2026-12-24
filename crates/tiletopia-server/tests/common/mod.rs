@@ -426,6 +426,7 @@ async fn build_state_with_account_limits(
         // fixture or gets an explicit gap, never the network
         srtm_base_url: String::new(),
         ion_base_url: TEST_ION_BASE_URL.to_string(),
+        s3_private_hosts: platform_webhook::PrivateHosts::AllowedForTestReceiver,
         staged_upload_ledgers: Default::default(),
         job_queue,
         realtime: tiletopia_server::realtime::RealtimeState::new(),

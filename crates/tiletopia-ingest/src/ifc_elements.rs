@@ -155,7 +155,7 @@ impl ExtractedElement {
     }
 }
 
-fn ecef_to_geodetic(ecef: [f64; 3]) -> (f64, f64, f64) {
+pub fn ecef_to_geodetic(ecef: [f64; 3]) -> (f64, f64, f64) {
     let [x, y, z] = ecef;
     let eccentricity_squared = 2.0 * WGS84_F - WGS84_F * WGS84_F;
     let semi_minor = WGS84_A * (1.0 - WGS84_F);

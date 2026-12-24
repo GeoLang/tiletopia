@@ -314,6 +314,34 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
             AnyOf(&[Scope::AssetsWrite])
         }
 
+        ["v1", "assets", "clipping-polygon"] if *method == Method::POST => {
+            AnyOf(&[Scope::AssetsWrite])
+        }
+
+        ["v1", "archives"]
+        | ["v1", "archives", _]
+        | ["v1", "archives", _, "download"]
+        | ["v1", "assets", _, "archives"]
+        | ["v1", "assets", _, "archives", _]
+        | ["v1", "assets", _, "archives", _, "download"]
+            if read_only =>
+        {
+            AnyOf(&[Scope::ArchivesRead])
+        }
+        ["v1", "archives"] | ["v1", "assets", _, "archives"] if *method == Method::POST => {
+            AnyOf(&[Scope::ArchivesWrite])
+        }
+        ["v1", "archives", _] if matches!(*method, Method::PATCH | Method::DELETE) => {
+            AnyOf(&[Scope::ArchivesWrite])
+        }
+        ["v1", "assets", _, "archives", _] if *method == Method::DELETE => {
+            AnyOf(&[Scope::ArchivesWrite])
+        }
+        ["v1", "assets", _, "exports"] | ["v1", "assets", _, "exports", _] if read_only => {
+            AnyOf(&[Scope::ExportsRead])
+        }
+        ["v1", "assets", _, "exports"] if *method == Method::POST => AnyOf(&[Scope::ExportsWrite]),
+
         ["v1", "labels"] if read_only => AnyOf(&[Scope::LabelsRead]),
         ["v1", "labels"] if *method == Method::POST => AnyOf(&[Scope::LabelsWrite]),
         ["v1", "labels", _] if matches!(*method, Method::PATCH | Method::DELETE) => {

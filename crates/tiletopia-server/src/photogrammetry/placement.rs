@@ -79,7 +79,7 @@ fn local_center(meshes: &[MeshData]) -> [f64; 3] {
     [0, 1, 2].map(|axis| (low[axis] + high[axis]) / 2.0)
 }
 
-fn to_east_north_up(frame: &[f64; 16], ecef: [f64; 3]) -> [f64; 3] {
+pub(crate) fn to_east_north_up(frame: &[f64; 16], ecef: [f64; 3]) -> [f64; 3] {
     let offset = [
         ecef[0] - frame[12],
         ecef[1] - frame[13],

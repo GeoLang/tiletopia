@@ -194,6 +194,7 @@ pub async fn set_user_org(
             .db
             .leave_org(id, current, AssetSuccessor::InstanceAdmin(&caller))
             .await?;
+        crate::archives::remove_files_without_rows(&state).await;
     }
     if let Some(org_id) = req.org_id {
         let changed = if user.org_id == Some(org_id) {
@@ -226,5 +227,6 @@ pub async fn delete_user(
         ));
     }
     state.db.delete_user(id, &caller).await?;
+    crate::archives::remove_files_without_rows(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use tiletopia_ingest::{IngestError, PointsForExport};
 
+use crate::asset_files::{AssetFile, files_below, zip_files};
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::job_queue::{MERGED_FILES_LIST, main_files, point_cloud_upload_epsg};
-use crate::offline_export::copy_tileset;
+use crate::offline_export::tileset_files;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
-use crate::upload::slash_separated;
+use crate::tiling_output::linked_files;
 
 /// Export format options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -307,7 +308,7 @@ impl ExportEngine {
             }
             ExportFormat::TerrainBundle => {
                 let path = output_dir.join("terrain.zip");
-                write_terrain_bundle(&path, data_dir, job.asset_id)?;
+                write_terrain_bundle(&path, output_dir, data_dir, job.asset_id)?;
                 path
             }
             ExportFormat::OfflineViewer => {
@@ -507,6 +508,7 @@ fn write_las(path: &std::path::Path, cloud: &PointsForExport) -> Result<(), Stri
 
 fn write_terrain_bundle(
     path: &std::path::Path,
+    output_dir: &std::path::Path,
     data_dir: &std::path::Path,
     asset_id: Uuid,
 ) -> Result<(), String> {
@@ -517,7 +519,7 @@ fn write_terrain_bundle(
              tiled. GET /api/v1/assets/{asset_id}/jobs reports the tiling job"
         ));
     }
-    zip_tree(&bundle_dir, path)
+    zip_linked_files(|| files_below(&bundle_dir), output_dir, path)
 }
 
 fn tiled_asset_dir(
@@ -541,10 +543,7 @@ fn write_tileset_zip(
     asset_id: Uuid,
 ) -> Result<(), String> {
     let asset_dir = tiled_asset_dir(data_dir, asset_id)?;
-    let staging = output_dir.join("tileset");
-    copy_tileset(&asset_dir, &staging).map_err(|e| format!("Write error: {e}"))?;
-    zip_tree(&staging, path)?;
-    std::fs::remove_dir_all(&staging).map_err(|e| format!("Write error: {e}"))
+    zip_linked_files(|| tileset_files(&asset_dir), output_dir, path)
 }
 
 /// Zip an offline viewer bundle: the asset's tiles, a CesiumJS page over them,
@@ -575,32 +574,20 @@ fn write_offline_viewer(
     Ok(())
 }
 
-/// Zip every file under `dir`, named relative to it.
+fn zip_linked_files(
+    list: impl FnOnce() -> std::io::Result<Vec<AssetFile>>,
+    output_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let links = output_dir.join("tiles");
+    let files = linked_files(list, &links).map_err(|e| format!("Read error: {e}"))?;
+    zip_files(&files, path, |_| Ok(()))?;
+    std::fs::remove_dir_all(&links).map_err(|e| format!("Write error: {e}"))
+}
+
 fn zip_tree(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("Write error: {e}"))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-
-    let read_failed = |e: std::io::Error| format!("Read error: {e}");
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in std::fs::read_dir(&current).map_err(read_failed)? {
-            let entry_path = entry.map_err(read_failed)?.path();
-            if entry_path.is_dir() {
-                pending.push(entry_path);
-                continue;
-            }
-            // zip entry names are '/'-separated whatever the host uses
-            let name = slash_separated(entry_path.strip_prefix(dir).map_err(|e| e.to_string())?);
-            zip.start_file(name, opts).map_err(|e| e.to_string())?;
-            let mut source = std::fs::File::open(&entry_path).map_err(read_failed)?;
-            std::io::copy(&mut source, &mut zip).map_err(read_failed)?;
-        }
-    }
-
-    zip.finish().map_err(|e| e.to_string())?;
-    Ok(())
+    let files = files_below(dir).map_err(|e| format!("Read error: {e}"))?;
+    zip_files(&files, path, |_| Ok(()))
 }
 
 #[cfg(test)]

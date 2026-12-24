@@ -968,6 +968,26 @@ async fn an_organization_invites_removes_and_keeps_its_assets() {
     .await;
     assert_eq!(by_member.status, StatusCode::FORBIDDEN);
 
+    let mut archived = Vec::new();
+    for asset in [before_joining, as_member] {
+        let ion_id = state
+            .db
+            .get_asset_with_ion_id(asset)
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        let row: i64 = sqlx::query_scalar(
+            "INSERT INTO ion_archives (owner_id, name, asset_ids, format, status, date_added)
+             VALUES (?, 'copy', ?, 'ZIP', 'COMPLETE', '2026-01-01T00:00:00Z') RETURNING id",
+        )
+        .bind(mia.id.to_string())
+        .bind(format!("[{ion_id}]"))
+        .fetch_one(&state.db.pool)
+        .await
+        .unwrap();
+        archived.push(row);
+    }
     let expel = format!("{members}/{}", mia.id);
     let removed = call(
         &state,
@@ -979,6 +999,9 @@ async fn an_organization_invites_removes_and_keeps_its_assets() {
     .await;
     assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
     assert_eq!(removed.body["transferred_assets"], 1);
+    let copies = get(&state, "/v1/archives", &mia.token).await;
+    assert_eq!(copies.body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(copies.body["items"][0]["id"], archived[0]);
     assert!(sees_asset(&state, &olga, as_member).await);
     assert!(!sees_asset(&state, &mia, as_member).await);
     assert!(sees_asset(&state, &mia, before_joining).await);

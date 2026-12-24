@@ -271,6 +271,7 @@ pub async fn delete_asset(
     data_dir: &Path,
     asset_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    crate::archives::delete_archives_of_asset(db, data_dir, asset_id).await?;
     let deleted = db.delete_asset(asset_id).await?;
     for report_id in deleted.change_report_ids {
         if let Err(reason) = change_reports::remove_report_file(data_dir, report_id).await {
@@ -364,5 +365,7 @@ pub async fn recover_after_restart(db: &Database, data_dir: &Path) -> Result<u64
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("clearing the scratch files failed: {error}")),
     }
+    crate::archives::recover_after_restart(db, data_dir).await?;
+    crate::asset_exports::fail_interrupted_exports(db).await?;
     change_reports::fail_interrupted_reports(db).await
 }

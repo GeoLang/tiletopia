@@ -26,6 +26,7 @@ pub(crate) const DOCUMENT_DIRECTORY: &str = "data";
 const KML_DOCUMENT: &str = "doc.kml";
 const KMZ_DOCUMENT: &str = "doc.kmz";
 const GEOJSON_DOCUMENT: &str = "doc.geojson";
+pub(crate) const CLIPPING_POLYGON_DOCUMENT: &str = "clipping-polygon.geojson";
 
 pub fn hosted_document_routes() -> Router<Arc<AppState>> {
     Router::new().route("/api/v1/assets/{id}/documents/{*path}", get(get_document))
@@ -43,7 +44,7 @@ pub(crate) fn document_path(
     let directory = data_dir.join(asset_id.to_string()).join(DOCUMENT_DIRECTORY);
     let names: &[&str] = match asset_type {
         AssetType::Kml => &[KML_DOCUMENT, KMZ_DOCUMENT],
-        AssetType::Geojson => &[GEOJSON_DOCUMENT],
+        AssetType::Geojson => &[GEOJSON_DOCUMENT, CLIPPING_POLYGON_DOCUMENT],
         _ => &[],
     };
     names

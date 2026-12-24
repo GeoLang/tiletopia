@@ -43,6 +43,15 @@ impl PointCloud {
         &self.points
     }
 
+    pub fn retain(&mut self, mut keeps: impl FnMut([f64; 3]) -> bool) {
+        let origin = self.origin;
+        self.points.retain(|point| {
+            keeps(std::array::from_fn(|axis| {
+                origin[axis] + f64::from(point.offset[axis])
+            }))
+        });
+    }
+
     pub fn position(&self, point: &CloudPoint) -> [f64; 3] {
         std::array::from_fn(|axis| self.origin[axis] + f64::from(point.offset[axis]))
     }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::archives;
 use crate::audit::AuditedResource;
 use crate::db::Database;
 use crate::link_tokens;
@@ -277,7 +278,10 @@ async fn remove_member(
         None => AssetSuccessor::InstanceAdmin(&caller_subject),
     };
     match state.db.leave_org(user_id, id, successor).await? {
-        LeaveOutcome::Left { transferred_assets } => Ok(Json(Removal { transferred_assets })),
+        LeaveOutcome::Left { transferred_assets } => {
+            archives::remove_files_without_rows(&state).await;
+            Ok(Json(Removal { transferred_assets }))
+        }
         LeaveOutcome::NotAMember => Err(StatusCode::NOT_FOUND.into()),
         LeaveOutcome::NoSuccessor if query.transfer_to.is_some() => Err(refused(
             StatusCode::CONFLICT,
@@ -442,6 +446,10 @@ async fn accept_invitation(
     }))
 }
 
+const END_EXPORTS: &str = "UPDATE asset_exports SET status = 'ERROR',
+    error = 'the account that started this export no longer has access'
+    WHERE created_by = ?1 AND status IN ('QUEUED', 'IN_PROGRESS')";
+
 async fn transfer_and_leave(
     connection: &mut SqliteConnection,
     user_id: Uuid,
@@ -458,6 +466,21 @@ async fn transfer_and_leave(
     .bind(org_id.to_string())
     .execute(&mut *connection)
     .await?;
+    let org_assets = "FROM assets WHERE owner_id = ?1 AND org_id = ?2";
+    for statement in [
+        format!(
+            "DELETE FROM ion_archives WHERE owner_id = ?1 AND EXISTS (SELECT 1
+             FROM json_each(ion_archives.asset_ids) AS member
+             WHERE member.value IN (SELECT ion_id {org_assets}))"
+        ),
+        format!("{END_EXPORTS} AND asset_id IN (SELECT id {org_assets})"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(user_id.to_string())
+            .bind(org_id.to_string())
+            .execute(&mut *connection)
+            .await?;
+    }
     let mut transferred = 0;
     for statement in [
         "UPDATE assets SET owner_id = ? WHERE owner_id = ? AND org_id = ?",
@@ -497,6 +520,7 @@ pub(crate) async fn end_credentials_of(
         "DELETE FROM org_invitations WHERE created_by = ?",
         "DELETE FROM sessions WHERE user_id = ?",
         "DELETE FROM password_links WHERE user_id = ?",
+        END_EXPORTS,
     ] {
         sqlx::query(statement)
             .bind(user_id.to_string())
@@ -834,6 +858,7 @@ impl Database {
         }
         end_credentials_of(&mut transaction, user_id).await?;
         for statement in [
+            "DELETE FROM ion_archives WHERE owner_id = ?",
             "DELETE FROM login_failures WHERE user_id = ?",
             "DELETE FROM sso_identities WHERE user_id = ?",
             "INSERT INTO deleted_accounts (user_id) SELECT id FROM users WHERE id = ?",

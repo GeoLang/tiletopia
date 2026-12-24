@@ -592,6 +592,48 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         action: AuditAction::Create,
         resource_type: "ids_check",
     },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/archives",
+        action: AuditAction::Create,
+        resource_type: "archive",
+    },
+    AuditedRoute {
+        method: "PATCH",
+        template: "/v1/archives/{id}",
+        action: AuditAction::Update,
+        resource_type: "archive",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/archives/{id}",
+        action: AuditAction::Delete,
+        resource_type: "archive",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/assets/{id}/archives",
+        action: AuditAction::Create,
+        resource_type: "archive",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/archives/{archive_id}",
+        action: AuditAction::Delete,
+        resource_type: "archive",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/assets/{id}/exports",
+        action: AuditAction::Export,
+        resource_type: "export",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/assets/clipping-polygon",
+        action: AuditAction::Create,
+        resource_type: "asset",
+    },
 ];
 
 /// The audited routes whose path names no id: they act on whoever is calling, so

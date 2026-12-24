@@ -12,7 +12,9 @@
 use std::path::{Path, PathBuf};
 use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
 
+use crate::asset_files::{AssetFile, files_below};
 use crate::job_queue::IFC_PIECE_DIRECTORY;
+use crate::tiling_output::linked_files;
 
 /// The CesiumJS build the viewer page falls back to when the bundle carries no
 /// copy of the library.
@@ -68,7 +70,7 @@ pub fn export_offline_viewer(
     std::fs::create_dir_all(output_dir)?;
     let tiles_dir = output_dir.join("tiles");
     std::fs::create_dir_all(&tiles_dir)?;
-    copy_tileset(tileset_dir, &tiles_dir)?;
+    linked_files(|| tileset_files(tileset_dir), &tiles_dir)?;
 
     let carries_cesium = match &config.cesium_build_dir {
         Some(build) if build.is_dir() => {
@@ -182,18 +184,24 @@ if (typeof Cesium === 'undefined') {{
     )
 }
 
-/// Copy a tileset, leaving behind the things an asset directory keeps beside it.
-pub(crate) fn copy_tileset(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for name in TILESET_ENTRIES {
-        let source = src.join(name);
-        if source.is_dir() {
-            copy_dir_recursive(&source, &dst.join(name))?;
-        } else if source.is_file() {
-            std::fs::copy(&source, dst.join(name))?;
+pub(crate) fn tileset_files(asset_dir: &Path) -> std::io::Result<Vec<AssetFile>> {
+    let mut files = Vec::new();
+    for entry in TILESET_ENTRIES {
+        let path = asset_dir.join(entry);
+        if path.is_dir() {
+            files.extend(files_below(&path)?.into_iter().map(|file| AssetFile {
+                name: format!("{entry}/{}", file.name),
+                ..file
+            }));
+        } else if path.is_file() {
+            files.push(AssetFile {
+                name: entry.to_string(),
+                bytes: std::fs::metadata(&path)?.len(),
+                path,
+            });
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

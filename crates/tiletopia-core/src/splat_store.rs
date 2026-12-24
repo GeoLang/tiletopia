@@ -57,6 +57,7 @@ pub struct SplatCollector {
 }
 
 const COLLECTED_FILE: &str = "collected";
+const KEPT_FILE: &str = "kept";
 const RUNS_FILE: &str = "runs";
 const SORTED_FILE: &str = "sorted";
 
@@ -89,6 +90,47 @@ impl SplatCollector {
         self.record.clear();
         splat.write_to(self.shape.degree, &mut self.record);
         self.collected.write_all(&self.record)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shape.count == 0
+    }
+
+    pub fn retain(self, keeps: impl Fn([f64; 3]) -> bool) -> io::Result<Self> {
+        let Self {
+            directory,
+            shape,
+            collected,
+            mut record,
+        } = self;
+        let mut collected = collected.into_inner().map_err(|error| error.into_error())?;
+        collected.rewind()?;
+        let mut reader = BufReader::with_capacity(RUN_BUFFER_BYTES, collected);
+        let mut kept = Self {
+            collected: BufWriter::new(directory.create(KEPT_FILE)?),
+            directory,
+            shape: CaptureShape {
+                bounds: Aabb::empty(),
+                count: 0,
+                ..shape
+            },
+            record: Vec::new(),
+        };
+        record.resize(record_bytes(shape.degree), 0);
+        for _ in 0..shape.count {
+            reader.read_exact(&mut record)?;
+            let splat = PackedSplat::read_from(&record);
+            if keeps(splat.position.map(f64::from)) {
+                kept.push(&splat)?;
+            }
+        }
+        drop(reader);
+        std::fs::remove_file(kept.directory.0.join(COLLECTED_FILE))?;
+        std::fs::rename(
+            kept.directory.0.join(KEPT_FILE),
+            kept.directory.0.join(COLLECTED_FILE),
+        )?;
+        Ok(kept)
     }
 
     pub fn sort(self, progress: &TilingProgress<'_>) -> io::Result<SortedSplats> {

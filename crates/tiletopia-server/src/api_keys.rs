@@ -98,9 +98,14 @@ pub struct KeyCaller {
 
 impl KeyCaller {
     pub fn may_open_asset(&self, owner_id: Option<&str>, ion_id: i64) -> bool {
+        self.may_open_made_of(owner_id, &[ion_id])
+    }
+
+    pub fn may_open_made_of(&self, owner_id: Option<&str>, ion_ids: &[i64]) -> bool {
         match &self.key.grant.asset_ids {
             Some(asset_ids) => {
-                asset_ids.contains(&ion_id) && may_view_asset(&self.claims, owner_id)
+                ion_ids.iter().all(|ion_id| asset_ids.contains(ion_id))
+                    && may_view_asset(&self.claims, owner_id)
             }
             None => owner_id == Some(self.claims.sub.as_str()),
         }
@@ -137,6 +142,10 @@ scopes! {
     LabelsWrite => "labels:write",
     TokensRead => "tokens:read",
     TokensWrite => "tokens:write",
+    ArchivesRead => "archives:read",
+    ArchivesWrite => "archives:write",
+    ExportsRead => "exports:read",
+    ExportsWrite => "exports:write",
     CatalogRead => "catalog:read",
     ElevationRead => "elevation:read",
     AnalysisRun => "analysis:run",

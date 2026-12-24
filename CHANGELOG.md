@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: Ion's archives: full zips of any asset, rectangle and polygon clips as 3D Tiles or GLB, and downloads with `Range`.
+- 2026-12-23: Ion's exports to S3 and imports from S3. Private addresses are refused unless `TILETOPIA_S3_ALLOW_PRIVATE_HOSTS=true`.
+- 2026-12-23: `archives:read`, `archives:write`, `exports:read` and `exports:write` scopes on access tokens.
+- 2026-12-23: `POST /v1/assets/clipping-polygon`, a GeoJSON outline of a 3D Tiles asset.
 - 2026-12-23: Shapefile, file geodatabase, KMZ and `.json` uploads tile to 3D Tiles, zipped on `POST /api/v1/assets` and under `VECTOR_DATA` in Ion's upload flow.
 - 2026-12-23: Erdas Imagine, Arc/Info ASCII grid and floating point rasters upload as imagery or terrain, alone or merged.
 - 2026-12-23: KML, KMZ and GeoJSON can be hosted as uploaded, with `asset_type` or Ion's `KML` and `GEOJSON` types. Ion's flow takes `CZML` too.
@@ -43,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: a zip or export of an asset that is tiled again meanwhile has the files of one tiling. The data directory needs a file system with hard links.
 - 2026-12-23: the offline viewer export and the Docker image use CesiumJS 1.148.1. Vector tilesets need 1.142 or later.
 - 2026-12-23: points, lines and polygons are tiled natively as vector 3D Tiles with their attributes, which need CesiumJS 1.142 or later. Points, KML placemarks and features with differing attributes failed in mago-3d-tiler. It still extrudes polygons with a `height` and draws KML models.
 - 2026-12-23: vector files of several formats merge into one asset, one layer each.

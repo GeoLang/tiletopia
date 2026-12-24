@@ -17,6 +17,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::api_keys::KeyCaller;
+use crate::asset_files::has_hosted_files;
 use crate::asset_listing;
 use crate::asset_tiles::LinkKey;
 use crate::auth::Claims;
@@ -46,6 +47,8 @@ pub(crate) struct IonAsset {
     date_added: String,
     bytes: u64,
     labels: Vec<Label>,
+    archivable: bool,
+    exportable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -140,6 +143,8 @@ pub(crate) fn to_ion_asset(
         date_added: crate::rfc3339::format(asset.created_at),
         bytes: asset.size_bytes,
         labels,
+        archivable: has_hosted_files(asset),
+        exportable: has_hosted_files(asset),
     }
 }
 
@@ -205,6 +210,13 @@ impl AssetReader {
         match self {
             Self::User(claims) => may_view_asset(claims, owner_id),
             Self::Key(caller) => caller.may_open_asset(owner_id, ion_id),
+        }
+    }
+
+    pub(crate) fn may_view_made_of(&self, owner_id: &str, ion_ids: &[i64]) -> bool {
+        match self {
+            Self::User(claims) => may_view_asset(claims, Some(owner_id)),
+            Self::Key(caller) => caller.may_open_made_of(Some(owner_id), ion_ids),
         }
     }
 

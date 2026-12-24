@@ -386,10 +386,13 @@ pub(crate) fn replace_bundle(
     staging_dir: &std::path::Path,
     bundle_dir: &std::path::Path,
 ) -> Result<(), AssetFailure> {
-    // remove_dir_all fails on a directory that does not exist
-    std::fs::create_dir_all(bundle_dir).map_err(bundle_write_failed)?;
-    std::fs::remove_dir_all(bundle_dir).map_err(bundle_write_failed)?;
-    std::fs::rename(staging_dir, bundle_dir).map_err(bundle_write_failed)
+    crate::tiling_output::while_files_are_replaced(|| {
+        // remove_dir_all fails on a directory that does not exist
+        std::fs::create_dir_all(bundle_dir)?;
+        std::fs::remove_dir_all(bundle_dir)?;
+        std::fs::rename(staging_dir, bundle_dir)
+    })
+    .map_err(bundle_write_failed)
 }
 
 pub(crate) fn write_bundle_tile(

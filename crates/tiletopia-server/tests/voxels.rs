@@ -157,6 +157,36 @@ async fn a_netcdf_upload_is_served_as_the_voxels_of_the_chosen_step_and_variable
     assert_eq!(sample([1, 0, 0]), 9.0);
     assert_eq!(sample([0, 1, 0]), 10.0);
     assert_eq!(sample([0, 0, 1]), 12.0);
+
+    let request = Request::post(format!("/v1/assets/{id}/archives"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"format":"ZIP"}"#))
+        .unwrap();
+    let (status, created) = send(&state, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let created: Value = serde_json::from_slice(&created).unwrap();
+    let archive_uri = format!("/v1/archives/{}", created["id"]);
+    loop {
+        let archive: Value =
+            serde_json::from_slice(&get(&state, archive_uri.clone()).await).unwrap();
+        if archive["status"] == "COMPLETE" {
+            break;
+        }
+        assert_ne!(archive["status"], "ERROR", "{archive}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let zip = get(&state, format!("{archive_uri}/download")).await;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    for (name, served) in [
+        ("tiles/0-0-0-0.subtree", &subtree),
+        ("tiles/0-0-0-0.glb", &tile),
+    ] {
+        let mut entry = zip.by_name(name).unwrap();
+        let mut stored = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut stored).unwrap();
+        assert_eq!(&stored, served, "{name}");
+    }
+    assert!(zip.by_name("tileset.json").is_ok());
 }
 
 #[tokio::test]

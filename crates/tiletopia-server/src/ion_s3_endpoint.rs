@@ -65,7 +65,7 @@ const STAGED_CAPS: StagedCaps = StagedCaps {
 };
 
 // sigv4 leaves A-Z, a-z, 0-9 and - _ . ~ as they are and writes every other byte as %XY
-const SIGV4_ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const SIGV4_ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
@@ -166,12 +166,26 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, S3Erro
 }
 
 #[derive(Debug)]
+pub(crate) struct SigningScope {
+    pub(crate) date: String,
+    pub(crate) region: String,
+    pub(crate) service: String,
+    pub(crate) signed_headers: Vec<String>,
+}
+
+impl SigningScope {
+    pub(crate) fn credential_scope(&self) -> String {
+        format!(
+            "{}/{}/{}/aws4_request",
+            self.date, self.region, self.service
+        )
+    }
+}
+
+#[derive(Debug)]
 struct Authorization {
     access_key: String,
-    date: String,
-    region: String,
-    service: String,
-    signed_headers: Vec<String>,
+    scope: SigningScope,
     signature: String,
 }
 
@@ -237,10 +251,12 @@ fn parse_authorization(headers: &HeaderMap) -> Result<Authorization, S3Error> {
 
     Ok(Authorization {
         access_key: access_key.to_string(),
-        date: date.to_string(),
-        region: region.to_string(),
-        service: service.to_string(),
-        signed_headers,
+        scope: SigningScope {
+            date: date.to_string(),
+            region: region.to_string(),
+            service: service.to_string(),
+            signed_headers,
+        },
         signature: signature
             .ok_or_else(|| malformed("has no Signature"))?
             .to_string(),
@@ -335,6 +351,50 @@ fn hex_bytes(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn signature_mac(
+    secret_access_key: &str,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    scope: &SigningScope,
+) -> Result<HmacSha256, S3Error> {
+    let amz_date = header_text(headers, "x-amz-date")?;
+    let payload_hash = header_text(headers, "x-amz-content-sha256")?;
+    let canonical_request =
+        canonical_request(method, uri, headers, &scope.signed_headers, payload_hash)?;
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{}\n{}",
+        scope.credential_scope(),
+        to_hex(&Sha256::digest(canonical_request.as_bytes()))
+    );
+    let signing_key = [
+        scope.date.as_str(),
+        scope.region.as_str(),
+        scope.service.as_str(),
+        "aws4_request",
+    ]
+    .iter()
+    .fold(
+        format!("AWS4{secret_access_key}").into_bytes(),
+        |key, part| hmac_sha256(&key, part.as_bytes()),
+    );
+    let mut mac = HmacSha256::new_from_slice(&signing_key).expect("hmac takes keys of any length");
+    mac.update(string_to_sign.as_bytes());
+    Ok(mac)
+}
+
+pub(crate) fn request_signature(
+    secret_access_key: &str,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    scope: &SigningScope,
+) -> Result<String, String> {
+    signature_mac(secret_access_key, method, uri, headers, scope)
+        .map(|mac| to_hex(&mac.finalize().into_bytes()))
+        .map_err(|error| error.message)
+}
+
 fn check_signature(
     secret_access_key: &str,
     method: &Method,
@@ -343,44 +403,23 @@ fn check_signature(
     authorization: &Authorization,
 ) -> Result<(), S3Error> {
     let amz_date = header_text(headers, "x-amz-date")?;
-    if !amz_date.starts_with(&authorization.date) {
+    let credential_date = &authorization.scope.date;
+    if !amz_date.starts_with(credential_date) {
         return Err(s3_error(
             StatusCode::BAD_REQUEST,
             "AuthorizationHeaderMalformed",
             format!(
-                "the Credential date {} is not the day of x-amz-date {amz_date}",
-                authorization.date
+                "the Credential date {credential_date} is not the day of x-amz-date {amz_date}"
             ),
         ));
     }
-    let payload_hash = header_text(headers, "x-amz-content-sha256")?;
-    let canonical_request = canonical_request(
+    let mac = signature_mac(
+        secret_access_key,
         method,
         uri,
         headers,
-        &authorization.signed_headers,
-        payload_hash,
+        &authorization.scope,
     )?;
-    let scope = format!(
-        "{}/{}/{}/aws4_request",
-        authorization.date, authorization.region, authorization.service
-    );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        to_hex(&Sha256::digest(canonical_request.as_bytes()))
-    );
-    let signing_key = [
-        authorization.date.as_str(),
-        authorization.region.as_str(),
-        authorization.service.as_str(),
-        "aws4_request",
-    ]
-    .iter()
-    .fold(
-        format!("AWS4{secret_access_key}").into_bytes(),
-        |key, part| hmac_sha256(&key, part.as_bytes()),
-    );
-
     let mismatch = || {
         s3_error(
             StatusCode::FORBIDDEN,
@@ -389,8 +428,6 @@ fn check_signature(
         )
     };
     let presented = hex_bytes(&authorization.signature).ok_or_else(mismatch)?;
-    let mut mac = HmacSha256::new_from_slice(&signing_key).expect("hmac takes keys of any length");
-    mac.update(string_to_sign.as_bytes());
     mac.verify_slice(&presented).map_err(|_| mismatch())
 }
 
@@ -1272,7 +1309,7 @@ async fn upload_part(
     Ok(etag_response(&digest))
 }
 
-fn element_text<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn element_text<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
     let start = xml.find(&open)? + open.len();
@@ -1547,7 +1584,7 @@ fn query_parameters(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn stays_in_its_upload(relative_key: &str) -> bool {
+pub(crate) fn stays_in_its_upload(relative_key: &str) -> bool {
     let steps_are_file_names = relative_key
         .split('/')
         .all(|step| checked_file_name(step).is_ok());

@@ -388,6 +388,7 @@ async fn main() -> anyhow::Result<()> {
                 data_dir,
                 srtm_base_url: tiletopia_terrain::dem_cache::srtm_base_url_from_env(),
                 ion_base_url,
+                s3_private_hosts: tiletopia_server::s3_client::private_hosts_from_env(),
                 staged_upload_ledgers: Default::default(),
                 job_queue,
                 realtime: tiletopia_server::realtime::RealtimeState::new(),

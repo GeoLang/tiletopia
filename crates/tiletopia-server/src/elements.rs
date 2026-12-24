@@ -148,6 +148,14 @@ pub(crate) async fn permitted_asset(
     .await
 }
 
+pub(crate) async fn readable_asset(
+    state: &AppState,
+    reader: &AssetReader,
+    id: &str,
+) -> Result<(Asset, i64), IonError> {
+    find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await
+}
+
 async fn find_asset(
     state: &AppState,
     id: &str,
@@ -173,8 +181,7 @@ pub(crate) async fn open_readable_store(
     id: &str,
 ) -> Result<ReadableStore, IonError> {
     let reader = reader.map_err(unauthorized)?;
-    let (asset, ion_id) =
-        find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
+    let (asset, ion_id) = readable_asset(state, &reader, id).await?;
 
     let slot = OPEN_STORE_SLOTS
         .acquire()

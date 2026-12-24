@@ -287,7 +287,8 @@ Storage is the local filesystem.
 Ion's upload flow runs against this server:
 
 - `POST /v1/assets` (editor) takes `name`, `description`, `type` and `options.sourceType`, and answers 200 with `assetMetadata`, `uploadLocation` and `onComplete`. `3DTILES` takes `POINT_CLOUD`, `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD`, `CITYGML`, `KML`, `VECTOR_DATA`, `GEOJSON` and `NETCDF`. `IMAGERY` takes `RASTER_IMAGERY` and `TERRAIN` takes `RASTER_TERRAIN`. `KML`, `CZML` and `GEOJSON` take the source type of the same name and host the document unchanged
-- Options this server does not apply answer 400 instead of being dropped, and so do `from` and a non-empty `attribution`. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs`, `position` and `gaussianSplats` on point clouds
+- Options this server does not apply answer 400 instead of being dropped, and so does a non-empty `attribution`. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs`, `position` and `gaussianSplats` on point clouds
+- `from` imports the source from S3, see [Archives, exports, imports and clips](#archives-exports-imports-and-clips)
 - A mesh other than an IFC needs `position`. Without it the tiling job fails and the asset goes to `ERROR`
 - `POINT_CLOUD` applies `position` to a Gaussian splat capture only, a PLY or an `.spz`. A capture without it, and any other point cloud with it, answers 400 at `uploadComplete`. `gaussianSplats` is optional, since the file shows whether it is a capture, and a value that does not match the file answers 400. Ion takes a PLY only
 - `RASTER_IMAGERY` takes `.tif`, `.tiff`, `.asc`, `.flt`, `.img` and `.jp2`, which needs a GeoJP2 or GMLJP2 box. `RASTER_TERRAIN` takes every DEM format of `POST /api/v1/assets`. An `.asc` or `.flt` needs its `.prj` beside it, since Ion's options cannot name a CRS. `.j2k`, JPEG and PNG answer 400, since Ion's options cannot send a placement
@@ -307,6 +308,36 @@ Ion's upload flow runs against this server:
 - `status` is `AWAITING_FILES`, `NOT_STARTED`, `IN_PROGRESS`, `COMPLETE`, `DATA_ERROR` or `ERROR`. `DATA_ERROR` means the upload is invalid or unsupported here: a file that does not parse, is cut off, has no geometry, names no place on the earth or is past a size limit. `ERROR` is every other failure, such as a full disk, a cancelled job, an expired upload or a failed mago run, whose cause mago does not report. A raster refused at `uploadComplete` is always `DATA_ERROR`, even when the server could not write its converted file. `/api/v1/assets` answers `error` for both
 - `percentComplete` is the running job's `progress` while `IN_PROGRESS`, see [Tiling jobs](#tiling-jobs)
 - An upload with no `uploadComplete` 12 hours after its create call goes to `ERROR` and its files are deleted. At startup, any asset still `uploading` with no job and no upload credentials goes to `error`
+
+### Archives, exports, imports and clips
+
+| Route | Answers |
+|---|---|
+| `GET`/`POST /v1/archives` | The caller's archives, with Ion's `limit`, `page`, `search`, `sortBy`, `sortOrder`, `assetId` and `clipped`, or a new one |
+| `GET`/`PATCH`/`DELETE /v1/archives/{id}` | One archive. `PATCH` renames a clip and answers 400 for a `FULL` archive |
+| `GET /v1/archives/{id}/download` | The file, with `Range` support, once `status` is `COMPLETE` |
+| `/v1/assets/{id}/archives`, `/{archiveId}`, `/{archiveId}/download` | The same for the `FULL` archives of one asset |
+| `GET`/`POST /v1/assets/{id}/exports`, `GET /v1/assets/{id}/exports/{exportId}` | Copies of an asset to an S3 bucket |
+| `POST /v1/assets` with `from` | A new asset whose source is read from an S3 bucket |
+| `POST /v1/assets/clipping-polygon` | A new `GEOJSON` asset with the outline of a 3D Tiles asset |
+
+Every route takes a login, or an [access token](#access-tokens) with `archives:read`, `archives:write`, `exports:read`, `exports:write` or `assets:write`. The token goes in a header, as on Ion, and `access_token` in the query is not read. The writes need the editor role. An archive belongs to the account that created it, and any other account but an admin gets a 404. Creating an archive or an export takes the asset's owner or an admin. A token with `assetIds` sees and creates only archives whose assets are all in that list, exports only those assets, and gets 403 for an import or a clipping polygon, since both create an asset.
+
+Deleting an asset deletes its archives and export records. Deleting an account deletes its archives, rows and files, because each is a copy that its assets' next owner can make again. An account that leaves an organization loses the archives that have one of the organization's assets in them. In both cases its unfinished exports end in `ERROR`. Files already in the bucket stay.
+
+- `type: FULL` with `format: ZIP` is the asset as it is served: the tileset, the quantized-mesh bundle, the CZML, KML or GeoJSON document with the files beside it, or imagery as TMS PNG tiles with a `tilemapresource.xml`. The upload is left out. A voxel asset is its tileset with subtrees and voxel tiles. Imagery is rendered for the copy and is refused past 1,000,000 tiles
+- Files are hard-linked before they are copied, and publishing a new tiling waits for that, so an archive or export has one tiling however long the copy takes. Imagery whose manifest changed during the copy ends in `ERROR`, and so does a data directory on a file system without hard links
+- `type: CLIP_LATITUDE_LONGITUDE_RECTANGLE` with `clipRegion` in radians takes `format` `TILESET`, a zip of a 3D Tiles 1.1 tileset, or `GLTF`, one GLB. It clips one mesh or point cloud asset, or a `TERRAIN` and `IMAGERY` pair, where the id of [global terrain](#global-terrain) counts as terrain. A clip covers 200 square kilometres at most, as on Ion
+- `type: CLIP_POLYGON` with `clipPolygon`, a GeoJSON `Polygon` in degrees with holes allowed, is an addition of this server
+- A clip is cut from the uploaded source at full detail. Triangles are cut on the boundary, with their normals and texture coordinates, and points are kept or dropped. An IFC clip has the elements' GlobalIds and no class or storey. A clip of a DXF drawing has no layer, handle or block properties in a GLB, and has them in a tileset. A Gaussian splat asset, PLY or SPZ, takes `TILESET` only, and its splats are filtered on disk. A photo set, a voxel, KML, GeoJSON or GeoPackage asset and the global buildings answer 400 `ASSET_NOT_CLIPPABLE`. Several merged models, point clouds or DEMs of one asset are clipped as one
+- A GLB clip is y-up in metres around the centre of the area on the WGS84 ellipsoid. `asset.extras` has that centre and `eastNorthUpToEcef`, the column-major matrix from the z-up local frame. Its geometry and textures are limited to a third of 1 GiB
+- A terrain clip is a grid at the DEM's own spacing, up to 1024 cells a side, with the imagery as one texture of up to 4096 pixels a side
+- One archive is written at a time. An account has 16 unfinished archives and 64 GiB of archives at most, and past that answers 429 and 402. Writing stops with `ERROR` under 1 GiB of free disk. A restart puts unfinished archives and exports in `ERROR`. `error` on an archive or export says what failed
+- `POST /v1/assets/{id}/exports` takes `type: S3`, `bucket`, `prefix`, `accessKey`, `secretAccessKey` and `sessionToken`. `from` takes `type: S3`, `bucket`, `credentials`, and `keys` or `prefixes`. Azure and Sketchfab answer 400. Two additions, `endpoint` and `region`, name another S3 service. Without `endpoint` the bucket is on AWS, and without `region` it is looked up there. With `endpoint` alone the region is `us-east-1`
+- Credentials are held in memory until the job ends and are not stored, logged or answered. A bucket on a private, loopback or link-local address answers 400, and so does an `endpoint` that is not https. `TILETOPIA_S3_ALLOW_PRIVATE_HOSTS=true` allows both, and then an editor can make the server send requests to those addresses, cloud metadata addresses included
+- Exported objects have a `Content-Type`, and gzipped terrain tiles a `Content-Encoding`. `tileset.json`, `layer.json` and `tilemapresource.xml` are written after the files they name. A browser reads the bucket only if its CORS rules allow the page
+- An import reads up to 4 GiB in 10,000 objects, 1,000 pages of keys per prefix and 6 hours. An export takes 12 hours at most. Keys are stored relative to the directory they share, so sidecars keep their place, and the rest is as after `uploadComplete`. A failed import puts the asset in `ERROR`, and `GET /api/v1/assets/{id}/jobs` has the reason
+- `POST /v1/assets/clipping-polygon` takes `assetId` and `options` as Ion does: `resolution`, `gridSize` up to 8192 and `simplificationTolerance`. The outline is a grid's, so it can be a cell wider than the model, holes are filled, and parts under a thousandth of the largest are left out. Separate parts make a `MultiPolygon`. Splats, terrain and imagery answer 400
 
 ### IFC elements
 
@@ -873,7 +904,7 @@ A sign-in answers `{"token", "user"}`, a JWT good for 24 hours. Its `sid` claim 
 
 - A token of an ended session is treated as no token: 401 where one is needed. Open websockets of the session are closed with code 4401
 - A token whose role is above the account's stored role is refused, so a demotion works on the next request. After a promotion the old token keeps the old role until the next sign-in
-- `DELETE /api/v1/admin/users/{id}` also ends the account's sessions, upload credentials, webhooks, scheduled jobs and the access tokens it created. Assets outside an organization stay, visible to admins only. Tokens that other services sign for a deleted account are refused too
+- `DELETE /api/v1/admin/users/{id}` also ends the account's sessions, upload credentials, webhooks, scheduled jobs, unfinished exports and the access tokens it created, and deletes its archives. Assets outside an organization stay, visible to admins only. Tokens that other services sign for a deleted account are refused too
 - **Other GeoLang services do not look sessions up.** agora, ptolemy, geolang, geokode, itinera and sibyl accept a signed-out token until it expires, up to 24 hours. geolang can still exchange it for a five-minute tool token, which tiletopia accepts unless the account was deleted
 
 #### Password links
@@ -905,7 +936,7 @@ An identity is the provider's issuer and `sub`, never the email. At its first si
 
 - No account has its email: an account is created, if the provider says `"email_verified": true`. Otherwise 403 `email_not_verified`
 - An account has its email: 409 `account_exists`. The user signs in with the password and connects the identity through `link`
-- An account has its email, and its password cannot be used because of `TILETOPIA_SSO_ONLY` or its organization: a verified email takes the account over. The password is deleted, and the account's sessions, access tokens, upload credentials, webhooks and scheduled jobs end
+- An account has its email, and its password cannot be used because of `TILETOPIA_SSO_ONLY` or its organization: a verified email takes the account over. The password is deleted, and the account's sessions, access tokens, upload credentials, webhooks, scheduled jobs and unfinished exports end
 - The account with its email is connected to another identity: 409 `account_linked_elsewhere`
 
 Deleting an account here does not stop its owner from signing on again as a new viewer. Remove them at the provider too.
@@ -1029,10 +1060,12 @@ curl -X POST https://tiles.example.com/v2/tokens \
 |---|---|
 | `assets:list`, `assets:limited-list` | `GET /v1/assets`. The limited scope lists only the assets in `assetIds` |
 | `assets:read` | `GET` on `/v1/assets/{id}`, `/endpoint`, `/elements` and `/tree`, and the asset's tiles |
-| `assets:write` | `POST /v1/assets`, `uploadComplete`, `PATCH`, `DELETE` and labels on an asset |
+| `assets:write` | `POST /v1/assets`, `/v1/assets/clipping-polygon`, `uploadComplete`, `PATCH`, `DELETE` and labels on an asset |
 | `labels:read`, `labels:write` | `/v1/labels` |
 | `profile:read` | the profile fields of `/v1/me` |
 | `tokens:read`, `tokens:write` | `/v2/tokens` and `/api/v1/token-usage` |
+| `archives:read`, `archives:write` | `/v1/archives` and `/v1/assets/{id}/archives`, downloads with the read scope |
+| `exports:read`, `exports:write` | `/v1/assets/{id}/exports` |
 | `geocode` | `/v1/geocode/...` and `/v1/coordinate-reference-system` |
 | `catalog:read` | `/api/v1/catalog`, `/stac` and `/cog` |
 | `elevation:read` | `/api/v1/elevation` |
@@ -1079,7 +1112,8 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Accounts | Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML | Teams with owners and members. SAML when self-hosted |
 | Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
 | Access tokens | Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once | Scopes, chosen assets and allowed URLs, managed through the token API |
-| Copies of an asset | Zip of the 3D Tiles, or of an offline viewer | Zip archive, or export to your S3 bucket |
+| Copies of an asset | Zip archive, export to an S3 bucket, or a zip with an offline viewer. Clips by rectangle or polygon, as 3D Tiles or GLB. Splats clip to 3D Tiles only, global buildings do not clip | Zip archive, export to your S3 bucket or Azure storage, clips by rectangle as 3D Tiles or GLB |
+| Uploads from cloud storage | Amazon S3 and other S3 services | Amazon S3, Azure and Sketchfab |
 | MCP server | At `/mcp` with 23 tools, with a login or an access token. No OAuth sign-in | Hosted, since 2026-10-12, with OAuth sign-in |
 | Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |

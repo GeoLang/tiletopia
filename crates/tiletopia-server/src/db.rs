@@ -635,6 +635,8 @@ impl Database {
         self.create_single_sign_on_tables().await?;
         self.create_organization_tables().await?;
         self.create_request_limit_tables().await?;
+        crate::archives::create_table(self).await?;
+        crate::asset_exports::create_table(self).await?;
 
         Ok(())
     }
@@ -872,6 +874,7 @@ impl Database {
         }
         for statement in [
             "DELETE FROM ids_checks WHERE asset_id = ?",
+            "DELETE FROM asset_exports WHERE asset_id = ?",
             "DELETE FROM annotations WHERE asset_id = ?",
             "DELETE FROM asset_labels WHERE asset_id = ?",
             "DELETE FROM jobs WHERE asset_id = ?",

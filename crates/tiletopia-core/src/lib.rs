@@ -12,6 +12,7 @@ pub mod glb_writer;
 pub mod implicit_tiling;
 pub mod mesh_tiler;
 pub mod metadata;
+pub mod model_glb;
 pub mod point_cloud_tiler;
 pub mod spatial;
 pub mod spatial_query;

@@ -41,10 +41,12 @@ pub(crate) use mosaic::{MOST_MERGED_RASTERS, merge_rasters};
 use crate::analysis_tiles::{
     CHUNK_BUDGET_BYTES, MAX_ZOOM, MERCATOR_MAX_LAT, WEB_MERCATOR_EXTENT, mercator_x, mercator_y,
 };
+use crate::asset_files::refuse_full_disk;
 use crate::asset_tiles::LinkKey;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::http_cache::CachePolicy;
+use crate::imagery_services::{TileLimits, tile_limits, tile_map_document};
 use crate::jp2;
 use crate::raster_files;
 use crate::terrain_api::Refusal;
@@ -130,7 +132,7 @@ struct BandLayout {
     opaque_alpha: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PlacedCog {
     cog_file: String,
     epsg: u32,
@@ -141,7 +143,7 @@ struct PlacedCog {
     mercator_resolution: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ImageryManifest {
     // the first file that covers a pixel paints it
     cogs: Vec<PlacedCog>,
@@ -171,6 +173,12 @@ impl ImageryManifest {
 
     pub(crate) fn mercator_footprint(&self) -> Bbox {
         mercator_footprint(self.bounds_degrees)
+    }
+
+    fn finest_mercator_resolution(&self) -> f64 {
+        self.cogs.iter().fold(f64::INFINITY, |finest, cog| {
+            finest.min(cog.mercator_resolution)
+        })
     }
 }
 
@@ -2164,7 +2172,11 @@ fn encode_png(image: &RgbaImage) -> Vec<u8> {
     buffer.into_inner()
 }
 
-fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Result<RgbaImage> {
+fn paint(
+    chunk: &RasterChunk,
+    manifest: &ImageryManifest,
+    [cols, rows]: [u32; 2],
+) -> geoplumb::Result<RgbaImage> {
     let bands = &manifest.bands;
     let raster = |band: usize| {
         let missing = geoplumb::Error::Kind("raster with the manifest's bands");
@@ -2179,8 +2191,7 @@ fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Resu
     let alpha_raster = bands.alpha_band.map(raster).transpose()?;
     let alpha = alpha_raster.as_deref().map(Raster::data);
     let channel = |value: f64| to_channel(value, manifest.value_low, manifest.value_high);
-    let side = TILE_PX as u32;
-    let mut image = RgbaImage::new(side, side);
+    let mut image = RgbaImage::new(cols, rows);
     for (index, pixel) in image.pixels_mut().enumerate() {
         // gdal nodata applies per band
         if color.iter().all(|band| band[index].is_nan()) {
@@ -2196,23 +2207,29 @@ fn paint_tile(chunk: &RasterChunk, manifest: &ImageryManifest) -> geoplumb::Resu
     Ok(image)
 }
 
+struct PixelWindow {
+    bounds: Bbox,
+    resolution: f64,
+    cols: u32,
+    rows: u32,
+}
+
 async fn render_layer(
     layer: &ImageryLayer,
     of_one_crs: &LayerOfOneCrs,
-    tile: XyzTile,
+    window: &PixelWindow,
 ) -> geoplumb::Result<Option<RgbaImage>> {
-    let tile_bbox = tile.bbox();
-    let resolution = tile.resolution();
+    let resolution = window.resolution;
     // bilinear resampling reads one pixel past the footprint edge
     let footprint = of_one_crs.footprint.expand(resolution);
-    if !tile_bbox.intersects(&footprint) {
+    if !window.bounds.intersects(&footprint) {
         return Ok(None);
     }
     let clipped = Bbox::new(
-        tile_bbox.min_x.max(footprint.min_x),
-        tile_bbox.min_y.max(footprint.min_y),
-        tile_bbox.max_x.min(footprint.max_x),
-        tile_bbox.max_y.min(footprint.max_y),
+        window.bounds.min_x.max(footprint.min_x),
+        window.bounds.min_y.max(footprint.min_y),
+        window.bounds.max_x.min(footprint.max_x),
+        window.bounds.max_y.min(footprint.max_y),
     );
     let pulled = layer
         .engine
@@ -2226,14 +2243,33 @@ async fn render_layer(
         )
         .await?;
     let value_kinds = &layer.engine.caps(of_one_crs.node).raster().value_kinds;
-    let chunk = resample_to_grid(pulled.raster()?, &tile_bbox, TILE_PX, TILE_PX, value_kinds)?;
-    paint_tile(&chunk, &layer.manifest).map(Some)
+    let chunk = resample_to_grid(
+        pulled.raster()?,
+        &window.bounds,
+        window.cols as usize,
+        window.rows as usize,
+        value_kinds,
+    )?;
+    paint(&chunk, &layer.manifest, [window.cols, window.rows]).map(Some)
 }
 
 async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Vec<u8>> {
-    let mut image = RgbaImage::new(TILE_PX as u32, TILE_PX as u32);
+    let window = PixelWindow {
+        bounds: tile.bbox(),
+        resolution: tile.resolution(),
+        cols: TILE_PX as u32,
+        rows: TILE_PX as u32,
+    };
+    render_window_png(layer, &window).await
+}
+
+async fn render_window_png(
+    layer: &ImageryLayer,
+    window: &PixelWindow,
+) -> geoplumb::Result<Vec<u8>> {
+    let mut image = RgbaImage::new(window.cols, window.rows);
     for of_one_crs in &layer.layers {
-        let Some(below) = render_layer(layer, of_one_crs, tile).await? else {
+        let Some(below) = render_layer(layer, of_one_crs, window).await? else {
             continue;
         };
         for (pixel, below) in image.pixels_mut().zip(below.pixels()) {
@@ -2243,6 +2279,116 @@ async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Resul
         }
     }
     Ok(encode_png(&image))
+}
+
+pub(crate) struct WindowPicture {
+    pub(crate) png: Vec<u8>,
+    pub(crate) cols: u32,
+    pub(crate) rows: u32,
+}
+
+const MOST_WINDOW_SIDE: f64 = 4096.0;
+
+pub(crate) async fn window_picture(
+    state: &AppState,
+    asset_id: Uuid,
+    mercator_window: Bbox,
+) -> Result<WindowPicture, String> {
+    let layer = state
+        .imagery_layers
+        .get_or_open(asset_id, &state.data_dir)
+        .await?
+        .ok_or_else(|| format!("asset {asset_id} has no imagery tiles"))?;
+    let width = mercator_window.max_x - mercator_window.min_x;
+    let height = mercator_window.max_y - mercator_window.min_y;
+    let resolution = layer
+        .manifest
+        .finest_mercator_resolution()
+        .max(width.max(height) / MOST_WINDOW_SIDE);
+    let cols = (width / resolution).ceil().max(1.0) as u32;
+    let rows = (height / resolution).ceil().max(1.0) as u32;
+    let window = PixelWindow {
+        bounds: mercator_window,
+        resolution,
+        cols,
+        rows,
+    };
+    let png = render_window_png(&layer, &window)
+        .await
+        .map_err(|error| format!("imagery of asset {asset_id} failed: {error}"))?;
+    Ok(WindowPicture { png, cols, rows })
+}
+
+// a 100,000 pixel square raster has 204,000 tiles down to its own resolution
+const MOST_WRITTEN_TILES: u64 = 1_000_000;
+
+pub(crate) async fn write_tms_tiles(
+    state: &AppState,
+    asset: &crate::Asset,
+    directory: &FilePath,
+) -> Result<(), String> {
+    let layer = state
+        .imagery_layers
+        .get_or_open(asset.id, &state.data_dir)
+        .await?
+        .ok_or_else(|| format!("asset {} has no imagery tiles", asset.id))?;
+    let footprint = layer.manifest.mercator_footprint();
+    let levels: Vec<(u8, TileLimits)> = (0..=layer.manifest.max_zoom)
+        .map(|z| (z, tile_limits(&footprint, z)))
+        .collect();
+    let tile_count: u64 = levels
+        .iter()
+        .map(|(_, limits)| {
+            u64::from(limits.max_col - limits.min_col + 1)
+                * u64::from(limits.max_row - limits.min_row + 1)
+        })
+        .sum();
+    if tile_count > MOST_WRITTEN_TILES {
+        return Err(format!(
+            "asset {} has {tile_count} imagery tiles, and at most {MOST_WRITTEN_TILES} are copied",
+            asset.id
+        ));
+    }
+
+    let write_failed = |error: std::io::Error| format!("writing an imagery tile failed: {error}");
+    for (z, limits) in levels {
+        for x in limits.min_col..=limits.max_col {
+            let column = directory.join(z.to_string()).join(x.to_string());
+            tokio::fs::create_dir_all(&column)
+                .await
+                .map_err(write_failed)?;
+            refuse_full_disk(directory)?;
+            for y in limits.min_row..=limits.max_row {
+                let png = {
+                    let _slot = loop {
+                        if let Some(slot) = state.analysis_engines.render_slot().await {
+                            break slot;
+                        }
+                    };
+                    render_tile_png(&layer, XyzTile { z, x, y })
+                        .await
+                        .map_err(|error| format!("imagery tile {z}/{x}/{y} failed: {error}"))?
+                };
+                // tms rows count up from the south edge, xyz rows down from the north edge
+                let tms_y = (1u32 << z) - 1 - y;
+                tokio::fs::write(column.join(format!("{tms_y}.png")), png)
+                    .await
+                    .map_err(write_failed)?;
+            }
+        }
+    }
+    // the open layer reads the files it was opened with, whatever a new tiling publishes meanwhile
+    let current = read_manifest(&state.data_dir, asset.id).await?;
+    if current.as_ref() != Some(&layer.manifest) {
+        return Err(format!(
+            "asset {} was tiled again while its imagery was copied, send the request again",
+            asset.id
+        ));
+    }
+    let tile_map = tile_map_document(&asset.name, &layer.manifest, |z| z.to_string());
+    tokio::fs::write(directory.join("tilemapresource.xml"), tile_map)
+        .await
+        .map_err(write_failed)
 }
 
 pub(crate) fn no_imagery(id: Uuid) -> Response {

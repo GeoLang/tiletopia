@@ -40,7 +40,7 @@ const NO_SPLAT_PLACEMENT_ERROR: &str = "the splat tiler has no coordinates for t
      upload it with longitude and latitude";
 
 // a small spz can name billions of splats, and this many take 16 GB of temporary disk
-const MAXIMUM_SPLATS_PER_JOB: u64 = 100_000_000;
+pub(crate) const MAXIMUM_SPLATS_PER_JOB: u64 = 100_000_000;
 
 const INPUT_GONE_ERROR: &str =
     "the server restarted during this job and its input is gone, upload the asset again";
@@ -1071,7 +1071,7 @@ pub(crate) fn main_files(input_path: &Path) -> Result<Vec<PathBuf>, IngestError>
         .collect())
 }
 
-fn turn_z_up(meshes: &mut [tiletopia_ingest::MeshData], source_is_z_up: bool) {
+pub(crate) fn turn_z_up(meshes: &mut [tiletopia_ingest::MeshData], source_is_z_up: bool) {
     for mesh in meshes {
         for position in &mut mesh.positions {
             *position = crate::dxf_export::z_up(*position, source_is_z_up);

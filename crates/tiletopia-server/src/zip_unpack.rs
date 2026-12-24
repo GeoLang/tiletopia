@@ -8,7 +8,7 @@ use crate::upload::MAX_UPLOAD_BYTES;
 // zip holds every central directory record in memory, a few hundred bytes each
 const CENTRAL_DIRECTORY_READ_BYTES: u64 = 8 * 1024 * 1024;
 // sqlite and running tiling jobs write to the same disk as the unpacked files
-const LEAST_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const LEAST_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 const BYTES_BETWEEN_DISK_CHECKS: u64 = 64 * 1024 * 1024;
 pub(crate) const MOST_ZIP_ENTRIES: usize = 10_000;
 // macos archive utility writes resource forks under this directory

@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
+use crate::auth::Claims;
 use crate::db::{Database, ModelPlacement};
 use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
@@ -26,6 +27,10 @@ use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
 use crate::job_queue::{MERGED_FILES_LIST, list_merged_files, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
+use crate::s3_import::{
+    AssetFrom, MOST_WAITING_IMPORTS_PER_OWNER, S3Import, opened_import, run_import,
+    waiting_imports_of,
+};
 use crate::source_sets::with_geodatabases_as_one_file;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
@@ -210,7 +215,7 @@ pub(crate) fn parts_dir(data_dir: &Path, asset_id: Uuid) -> PathBuf {
     data_dir.join(asset_id.to_string()).join(PARTS_DIR)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct CreateIonAssetRequest {
     name: String,
     #[serde(default)]
@@ -220,7 +225,7 @@ pub(crate) struct CreateIonAssetRequest {
     options: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     attribution: String,
-    from: Option<serde_json::Value>,
+    from: Option<AssetFrom>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,8 +260,10 @@ pub(crate) struct OnComplete {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreatedIonAsset {
     asset_metadata: IonAsset,
-    upload_location: UploadLocation,
-    on_complete: OnComplete,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_location: Option<UploadLocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_complete: Option<OnComplete>,
 }
 
 fn bad_request(message: impl Into<String>) -> IonError {
@@ -296,11 +303,6 @@ fn requested_source(
         }
     };
 
-    if request.from.is_some() {
-        return Err(bad_request(
-            "from: this server imports nothing, so send the source file to the uploadLocation of a request without from",
-        ));
-    }
     if !request.attribution.is_empty() {
         return Err(bad_request(
             "attribution: this server stores none, so a value that is not empty is refused",
@@ -465,6 +467,18 @@ fn requested_base_ion_id(request: &CreateIonAssetRequest) -> Result<Option<i64>,
     Ok(Some(base_ion_id))
 }
 
+pub(crate) fn refuse_limited_token(caller: &AssetReader) -> Result<(), IonError> {
+    if let AssetReader::Key(key_caller) = caller
+        && key_caller.key.grant.asset_ids.is_some()
+    {
+        return Err(ion_error(
+            StatusCode::FORBIDDEN,
+            "this token is limited to the assets in its assetIds, so it creates none",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_asset(
     State(state): State<Arc<AppState>>,
     caller: AssetReader,
@@ -477,14 +491,7 @@ pub(crate) async fn create_asset(
     ),
     IonError,
 > {
-    if let AssetReader::Key(key_caller) = &caller
-        && key_caller.key.grant.asset_ids.is_some()
-    {
-        return Err(ion_error(
-            StatusCode::FORBIDDEN,
-            "this token is limited to the assets in its assetIds, so it creates none",
-        ));
-    }
+    refuse_limited_token(&caller)?;
     let claims = caller.claims().clone();
 
     let (source, tiling) = requested_source(&request)?;
@@ -494,6 +501,11 @@ pub(crate) async fn create_asset(
                 .await
                 .map_err(|(status, message)| ion_error(status, message))?,
         ),
+        None => None,
+    };
+
+    let import = match request.from {
+        Some(from) => Some(requested_import(&state, from, &claims).await?),
         None => None,
     };
 
@@ -526,6 +538,21 @@ pub(crate) async fn create_asset(
         return Err(ion_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not record the new version",
+        ));
+    }
+
+    if let Some(import) = import {
+        let audited = AuditedResource(asset.id.to_string());
+        let asset_metadata = to_ion_asset(&asset, ion_id, false, None, Vec::new());
+        tokio::spawn(run_import(Arc::clone(&state), asset, import, tiling));
+        return Ok((
+            StatusCode::OK,
+            Extension(audited),
+            Json(CreatedIonAsset {
+                asset_metadata,
+                upload_location: None,
+                on_complete: None,
+            }),
         ));
     }
 
@@ -574,21 +601,38 @@ pub(crate) async fn create_asset(
         Extension(AuditedResource(asset.id.to_string())),
         Json(CreatedIonAsset {
             asset_metadata: to_ion_asset(&asset, ion_id, true, None, Vec::new()),
-            upload_location: UploadLocation {
+            upload_location: Some(UploadLocation {
                 endpoint: base_url.clone(),
                 bucket: UPLOAD_BUCKET,
                 prefix: upload_prefix(asset.id),
                 access_key: upload.access_key,
                 secret_access_key: upload.secret_access_key,
                 session_token: upload.session_token,
-            },
-            on_complete: OnComplete {
+            }),
+            on_complete: Some(OnComplete {
                 method: "POST",
                 url: format!("{base_url}/v1/assets/{ion_id}/uploadComplete"),
                 fields: serde_json::Map::new(),
-            },
+            }),
         }),
     ))
+}
+
+async fn requested_import(
+    state: &AppState,
+    from: AssetFrom,
+    claims: &Claims,
+) -> Result<S3Import, IonError> {
+    let waiting = waiting_imports_of(state, &claims.sub)
+        .await
+        .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "import lookup failed"))?;
+    if waiting >= MOST_WAITING_IMPORTS_PER_OWNER {
+        return Err(ion_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("one editor has {MOST_WAITING_IMPORTS_PER_OWNER} unfinished imports at most"),
+        ));
+    }
+    opened_import(state, from).await.map_err(bad_request)
 }
 
 async fn staged_files(staging: &Path) -> Result<Vec<StoredFile>, IonError> {
@@ -611,7 +655,7 @@ pub(crate) async fn remove_dir_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-async fn record_failed_upload(state: &AppState, mut asset: Asset, status: AssetStatus) {
+pub(crate) async fn record_failed_upload(state: &AppState, mut asset: Asset, status: AssetStatus) {
     asset.status = status;
     if let Err(error) = state.db.update_asset(&asset).await {
         tracing::error!("setting asset {} to error failed: {error}", asset.id);
@@ -882,37 +926,49 @@ async fn finish_upload(
         .await
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "upload lookup failed"))?
         .ok_or_else(not_awaiting_files)?;
-    let Some(source) = source_named(&upload.tiling.source_type, &upload.tiling.ion_type) else {
+    tile_staged_files(&state, asset, upload.tiling).await
+}
+
+pub(crate) async fn tile_staged_files(
+    state: &AppState,
+    asset: Asset,
+    tiling: IonTiling,
+) -> Result<StatusCode, IonError> {
+    let Some(source) = source_named(&tiling.source_type, &tiling.ion_type) else {
         let answer = ion_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
                 "sourceType {} is no longer taken by this server",
-                upload.tiling.source_type
+                tiling.source_type
             ),
         );
-        return Err(fail_upload(&state, asset, answer).await);
+        return Err(fail_upload(state, asset, answer).await);
     };
 
     let asset_dir = state.data_dir.join(asset.id.to_string());
     let staging = staging_dir(&state.data_dir, asset.id);
     let unpack_dir = asset_dir.join(UNPACK_DIR);
+    let staged = match staged_files(&staging).await {
+        Ok(staged) => staged,
+        Err(answer) => return Err(fail_upload(state, asset, answer).await),
+    };
     let sources = match gather_source_files(&staged, &staging, &unpack_dir).await {
         Ok(sources) => sources,
-        Err(failure) => return Err(refuse_upload(&state, asset, failure).await),
+        Err(failure) => return Err(refuse_upload(state, asset, failure).await),
     };
     let source_paths = with_geodatabases_as_one_file(sources.relative_paths);
     let main_files = match main_source_files(source, &source_paths) {
         Ok(main_files) => main_files,
         Err(reason) => {
             let failure = AssetFailure::UploadedData(reason);
-            return Err(refuse_upload(&state, asset, failure).await);
+            return Err(refuse_upload(state, asset, failure).await);
         }
     };
     let file_name = named_files(&main_files);
 
     let checked_files: Vec<PathBuf> = main_files.iter().map(|path| path.to_path_buf()).collect();
     let checked_directory = sources.directory.clone();
-    let checked_tiling = upload.tiling.clone();
+    let checked_tiling = tiling.clone();
     let checked = tokio::task::spawn_blocking(move || {
         checked_files.iter().try_for_each(|main_file| {
             check_main_file(
@@ -927,14 +983,14 @@ async fn finish_upload(
     .await
     .expect("main file check task panicked");
     if let Err(failure) = checked {
-        return Err(refuse_upload(&state, asset, failure).await);
+        return Err(refuse_upload(state, asset, failure).await);
     }
 
     let main_path = if let [main_file] = main_files[..] {
         sources.directory.join(main_file)
     } else {
         if let Err(failure) = list_merged_files(&sources.directory, &main_files) {
-            return Err(refuse_upload(&state, asset, failure).await);
+            return Err(refuse_upload(state, asset, failure).await);
         }
         sources.directory.join(MERGED_FILES_LIST)
     };
@@ -953,7 +1009,7 @@ async fn finish_upload(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{file_name}: could not be moved"),
         );
-        return Err(fail_upload(&state, asset, answer).await);
+        return Err(fail_upload(state, asset, answer).await);
     }
     for dir in [staging, unpack_dir, parts_dir(&state.data_dir, asset.id)] {
         if let Err(error) = remove_dir_if_present(&dir).await {
@@ -972,7 +1028,7 @@ async fn finish_upload(
         ..ImageryForm::default()
     };
     let prepared = upload::prepare_input(
-        &state,
+        state,
         &input_path,
         &asset_dir,
         source.asset_type.clone(),
@@ -986,7 +1042,7 @@ async fn finish_upload(
         Ok(prepared) => prepared,
         Err(reason) => {
             let failure = AssetFailure::UploadedData(format!("{file_name}: {reason}"));
-            return Err(refuse_upload(&state, asset, failure).await);
+            return Err(refuse_upload(state, asset, failure).await);
         }
     };
 
@@ -1003,11 +1059,10 @@ async fn finish_upload(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not store the asset",
         );
-        return Err(fail_upload(&state, asset, answer).await);
+        return Err(fail_upload(state, asset, answer).await);
     }
 
     if !tiles_ready {
-        let tiling = upload.tiling;
         let submitted = state
             .job_queue
             .submit(
@@ -1028,7 +1083,7 @@ async fn finish_upload(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not queue the tiling job",
             );
-            return Err(fail_upload(&state, asset, answer).await);
+            return Err(fail_upload(state, asset, answer).await);
         }
     }
 
