@@ -81,9 +81,9 @@ An upload whose extension is not on the list answers 400. A `.shp`, `.flt` or `.
 
 A mesh upload takes optional `longitude` and `latitude` fields beside the file, and a vector upload with them answers 400. `height` is optional with them, in metres above the WGS84 ellipsoid, 0 without it, and it applies to splat captures, point clouds with no CRS and voxel grids in metres too. A vector file takes `crs`, and so does a mesh other than an IFC, which then takes no longitude or latitude. A point cloud or DEM upload takes `crs`, and a Gaussian splat capture takes `longitude` and `latitude`. One of longitude and latitude without the other is refused. A mesh upload also takes `texture_compression`, `none` by default. With `ktx2`, the native tiler writes each tile's diffuse texture as a KTX2 file with ETC1S and BasisLZ, declared through `KHR_texture_basisu` with no PNG or JPEG fallback, scaled up to the next multiple of 4 pixels and carrying a full mip pyramid. Any other value answers 400, and so does `ktx2` on a file the native tiler does not take. The value is stored on the job and a scheduled re-tile keeps it. The tiles land at `/api/v1/assets/{id}/tileset.json`, with content under `/api/v1/assets/{id}/tiles/{file}` from the native tiler and `/api/v1/assets/{id}/data/{file}` from mago.
 
-A mesh upload takes a `mesh_compression` field: `meshopt` (the default), `draco`, `quantization` or `none`. `quantization` stores positions as 16-bit and normals as 8-bit integers under `KHR_mesh_quantization`, which needs no decoder. Any other value answers 400. The job stores the value, and a scheduled re-tile reuses it. `POST /api/v1/assets/{id}/tile` writes uncompressed tiles. Point clouds and files that go to mago ignore the field.
+A mesh upload takes a `mesh_compression` field: `meshopt` (the default), `draco`, `quantization` or `none`. `quantization` stores positions as 16-bit and normals as 8-bit integers under `KHR_mesh_quantization`, which needs no decoder. Any other value answers 400. The job stores the value, and a scheduled re-tile reuses it. `POST /api/v1/assets/{id}/tile` writes uncompressed tiles. Files that go to mago ignore the field. A point cloud takes `meshopt` or `none`, and the other two answer 400: glTF has no Draco points, and styles by `POSITION` need metres.
 
-`meshopt` writes `EXT_meshopt_compression` and keeps vertex values exact. `draco` writes `KHR_draco_mesh_compression` and quantizes each tile to 14 position bits, 10 normal bits and 12 UV bits. Both list their extension in `extensionsRequired` and carry no uncompressed copy, so a viewer without the decoder cannot load the tile.
+`meshopt` writes `EXT_meshopt_compression` and keeps the vertex values of a mesh exact. Point positions are rounded to steps of a quarter of a millimetre, or larger steps in a tile over 4 km wide. `draco` writes `KHR_draco_mesh_compression` and quantizes each tile to 14 position bits, 10 normal bits and 12 UV bits. Both list their extension in `extensionsRequired` and carry no uncompressed copy, so a viewer without the decoder cannot load the tile.
 
 To check tiles against the decoders CesiumJS ships, write the fixtures with `TILETOPIA_TILE_FIXTURE_DIR=<dir> cargo test -p tiletopia-core --test compressed_glb`, then run `node scripts/check_compressed_tiles_with_cesium.mjs <cesium package dir> <dir>`.
 
@@ -336,14 +336,14 @@ Ion's upload flow runs against this server:
 | `3D_CAPTURE` | `position`, `inputCrs`, `geometryCompression`, `textureFormat` |
 | `BIM_CAD` | `position`, `inputCrs`, `geometryCompression`, `textureFormat`, `baseAssetId`, `existingFileBehavior` |
 | `CITYGML` | `clampToTerrain`, `baseTerrainId`, `disableColors`, `disableTextures`, `position`, `geometryCompression`, `textureFormat` |
-| `POINT_CLOUD` | `position`, `inputCrs`, `gaussianSplats` |
+| `POINT_CLOUD` | `position`, `inputCrs`, `geometryCompression`, `gaussianSplats` |
 | `KML` as `3DTILES` | `baseTerrainId` |
 | `RASTER_TERRAIN` | `heightReference`, `toMeters`, `baseTerrainId`, `waterMask` |
 | `NETCDF` | `position`, `inputCrs` |
 
 - `position` is longitude, latitude and metres above the WGS84 ellipsoid
 - `inputCrs` is an EPSG code, WKT or a PROJ string that projicio can convert to WGS 84, and overrides the CRS in the file. On an IFC it takes the place of the CRS its map conversion names, and an IFC with no map conversion fails with it. `inputCrs` together with `position` answers 400 on `3D_CAPTURE` and `BIM_CAD`
-- `geometryCompression` is `NONE`, `DRACO`, `MESHOPT` or `QUANTIZATION`, and `textureFormat` is `AUTO` or `KTX2`
+- `geometryCompression` is `NONE`, `DRACO`, `MESHOPT` or `QUANTIZATION`, and `DRACO` when left out. A point cloud takes `NONE` or `MESHOPT`, and `MESHOPT` when left out. `DRACO` on a point cloud answers 400, since glTF has no Draco points, and `textureFormat` is `AUTO` or `KTX2`
 - `baseTerrainId` is a terrain asset the caller may view, or the [global terrain](#global-terrain)'s `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`. Its heights are read while the job runs, so a terrain changed later moves nothing
 - `heightReference`, `toMeters`, `waterMask` and `baseTerrainId` on `RASTER_TERRAIN` are under [Terrain sources](#terrain-sources)
 - `disableColors` draws every surface white and leaves the images, `disableTextures` leaves the images out and shows the colours

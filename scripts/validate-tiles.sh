@@ -54,8 +54,7 @@ tile_and_validate() {
     return 1
   fi
 
-  # points are written without compression
-  if [ "$compression" != none ] && [ "$fixture" != "$work_dir/points.ply" ]; then
+  if [ "$compression" != none ]; then
     for tile in "$tileset_dir"/tiles/*.glb; do
       node -e 'const glb = require("fs").readFileSync(process.argv[1]); console.log(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString())' "$tile" |
         jq -e '(.extensionsUsed // []) | any(test("compression"))' >/dev/null || {
@@ -74,7 +73,10 @@ tile_and_validate() {
   tiled_asset_id=$asset_id
 }
 
-tile_and_validate "$work_dir/points.ply" -F crs=EPSG:32632
+# KHR_draco_mesh_compression has no point primitives
+if [ "$compression" != draco ]; then
+  tile_and_validate "$work_dir/points.ply" -F crs=EPSG:32632
+fi
 tile_and_validate "$work_dir/textured.glb" -F longitude=13.4 -F latitude=52.5
 tile_and_validate "$repo_root/crates/tiletopia-ingest/tests/fixtures/twin_boxes.ifc" -F longitude=13.4 -F latitude=52.5
 if [ "$compression" = none ]; then

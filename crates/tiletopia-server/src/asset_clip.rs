@@ -6,7 +6,7 @@ use geoplumb::window::Bbox;
 use serde_json::json;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, MeshTilingConfig};
 use tiletopia_core::model_glb::{write_model_glb, write_points_glb};
-use tiletopia_core::point_cloud_tiler::{CloudPoint, tile_point_cloud};
+use tiletopia_core::point_cloud_tiler::{CloudPoint, PointCompression, tile_point_cloud};
 use tiletopia_core::spatial::{GeodeticPosition, enu_to_ecef_matrix, geodetic_to_ecef};
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::crs_detect::parse_crs_definition;
@@ -408,7 +408,14 @@ fn clip_point_cloud(
     }
     match output.format {
         ClipFormat::Tileset => {
-            tile_point_cloud(located, output.staging, &TilingProgress::unreported())?;
+            let compression = PointCompression::try_from(job.mesh_compression)
+                .map_err(|reason| AssetFailure::UploadedData(reason.into()))?;
+            tile_point_cloud(
+                located,
+                output.staging,
+                compression,
+                &TilingProgress::unreported(),
+            )?;
             output.zip_tileset()
         }
         ClipFormat::Gltf => {

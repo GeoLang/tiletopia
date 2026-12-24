@@ -33,6 +33,7 @@ use tiletopia_capture::{CaptureError, UpAxis};
 use tiletopia_core::crs::CrsDef;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
+use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
@@ -897,7 +898,11 @@ fn tile(
     let input_path = Path::new(&job.input_path);
     let placement = &job.placement;
     let tiles_written = match asset_type {
-        AssetType::PointCloud => tile_point_cloud_upload(input_path, placement, run)?,
+        AssetType::PointCloud => {
+            let compression = PointCompression::try_from(job.mesh_compression)
+                .map_err(|reason| AssetFailure::UploadedData(reason.into()))?;
+            tile_point_cloud_upload(input_path, placement, compression, run)?
+        }
         AssetType::Model | AssetType::Vector => {
             match tiler_of_input(input_path).map_err(AssetFailure::UploadedData)? {
                 Tiler::Native { source_is_z_up } => {
@@ -989,11 +994,12 @@ fn tile(
 fn tile_point_cloud_upload(
     input_path: &Path,
     placement: &ModelPlacement,
+    compression: PointCompression,
     run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
     let is_merged = lowercase_extension(input_path) == MERGED_FILES_EXTENSION;
     if is_merged || !splat_reader::is_splat_capture(input_path)? {
-        return tile_point_cloud(&main_files(input_path)?, placement, run);
+        return tile_point_cloud(&main_files(input_path)?, placement, compression, run);
     }
     let tiles = splat_reader::tile(
         input_path,
@@ -1024,6 +1030,7 @@ pub(crate) fn point_cloud_upload_crs(
 fn tile_point_cloud(
     input_files: &[PathBuf],
     placement: &ModelPlacement,
+    compression: PointCompression,
     run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
     let upload_crs = point_cloud_upload_crs(placement).map_err(AssetFailure::UploadedData)?;
@@ -1036,6 +1043,7 @@ fn tile_point_cloud(
     let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
         scan,
         run.output_dir,
+        compression,
         &run.progress.part(0.6..1.0),
     )?;
     Ok(tiles as u64)
@@ -3033,7 +3041,13 @@ pub(crate) mod tests {
         write_fixture_las(&input, epsg);
         let asset_dir = dir.join("asset");
         let placement = placed_by_crs(upload_crs);
-        tile_point_cloud(&[input], &placement, &run_into(&asset_dir)).unwrap();
+        tile_point_cloud(
+            &[input],
+            &placement,
+            PointCompression::None,
+            &run_into(&asset_dir),
+        )
+        .unwrap();
         asset_dir
     }
 
@@ -3093,9 +3107,14 @@ pub(crate) mod tests {
         let input = dir.path().join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, None);
         let placement = placed_by_crs(Some("utm32"));
-        let error = tile_point_cloud(&[input], &placement, &run_into(dir.path()))
-            .unwrap_err()
-            .to_string();
+        let error = tile_point_cloud(
+            &[input],
+            &placement,
+            PointCompression::None,
+            &run_into(dir.path()),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("utm32"), "{error}");
     }
 
@@ -3166,9 +3185,14 @@ pub(crate) mod tests {
         write_fixture_las(&input, None);
         let asset_dir = dir.path().join("asset");
 
-        let error = tile_point_cloud(&[input], &placed_by_crs(None), &run_into(&asset_dir))
-            .unwrap_err()
-            .to_string();
+        let error = tile_point_cloud(
+            &[input],
+            &placed_by_crs(None),
+            PointCompression::None,
+            &run_into(&asset_dir),
+        )
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("upload it with crs"), "{error}");
         assert!(!asset_dir.join("tileset.json").exists());
@@ -3189,6 +3213,7 @@ pub(crate) mod tests {
         let error = tile_point_cloud(
             &[input],
             &placed_by_crs(Some(UTM_32_NORTH_UPLOAD_CRS)),
+            PointCompression::None,
             &run_into(dir.path()),
         )
         .unwrap_err()
@@ -3249,7 +3274,13 @@ pub(crate) mod tests {
         .unwrap();
         let asset_dir = dir.path().join("asset");
 
-        tile_point_cloud_upload(&input, &geocentric_placement(), &run_into(&asset_dir)).unwrap();
+        tile_point_cloud_upload(
+            &input,
+            &geocentric_placement(),
+            PointCompression::None,
+            &run_into(&asset_dir),
+        )
+        .unwrap();
 
         assert!(asset_dir.join("tiles/root.glb").exists());
         let tileset = std::fs::read_to_string(asset_dir.join("tileset.json")).unwrap();
@@ -3268,7 +3299,13 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir)).unwrap();
+        tile_point_cloud_upload(
+            &input,
+            &placement,
+            PointCompression::None,
+            &run_into(&asset_dir),
+        )
+        .unwrap();
 
         assert!(asset_dir.join("tiles/root.glb").exists());
         let tileset: serde_json::Value =
@@ -3301,9 +3338,14 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let error = tile_point_cloud_upload(&input, &placement, &run_into(dir.path()))
-            .unwrap_err()
-            .to_string();
+        let error = tile_point_cloud_upload(
+            &input,
+            &placement,
+            PointCompression::None,
+            &run_into(dir.path()),
+        )
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("longitude and latitude"), "{error}");
     }

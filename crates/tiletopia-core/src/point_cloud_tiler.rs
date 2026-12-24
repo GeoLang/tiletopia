@@ -2,13 +2,14 @@ use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::crs::{PointCloudRoute, ReprojError};
 use crate::glb_writer::{
     self, AppendedView, COMPONENT_FLOAT, COMPONENT_UNSIGNED_SHORT, KHR_MATERIALS_UNLIT,
-    TARGET_ARRAY_BUFFER, append_accessor, vec3_accessor,
+    MeshCompression, TARGET_ARRAY_BUFFER, append_accessor, vec3_accessor,
 };
 use crate::srgb::srgb_to_linear;
 use crate::tiling_progress::{TilingProgress, TilingSteps, TilingStopped};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use rayon::prelude::*;
-use std::collections::TryReserveError;
+use std::borrow::Cow;
+use std::collections::{HashMap, TryReserveError};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
@@ -135,6 +136,29 @@ impl PointTile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointCompression {
+    None,
+    Meshopt,
+}
+
+impl TryFrom<MeshCompression> for PointCompression {
+    type Error = &'static str;
+
+    fn try_from(compression: MeshCompression) -> Result<Self, Self::Error> {
+        match compression {
+            MeshCompression::None => Ok(PointCompression::None),
+            MeshCompression::Meshopt => Ok(PointCompression::Meshopt),
+            MeshCompression::Draco => {
+                Err("glTF's Draco extension takes no points: compress a point cloud with meshopt")
+            }
+            MeshCompression::Quantization => {
+                Err("quantization applies to meshes: compress a point cloud with meshopt")
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TiledPointCloud {
     cloud: PointCloud,
@@ -184,8 +208,12 @@ impl TiledPointCloud {
         tile: &PointTile,
         place: impl Fn([f64; 3]) -> Result<[f64; 3], E>,
         origin_of: impl Fn(&Aabb) -> [f64; 3],
+        compression: PointCompression,
     ) -> Result<PlacedTile, E> {
-        let points = self.points_of(tile);
+        let points = match compression {
+            PointCompression::None => Cow::Borrowed(self.points_of(tile)),
+            PointCompression::Meshopt => Cow::Owned(neighbours_together(self.points_of(tile))),
+        };
         let positions = points
             .iter()
             .map(|point| place(self.cloud.position(point)))
@@ -196,7 +224,7 @@ impl TiledPointCloud {
         }
         Ok(PlacedTile {
             bounds,
-            content: self.content(points, &positions, origin_of(&bounds)),
+            content: self.content(&points, &positions, origin_of(&bounds), compression),
         })
     }
 
@@ -216,11 +244,24 @@ impl TiledPointCloud {
         }
     }
 
-    fn content(&self, points: &[CloudPoint], positions: &[[f64; 3]], origin: [f64; 3]) -> Vec<u8> {
-        let offsets: Vec<[f32; 3]> = positions
+    fn content(
+        &self,
+        points: &[CloudPoint],
+        positions: &[[f64; 3]],
+        origin: [f64; 3],
+        compression: PointCompression,
+    ) -> Vec<u8> {
+        let mut offsets: Vec<[f32; 3]> = positions
             .iter()
             .map(|position| std::array::from_fn(|axis| (position[axis] - origin[axis]) as f32))
             .collect();
+        let position_exponent = fixed_point_exponent(&offsets);
+        if compression == PointCompression::Meshopt {
+            let step = 2f32.powi(position_exponent);
+            for offset in offsets.iter_mut().flatten() {
+                *offset = (*offset / step).round() * step;
+            }
+        }
         let base_color = match self.has_color {
             true => [1.0; 4],
             false => {
@@ -273,6 +314,9 @@ impl TiledPointCloud {
             };
             let index = append_accessor(&mut document, &mut bin, bytes, view, accessor);
             attributes.insert(name.to_string(), index.into());
+            document["accessors"][index]["bufferView"]
+                .as_u64()
+                .expect("an accessor names its view") as usize
         };
 
         let offset_bytes: Vec<u8> = offsets
@@ -280,7 +324,7 @@ impl TiledPointCloud {
             .flatten()
             .flat_map(|offset| offset.to_le_bytes())
             .collect();
-        append("POSITION", &offset_bytes, vec3_accessor(&offsets));
+        let position_view = append("POSITION", &offset_bytes, vec3_accessor(&offsets));
         if self.has_color {
             let colors: Vec<u8> = points
                 .iter()
@@ -308,12 +352,13 @@ impl TiledPointCloud {
             .iter()
             .flat_map(|point| f32::from(point.intensity).to_le_bytes())
             .collect();
-        append(INTENSITY_ATTRIBUTE, &intensities, float_accessor.clone());
+        let intensity_view = append(INTENSITY_ATTRIBUTE, &intensities, float_accessor.clone());
         let classifications: Vec<u8> = points
             .iter()
             .flat_map(|point| f32::from(point.classification).to_le_bytes())
             .collect();
-        append(CLASSIFICATION_ATTRIBUTE, &classifications, float_accessor);
+        let classification_view =
+            append(CLASSIFICATION_ATTRIBUTE, &classifications, float_accessor);
 
         document["meshes"] = serde_json::json!([{
             "primitives": [{
@@ -323,12 +368,48 @@ impl TiledPointCloud {
                 "extensions": { "EXT_structural_metadata": { "propertyAttributes": [0] } },
             }]
         }]);
-        document["buffers"] = serde_json::json!([{ "byteLength": bin.len() }]);
+        match compression {
+            PointCompression::None => {
+                document["buffers"] = serde_json::json!([{ "byteLength": bin.len() }]);
+            }
+            PointCompression::Meshopt => {
+                let exponent_by_view = HashMap::from([
+                    (position_view, position_exponent),
+                    (intensity_view, 0),
+                    (classification_view, 0),
+                ]);
+                bin = glb_writer::compress_point_views(&mut document, &bin, &exponent_by_view)
+                    .expect("encoding to memory does not fail");
+            }
+        }
         let mut tile = Vec::new();
         glb_writer::write_container(&document, &bin, &mut tile)
             .expect("writing to memory does not fail");
         tile
     }
+}
+
+fn neighbours_together(points: &[CloudPoint]) -> Vec<CloudPoint> {
+    let offsets: Vec<[f32; 3]> = points.iter().map(|point| point.offset).collect();
+    let mut sorted = points.to_vec();
+    for (point, place) in points
+        .iter()
+        .zip(meshopt::spatial_sort_remap_decoder(&offsets))
+    {
+        sorted[place as usize] = *point;
+    }
+    sorted
+}
+
+fn fixed_point_exponent(offsets: &[[f32; 3]]) -> i32 {
+    // steps of 2^-12 metres are a quarter of a millimetre
+    const FINEST: i32 = -12;
+    const LARGEST_MANTISSA: f32 = 8_388_607.0;
+    let farthest = offsets
+        .iter()
+        .flatten()
+        .fold(0f32, |farthest, offset| farthest.max(offset.abs()));
+    FINEST.max((farthest / LARGEST_MANTISSA).log2().ceil() as i32)
 }
 
 const POINTS_MODE: u32 = 0;
@@ -475,6 +556,7 @@ fn move_below_to_front(points: &mut [CloudPoint], axis: usize, middle: f32) -> u
 pub fn tile_point_cloud(
     located: LocatedPointCloud,
     output_dir: &Path,
+    compression: PointCompression,
     progress: &TilingProgress<'_>,
 ) -> io::Result<usize> {
     let LocatedPointCloud { cloud, to_earth } = located;
@@ -493,7 +575,12 @@ pub fn tile_point_cloud(
         .par_iter()
         .map(|tile| {
             let PlacedTile { bounds, content } = tiled
-                .placed(tile, |position| to_earth.apply(position), Aabb::center)
+                .placed(
+                    tile,
+                    |position| to_earth.apply(position),
+                    Aabb::center,
+                    compression,
+                )
                 .map_err(io::Error::other)?;
             std::fs::write(tiles_dir.join(tile.file_name()), content)?;
             written_tiles.finish(1)?;

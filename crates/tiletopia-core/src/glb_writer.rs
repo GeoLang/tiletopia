@@ -1404,6 +1404,45 @@ struct StoredView {
     count: usize,
 }
 
+fn store_view(
+    view: &mut serde_json::Value,
+    stored: &StoredView,
+    packed: &mut Vec<u8>,
+    fallback_len: &mut usize,
+) {
+    let decoded_length = stored.count * stored.byte_stride;
+    view["extensions"] = serde_json::json!({
+        EXT_MESHOPT_COMPRESSION: {
+            "buffer": 0,
+            "byteOffset": append_aligned(packed, &stored.encoded),
+            "byteLength": stored.encoded.len(),
+            "byteStride": stored.byte_stride,
+            "count": stored.count,
+            "mode": stored.mode,
+            "filter": stored.filter
+        }
+    });
+    view["buffer"] = serde_json::json!(1);
+    view["byteOffset"] = serde_json::json!(*fallback_len);
+    view["byteLength"] = serde_json::json!(decoded_length);
+    *fallback_len += align4(decoded_length);
+}
+
+fn declare_meshopt_buffers(
+    document: &mut serde_json::Value,
+    packed_len: usize,
+    fallback_len: usize,
+) {
+    document["buffers"] = serde_json::json!([
+        { "byteLength": packed_len },
+        {
+            "byteLength": fallback_len,
+            "extensions": { EXT_MESHOPT_COMPRESSION: { "fallback": true } }
+        }
+    ]);
+    require_extension(document, EXT_MESHOPT_COMPRESSION);
+}
+
 fn apply_meshopt(
     document: &mut serde_json::Value,
     bin: &[u8],
@@ -1523,25 +1562,10 @@ fn apply_meshopt(
             }
         };
 
-        let decoded_length = stored.count * stored.byte_stride;
-        view["extensions"] = serde_json::json!({
-            EXT_MESHOPT_COMPRESSION: {
-                "buffer": 0,
-                "byteOffset": append_aligned(&mut packed, &stored.encoded),
-                "byteLength": stored.encoded.len(),
-                "byteStride": stored.byte_stride,
-                "count": stored.count,
-                "mode": stored.mode,
-                "filter": stored.filter
-            }
-        });
-        view["buffer"] = serde_json::json!(1);
-        view["byteOffset"] = serde_json::json!(fallback_len);
-        view["byteLength"] = serde_json::json!(decoded_length);
+        store_view(view, &stored, &mut packed, &mut fallback_len);
         if stored.filter == "OCTAHEDRAL" || quantized_position_views.contains_key(&view_index) {
             view["byteStride"] = serde_json::json!(stored.byte_stride);
         }
-        fallback_len += align4(decoded_length);
     }
 
     for accessor in document["accessors"]
@@ -1565,14 +1589,53 @@ fn apply_meshopt(
         require_extension(document, KHR_MESH_QUANTIZATION);
     }
 
-    document["buffers"] = serde_json::json!([
-        { "byteLength": packed.len() },
-        {
-            "byteLength": fallback_len,
-            "extensions": { EXT_MESHOPT_COMPRESSION: { "fallback": true } }
-        }
-    ]);
-    require_extension(document, EXT_MESHOPT_COMPRESSION);
+    declare_meshopt_buffers(document, packed.len(), fallback_len);
+    Ok(packed)
+}
+
+fn fixed_point(floats: &[u8], exponent: i32) -> Vec<u8> {
+    floats
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|float| {
+            let mantissa = (f64::from(f32::from_le_bytes(*float)) / 2f64.powi(exponent)).round();
+            // meshopt's EXPONENTIAL filter reads 8 bits of exponent above 24 bits of mantissa, both signed
+            ((exponent << 24) | (mantissa as i32 & 0xff_ffff)).to_le_bytes()
+        })
+        .collect()
+}
+
+pub(crate) fn compress_point_views(
+    document: &mut serde_json::Value,
+    bin: &[u8],
+    exponent_by_view: &HashMap<usize, i32>,
+) -> io::Result<Vec<u8>> {
+    let mut packed = Vec::new();
+    let mut fallback_len = 0;
+    let views = document["bufferViews"]
+        .as_array_mut()
+        .expect("a bufferViews array");
+    for (index, view) in views.iter_mut().enumerate() {
+        let bytes = view_bytes(view, bin);
+        let byte_stride = view["byteStride"].as_u64().expect("a point view stride") as usize;
+        let (encoded, filter) = match exponent_by_view.get(&index) {
+            Some(&exponent) => (
+                encode_meshopt_attribute(&fixed_point(bytes, exponent), byte_stride),
+                "EXPONENTIAL",
+            ),
+            None => (encode_meshopt_attribute(bytes, byte_stride), "NONE"),
+        };
+        let stored = StoredView {
+            encoded: encoded.map_err(io::Error::other)?,
+            mode: "ATTRIBUTES",
+            filter,
+            byte_stride,
+            count: bytes.len() / byte_stride,
+        };
+        store_view(view, &stored, &mut packed, &mut fallback_len);
+    }
+    declare_meshopt_buffers(document, packed.len(), fallback_len);
     Ok(packed)
 }
 

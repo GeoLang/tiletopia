@@ -522,8 +522,13 @@ async fn an_abandoned_upload_is_expired_by_the_sweep() {
     assert!(String::from_utf8_lossy(&body).contains("InvalidAccessKeyId"));
 }
 
-async fn queued_job(state: &Arc<AppState>, created: &Value) -> JobRecord {
-    let (status, _) = put_file(state, created, "statue.glb", b"read when the job runs").await;
+async fn queued_job(
+    state: &Arc<AppState>,
+    created: &Value,
+    file_name: &str,
+    contents: &[u8],
+) -> JobRecord {
+    let (status, _) = put_file(state, created, file_name, contents).await;
     assert_eq!(status, StatusCode::OK);
     let (status, body) = upload_complete(state, created).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -555,7 +560,7 @@ async fn a_model_job_carries_the_options_of_the_create_call() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
-    let job = queued_job(&state, &created).await;
+    let job = queued_job(&state, &created, "statue.glb", b"read when the job runs").await;
     assert_eq!(job.placement.longitude, Some(7.4));
     assert_eq!(job.placement.latitude, Some(43.7));
     assert_eq!(job.mesh_compression, MeshCompression::Meshopt);
@@ -573,9 +578,41 @@ async fn a_model_job_carries_the_options_of_the_create_call() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
-    let job = queued_job(&state, &created).await;
+    let job = queued_job(&state, &created, "statue.glb", b"read when the job runs").await;
     assert_eq!(job.mesh_compression, MeshCompression::Draco);
     assert_eq!(job.texture_compression, TextureCompression::None);
+}
+
+#[tokio::test]
+async fn a_point_cloud_takes_meshopt_or_no_compression() {
+    let state = test_state().await;
+    let with_options =
+        |options: Value| json!({ "name": "scan", "type": "3DTILES", "options": options });
+    for (options, expected) in [
+        (
+            json!({ "sourceType": "POINT_CLOUD", "inputCrs": "EPSG:4978" }),
+            MeshCompression::Meshopt,
+        ),
+        (
+            json!({
+                "sourceType": "POINT_CLOUD",
+                "inputCrs": "EPSG:4978",
+                "geometryCompression": "NONE",
+            }),
+            MeshCompression::None,
+        ),
+    ] {
+        let (status, created) = create(&state, with_options(options)).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let job = queued_job(&state, &created, "cloud.ply", PLY_FIXTURE.as_bytes()).await;
+        assert_eq!(job.mesh_compression, expected);
+    }
+    for refused in ["DRACO", "QUANTIZATION"] {
+        let options = json!({ "sourceType": "POINT_CLOUD", "geometryCompression": refused });
+        let (status, answer) = create(&state, with_options(options)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert!(answer.to_string().contains("meshopt"), "{answer}");
+    }
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
+use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_ingest::crs_detect::parse_crs_definition;
 use tiletopia_ingest::dxf_reader::{drawing_unit, is_drawing};
 use tiletopia_ingest::splat_reader::{self, is_splat_capture};
@@ -78,6 +79,7 @@ const TERRAIN_OPTIONS: &[&str] = &[
     "waterMask",
 ];
 const BASE_TERRAIN_OPTION: &str = "baseTerrainId";
+const POINT_CLOUD_SOURCE_TYPE: &str = "POINT_CLOUD";
 const CAPTURE_SOURCE_TYPE: &str = "3D_CAPTURE";
 const CAPTURE_OPTIONS: &[&str] = &[
     "position",
@@ -107,11 +109,16 @@ struct IonSource {
 
 static ION_SOURCES: [IonSource; 14] = [
     IonSource {
-        source_type: "POINT_CLOUD",
+        source_type: POINT_CLOUD_SOURCE_TYPE,
         ion_type: "3DTILES",
         asset_type: AssetType::PointCloud,
         extensions: &["las", "laz", "e57", "ply", "spz"],
-        options: &["inputCrs", "position", "gaussianSplats"],
+        options: &[
+            "inputCrs",
+            "position",
+            "geometryCompression",
+            "gaussianSplats",
+        ],
     },
     IonSource {
         source_type: "3D_MODEL",
@@ -494,8 +501,11 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
         ));
     }
 
-    // ion compresses with DRACO when geometryCompression is left out
-    let default_mesh_compression = if source.options.contains(&"geometryCompression") {
+    let is_point_cloud = source.source_type == POINT_CLOUD_SOURCE_TYPE;
+    // ion compresses with DRACO when geometryCompression is left out, and gltf has no Draco points
+    let default_mesh_compression = if is_point_cloud {
+        MeshCompression::Meshopt
+    } else if source.options.contains(&"geometryCompression") {
         MeshCompression::Draco
     } else {
         MeshCompression::None
@@ -512,6 +522,10 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
             )));
         }
     };
+    if is_point_cloud {
+        PointCompression::try_from(mesh_compression)
+            .map_err(|reason| bad_request(format!("geometryCompression: {reason}")))?;
+    }
     let texture_compression = match options.texture_format.as_deref() {
         None | Some("AUTO") => TextureCompression::None,
         Some("KTX2") => TextureCompression::Ktx2,

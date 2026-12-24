@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshTilingConfig, TextureCompression, tile_meshes};
+use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_core::spatial::GeodeticPosition;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::dxf_reader::{self, DrawingUnit};
@@ -58,7 +59,7 @@ enum Commands {
         #[arg(long, requires = "longitude", allow_negative_numbers = true)]
         height: Option<f64>,
 
-        /// Geometry compression of a mesh or a drawing: none, meshopt, draco or quantization
+        /// Geometry compression: none, meshopt, draco or quantization. A point cloud takes none or meshopt
         #[arg(long, default_value = "meshopt")]
         mesh_compression: String,
 
@@ -328,6 +329,7 @@ async fn main() -> anyhow::Result<()> {
             let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
                 scan,
                 &output,
+                PointCompression::try_from(mesh_compression).map_err(anyhow::Error::msg)?,
                 &TilingProgress::unreported(),
             )?;
             tracing::info!("Done! {tiles} tiles");

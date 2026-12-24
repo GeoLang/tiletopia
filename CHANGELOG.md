@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-24: point clouds are compressed with meshopt, by default and with Ion's `geometryCompression` on `POINT_CLOUD`. Positions are rounded to a quarter of a millimetre. `draco` and `quantization` on a point cloud answer 400, where they were ignored.
+
 ## [0.8.0] - 2026-12-24
 
 ### Changed

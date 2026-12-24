@@ -9,7 +9,9 @@ use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::crs::{
     AxisUnits, Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer, projected_systems_near,
 };
-use tiletopia_core::point_cloud_tiler::{CloudPoint, PlacedTile, PointCloud, TiledPointCloud};
+use tiletopia_core::point_cloud_tiler::{
+    CloudPoint, PlacedTile, PointCloud, PointCompression, TiledPointCloud,
+};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::crs_detect::{
@@ -335,7 +337,12 @@ impl Scan {
         for tile in self.tiled.tiles() {
             let PlacedTile { bounds, content } = self
                 .tiled
-                .placed(tile, |position| placement.place(position), at_ground_height)
+                .placed(
+                    tile,
+                    |position| placement.place(position),
+                    at_ground_height,
+                    PointCompression::None,
+                )
                 .map_err(|error| error.to_string())?;
             on_tile(&tile.file_name(), &content);
             bounds_in_tiles_order.push(bounds);
@@ -523,7 +530,12 @@ impl Preview {
         };
         // points outside the system's reach fail again when the scan is placed, with the reason
         let PlacedTile { bounds, content } = tiled
-            .placed(tile, |position| placement.place(position), at_ground_height)
+            .placed(
+                tile,
+                |position| placement.place(position),
+                at_ground_height,
+                PointCompression::None,
+            )
             .ok()?;
         Some(PlacedPreview {
             tileset: tiled.tileset(vec![bounds], "", Some(placement.root_transform)),

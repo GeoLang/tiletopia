@@ -34,6 +34,7 @@ use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 use tiletopia_core::mesh_tiler::TextureCompression;
+use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
@@ -320,6 +321,10 @@ async fn store_upload(
         return Err(bad_request(format!(
             "{asset_name}: texture_compression applies to meshes the native tiler takes"
         )));
+    }
+    if detected_type == AssetType::PointCloud {
+        PointCompression::try_from(mesh_compression)
+            .map_err(|reason| bad_request(format!("{asset_name}: mesh_compression: {reason}")))?;
     }
     if carries_ids && extension != "ifc" && extension != "ifczip" {
         return Err(bad_request(format!(
