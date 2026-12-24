@@ -94,7 +94,10 @@ pub(crate) async fn read_live_file(
             Err(error)
                 if matches!(
                     error.kind(),
-                    ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory
+                    ErrorKind::NotFound
+                        | ErrorKind::IsADirectory
+                        | ErrorKind::NotADirectory
+                        | ErrorKind::InvalidFilename
                 ) =>
             {
                 missing_from = Some(tiling.id);

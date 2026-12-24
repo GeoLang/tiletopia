@@ -321,7 +321,8 @@ async fn a_tile_path_stays_in_the_folder_and_names_a_file() {
         assert_ne!(answer.body, b"private", "{path}");
     }
 
-    for path in ["tiles/absent.pnts", "tiles/root.pnts/below"] {
+    let too_long_name = format!("tiles/{}", "a".repeat(300));
+    for path in ["tiles/absent.pnts", "tiles/root.pnts/below", &too_long_name] {
         let missing = get(&state, asset_id, path).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
     }

@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-24: a tile path the file system does not allow, such as a name that is too long, answers 404 where it answered 500.
 - 2026-12-24: a job cancelled while it writes its last tiles ends as `cancelled` and leaves the old tiles served. It could end as `done` with the new ones.
 - 2026-12-23: merged imagery that is tiled again is drawn from its new files.
 - 2026-12-23: whole numbers past 2^53 in vector attributes lost digits. Their property is text now.
