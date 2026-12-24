@@ -2976,9 +2976,6 @@ pub(crate) mod tests {
     // every fixture point is within 11.4 m of the origin: 5 m east or west, 10 m north, 2 m up
     const FIXTURE_CENTER_TOLERANCE_METRES: f64 = 12.0;
     const FIXTURE_FILE_NAME: &str = "scan.las";
-    const PNTS_HEADER_BYTES: usize = 28;
-    const PNTS_FEATURE_TABLE_JSON_LENGTH_OFFSET: usize = 12;
-    const PNTS_POSITION_BYTES: usize = 12;
     const STORED_POSITION_TOLERANCE_METRES: f64 = 0.01;
 
     fn geo_key_directory(epsg: u16) -> Vec<u8> {
@@ -3103,26 +3100,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn point_cloud_tile_positions_plus_rtc_center_are_earth_positions() {
+    fn point_cloud_tile_positions_are_earth_positions() {
         let dir = tempfile::tempdir().unwrap();
         let asset_dir = tile_fixture(dir.path(), Some(UTM_32_NORTH_EPSG), None);
-        let tile = std::fs::read(asset_dir.join("tiles/root.pnts")).unwrap();
-
-        let json_start = PNTS_HEADER_BYTES;
-        let json_length = u32::from_le_bytes(
-            tile[PNTS_FEATURE_TABLE_JSON_LENGTH_OFFSET..PNTS_FEATURE_TABLE_JSON_LENGTH_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let feature_table: serde_json::Value =
-            serde_json::from_slice(&tile[json_start..json_start + json_length]).unwrap();
-        let rtc_center: [f64; 3] = serde_json::from_value(feature_table["RTC_CENTER"].clone())
-            .expect("feature table has an RTC_CENTER");
-        let point_count = feature_table["POINTS_LENGTH"].as_u64().unwrap() as usize;
-        let positions_start = json_start
-            + json_length
-            + feature_table["POSITION"]["byteOffset"].as_u64().unwrap() as usize;
-        let positions = &tile[positions_start..positions_start + point_count * PNTS_POSITION_BYTES];
+        let tile = std::fs::read(asset_dir.join("tiles/root.glb")).unwrap();
+        let glb = gltf::Glb::from_slice(&tile).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let matrix: [f64; 16] =
+            serde_json::from_value(document["nodes"][0]["matrix"].clone()).unwrap();
+        // 3d tiles turns y up gltf content to z up
+        let origin = [matrix[12], -matrix[14], matrix[13]];
+        let attributes = &document["meshes"][0]["primitives"][0]["attributes"];
+        let accessor = &document["accessors"][attributes["POSITION"].as_u64().unwrap() as usize];
+        let point_count = accessor["count"].as_u64().unwrap() as usize;
+        let view = &document["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+        let start = view["byteOffset"].as_u64().unwrap() as usize;
+        let length = view["byteLength"].as_u64().unwrap() as usize;
+        let positions = &glb.bin.as_ref().unwrap()[start..start + length];
 
         let scan = tiletopia_ingest::read_located_point_cloud(
             &dir.path().join(FIXTURE_FILE_NAME),
@@ -3145,9 +3139,9 @@ pub(crate) mod tests {
             .collect();
         for offset in offsets.as_chunks::<3>().0 {
             let absolute = [
-                rtc_center[0] + offset[0],
-                rtc_center[1] + offset[1],
-                rtc_center[2] + offset[2],
+                origin[0] + offset[0],
+                origin[1] + offset[1],
+                origin[2] + offset[2],
             ];
             let nearest = earth_positions
                 .iter()
@@ -3257,8 +3251,9 @@ pub(crate) mod tests {
 
         tile_point_cloud_upload(&input, &geocentric_placement(), &run_into(&asset_dir)).unwrap();
 
-        assert!(asset_dir.join("tiles/root.pnts").exists());
-        assert!(!asset_dir.join("tiles/root.glb").exists());
+        assert!(asset_dir.join("tiles/root.glb").exists());
+        let tileset = std::fs::read_to_string(asset_dir.join("tileset.json")).unwrap();
+        assert!(!tileset.contains("KHR_gaussian_splatting"), "{tileset}");
     }
 
     #[test]
@@ -3276,7 +3271,6 @@ pub(crate) mod tests {
         tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir)).unwrap();
 
         assert!(asset_dir.join("tiles/root.glb").exists());
-        assert!(!asset_dir.join("tiles/root.pnts").exists());
         let tileset: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(asset_dir.join("tileset.json")).unwrap())
                 .unwrap();

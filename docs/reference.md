@@ -17,7 +17,7 @@ TileTopia tiles point clouds, meshes, IFC and vector files into OGC 3D Tiles 1.1
 
 ### Tiling
 
-- OGC 3D Tiles 1.1 point-cloud tiles (`.pnts`) from an octree with geometric-error LOD, built in parallel with Rayon
+- OGC 3D Tiles 1.1 point-cloud tiles (glTF points in `.glb`, with `Intensity` and `Classification` for styles) from an octree with geometric-error LOD, built in parallel with Rayon
 - Mesh tiles as `.glb`, with lower LODs from meshopt simplification per source mesh. Source meshes stay whole in one tile unless they exceed the tile's triangle budget, and geometry repeated within a tile is written once through `EXT_mesh_gpu_instancing` with `EXT_instance_features` ids. Geometry is compressed with `EXT_meshopt_compression` or `KHR_draco_mesh_compression`, and textures can be written as KTX2 through `KHR_texture_basisu`
 - 3D Gaussian splat tiles as `.glb` from a 3DGS training PLY, a compressed PLY or an SPZ, with `KHR_gaussian_splatting` and SPZ compression through `KHR_gaussian_splatting_compression_spz_2`, see [Gaussian splats](#gaussian-splats)
 
@@ -1004,7 +1004,7 @@ The chat agent is not in this repository. [sibyl](https://github.com/GeoLang/sib
 ```
 tiletopia/
 ├── crates/
-│   ├── tiletopia-core/       # Octree tiling engine, LOD, .pnts and .glb writers
+│   ├── tiletopia-core/       # Octree tiling engine, LOD, .glb writer
 │   ├── tiletopia-server/     # Axum REST API, WebSocket, JWT auth
 │   ├── tiletopia-ingest/     # Point cloud, DEM and mesh readers
 │   ├── tiletopia-capture/    # Out-of-core photogrammetry mesh tiler

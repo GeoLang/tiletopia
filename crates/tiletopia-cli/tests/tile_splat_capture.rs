@@ -68,7 +68,6 @@ fn a_splat_ply_is_tiled_as_splats_at_its_longitude_and_latitude() {
 
     assert!(run.status.success(), "{run:?}");
     assert!(output.join("tiles/root.glb").exists());
-    assert!(!output.join("tiles/root.pnts").exists());
     let tileset: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output.join("tileset.json")).unwrap()).unwrap();
     let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();

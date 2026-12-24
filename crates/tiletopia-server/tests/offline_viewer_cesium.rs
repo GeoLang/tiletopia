@@ -48,7 +48,7 @@ async fn seed_tiled_asset(state: &AppState, asset_id: Uuid) {
         r#"{"asset":{"version":"1.1"}}"#,
     )
     .unwrap();
-    std::fs::write(tileset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
+    std::fs::write(tileset_dir.join("tiles/0.glb"), b"tile bytes").unwrap();
     std::fs::write(asset_dir.join("input/cloud.las"), b"the original upload").unwrap();
 }
 

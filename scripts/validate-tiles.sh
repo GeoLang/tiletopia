@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # usage: scripts/validate-tiles.sh <compression>
 set -euo pipefail
-# bash passes an unmatched glob on as literal text, and point cloud tilesets have no .glb tiles
-shopt -s nullglob
 
 compression=${1:?usage: validate-tiles.sh <compression>}
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -56,7 +54,8 @@ tile_and_validate() {
     return 1
   fi
 
-  if [ "$compression" != none ]; then
+  # points are written without compression
+  if [ "$compression" != none ] && [ "$fixture" != "$work_dir/points.ply" ]; then
     for tile in "$tileset_dir"/tiles/*.glb; do
       node -e 'const glb = require("fs").readFileSync(process.argv[1]); console.log(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString())' "$tile" |
         jq -e '(.extensionsUsed // []) | any(test("compression"))' >/dev/null || {

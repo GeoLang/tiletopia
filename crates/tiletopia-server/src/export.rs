@@ -867,7 +867,7 @@ mod tests {
                 "data/RC0000.glb",
                 "ifc-pieces/0/tileset.json",
                 "mesh-batches/1/tiles/root.glb",
-                "tiles/0.pnts",
+                "tiles/0.glb",
                 "tileset.json",
             ]
         );
@@ -907,7 +907,7 @@ mod tests {
             "index.html",
             "serve.py",
             "tiles/tileset.json",
-            "tiles/tiles/0.pnts",
+            "tiles/tiles/0.glb",
         ] {
             assert!(names.contains(&expected.to_string()), "{names:?}");
         }

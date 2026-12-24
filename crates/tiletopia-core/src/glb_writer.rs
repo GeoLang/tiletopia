@@ -21,7 +21,7 @@ const CHUNK_TYPE_BIN: u32 = 0x004E4942; // "BIN\0"
 
 pub(crate) const COMPONENT_FLOAT: u32 = 5126;
 const COMPONENT_UNSIGNED_INT: u32 = 5125;
-const COMPONENT_UNSIGNED_SHORT: u32 = 5123;
+pub(crate) const COMPONENT_UNSIGNED_SHORT: u32 = 5123;
 pub(crate) const COMPONENT_UNSIGNED_BYTE: u32 = 5121;
 const COMPONENT_BYTE: u32 = 5120;
 
@@ -40,7 +40,7 @@ const KTX2_TEXTURE_EXTENSION: &str = "KHR_texture_basisu";
 const EXT_INSTANCE_FEATURES: &str = "EXT_instance_features";
 const EXT_MESH_PRIMITIVE_EDGE_VISIBILITY: &str = "EXT_mesh_primitive_edge_visibility";
 const KHR_MESH_QUANTIZATION: &str = "KHR_mesh_quantization";
-const KHR_MATERIALS_UNLIT: &str = "KHR_materials_unlit";
+pub(crate) const KHR_MATERIALS_UNLIT: &str = "KHR_materials_unlit";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GlbStyle {
@@ -880,9 +880,9 @@ fn float_feature_id(id: u32) -> io::Result<f32> {
     Ok(id as f32)
 }
 
-struct AppendedView {
-    target: Option<u64>,
-    byte_stride: Option<usize>,
+pub(crate) struct AppendedView {
+    pub(crate) target: Option<u64>,
+    pub(crate) byte_stride: Option<usize>,
 }
 
 const VERTEX_VIEW: AppendedView = AppendedView {
@@ -903,7 +903,7 @@ const INSTANCE_VIEW: AppendedView = AppendedView {
     byte_stride: None,
 };
 
-fn append_accessor(
+pub(crate) fn append_accessor(
     document: &mut serde_json::Value,
     bin: &mut Vec<u8>,
     bytes: &[u8],
@@ -935,7 +935,7 @@ fn append_accessor(
     accessors.len() - 1
 }
 
-fn vec3_accessor(values: &[[f32; 3]]) -> serde_json::Value {
+pub(crate) fn vec3_accessor(values: &[[f32; 3]]) -> serde_json::Value {
     let (min, max) = compute_aabb(values);
     serde_json::json!({
         "componentType": COMPONENT_FLOAT,
@@ -1200,7 +1200,7 @@ fn encode_meshopt_attribute(bytes: &[u8], byte_stride: usize) -> meshopt::Result
     }
 }
 
-const TARGET_ARRAY_BUFFER: u64 = 34962;
+pub(crate) const TARGET_ARRAY_BUFFER: u64 = 34962;
 const TARGET_ELEMENT_ARRAY_BUFFER: u64 = 34963;
 
 fn accessor_element_bytes(accessor: &serde_json::Value) -> usize {
@@ -2011,6 +2011,14 @@ pub fn write_styled_glb<W: Write>(
         }
     };
     write_container(&document, &packed, writer)
+}
+
+pub(crate) fn z_up_content_matrix(origin: [f64; 3]) -> [f64; 16] {
+    // 3d tiles turns y up gltf content to z up
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, origin[0], origin[2],
+        -origin[1], 1.0,
+    ]
 }
 
 pub(crate) fn write_container<W: Write>(

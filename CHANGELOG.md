@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 2026-12-24: point clouds tile to glTF points in `.glb` files, where they were `.pnts`, a format 3D Tiles 2.0 removes. Styles with `Intensity`, `Classification` and `POSITION` work as before in the dashboard and in viewtopia, which patch CesiumJS. In CesiumJS 1.148.1 without that patch, a style that calculates with `Intensity` fails. A tile has 28 bytes per point, where it had 18.
+
 ## [0.7.0] - 2026-12-24
 
 ### Removed

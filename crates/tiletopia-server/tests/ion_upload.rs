@@ -2244,10 +2244,10 @@ async fn point_clouds_of_two_utm_zones_tile_into_one_cloud_at_one_place() {
     )
     .await;
 
-    let tile = std::fs::read(tileset_dir(&state, &created).await.join("tiles/root.pnts")).unwrap();
-    let json_length = u32::from_le_bytes(tile[12..16].try_into().unwrap()) as usize;
-    let table: Value = serde_json::from_slice(&tile[28..28 + json_length]).unwrap();
-    assert_eq!(table["POINTS_LENGTH"], 2 * SCAN_POINTS);
+    let tile = std::fs::read(tileset_dir(&state, &created).await.join("tiles/root.glb")).unwrap();
+    let glb = gltf::Glb::from_slice(&tile).unwrap();
+    let document: Value = serde_json::from_slice(&glb.json).unwrap();
+    assert_eq!(document["accessors"][0]["count"], 2 * SCAN_POINTS);
 
     let root_box = root_box(&state, &created).await;
     let expected = tiletopia_core::spatial::geodetic_to_ecef(

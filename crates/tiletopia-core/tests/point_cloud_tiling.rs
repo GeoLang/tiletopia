@@ -33,34 +33,84 @@ fn hill(number: usize) -> [f64; 3] {
     ]
 }
 
-struct Section<'a> {
-    table: Value,
-    binary: &'a [u8],
+struct PointTile {
+    document: Value,
+    bin: Vec<u8>,
 }
 
-impl Section<'_> {
-    fn at<const BYTES: usize>(&self, name: &str, index: usize) -> [u8; BYTES] {
-        let start = self.table[name]["byteOffset"].as_u64().unwrap() as usize + index * BYTES;
-        self.binary[start..start + BYTES].try_into().unwrap()
-    }
-}
-
-fn sections(tile: &[u8]) -> [Section<'_>; 2] {
-    let number = |at: usize| u32::from_le_bytes(tile[at..at + 4].try_into().unwrap()) as usize;
-    assert_eq!(&tile[..4], b"pnts");
-    assert_eq!(number(8), tile.len());
-    let mut start = 28;
-    [12, 20].map(|lengths| {
-        let binary_start = start + number(lengths);
-        let end = binary_start + number(lengths + 4);
-        assert_eq!((binary_start % 8, end % 8), (0, 0));
-        let table = serde_json::from_slice(&tile[start..binary_start]).unwrap();
-        start = end;
-        Section {
-            table,
-            binary: &tile[binary_start..end],
+impl PointTile {
+    fn read(dir: &tempfile::TempDir, tile: &Tile) -> PointTile {
+        let path = dir.path().join(&tile.content.as_ref().unwrap().uri);
+        let bytes = std::fs::read(path).unwrap();
+        let glb = gltf::Glb::from_slice(&bytes).unwrap();
+        PointTile {
+            document: serde_json::from_slice(&glb.json).unwrap(),
+            bin: glb.bin.unwrap().into_owned(),
         }
-    })
+    }
+
+    fn attributes(&self) -> &Value {
+        &self.document["meshes"][0]["primitives"][0]["attributes"]
+    }
+
+    fn at<const BYTES: usize>(&self, attribute: &str, index: usize) -> [u8; BYTES] {
+        let accessor =
+            &self.document["accessors"][self.attributes()[attribute].as_u64().unwrap() as usize];
+        let view = &self.document["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+        let stride = view["byteStride"].as_u64().unwrap() as usize;
+        assert_eq!(stride % 4, 0);
+        let start = view["byteOffset"].as_u64().unwrap() as usize + index * stride;
+        self.bin[start..start + BYTES].try_into().unwrap()
+    }
+
+    fn property(&self, name: &str, index: usize) -> f32 {
+        let metadata = &self.document["extensions"]["EXT_structural_metadata"];
+        assert_eq!(
+            metadata["schema"]["classes"]["point"]["properties"][name]["componentType"],
+            "FLOAT32"
+        );
+        let attribute = &metadata["propertyAttributes"][0]["properties"][name]["attribute"];
+        f32::from_le_bytes(self.at(attribute.as_str().unwrap(), index))
+    }
+
+    fn color(&self, index: usize) -> [u8; 3] {
+        let bytes: [u8; 6] = self.at("COLOR_0", index);
+        std::array::from_fn(|channel| {
+            let linear = f64::from(u16::from_le_bytes([
+                bytes[channel * 2],
+                bytes[channel * 2 + 1],
+            ])) / 65535.0;
+            let encoded = if linear <= 0.003_130_8 {
+                linear * 12.92
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            (encoded * 255.0).round() as u8
+        })
+    }
+
+    fn earth_position(&self, index: usize) -> [f64; 3] {
+        let bytes: [u8; 12] = self.at("POSITION", index);
+        let [x, y, z] = std::array::from_fn(|axis| {
+            f64::from(f32::from_le_bytes(
+                bytes[axis * 4..axis * 4 + 4].try_into().unwrap(),
+            ))
+        });
+        let matrix: [f64; 16] =
+            serde_json::from_value(self.document["nodes"][0]["matrix"].clone()).unwrap();
+        let [east, up, south] = std::array::from_fn(|row| {
+            matrix[row] * x + matrix[4 + row] * y + matrix[8 + row] * z + matrix[12 + row]
+        });
+        // 3d tiles turns y up gltf content to z up
+        [east, -south, up]
+    }
+
+    fn count(&self) -> usize {
+        let accessor = self.attributes()["POSITION"].as_u64().unwrap() as usize;
+        self.document["accessors"][accessor]["count"]
+            .as_u64()
+            .unwrap() as usize
+    }
 }
 
 fn with_descendants(tile: &Tile) -> Vec<&Tile> {
@@ -90,10 +140,6 @@ fn write(cloud: PointCloud) -> (tempfile::TempDir, Tileset) {
     (dir, tileset)
 }
 
-fn read_content(dir: &tempfile::TempDir, tile: &Tile) -> Vec<u8> {
-    std::fs::read(dir.path().join(&tile.content.as_ref().unwrap().uri)).unwrap()
-}
-
 #[test]
 fn every_point_is_in_one_tile_at_its_place_with_its_attributes() {
     const POINTS: usize = 160_000;
@@ -105,29 +151,29 @@ fn every_point_is_in_one_tile_at_its_place_with_its_attributes() {
         let BoundingVolume::Box { r#box } = tile.bounding_volume else {
             panic!("point tiles have boxes");
         };
-        let content = read_content(&dir, tile);
-        let [features, attributes] = sections(&content);
-        let count = features.table["POINTS_LENGTH"].as_u64().unwrap() as usize;
+        assert!(tile.geometric_error > 0.0);
+        let content = PointTile::read(&dir, tile);
+        let count = content.count();
         assert!(
             count > 0 && count <= MOST_POINTS_IN_A_TILE,
             "{count} points"
         );
-        let center: [f64; 3] =
-            serde_json::from_value(features.table["RTC_CENTER"].clone()).unwrap();
         for index in 0..count {
-            let [red, green, blue] = features.at("RGB", index);
+            let [red, green, blue] = content.color(index);
             let number = u32::from_le_bytes([red, green, blue, 0]) as usize;
             assert!(seen.insert(number), "point {number} is in two tiles");
 
             let (_, classification, intensity) = numbered_attributes(number);
-            assert_eq!(attributes.at("Classification", index), [classification]);
-            assert_eq!(attributes.at("Intensity", index), intensity.to_le_bytes());
+            assert_eq!(
+                content.property("Classification", index),
+                f32::from(classification)
+            );
+            assert_eq!(content.property("Intensity", index), f32::from(intensity));
 
-            let bytes: [u8; 12] = features.at("POSITION", index);
+            let earth_position = content.earth_position(index);
             let expected = hill(number);
             for axis in 0..3 {
-                let offset = f32::from_le_bytes(bytes[axis * 4..axis * 4 + 4].try_into().unwrap());
-                let position = center[axis] + f64::from(offset);
+                let position = earth_position[axis];
                 assert!(
                     (position - expected[axis]).abs() < 1e-4,
                     "point {number} moved"
@@ -147,26 +193,20 @@ fn a_cloud_with_only_black_points_has_no_colors_in_its_tiles() {
         cloud.push(hill(number), [0; 3], 2, 700);
     }
     let (dir, tileset) = write(cloud);
-    let content = read_content(&dir, &tileset.root);
-    let [features, attributes] = sections(&content);
-    assert!(features.table.get("RGB").is_none());
-    assert_eq!(attributes.at("Classification", 9), [2]);
+    let content = PointTile::read(&dir, &tileset.root);
+    assert!(content.attributes().get("COLOR_0").is_none());
+    assert_eq!(content.property("Classification", 9), 2.0);
 }
 
 #[test]
 fn points_at_one_place_are_all_written() {
     const POINTS: usize = 50_000;
     let (dir, tileset) = write(numbered_cloud(POINTS, |_| EARTH_POSITION));
-    let written: u64 = with_descendants(&tileset.root)
+    let written: usize = with_descendants(&tileset.root)
         .into_iter()
-        .map(|tile| {
-            let content = read_content(&dir, tile);
-            sections(&content)[0].table["POINTS_LENGTH"]
-                .as_u64()
-                .unwrap()
-        })
+        .map(|tile| PointTile::read(&dir, tile).count())
         .sum();
-    assert_eq!(written, POINTS as u64);
+    assert_eq!(written, POINTS);
 }
 
 #[test]

@@ -2,6 +2,7 @@ use super::groups::GroupReader;
 use crate::IngestError;
 use std::collections::HashMap;
 use std::io::BufRead;
+use tiletopia_core::srgb::srgb_to_linear;
 
 const WHITE: [u8; 3] = [255; 3];
 
@@ -130,13 +131,7 @@ impl ResolvedAppearance<'_> {
 
 fn linear(srgb: u8) -> u8 {
     // gltf's COLOR_0 is linear, and dxf colors are srgb
-    let srgb = f64::from(srgb) / 255.0;
-    let linear = if srgb <= 0.04045 {
-        srgb / 12.92
-    } else {
-        ((srgb + 0.055) / 1.055).powf(2.4)
-    };
-    (linear * 255.0).round() as u8
+    (srgb_to_linear(srgb) * 255.0).round() as u8
 }
 
 fn true_color(value: i64) -> [u8; 3] {

@@ -39,6 +39,7 @@ FROM node:22-bookworm-slim AS dashboard
 WORKDIR /gui
 RUN corepack enable
 COPY gui/package.json gui/pnpm-lock.yaml gui/pnpm-workspace.yaml ./
+COPY gui/patches/ ./patches/
 RUN pnpm install --frozen-lockfile
 COPY gui/ ./
 RUN pnpm build

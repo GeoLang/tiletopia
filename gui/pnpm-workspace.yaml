@@ -12,3 +12,6 @@ overrides:
   fflate: "^0.7.5"
   # @loaders.gl/textures runs texture-compressor through npx, and only to encode textures in node
   texture-compressor: "-"
+
+patchedDependencies:
+  cesium@1.148.1: patches/cesium@1.148.1.patch

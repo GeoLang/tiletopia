@@ -918,7 +918,7 @@ mod tests {
         let [preview] = &previews[..] else {
             panic!("{} previews", previews.len());
         };
-        assert!(preview.content.starts_with(b"pnts"));
+        assert!(preview.content.starts_with(b"glTF"));
         let full = scan.earth_placement(None).unwrap().root_transform;
         let previewed = preview.tileset.root.transform.unwrap();
         for (previewed, full) in previewed.iter().zip(full) {

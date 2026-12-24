@@ -238,7 +238,7 @@ mod tests {
         fs::create_dir_all(dir.join("tiles")).unwrap();
         fs::create_dir_all(dir.join("input")).unwrap();
         fs::write(dir.join("tileset.json"), r#"{"asset":{}}"#).unwrap();
-        fs::write(dir.join("tiles/0.pnts"), b"tile").unwrap();
+        fs::write(dir.join("tiles/0.glb"), b"tile").unwrap();
         fs::write(dir.join("input/cloud.las"), b"the original upload").unwrap();
         fs::write(dir.join("elements.sqlite"), b"the element store").unwrap();
     }
@@ -285,7 +285,7 @@ mod tests {
         assert!(out.join("index.html").exists());
         assert!(out.join("serve.py").exists());
         assert!(out.join("tiles/tileset.json").exists());
-        assert!(out.join("tiles/tiles/0.pnts").exists());
+        assert!(out.join("tiles/tiles/0.glb").exists());
         assert!(!out.join("tiles/input").exists());
         assert!(!out.join("tiles/elements.sqlite").exists());
         assert!(!out.join(CESIUM_DIR).exists());

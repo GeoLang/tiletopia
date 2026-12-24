@@ -51,7 +51,7 @@ mod tests {
                 },
                 geometric_error: 50.0,
                 content: Some(TileContent {
-                    uri: "tiles/root.pnts".into(),
+                    uri: "tiles/root.glb".into(),
                 }),
                 children: vec![],
                 refine: Some(Refine::Add),

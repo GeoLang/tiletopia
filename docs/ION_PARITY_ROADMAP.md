@@ -3,7 +3,7 @@
 ## Current State
 
 Tiletopia has **real, working** code for:
-- Point cloud tiling pipeline (LAS/LAZ/E57/PLY → octree → .pnts 3D Tiles)
+- Point cloud tiling pipeline (LAS/LAZ/E57/PLY → octree → glTF points in 3D Tiles)
 - 15 format readers: LAS/LAZ, E57, PLY, GeoTIFF, DTED, HGT, USGS DEM, glTF/GLB, OBJ, FBX, DAE, DXF, CityGML, CityJSON, IFC, plus a TopoJSON to GeoJSON decoder in front of mago-3d-tiler
 - Quantized-mesh terrain generation from heightmaps, prebuilt ctb-tile bundles, and global terrain from Copernicus DEM GLO-30
 - HTTP tile server (Axum) with JWT auth, multipart upload

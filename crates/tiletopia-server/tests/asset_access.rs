@@ -467,7 +467,7 @@ async fn seed_tiled_terrain(state: &Arc<AppState>, asset_id: Uuid) {
     write_bundle(&common::seed_live_tiling(state, asset_id).await);
 }
 
-const TILESET: &str = r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/0.pnts"},"children":[
+const TILESET: &str = r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/0.glb"},"children":[
     {"content":{"uri":"data/RC0000.glb"}},{"content":{"uri":"ifc-pieces/0/tileset.json"}}]}}"#;
 const CHILD_TILESET: &str =
     r#"{"asset":{"version":"1.1"},"root":{"content":{"uri":"tiles/037.glb"}}}"#;
@@ -490,7 +490,7 @@ impl TileAssets {
         let mut urls = Vec::new();
         for path in [
             "tileset.json",
-            "tiles/0.pnts",
+            "tiles/0.glb",
             "data/RC0000.glb",
             "ifc-pieces/0/tileset.json",
             "ifc-pieces/0/tiles/037.glb",
@@ -527,7 +527,7 @@ async fn seed_tile_assets(state: &Arc<AppState>) -> TileAssets {
         CHILD_TILESET.as_bytes(),
     );
     for path in [
-        "tiles/0.pnts",
+        "tiles/0.glb",
         "data/RC0000.glb",
         "ifc-pieces/0/tiles/037.glb",
         "ifc-pieces/1/mesh-batches/0/tiles/0.glb",

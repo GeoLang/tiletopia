@@ -338,7 +338,7 @@ pub(crate) mod seeded {
             r#"{"asset":{"version":"1.1"}}"#,
         )
         .unwrap();
-        std::fs::write(staged.join("tiles/0.pnts"), b"tile bytes").unwrap();
+        std::fs::write(staged.join("tiles/0.glb"), b"tile bytes").unwrap();
         put_in_place(db, data_dir, staged, asset_id, job_id)
             .await
             .unwrap();

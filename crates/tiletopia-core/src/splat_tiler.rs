@@ -308,11 +308,6 @@ fn splat_document(
         }
     }
 
-    // 3d tiles turns y up gltf content to z up
-    let matrix = [
-        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, center[0], center[2],
-        -center[1], 1.0,
-    ];
     let splat_extensions = [
         KHR_GAUSSIAN_SPLATTING,
         KHR_GAUSSIAN_SPLATTING_COMPRESSION_SPZ_2,
@@ -323,7 +318,7 @@ fn splat_document(
         "extensionsRequired": splat_extensions,
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
-        "nodes": [{ "mesh": 0, "matrix": matrix }],
+        "nodes": [{ "mesh": 0, "matrix": glb_writer::z_up_content_matrix(center) }],
         "meshes": [{
             "primitives": [{
                 "mode": 0,

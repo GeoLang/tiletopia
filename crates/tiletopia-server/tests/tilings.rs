@@ -113,7 +113,7 @@ async fn a_failed_re_tile_leaves_the_old_tiles_served() {
     let state = test_state().await;
     let _worker = Arc::clone(&state.job_queue).start().await;
     let asset_id = tiled_cloud(&state).await;
-    let before = get(&state, asset_id, "tiles/root.pnts").await;
+    let before = get(&state, asset_id, "tiles/root.glb").await;
     assert_eq!(before.status, StatusCode::OK);
     let live = live_tileset_dir(&state, asset_id).await;
     let input = state
@@ -126,7 +126,7 @@ async fn a_failed_re_tile_leaves_the_old_tiles_served() {
 
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(live_tileset_dir(&state, asset_id).await, live);
-    let after = get(&state, asset_id, "tiles/root.pnts").await;
+    let after = get(&state, asset_id, "tiles/root.glb").await;
     assert_eq!(after.status, StatusCode::OK);
     assert_eq!(after.body, before.body);
     assert_eq!(tilings_of(&state, asset_id).await.len(), 1);
@@ -145,7 +145,7 @@ async fn re_tiling_switches_while_tiles_are_read_and_removes_the_old_folder() {
             tokio::spawn(async move {
                 let mut reads = 0;
                 while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
-                    for path in ["tileset.json", "tiles/root.pnts"] {
+                    for path in ["tileset.json", "tiles/root.glb"] {
                         let answer = get(&state, asset_id, path).await;
                         assert_eq!(answer.status, StatusCode::OK, "{path} after {reads} reads");
                         reads += 1;
@@ -188,7 +188,7 @@ async fn a_read_whose_folder_is_removed_first_answers_from_the_new_one() {
             let (state, is_done) = (Arc::clone(&state), Arc::clone(&is_done));
             tokio::spawn(async move {
                 while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
-                    let tile = get(&state, asset_id, "tiles/root.pnts").await;
+                    let tile = get(&state, asset_id, "tiles/root.glb").await;
                     assert_eq!(tile.status, StatusCode::OK);
                 }
             })
@@ -199,7 +199,7 @@ async fn a_read_whose_folder_is_removed_first_answers_from_the_new_one() {
         let tiling_id = Uuid::new_v4().to_string();
         let next = folder_of_asset(&state, asset_id).join(&tiling_id);
         std::fs::create_dir_all(next.join("tiles")).unwrap();
-        std::fs::write(next.join("tiles/root.pnts"), "tile").unwrap();
+        std::fs::write(next.join("tiles/root.glb"), "tile").unwrap();
         sqlx::query("UPDATE assets SET tiling_id = ? WHERE id = ?")
             .bind(tiling_id)
             .bind(asset_id.to_string())
@@ -312,7 +312,7 @@ async fn a_tile_path_stays_in_the_folder_and_names_a_file() {
         "mesh-batches/../../private.txt".to_string(),
         "mesh-batches/%2E%2E/%2E%2E/private.txt".to_string(),
         "ifc-pieces/0/..%2F..%2F..%2Fprivate.txt".to_string(),
-        "tiles/root.pnts%00".to_string(),
+        "tiles/root.glb%00".to_string(),
         format!("tiles/{absolute}"),
         format!("mesh-batches/{absolute}"),
     ] {
@@ -322,7 +322,7 @@ async fn a_tile_path_stays_in_the_folder_and_names_a_file() {
     }
 
     let too_long_name = format!("tiles/{}", "a".repeat(300));
-    for path in ["tiles/absent.pnts", "tiles/root.pnts/below", &too_long_name] {
+    for path in ["tiles/absent.glb", "tiles/root.glb/below", &too_long_name] {
         let missing = get(&state, asset_id, path).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
     }
@@ -341,9 +341,9 @@ async fn a_folder_is_not_found_and_a_tile_that_cannot_be_read_is_a_server_error(
     let folder = get(&state, asset_id, "tiles/folder").await;
     assert_eq!(folder.status, StatusCode::NOT_FOUND);
 
-    let tile = tiles.join("root.pnts");
+    let tile = tiles.join("root.glb");
     std::fs::set_permissions(&tile, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    let unreadable = get(&state, asset_id, "tiles/root.pnts").await;
+    let unreadable = get(&state, asset_id, "tiles/root.glb").await;
     assert_eq!(unreadable.status, StatusCode::INTERNAL_SERVER_ERROR);
 }

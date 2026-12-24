@@ -6177,7 +6177,7 @@ f 1 2 4\nf 1 3 2\n";
             .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["tiles/root.pnts", "tileset.json"]);
+        assert_eq!(names, ["tiles/root.glb", "tileset.json"]);
 
         for name in names {
             let mut exported = Vec::new();
@@ -6186,14 +6186,14 @@ f 1 2 4\nf 1 3 2\n";
             let (status, served) =
                 get_with_token(&state, &format!("/api/v1/assets/{asset_id}/{name}"), &token).await;
             assert_eq!(status, StatusCode::OK, "{name}");
-            if name == "tiles/root.pnts" {
+            if name == "tiles/root.glb" {
                 assert_eq!(exported, served);
-                assert_eq!(&exported[..4], b"pnts");
+                assert_eq!(&exported[..4], b"glTF");
             } else {
                 let tileset: serde_json::Value = serde_json::from_slice(&exported).unwrap();
-                assert_eq!(tileset["root"]["content"]["uri"], "tiles/root.pnts");
+                assert_eq!(tileset["root"]["content"]["uri"], "tiles/root.glb");
                 let mut served: serde_json::Value = serde_json::from_slice(&served).unwrap();
-                served["root"]["content"]["uri"] = "tiles/root.pnts".into();
+                served["root"]["content"]["uri"] = "tiles/root.glb".into();
                 assert_eq!(served, tileset);
             }
         }
@@ -6291,7 +6291,7 @@ f 1 2 4\nf 1 3 2\n";
             r#"{"asset":{"version":"1.1"}}"#,
         )
         .unwrap();
-        std::fs::write(tileset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
+        std::fs::write(tileset_dir.join("tiles/0.glb"), b"tile bytes").unwrap();
         std::fs::write(asset_dir.join("input/cloud.las"), b"the original upload").unwrap();
     }
 
@@ -6395,7 +6395,7 @@ f 1 2 4\nf 1 3 2\n";
             "index.html",
             "serve.py",
             "tiles/tileset.json",
-            "tiles/tiles/0.pnts",
+            "tiles/tiles/0.glb",
         ] {
             assert!(names.contains(&expected.to_string()), "{names:?}");
         }

@@ -1,5 +1,10 @@
 use crate::bounding_volume::{Aabb, geometric_error_for};
 use crate::crs::{PointCloudRoute, ReprojError};
+use crate::glb_writer::{
+    self, AppendedView, COMPONENT_FLOAT, COMPONENT_UNSIGNED_SHORT, KHR_MATERIALS_UNLIT,
+    TARGET_ARRAY_BUFFER, append_accessor, vec3_accessor,
+};
+use crate::srgb::srgb_to_linear;
 use crate::tiling_progress::{TilingProgress, TilingSteps, TilingStopped};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
 use rayon::prelude::*;
@@ -116,8 +121,8 @@ pub struct PointTile {
 impl PointTile {
     pub fn file_name(&self) -> String {
         match self.octant_path.as_str() {
-            "" => "root.pnts".to_string(),
-            path => format!("{path}.pnts"),
+            "" => "root.glb".to_string(),
+            path => format!("{path}.glb"),
         }
     }
 
@@ -212,53 +217,144 @@ impl TiledPointCloud {
     }
 
     fn content(&self, points: &[CloudPoint], positions: &[[f64; 3]], origin: [f64; 3]) -> Vec<u8> {
-        let mut feature_table = serde_json::json!({
-            "POINTS_LENGTH": points.len(),
-            "RTC_CENTER": origin,
-            "POSITION": { "byteOffset": 0 },
-        });
-        let mut features: Vec<u8> = positions
+        let offsets: Vec<[f32; 3]> = positions
             .iter()
-            .flat_map(|position| {
-                std::array::from_fn::<f32, 3, _>(|axis| (position[axis] - origin[axis]) as f32)
-            })
-            .flat_map(f32::to_le_bytes)
+            .map(|position| std::array::from_fn(|axis| (position[axis] - origin[axis]) as f32))
             .collect();
-        if self.has_color {
-            feature_table["RGB"] = serde_json::json!({ "byteOffset": features.len() });
-            features.extend(points.iter().flat_map(|point| point.color));
-        }
-
-        let mut attributes: Vec<u8> = points
-            .iter()
-            .flat_map(|point| point.intensity.to_le_bytes())
-            .collect();
-        let batch_table = serde_json::json!({
-            "Intensity": { "byteOffset": 0, "componentType": "UNSIGNED_SHORT", "type": "SCALAR" },
-            "Classification": {
-                "byteOffset": attributes.len(),
-                "componentType": "UNSIGNED_BYTE",
-                "type": "SCALAR",
+        let base_color = match self.has_color {
+            true => [1.0; 4],
+            false => {
+                let gray = srgb_to_linear(UNCOLORED_POINT_SRGB);
+                [gray, gray, gray, 1.0]
+            }
+        };
+        let mut document = serde_json::json!({
+            "asset": { "version": "2.0", "generator": "tiletopia" },
+            "extensionsUsed": [KHR_MATERIALS_UNLIT, "EXT_structural_metadata"],
+            "extensions": {
+                "EXT_structural_metadata": {
+                    "schema": {
+                        "id": "tiletopia",
+                        "classes": {
+                            "point": {
+                                "properties": {
+                                    // cesiumjs 1.148 reads integer properties as uint, which style expressions cannot compare with their float numbers
+                                    "Intensity": { "type": "SCALAR", "componentType": "FLOAT32" },
+                                    "Classification": { "type": "SCALAR", "componentType": "FLOAT32" },
+                                }
+                            }
+                        }
+                    },
+                    "propertyAttributes": [{
+                        "class": "point",
+                        "properties": {
+                            "Intensity": { "attribute": INTENSITY_ATTRIBUTE },
+                            "Classification": { "attribute": CLASSIFICATION_ATTRIBUTE },
+                        }
+                    }]
+                }
             },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0, "matrix": glb_writer::z_up_content_matrix(origin) }],
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorFactor": base_color },
+                "extensions": { KHR_MATERIALS_UNLIT: {} },
+            }],
+            "accessors": [],
+            "bufferViews": [],
         });
-        attributes.extend(points.iter().map(|point| point.classification));
+        let mut bin = Vec::new();
+        let mut attributes = serde_json::Map::new();
+        let mut append = |name: &str, bytes: &[u8], accessor: serde_json::Value| {
+            let view = AppendedView {
+                target: Some(TARGET_ARRAY_BUFFER),
+                byte_stride: Some(bytes.len() / points.len()),
+            };
+            let index = append_accessor(&mut document, &mut bin, bytes, view, accessor);
+            attributes.insert(name.to_string(), index.into());
+        };
 
-        pnts([
-            padded_to_8(
-                feature_table.to_string().into_bytes(),
-                b' ',
-                PNTS_HEADER_BYTES,
-            ),
-            padded_to_8(features, 0, 0),
-            padded_to_8(batch_table.to_string().into_bytes(), b' ', 0),
-            padded_to_8(attributes, 0, 0),
-        ])
+        let offset_bytes: Vec<u8> = offsets
+            .iter()
+            .flatten()
+            .flat_map(|offset| offset.to_le_bytes())
+            .collect();
+        append("POSITION", &offset_bytes, vec3_accessor(&offsets));
+        if self.has_color {
+            let colors: Vec<u8> = points
+                .iter()
+                .flat_map(|point| {
+                    let [red, green, blue] = point.color.map(linear_16_bit);
+                    // gltf vertex attributes start at multiples of 4 bytes
+                    [red, green, blue, 0]
+                })
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let accessor = serde_json::json!({
+                "componentType": COMPONENT_UNSIGNED_SHORT,
+                "normalized": true,
+                "count": points.len(),
+                "type": "VEC3",
+            });
+            append("COLOR_0", &colors, accessor);
+        }
+        let float_accessor = serde_json::json!({
+            "componentType": COMPONENT_FLOAT,
+            "count": points.len(),
+            "type": "SCALAR",
+        });
+        let intensities: Vec<u8> = points
+            .iter()
+            .flat_map(|point| f32::from(point.intensity).to_le_bytes())
+            .collect();
+        append(INTENSITY_ATTRIBUTE, &intensities, float_accessor.clone());
+        let classifications: Vec<u8> = points
+            .iter()
+            .flat_map(|point| f32::from(point.classification).to_le_bytes())
+            .collect();
+        append(CLASSIFICATION_ATTRIBUTE, &classifications, float_accessor);
+
+        document["meshes"] = serde_json::json!([{
+            "primitives": [{
+                "mode": POINTS_MODE,
+                "attributes": attributes,
+                "material": 0,
+                "extensions": { "EXT_structural_metadata": { "propertyAttributes": [0] } },
+            }]
+        }]);
+        document["buffers"] = serde_json::json!([{ "byteLength": bin.len() }]);
+        let mut tile = Vec::new();
+        glb_writer::write_container(&document, &bin, &mut tile)
+            .expect("writing to memory does not fail");
+        tile
     }
+}
+
+const POINTS_MODE: u32 = 0;
+const INTENSITY_ATTRIBUTE: &str = "_INTENSITY";
+const CLASSIFICATION_ATTRIBUTE: &str = "_CLASSIFICATION";
+// 169 is DARKGRAY in cesiumjs and css
+const UNCOLORED_POINT_SRGB: u8 = 169;
+
+fn linear_16_bit(srgb: u8) -> u16 {
+    // gltf's COLOR_0 is linear, and 8 linear bits merge the dark srgb values
+    (srgb_to_linear(srgb) * f64::from(u16::MAX)).round() as u16
 }
 
 pub struct PlacedTile {
     pub bounds: Aabb,
     pub content: Vec<u8>,
+}
+
+fn point_spacing(bounds: &Aabb, points: usize) -> f64 {
+    // cesiumjs sizes attenuated points by the tile's error, and its estimate for an error of 0 is negative for z up points in gltf
+    let volume: f64 = bounds
+        .half_extents()
+        .iter()
+        .map(|half| half * 2.0)
+        .product();
+    (volume / points as f64).cbrt()
 }
 
 fn tileset_tile(
@@ -279,7 +375,7 @@ fn tileset_tile(
             r#box: bounds_with_children.to_3dtiles_box(),
         },
         geometric_error: match children.is_empty() {
-            true => 0.0,
+            true => point_spacing(&bounds_with_children, tile.points.len()),
             false => point_tile_geometric_error(&bounds_with_children),
         },
         content: Some(TileContent {
@@ -290,30 +386,6 @@ fn tileset_tile(
         transform: None,
     };
     (tile, bounds_with_children)
-}
-
-const PNTS_HEADER_BYTES: usize = 28;
-
-fn padded_to_8(mut section: Vec<u8>, padding: u8, bytes_before: usize) -> Vec<u8> {
-    let end = (bytes_before + section.len()).next_multiple_of(8);
-    section.resize(end - bytes_before, padding);
-    section
-}
-
-fn pnts(sections: [Vec<u8>; 4]) -> Vec<u8> {
-    const VERSION: u32 = 1;
-    let length = PNTS_HEADER_BYTES + sections.iter().map(Vec::len).sum::<usize>();
-    let mut tile = Vec::with_capacity(length);
-    tile.extend(b"pnts");
-    tile.extend(VERSION.to_le_bytes());
-    tile.extend((length as u32).to_le_bytes());
-    for section in &sections {
-        tile.extend((section.len() as u32).to_le_bytes());
-    }
-    for section in &sections {
-        tile.extend(section);
-    }
-    tile
 }
 
 fn sort_into_tiles(

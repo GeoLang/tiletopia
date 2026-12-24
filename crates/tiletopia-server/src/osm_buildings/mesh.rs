@@ -4,6 +4,7 @@ use tiletopia_core::glb_writer::{
     GlbMesh, MetadataProperty, MetadataValues, TileMetadata, write_glb,
 };
 use tiletopia_core::spatial::{WGS84_A, WGS84_F, geodetic_to_ecef};
+use tiletopia_core::srgb::srgb_to_linear;
 
 use super::elements::{AreaElement, Building, Footprint, Tags};
 use super::volume::{RoofAxis, RoofShape, Surface, Volume};
@@ -151,15 +152,7 @@ const WHITE: Colour = [255; 3];
 
 fn linear(colour: Colour) -> [u8; 4] {
     // gltf vertex colours are linear, and css colours are srgb
-    let [red, green, blue] = colour.map(|channel| {
-        let encoded = f64::from(channel) / 255.0;
-        let linear = if encoded <= 0.04045 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / 1.055).powf(2.4)
-        };
-        (linear * 255.0).round() as u8
-    });
+    let [red, green, blue] = colour.map(|channel| (srgb_to_linear(channel) * 255.0).round() as u8);
     [red, green, blue, u8::MAX]
 }
 
