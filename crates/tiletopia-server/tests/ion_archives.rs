@@ -15,7 +15,6 @@ use tiletopia_core::spatial::geodetic_to_ecef;
 use tiletopia_server::db::JobStatus;
 use tiletopia_server::{AppState, router};
 use tower::ServiceExt;
-use uuid::Uuid;
 
 const OWNER: &str = "archive-owner";
 const LONGITUDE: f64 = 7.5;
@@ -805,7 +804,7 @@ async fn hold_the_next_read(fifo: &std::path::Path) -> std::fs::File {
 }
 
 #[cfg(unix)]
-async fn fifo_among_the_tiles(state: &AppState, asset_id: Uuid) -> std::path::PathBuf {
+async fn fifo_among_the_tiles(state: &AppState, asset_id: uuid::Uuid) -> std::path::PathBuf {
     let tileset_dir = common::live_tileset_dir(state, asset_id).await;
     let fifo = tileset_dir.join("tiles/a.glb");
     let made = std::process::Command::new("mkfifo").arg(&fifo).status();
@@ -860,7 +859,7 @@ async fn an_export_of_an_asset_that_is_tiled_again_meanwhile_fails() {
         let fifo = fifo_among_the_tiles(&state, asset_id).await;
         let engine = Arc::clone(&state.export_engine);
         let job = engine
-            .create_export(Uuid::new_v4(), asset_id, format.clone(), None)
+            .create_export(uuid::Uuid::new_v4(), asset_id, format.clone(), None)
             .await;
         let (db, data_dir) = (Arc::clone(&state.db), state.data_dir.clone());
         let export =

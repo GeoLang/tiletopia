@@ -41,6 +41,7 @@ tile_and_validate() {
     -F "mesh_compression=$compression" "$@" "$api/assets")
   asset_id=$(jq -er .id <<<"$response")
   job_id=$(jq -er .job_id <<<"$response")
+  tileset_dir=$data_dir/tilings/$asset_id/$job_id
 
   status=queued
   for _ in $(seq 600); do
@@ -56,7 +57,7 @@ tile_and_validate() {
   fi
 
   if [ "$compression" != none ]; then
-    for tile in "$data_dir/$asset_id"/tiles/*.glb; do
+    for tile in "$tileset_dir"/tiles/*.glb; do
       node -e 'const glb = require("fs").readFileSync(process.argv[1]); console.log(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString())' "$tile" |
         jq -e '(.extensionsUsed // []) | any(test("compression"))' >/dev/null || {
         echo "$tile: no glTF compression extension for $compression" >&2
@@ -67,7 +68,7 @@ tile_and_validate() {
 
   report=$work_dir/$(basename "$fixture").report.json
   pnpm --dir "$validator_dir" exec 3d-tiles-validator \
-    --tilesetFile "$data_dir/$asset_id/tileset.json" --reportFile "$report"
+    --tilesetFile "$tileset_dir/tileset.json" --reportFile "$report"
   jq . "$report"
   # 3d-tiles-validator exits 0 on a tileset with errors
   jq -e '.numErrors == 0' "$report" >/dev/null
@@ -84,7 +85,7 @@ if [ "$compression" = none ]; then
 fi
 tile_and_validate "$work_dir/repeated_boxes.ifc" -F longitude=13.4 -F latitude=52.5
 # forty boxes five metres apart span about two hundred metres
-node -e 'const glb = require("fs").readFileSync(process.argv[1]); console.log(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString())' "$data_dir/$tiled_asset_id/tiles/root.glb" |
+node -e 'const glb = require("fs").readFileSync(process.argv[1]); console.log(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString())' "$tileset_dir/tiles/root.glb" |
   jq -e '
     ([.nodes[]?.extensions.EXT_instance_features // empty] | length == 0)
     and ((.extensionsUsed // []) | index("EXT_mesh_primitive_edge_visibility") != null)
