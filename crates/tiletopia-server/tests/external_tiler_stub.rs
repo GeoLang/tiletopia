@@ -43,12 +43,12 @@ const QUANTIZED_TOPOLOGY: &str = r#"{
   "type": "Topology",
   "transform": {"scale": [0.5, 0.25], "translate": [100, 10]},
   "objects": {
-    "field": {"type": "Polygon", "id": "west", "properties": {"crop": "wheat"}, "arcs": [[0]]}
+    "field": {"type": "Polygon", "id": "west", "properties": {"crop": "wheat", "height": 3}, "arcs": [[0]]}
   },
   "arcs": [[[0, 0], [2, 0], [0, 4], [-2, 0], [0, -4]]]
 }"#;
 
-const EMPTY_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[]}"#;
+const EXTRUDED_GEOJSON: &str = r#"{"type":"Feature","properties":{"height":3},"geometry":{"type":"Polygon","coordinates":[[[7,47],[7.1,47],[7.1,47.1],[7,47]]]}}"#;
 
 fn put_stub_tiler_on_path() {
     // mago_command runs `java` from PATH
@@ -126,7 +126,7 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn a_topojson_job_hands_the_external_tiler_decoded_geojson() {
+async fn a_topojson_job_with_heights_hands_the_external_tiler_decoded_geojson() {
     let StubTiler {
         state, _jar_dir, ..
     } = state_with_stub_tiler().await;
@@ -162,11 +162,10 @@ async fn a_topojson_job_hands_the_external_tiler_decoded_geojson() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(received, ["0-fields.geojson"]);
-    let geojson: Value = serde_json::from_slice(
-        &std::fs::read(asset_dir.join("received/0-fields.geojson")).unwrap(),
-    )
-    .unwrap();
+    assert_eq!(received, ["fields.geojson"]);
+    let geojson: Value =
+        serde_json::from_slice(&std::fs::read(asset_dir.join("received/fields.geojson")).unwrap())
+            .unwrap();
     assert_eq!(
         geojson,
         json!({
@@ -174,7 +173,7 @@ async fn a_topojson_job_hands_the_external_tiler_decoded_geojson() {
             "features": [{
                 "type": "Feature",
                 "id": "west",
-                "properties": {"crop": "wheat"},
+                "properties": {"crop": "wheat", "height": 3},
                 "geometry": {
                     "type": "Polygon",
                     "coordinates": [[
@@ -200,7 +199,7 @@ async fn deleting_the_asset_during_a_tiler_run_removes_what_the_tiler_recreates(
     let job_events = common::subscribe_to_job_events(&state).await;
     let hold = suffixed(&jar, ".hold");
     std::fs::write(&hold, b"").unwrap();
-    let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+    let asset_id = upload(&state, "places.geojson", EXTRUDED_GEOJSON).await;
     let worker = Arc::clone(&state.job_queue).start().await;
 
     let started = suffixed(&jar, ".started");
@@ -301,7 +300,7 @@ async fn cancelling_a_re_tile_stops_the_tiler_and_keeps_the_tiles_before_it() {
         jar,
         _jar_dir,
     } = state_with_stub_tiler().await;
-    let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+    let asset_id = upload(&state, "places.geojson", EXTRUDED_GEOJSON).await;
     let _worker = Arc::clone(&state.job_queue).start().await;
     let first = settled_job(&state, newest_job(&state, asset_id).await.id).await;
     assert_eq!(first.status, JobStatus::Done, "{:?}", first.error);
@@ -347,7 +346,7 @@ async fn a_queued_job_is_cancelled_by_its_owner_or_an_admin_only() {
     } = state_with_stub_tiler().await;
     let admin = common::stored_admin(&state).await.to_string();
     for (subject, role) in [(EDITOR, "editor"), (admin.as_str(), "admin")] {
-        let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+        let asset_id = upload(&state, "places.geojson", EXTRUDED_GEOJSON).await;
         let job_id = newest_job(&state, asset_id).await.id;
         let stranger = cancel(&state, job_id, "someone-else", "editor").await;
         assert_eq!(stranger, StatusCode::NOT_FOUND);
@@ -372,7 +371,7 @@ async fn a_job_that_was_running_at_three_stops_is_not_started_again() {
     let StubTiler {
         state, _jar_dir, ..
     } = state_with_stub_tiler().await;
-    let asset_id = upload(&state, "places.geojson", EMPTY_GEOJSON).await;
+    let asset_id = upload(&state, "places.geojson", EXTRUDED_GEOJSON).await;
     let job_id = newest_job(&state, asset_id).await.id;
     let unfinished = state
         .data_dir

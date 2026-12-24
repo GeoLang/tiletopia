@@ -20,6 +20,8 @@ pub fn czml_routes() -> Router<Arc<AppState>> {
     Router::new().route("/api/v1/assets/{id}/czml", get(get_document))
 }
 
+const DOCUMENT: &str = "doc.czml";
+
 pub(crate) fn document_path(asset_id: Uuid) -> String {
     format!("/api/v1/assets/{asset_id}/czml")
 }
@@ -41,7 +43,7 @@ async fn get_document(
         .data_dir
         .join(id.to_string())
         .join("input")
-        .join(&asset.name);
+        .join(DOCUMENT);
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
@@ -77,7 +79,13 @@ impl<'de> Visitor<'de> for FirstPacket {
     }
 }
 
-pub(crate) fn check_document(path: &FilePath) -> Result<(), String> {
+pub(crate) fn store_document(path: &FilePath) -> Result<(), String> {
+    check_document(path)?;
+    std::fs::rename(path, path.with_file_name(DOCUMENT))
+        .map_err(|error| format!("could not store the document: {error}"))
+}
+
+fn check_document(path: &FilePath) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("could not read the upload: {e}"))?;
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
     let first = serde::Deserializer::deserialize_seq(&mut deserializer, FirstPacket)

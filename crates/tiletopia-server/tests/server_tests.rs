@@ -4368,10 +4368,6 @@ mod tests {
 v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\n\
 f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
 
-    const POINT_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[
-{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[10,20]}}]}"#;
-
-    /// A footprint mago can extrude, at 10°E 20°N.
     const BLOCK_GEOJSON: &str = r#"{"type":"FeatureCollection","features":[
 {"type":"Feature","properties":{"name":"block","height":12.0},"geometry":{"type":"Polygon",
 "coordinates":[[[10.0,20.0],[10.0005,20.0],[10.0005,20.0005],[10.0,20.0005],[10.0,20.0]]]}}]}"#;
@@ -4593,25 +4589,16 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
         assert_eq!(&tile[..4], b"glTF", "tile content is not a glb");
     }
 
-    /// A vector upload has no native tiler behind it, so with no jar configured
-    /// the job fails naming the variable rather than leaving the asset at
-    /// Uploading forever.
     #[tokio::test]
-    async fn a_vector_upload_without_the_jar_fails_naming_the_variable() {
+    async fn an_extruded_vector_upload_without_the_jar_fails_naming_the_variable() {
         use tiletopia_server::AssetStatus;
         use tiletopia_server::db::JobStatus;
 
         let state = state_with_external_tiler(None).await;
         let token = bootstrap_editor(&state, "mago-nojar-editor@example.com").await;
 
-        let (status, body) = upload_with_fields(
-            &state,
-            &token,
-            "places.geojson",
-            POINT_GEOJSON,
-            &[("longitude", "10"), ("latitude", "20"), ("crs", "3857")],
-        )
-        .await;
+        let (status, body) =
+            upload_with_fields(&state, &token, "block.geojson", BLOCK_GEOJSON, &[]).await;
         assert_eq!(status, StatusCode::CREATED);
         let asset: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let asset_id = uuid::Uuid::parse_str(asset["id"].as_str().unwrap()).unwrap();

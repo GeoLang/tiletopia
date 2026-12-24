@@ -429,7 +429,7 @@ async fn unknown_types_and_source_types_are_refused_naming_the_accepted_values()
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let message = body["message"].as_str().unwrap();
     assert!(
-        message.contains("3DTILES, IMAGERY and TERRAIN"),
+        message.contains("3DTILES, IMAGERY, TERRAIN, KML, CZML and GEOJSON"),
         "{message}"
     );
 
@@ -2315,5 +2315,228 @@ async fn two_abutting_dems_make_one_terrain_with_no_drop_between_them() {
             (height - f64::from(HEIGHT_METRES)).abs() < 0.1,
             "{height} at {longitude}, {latitude}"
         );
+    }
+}
+
+async fn endpoint(state: &Arc<AppState>, created: &Value) -> Value {
+    let id = created["assetMetadata"]["id"].as_i64().unwrap();
+    let request = Request::builder()
+        .uri(format!("/v1/assets/{id}/endpoint"))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes) = send(state, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn fetched(state: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    send(state, request).await
+}
+
+#[tokio::test]
+async fn documents_are_hosted_under_their_own_type_with_the_files_beside_them() {
+    let state = test_state().await;
+    let kml = br#"<kml><Placemark><Point/></Placemark></kml>"#.as_slice();
+    let geojson = br#"{"type":"FeatureCollection","features":[]}"#.as_slice();
+    let czml = br#"[{"id":"document","version":"1.0"}]"#.as_slice();
+    for (ion_type, file_name, contents) in [
+        ("KML", "site.kml", kml),
+        ("GEOJSON", "site.json", geojson),
+        ("CZML", "site.czml", czml),
+    ] {
+        let created = created(&state, ion_type, ion_type).await;
+        for (name, bytes) in [(file_name, contents), ("icons/pin.png", b"pin".as_slice())] {
+            let (status, _) = put_file(&state, &created, name, bytes).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, body) = upload_complete(&state, &created).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let asset = ion_asset(&state, &created).await;
+        assert_eq!(
+            (&asset["status"], &asset["type"]),
+            (&json!("COMPLETE"), &json!(ion_type))
+        );
+
+        let endpoint = endpoint(&state, &created).await;
+        assert_eq!(endpoint["type"], ion_type);
+        let document = url_path(endpoint["url"].as_str().unwrap());
+        assert_eq!(
+            fetched(&state, &document).await,
+            (StatusCode::OK, contents.to_vec())
+        );
+        if ion_type != "CZML" {
+            let (path, query) = document.split_once('?').unwrap();
+            let directory = path.rsplit_once('/').unwrap().0;
+            let icon = format!("{directory}/icons/pin.png?{query}");
+            assert_eq!(
+                fetched(&state, &icon).await,
+                (StatusCode::OK, b"pin".to_vec())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn vector_data_takes_a_zipped_geodatabase_and_a_kml_of_placemarks() {
+    let state = test_state().await;
+    let kml = br#"<kml><Document><Placemark><name>stop</name><Point><coordinates>7,47</coordinates></Point></Placemark></Document></kml>"#.as_slice();
+    let geodatabase = include_bytes!("fixtures/layers.gdb.zip").as_slice();
+    for (source_type, file_name, contents) in [
+        ("VECTOR_DATA", "layers.gdb.zip", geodatabase),
+        ("VECTOR_DATA", "stops.kml", kml),
+        ("KML", "stops.kmz", zip_of(&[("doc.kml", kml)]).as_slice()),
+        (
+            "GEOJSON",
+            "stop.json",
+            br#"{"type":"Point","coordinates":[7,47]}"#.as_slice(),
+        ),
+    ] {
+        let created = created(&state, "3DTILES", source_type).await;
+        let (status, _) = put_file(&state, &created, file_name, contents).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = upload_complete(&state, &created).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{file_name}: {body}");
+        let asset = poll_until_settled(&state, &created).await;
+        assert_eq!(asset["status"], "COMPLETE", "{file_name}");
+        assert_eq!(asset["type"], "3DTILES");
+    }
+}
+
+#[tokio::test]
+async fn raster_terrain_takes_a_floating_point_raster_as_separate_files() {
+    let state = test_state().await;
+    let created = created(&state, "TERRAIN", "RASTER_TERRAIN").await;
+    let samples: Vec<u8> = (0..9u8)
+        .flat_map(|cell| f32::from(cell).to_le_bytes())
+        .collect();
+    for (name, bytes) in [
+        ("dem.flt", samples.as_slice()),
+        (
+            "dem.hdr",
+            b"ncols 3\nnrows 3\nxllcorner 7\nyllcorner 47\ncellsize 0.01\nbyteorder LSBFIRST\n"
+                .as_slice(),
+        ),
+        (
+            "dem.prj",
+            b"Projection GEOGRAPHIC\nDatum WGS84\nUnits DD\n".as_slice(),
+        ),
+    ] {
+        let (status, _) = put_file(&state, &created, name, bytes).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        poll_until_settled(&state, &created).await["status"],
+        "COMPLETE"
+    );
+}
+
+#[tokio::test]
+async fn several_vector_files_of_any_format_are_layers_of_one_asset() {
+    let state = test_state().await;
+    let kmz = |longitude: u32| {
+        let kml = format!(
+            "<kml><Document><name>stops {longitude}</name><Placemark><Point><coordinates>{longitude},47</coordinates></Point></Placemark></Document></kml>"
+        );
+        zip_of(&[("doc.kml", kml.as_bytes())])
+    };
+    let created = created(&state, "3DTILES", "VECTOR_DATA").await;
+    for (name, bytes) in [
+        ("west.kmz", kmz(7)),
+        ("east.kmz", kmz(8)),
+        (
+            "stop.geojson",
+            br#"{"type":"Point","coordinates":[9,47]}"#.to_vec(),
+        ),
+    ] {
+        let (status, _) = put_file(&state, &created, name, &bytes).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let asset = poll_until_settled(&state, &created).await;
+    assert_eq!(asset["status"], "COMPLETE", "{asset}");
+
+    let glb = std::fs::read(asset_dir(&state, &created).join("tiles/0.glb")).unwrap();
+    let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let document: Value = serde_json::from_slice(&glb[20..20 + length]).unwrap();
+    let mut layers: Vec<&str> = document["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["name"].as_str().unwrap())
+        .collect();
+    layers.sort();
+    assert_eq!(layers, ["stop", "stops 7", "stops 8"]);
+}
+
+#[tokio::test]
+async fn ascii_grids_and_floating_point_rasters_merge_into_one_terrain_and_one_image() {
+    let state = test_state().await;
+    let samples: Vec<u8> = (0..9u8).flat_map(|_| 100f32.to_le_bytes()).collect();
+    let header = |west: &str| {
+        format!(
+            "ncols 3\nnrows 3\nxllcorner {west}\nyllcorner 47\ncellsize 0.01\nNODATA_value -9999\n"
+        )
+    };
+    let prj = b"Projection GEOGRAPHIC\nDatum WGS84\nUnits DD\n".to_vec();
+    let grid = format!(
+        "{}100.0 100 100\n100 100 100\n100 100 100\n",
+        header("7.03")
+    );
+    let files = [
+        ("west.flt", samples),
+        (
+            "west.hdr",
+            format!("{}byteorder LSBFIRST\n", header("7")).into_bytes(),
+        ),
+        ("west.prj", prj.clone()),
+        ("east.asc", grid.into_bytes()),
+        ("east.prj", prj),
+    ];
+    for (ion_type, source_type) in [("TERRAIN", "RASTER_TERRAIN"), ("IMAGERY", "RASTER_IMAGERY")] {
+        let created = created(&state, ion_type, source_type).await;
+        for (name, bytes) in &files {
+            let (status, _) = put_file(&state, &created, name, bytes).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, body) = upload_complete(&state, &created).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let asset = poll_until_settled(&state, &created).await;
+        let jobs = state
+            .db
+            .list_jobs_for_asset(created_asset_id(&created))
+            .await
+            .unwrap();
+        assert_eq!(asset["status"], "COMPLETE", "{:?}", jobs[0].error);
+        let bounds: Vec<f64> = match ion_type {
+            "TERRAIN" => {
+                let bundle = state
+                    .data_dir
+                    .join("terrain_bundles")
+                    .join(created_asset_id(&created).to_string());
+                let layer: Value =
+                    serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap())
+                        .unwrap();
+                serde_json::from_value(layer["bounds"].clone()).unwrap()
+            }
+            _ => {
+                let manifest = asset_dir(&state, &created).join("imagery/manifest.json");
+                let manifest: Value =
+                    serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+                serde_json::from_value(manifest["bounds_degrees"].clone()).unwrap()
+            }
+        };
+        // a terrain ends at its outer samples, half a cell inside
+        assert!((bounds[0] - 7.0).abs() < 0.006, "{bounds:?}");
+        assert!((bounds[2] - 7.06).abs() < 0.006, "{bounds:?}");
     }
 }

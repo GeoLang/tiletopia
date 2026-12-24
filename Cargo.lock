@@ -7372,6 +7372,7 @@ dependencies = [
  "bytes",
  "criterion",
  "draco-gltf",
+ "earcutr",
  "flate2",
  "gltf",
  "image",

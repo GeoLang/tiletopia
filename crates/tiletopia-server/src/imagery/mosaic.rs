@@ -8,6 +8,7 @@ use super::{
 };
 use crate::AssetType;
 use crate::asset_failure::AssetFailure;
+use crate::raster_files;
 use crate::upload::{lowercase_extension, slash_separated};
 
 // a tile of the whole mosaic reads every file, and every file of an open mosaic stays open
@@ -30,6 +31,7 @@ fn prepare_one(input: &Path, asset_dir: &Path, index: usize) -> Result<ImageryMa
     std::fs::create_dir_all(&raster_dir).map_err(|e| e.to_string())?;
     let linked = raster_dir.join(format!("source.{}", lowercase_extension(input)));
     std::fs::hard_link(input, &linked).map_err(|e| format!("{}: {e}", linked.display()))?;
+    raster_files::link_sidecars(input, &linked)?;
     let form = ImageryForm {
         asset_type: Some("imagery".to_string()),
         ..ImageryForm::default()

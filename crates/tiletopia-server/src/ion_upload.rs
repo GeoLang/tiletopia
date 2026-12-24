@@ -20,12 +20,13 @@ use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::db::{Database, ModelPlacement};
-use crate::imagery::{self, ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
+use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
 use crate::job_queue::{MERGED_FILES_LIST, list_merged_files, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
+use crate::source_sets::with_geodatabases_as_one_file;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
 use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
@@ -67,7 +68,7 @@ struct IonSource {
     options: &'static [&'static str],
 }
 
-static ION_SOURCES: [IonSource; 11] = [
+static ION_SOURCES: [IonSource; 14] = [
     IonSource {
         source_type: "POINT_CLOUD",
         ion_type: "3DTILES",
@@ -107,14 +108,16 @@ static ION_SOURCES: [IonSource; 11] = [
         source_type: "KML",
         ion_type: "3DTILES",
         asset_type: AssetType::Vector,
-        extensions: &["kml"],
+        extensions: &["kml", "kmz"],
         options: &[],
     },
     IonSource {
         source_type: "VECTOR_DATA",
         ion_type: "3DTILES",
         asset_type: AssetType::Vector,
-        extensions: &["geojson", "topojson", "gpkg", "kml"],
+        extensions: &[
+            "geojson", "json", "topojson", "gpkg", "shp", "gdb", "kml", "kmz",
+        ],
         options: &[],
     },
     // ion's name for VECTOR_DATA before 2026-08-31
@@ -122,7 +125,28 @@ static ION_SOURCES: [IonSource; 11] = [
         source_type: "GEOJSON",
         ion_type: "3DTILES",
         asset_type: AssetType::Vector,
-        extensions: &["geojson"],
+        extensions: &["geojson", "json", "topojson"],
+        options: &[],
+    },
+    IonSource {
+        source_type: "KML",
+        ion_type: "KML",
+        asset_type: AssetType::Kml,
+        extensions: &["kml", "kmz"],
+        options: &[],
+    },
+    IonSource {
+        source_type: "CZML",
+        ion_type: "CZML",
+        asset_type: AssetType::Czml,
+        extensions: &["czml"],
+        options: &[],
+    },
+    IonSource {
+        source_type: "GEOJSON",
+        ion_type: "GEOJSON",
+        asset_type: AssetType::Geojson,
+        extensions: &["geojson", "json", "topojson"],
         options: &[],
     },
     // ion's REST description names no sourceType for its voxel tiler
@@ -138,23 +162,26 @@ static ION_SOURCES: [IonSource; 11] = [
         ion_type: "IMAGERY",
         asset_type: AssetType::Imagery,
         // jpeg, png and j2k carry no georeference and ion's options have no way to send one
-        extensions: &["tif", "tiff", "jp2"],
+        extensions: &["tif", "tiff", "jp2", "asc", "flt", "img"],
         options: &[],
     },
     IonSource {
         source_type: "RASTER_TERRAIN",
         ion_type: "TERRAIN",
         asset_type: AssetType::Terrain,
-        extensions: &["tif", "tiff", "hgt", "dt0", "dt1", "dt2"],
+        extensions: &[
+            "tif", "tiff", "hgt", "dt0", "dt1", "dt2", "asc", "flt", "img",
+        ],
         options: &[],
     },
 ];
 
-const ACCEPTED_TYPES: &str = "3DTILES, IMAGERY and TERRAIN";
+const ACCEPTED_TYPES: &str = "3DTILES, IMAGERY, TERRAIN, KML, CZML and GEOJSON";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IonTiling {
     pub source_type: String,
+    pub ion_type: String,
     pub placement: ModelPlacement,
     pub mesh_compression: MeshCompression,
     pub texture_compression: TextureCompression,
@@ -236,6 +263,12 @@ fn bad_request(message: impl Into<String>) -> IonError {
     ion_error(StatusCode::BAD_REQUEST, message)
 }
 
+fn source_named(source_type: &str, ion_type: &str) -> Option<&'static IonSource> {
+    ION_SOURCES
+        .iter()
+        .find(|source| source.source_type == source_type && source.ion_type == ion_type)
+}
+
 fn accepted_sources() -> String {
     ION_SOURCES
         .iter()
@@ -248,7 +281,9 @@ fn requested_source(
     request: &CreateIonAssetRequest,
 ) -> Result<(&'static IonSource, IonTiling), IonError> {
     let ion_type = match request.asset_type.as_deref() {
-        Some(ion_type @ ("3DTILES" | "IMAGERY" | "TERRAIN")) => ion_type,
+        Some(ion_type @ ("3DTILES" | "IMAGERY" | "TERRAIN" | "KML" | "CZML" | "GEOJSON")) => {
+            ion_type
+        }
         Some(other) => {
             return Err(bad_request(format!(
                 "type {other}: accepted types are {ACCEPTED_TYPES}"
@@ -282,21 +317,23 @@ fn requested_source(
             )));
         }
     };
-    let source = ION_SOURCES
+    let made_types: Vec<&str> = ION_SOURCES
         .iter()
-        .find(|source| source.source_type == source_type)
-        .ok_or_else(|| {
-            bad_request(format!(
-                "sourceType {source_type}: accepted values are {}",
-                accepted_sources()
-            ))
-        })?;
-    if source.ion_type != ion_type {
+        .filter(|source| source.source_type == source_type)
+        .map(|source| source.ion_type)
+        .collect();
+    if made_types.is_empty() {
         return Err(bad_request(format!(
-            "sourceType {source_type} makes a {} asset, not {ion_type}",
-            source.ion_type
+            "sourceType {source_type}: accepted values are {}",
+            accepted_sources()
         )));
     }
+    let source = source_named(&source_type, ion_type).ok_or_else(|| {
+        bad_request(format!(
+            "sourceType {source_type} makes a {} asset, not {ion_type}",
+            made_types.join(" or ")
+        ))
+    })?;
 
     let unsupported: Vec<&str> = options
         .keys()
@@ -377,6 +414,7 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
 
     Ok(IonTiling {
         source_type: source.source_type.to_string(),
+        ion_type: source.ion_type.to_string(),
         placement: ModelPlacement {
             longitude,
             latitude,
@@ -593,7 +631,7 @@ async fn refuse_upload(state: &AppState, asset: Asset, failure: AssetFailure) ->
     bad_request(failure.to_string())
 }
 
-fn named_files<P: AsRef<Path>>(paths: &[P]) -> String {
+pub(crate) fn named_files<P: AsRef<Path>>(paths: &[P]) -> String {
     let mut names: Vec<String> = paths
         .iter()
         .take(MOST_NAMED_FILES)
@@ -691,6 +729,16 @@ fn main_source_files<'a>(
     }
     if main_files.len() == 1 {
         return Ok(main_files);
+    }
+    if matches!(
+        source.asset_type,
+        AssetType::Kml | AssetType::Geojson | AssetType::Czml
+    ) {
+        return Err(format!(
+            "{} source files were uploaded ({}): a hosted document is one file",
+            main_files.len(),
+            named_files(&main_files)
+        ));
     }
     if source.asset_type == AssetType::Imagery && main_files.len() > MOST_MERGED_RASTERS {
         return Err(format!(
@@ -834,10 +882,7 @@ async fn finish_upload(
         .await
         .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "upload lookup failed"))?
         .ok_or_else(not_awaiting_files)?;
-    let Some(source) = ION_SOURCES
-        .iter()
-        .find(|source| source.source_type == upload.tiling.source_type)
-    else {
+    let Some(source) = source_named(&upload.tiling.source_type, &upload.tiling.ion_type) else {
         let answer = ion_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
@@ -855,7 +900,8 @@ async fn finish_upload(
         Ok(sources) => sources,
         Err(failure) => return Err(refuse_upload(&state, asset, failure).await),
     };
-    let main_files = match main_source_files(source, &sources.relative_paths) {
+    let source_paths = with_geodatabases_as_one_file(sources.relative_paths);
+    let main_files = match main_source_files(source, &source_paths) {
         Ok(main_files) => main_files,
         Err(reason) => {
             let failure = AssetFailure::UploadedData(reason);
@@ -899,7 +945,6 @@ async fn finish_upload(
     let main_name = main_path
         .file_name()
         .expect("a main file has an extension, so it has a file name");
-    let extension = lowercase_extension(&main_path);
     let input_path = asset_dir.join("input").join(main_name);
 
     if let Err(error) = tokio::fs::rename(main_dir, asset_dir.join("input")).await {
@@ -917,13 +962,13 @@ async fn finish_upload(
     }
 
     let imagery_form = ImageryForm {
-        asset_type: imagery::takes_imagery_form(&extension).then(|| {
-            match source.asset_type {
-                AssetType::Imagery => "imagery",
-                _ => "terrain",
-            }
-            .to_string()
-        }),
+        asset_type: match source.asset_type {
+            AssetType::Imagery => Some("imagery".to_string()),
+            AssetType::Terrain => Some("terrain".to_string()),
+            AssetType::Kml => Some("kml".to_string()),
+            AssetType::Geojson => Some("geojson".to_string()),
+            _ => None,
+        },
         ..ImageryForm::default()
     };
     let prepared = upload::prepare_input(
@@ -1026,24 +1071,17 @@ pub async fn expire_abandoned_uploads(
 mod tests {
     use super::*;
 
-    fn source_named(source_type: &str) -> &'static IonSource {
-        ION_SOURCES
-            .iter()
-            .find(|source| source.source_type == source_type)
-            .unwrap()
-    }
-
     #[test]
     fn source_types_take_jp2_dxf_and_topojson_as_main_files() {
-        for (source_type, file) in [
-            ("RASTER_IMAGERY", "ortho.jp2"),
-            ("BIM_CAD", "plan.dxf"),
-            ("VECTOR_DATA", "roads.topojson"),
-            ("NETCDF", "ocean.nc"),
+        for (source_type, ion_type, file) in [
+            ("RASTER_IMAGERY", "IMAGERY", "ortho.jp2"),
+            ("BIM_CAD", "3DTILES", "plan.dxf"),
+            ("VECTOR_DATA", "3DTILES", "roads.topojson"),
+            ("NETCDF", "3DTILES", "ocean.nc"),
         ] {
             let paths = [PathBuf::from(file)];
             assert_eq!(
-                main_source_files(source_named(source_type), &paths).unwrap(),
+                main_source_files(source_named(source_type, ion_type).unwrap(), &paths).unwrap(),
                 [Path::new(file)]
             );
         }
@@ -1053,7 +1091,8 @@ mod tests {
     fn a_j2k_is_refused_naming_the_file_and_what_raster_imagery_takes() {
         let paths = [PathBuf::from("ortho.j2k")];
 
-        let error = main_source_files(source_named("RASTER_IMAGERY"), &paths).unwrap_err();
+        let error = main_source_files(source_named("RASTER_IMAGERY", "IMAGERY").unwrap(), &paths)
+            .unwrap_err();
 
         assert!(error.contains("ortho.j2k"), "{error}");
         assert!(error.contains("jp2"), "{error}");
@@ -1061,20 +1100,24 @@ mod tests {
 
     #[test]
     fn every_source_type_takes_several_main_files_except_ifc() {
-        for (source_type, files) in [
-            ("POINT_CLOUD", ["a.las", "b.laz"]),
-            ("RASTER_IMAGERY", ["a.tif", "b.jp2"]),
-            ("RASTER_TERRAIN", ["a.tif", "n45e007.hgt"]),
-            ("VECTOR_DATA", ["a.geojson", "b.topojson"]),
+        for (source_type, ion_type, files) in [
+            ("POINT_CLOUD", "3DTILES", ["a.las", "b.laz"]),
+            ("RASTER_IMAGERY", "IMAGERY", ["a.tif", "b.jp2"]),
+            ("RASTER_TERRAIN", "TERRAIN", ["a.tif", "b.img"]),
+            ("VECTOR_DATA", "3DTILES", ["a.shp", "b.kmz"]),
         ] {
             let paths = files.map(PathBuf::from);
             assert_eq!(
-                main_source_files(source_named(source_type), &paths).unwrap(),
+                main_source_files(source_named(source_type, ion_type).unwrap(), &paths).unwrap(),
                 files.map(Path::new)
             );
         }
         let models = ["a.ifc", "b.ifc"].map(PathBuf::from);
-        let error = main_source_files(source_named("BIM_CAD"), &models).unwrap_err();
+        let error =
+            main_source_files(source_named("BIM_CAD", "3DTILES").unwrap(), &models).unwrap_err();
         assert!(error.contains("IFC"), "{error}");
+        let documents = ["a.kml", "b.kml"].map(PathBuf::from);
+        let error = main_source_files(source_named("KML", "KML").unwrap(), &documents).unwrap_err();
+        assert!(error.contains("one file"), "{error}");
     }
 }

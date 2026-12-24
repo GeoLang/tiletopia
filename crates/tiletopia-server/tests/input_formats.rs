@@ -1,0 +1,335 @@
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{test_state, token, zip_of};
+use geoplumb::caps::Crs;
+use geoplumb::chunk::VectorFeature;
+use geoplumb::elements::write_shapefile;
+use serde_json::{Value, json};
+use tiletopia_server::db::{JobRecord, JobStatus};
+use tiletopia_server::{AppState, router};
+use topoi_core::geojson::FeatureGeometry;
+use topoi_core::{Coord, Point};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const LAYERS_GEODATABASE: &[u8] = include_bytes!("fixtures/layers.gdb.zip");
+const TWO_POINTS: &str = r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"name":"stop"},"geometry":{"type":"Point","coordinates":[7.4,46.9]}},
+{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[7.5,47.0]}}]}"#;
+const KML_DOCUMENT: &str = r#"<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Placemark><Point><coordinates>7.4,46.9</coordinates></Point></Placemark></kml>"#;
+
+async fn upload(
+    state: &Arc<AppState>,
+    file_name: &str,
+    contents: &[u8],
+    fields: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let boundary = "tiletopiainputformats";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(contents);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/assets")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(
+            "authorization",
+            format!("Bearer {}", token("input-editor", "editor")),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let (status, bytes) = send(state, request).await;
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::from(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+async fn send(state: &Arc<AppState>, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, bytes.to_vec())
+}
+
+async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    send(state, request).await
+}
+
+async fn settled_job(state: &Arc<AppState>, asset: &Value) -> JobRecord {
+    let id = Uuid::parse_str(asset["id"].as_str().unwrap()).unwrap();
+    let worker = Arc::clone(&state.job_queue).start().await;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let job = state.db.list_jobs_for_asset(id).await.unwrap().remove(0);
+        if matches!(job.status, JobStatus::Done | JobStatus::Failed) {
+            worker.abort();
+            return job;
+        }
+        assert!(Instant::now() < deadline, "the job never settled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn tile_document(state: &AppState, asset: &Value) -> Value {
+    let tile = state
+        .data_dir
+        .join(asset["id"].as_str().unwrap())
+        .join("tiles/0.glb");
+    let glb = std::fs::read(tile).unwrap();
+    let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&glb[20..20 + length]).unwrap()
+}
+
+fn property_table_counts(document: &Value) -> Vec<u64> {
+    document["extensions"]["EXT_structural_metadata"]["propertyTables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["count"].as_u64().unwrap())
+        .collect()
+}
+
+fn zipped_shapefile(directory: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stops.shp");
+    let stops: Vec<VectorFeature> = [500_000.0, 500_100.0, 500_200.0]
+        .iter()
+        .enumerate()
+        .map(|(index, &x)| VectorFeature {
+            id: index as u64,
+            geometry: FeatureGeometry::Point(Point(Coord::new(x, 5_200_000.0))),
+            properties: [("name".to_string(), json!(format!("stop {index}")))].into(),
+        })
+        .collect();
+    write_shapefile(&path, &stops, &Crs::from_epsg(32632).unwrap()).unwrap();
+    let files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            (format!("{directory}{name}"), std::fs::read(&path).unwrap())
+        })
+        .collect();
+    let entries: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_of(&entries)
+}
+
+#[tokio::test]
+async fn a_zipped_shapefile_tiles_every_point_at_its_projected_place() {
+    let state = test_state().await;
+    let (status, asset) = upload(&state, "stops.zip", &zipped_shapefile("export/"), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+    assert_eq!(asset["asset_type"], "vector");
+
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+
+    assert_eq!(property_table_counts(&tile_document(&state, &asset)), [3]);
+    let tileset: Value = serde_json::from_slice(
+        &std::fs::read(
+            state
+                .data_dir
+                .join(asset["id"].as_str().unwrap())
+                .join("tileset.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // easting 500000 of zone 32 is 9 degrees east
+    let west = tileset["root"]["boundingVolume"]["region"][0]
+        .as_f64()
+        .unwrap();
+    assert!((west.to_degrees() - 9.0).abs() < 1e-4, "{west}");
+}
+
+#[tokio::test]
+async fn a_zipped_geodatabase_tiles_each_feature_class_as_a_layer() {
+    let state = test_state().await;
+    let (status, asset) = upload(&state, "layers.gdb.zip", LAYERS_GEODATABASE, &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+
+    let document = tile_document(&state, &asset);
+    let names: Vec<&str> = document["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["parcels", "roads"]);
+}
+
+#[tokio::test]
+async fn a_shapefile_without_its_other_files_is_refused() {
+    let state = test_state().await;
+    let (status, message) = upload(&state, "roads.shp", b"shp", &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.as_str().unwrap().contains("one zip"), "{message}");
+}
+
+#[tokio::test]
+async fn longitude_and_latitude_place_a_citygml_and_are_refused_on_vector_files() {
+    let state = test_state().await;
+    let place = [("longitude", "7"), ("latitude", "47")];
+    let (status, message) = upload(&state, "a.geojson", TWO_POINTS.as_bytes(), &place).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.as_str().unwrap().contains("longitude"), "{message}");
+
+    let (status, asset) = upload(&state, "city.gml", b"<CityModel/>", &place).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+}
+
+#[tokio::test]
+async fn geojson_is_tiled_unless_asset_type_asks_to_host_it() {
+    let state = test_state().await;
+
+    let (_, tiled) = upload(&state, "stops.geojson", TWO_POINTS.as_bytes(), &[]).await;
+    assert_eq!(tiled["asset_type"], "vector");
+    let job = settled_job(&state, &tiled).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+    assert_eq!(property_table_counts(&tile_document(&state, &tiled)), [2]);
+
+    let hosting = [("asset_type", "geojson")];
+    let (_, hosted) = upload(&state, "stops.geojson", TWO_POINTS.as_bytes(), &hosting).await;
+    assert_eq!(hosted["asset_type"], "geojson");
+    assert_eq!(hosted["status"], "ready");
+    assert!(hosted["job_id"].is_null());
+
+    let (status, message) = upload(&state, "a.kml", KML_DOCUMENT.as_bytes(), &hosting).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        message.as_str().unwrap().contains("asset_type"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_hosted_document_needs_the_assets_key_and_serves_nothing_outside_its_input() {
+    let state = test_state().await;
+    let hosting = [("asset_type", "kml")];
+    let (status, asset) = upload(&state, "site.kml", KML_DOCUMENT.as_bytes(), &hosting).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+    let id = asset["id"].as_str().unwrap();
+    let key = asset["tile_key"].as_str().unwrap();
+    let documents = format!("/api/v1/assets/{id}/documents");
+    std::fs::write(state.data_dir.join(id).join("private.txt"), "private").unwrap();
+
+    let (status, body) = get(&state, &format!("{documents}/doc.kml?tile_key={key}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, KML_DOCUMENT.as_bytes());
+
+    let (status, _) = get(&state, &format!("{documents}/doc.kml")).await;
+    assert!(status.is_client_error(), "{status}");
+    for path in ["..%2Fprivate.txt", "%2E%2E/private.txt", "missing.png"] {
+        let (status, body) = get(&state, &format!("{documents}/{path}?tile_key={key}")).await;
+        assert!(status.is_client_error(), "{path}: {status}");
+        assert_ne!(body, b"private", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_ascii_grid_is_terrain_or_imagery_as_asset_type_says() {
+    let state = test_state().await;
+    let rows: String = (0..20)
+        .map(|row| {
+            let cells: Vec<String> = (0..20)
+                .map(|column| format!("{}.5", row * column))
+                .collect();
+            cells.join(" ") + "\n"
+        })
+        .collect();
+    let grid = format!(
+        "ncols 20\nnrows 20\nxllcorner 7.0\nyllcorner 47.0\ncellsize 0.01\nNODATA_value -9999\n{rows}"
+    );
+    let crs = ("crs", "EPSG:4326");
+
+    let (_, terrain) = upload(&state, "dem.asc", grid.as_bytes(), &[crs]).await;
+    assert_eq!(terrain["asset_type"], "terrain", "{terrain}");
+    let job = settled_job(&state, &terrain).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+
+    let imagery = [crs, ("asset_type", "imagery")];
+    let (_, imagery) = upload(&state, "dem.asc", grid.as_bytes(), &imagery).await;
+    assert_eq!(imagery["asset_type"], "imagery", "{imagery}");
+    let (id, key) = (&imagery["id"], &imagery["tile_key"]);
+    let tilejson = format!(
+        "/api/v1/assets/{}/imagery/tilejson.json?tile_key={}",
+        id.as_str().unwrap(),
+        key.as_str().unwrap()
+    );
+    let (status, body) = get(&state, &tilejson).await;
+    assert_eq!(status, StatusCode::OK);
+    let bounds: Vec<f64> =
+        serde_json::from_value(serde_json::from_slice::<Value>(&body).unwrap()["bounds"].clone())
+            .unwrap();
+    for (bound, expected) in bounds.iter().zip([7.0, 47.0, 7.2, 47.2]) {
+        assert!((bound - expected).abs() < 1e-6, "{bounds:?}");
+    }
+
+    let (status, message) = upload(
+        &state,
+        "dem.asc",
+        grid.as_bytes(),
+        &[("asset_type", "imagery")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.as_str().unwrap().contains("crs field"), "{message}");
+}
+
+#[tokio::test]
+async fn a_zipped_floating_point_raster_tiles_as_terrain_and_removes_its_conversion() {
+    let state = test_state().await;
+    let header = b"ncols 3\nnrows 3\nxllcorner 7.0\nyllcorner 47.0\ncellsize 0.01\nNODATA_value -9999\nbyteorder LSBFIRST\n";
+    let samples: Vec<u8> = (0..9u8)
+        .flat_map(|cell| f32::from(cell).to_le_bytes())
+        .collect();
+    let zip = zip_of(&[
+        ("ned/dem.flt", samples.as_slice()),
+        ("ned/dem.hdr", header.as_slice()),
+        ("ned/footprint.shp", b"shp".as_slice()),
+    ]);
+    let (status, asset) = upload(&state, "dem.zip", &zip, &[("crs", "EPSG:4326")]).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+    assert_eq!(asset["asset_type"], "terrain");
+
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+    let asset_dir = state.data_dir.join(asset["id"].as_str().unwrap());
+    assert!(asset_dir.join("input/dem.flt").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&asset_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| Path::new(name) != Path::new("input"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

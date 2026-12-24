@@ -12,7 +12,6 @@ use crate::asset_failure::AssetFailure;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
-use crate::external_tiler;
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobPlace, JobSchedule};
 use crate::photogrammetry::{
@@ -20,8 +19,9 @@ use crate::photogrammetry::{
 };
 use crate::tiling_output::{self, JobProgress, has_finished_tiles, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
+use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
-use crate::{imagery, terrain_bundle, terrain_mosaic};
+use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
 use tiletopia_core::tiling_progress::TilingProgress;
@@ -51,9 +51,9 @@ const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_millis(500);
 const QUEUE_READ_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
-struct TiledAsset {
-    tiles_written: u64,
-    dropped_elements: Option<String>,
+pub(crate) struct TiledAsset {
+    pub(crate) tiles_written: u64,
+    pub(crate) dropped_elements: Option<String>,
 }
 
 pub struct JobQueue {
@@ -86,8 +86,10 @@ pub(crate) fn job_with_input_in_asset_dir(job: &JobRecord, asset_dir: &Path) -> 
 }
 
 fn asset_status_follows_job(asset: &crate::Asset) -> bool {
-    !matches!(asset.asset_type, AssetType::Imagery | AssetType::Czml)
-        || !matches!(asset.status, crate::AssetStatus::Ready)
+    !matches!(
+        asset.asset_type,
+        AssetType::Imagery | AssetType::Czml | AssetType::Kml | AssetType::Geojson
+    ) || !matches!(asset.status, crate::AssetStatus::Ready)
 }
 
 fn settled_job(
@@ -799,15 +801,17 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
             }
             tiletopia_ingest::bytes_held_by_point_cloud_tiling(&files).unwrap_or(0)
         }
-        AssetType::Terrain => terrain_mosaic::merged_dem_bytes(&files).unwrap_or(0),
-        AssetType::Vector => {
-            JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(VECTOR_PEAK_PER_SOURCE_BYTE))
-        }
+        AssetType::Terrain => terrain_mosaic::merged_dem_bytes(&files)
+            .unwrap_or(0)
+            .max(raster_files::most_bytes_held(&files)),
+        AssetType::Vector => JOB_BUDGET_BYTES
+            .max(stored_bytes(&files).saturating_mul(VECTOR_PEAK_PER_SOURCE_BYTE))
+            .max(vector_files::bytes_held(&files).unwrap_or(0)),
         AssetType::Model => {
             JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE))
         }
         AssetType::Imagery | AssetType::Voxels => JOB_BUDGET_BYTES,
-        AssetType::Czml => 0,
+        AssetType::Czml | AssetType::Kml | AssetType::Geojson => 0,
     }
 }
 
@@ -835,20 +839,28 @@ fn tile(
                     let extension = lowercase_extension(input_path);
                     return tile_native(job, &extension, source_is_z_up, run);
                 }
-                Tiler::External(_) => external_tiler::tile_vector_files(
-                    &main_files(input_path)?,
-                    run.output_dir,
-                    placement,
-                    run.external_tiler_jar,
-                    run.memory_bytes,
-                    &run.progress,
-                )?,
+                Tiler::Vector => {
+                    return vector_files::tile(
+                        &main_files(input_path)?,
+                        run.output_dir,
+                        placement,
+                        run.external_tiler_jar,
+                        run.memory_bytes,
+                        &run.progress,
+                    );
+                }
             }
         }
         AssetType::Terrain => {
             let staging_dir = run.output_dir.join("terrain");
             let crs = placement.crs.as_deref();
-            match main_files(input_path)?.as_slice() {
+            let converted_dir = run.output_dir.join("converted-dems");
+            let dems = raster_files::readable_dems(
+                main_files(input_path)?,
+                &converted_dir,
+                run.memory_bytes,
+            )?;
+            let tiles_written = match dems.as_slice() {
                 [dem] => terrain_bundle::write_dem_bundle(
                     dem,
                     &staging_dir,
@@ -865,7 +877,12 @@ fn tile(
                     run.memory_bytes,
                     &run.progress,
                 )?,
+            };
+            if converted_dir.exists() {
+                std::fs::remove_dir_all(&converted_dir)
+                    .map_err(|e| format!("could not remove {}: {e}", converted_dir.display()))?;
             }
+            tiles_written
         }
         AssetType::Imagery if lowercase_extension(input_path) == MERGED_FILES_EXTENSION => {
             imagery::merge_rasters(&main_files(input_path)?, run.output_dir, &run.progress)?;
@@ -879,9 +896,9 @@ fn tile(
         AssetType::Voxels => {
             crate::voxels::tile(input_path, run.output_dir, placement, &run.progress)?
         }
-        AssetType::Czml => {
+        AssetType::Czml | AssetType::Kml | AssetType::Geojson => {
             return Err(AssetFailure::Server(
-                "CZML assets are served as uploaded, not tiled".to_string(),
+                "CZML, KML and GeoJSON assets are served as uploaded, not tiled".to_string(),
             ));
         }
     };
@@ -951,14 +968,14 @@ fn tile_point_cloud(
 pub(crate) enum Tiler {
     /// This repository's own readers and mesh tiler. `source_is_z_up` says the
     /// format's own coordinates are z-up, so the written glTF gets rotated.
-    Native { source_is_z_up: bool },
-    /// mago-3d-tiler, carrying the `-it` value for the format.
-    External(&'static str),
+    Native {
+        source_is_z_up: bool,
+    },
+    Vector,
 }
 
 /// Which tiler takes this file extension. Mesh formats are all native, and so
-/// is an IFC. Vector formats are mago only, because the native readers take no
-/// vector input.
+/// is an IFC.
 pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
     let mesh = |source_is_z_up| Ok(Tiler::Native { source_is_z_up });
     match extension {
@@ -972,10 +989,9 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         // dxf world coordinates are z up
         "dxf" => mesh(true),
         "gml" => mesh(true),
-        "geojson" => Ok(Tiler::External("geojson")),
-        "topojson" => Ok(Tiler::External("geojson")),
-        "gpkg" => Ok(Tiler::External("gpkg")),
-        "kml" => Ok(Tiler::External("kml")),
+        "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "shp" | "gdb" => {
+            Ok(Tiler::Vector)
+        }
         other => Err(format!(
             "{other}: neither the native tiler nor the external one takes this format"
         )),
@@ -2027,7 +2043,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_mesh_job_tiles_natively_and_a_vector_job_needs_the_external_tiler() {
+    fn a_mesh_and_a_vector_job_tile_natively_and_extruded_polygons_need_the_external_tiler() {
         let dir = tempfile::tempdir().unwrap();
         let bundle_dir = dir.path().join("bundle");
 
@@ -2042,9 +2058,32 @@ pub(crate) mod tests {
         .unwrap();
         assert!(mesh_dir.join("tileset.json").exists());
 
-        for extension in ["geojson", "gpkg", "kml"] {
+        let polygon = |properties: &str| {
+            format!(
+                r#"{{"type":"Feature","properties":{properties},"geometry":{{"type":"Polygon","coordinates":[[[7,47],[7.1,47],[7.1,47.1],[7,47]]]}}}}"#
+            )
+        };
+        let flat = dir.path().join("parks.geojson");
+        std::fs::write(&flat, polygon(r#"{"name":"park"}"#)).unwrap();
+        let flat_dir = dir.path().join("flat_asset");
+        let tiled = tile(
+            &AssetType::Vector,
+            &dxf_job(&flat, None),
+            &run_into(&flat_dir, &bundle_dir),
+        )
+        .unwrap();
+        assert_eq!(tiled.tiles_written, 1);
+        assert!(flat_dir.join("tiles/0.glb").exists());
+
+        for (extension, contents) in [
+            ("geojson", polygon(r#"{"height":12}"#)),
+            (
+                "kml",
+                "<kml><Placemark><Model><Link/></Model></Placemark></kml>".to_string(),
+            ),
+        ] {
             let vector = dir.path().join(format!("places.{extension}"));
-            std::fs::write(&vector, "read by the external tiler only").unwrap();
+            std::fs::write(&vector, contents).unwrap();
             let vector_dir = dir.path().join(format!("{extension}_asset"));
             let error = tile(
                 &AssetType::Vector,
@@ -2076,10 +2115,11 @@ pub(crate) mod tests {
         assert_eq!(tiler_for("dae").unwrap(), Y_UP);
         assert_eq!(tiler_for("dxf").unwrap(), Z_UP);
         assert_eq!(tiler_for("gml").unwrap(), Z_UP);
-        assert_eq!(tiler_for("geojson").unwrap(), Tiler::External("geojson"));
-        assert_eq!(tiler_for("topojson").unwrap(), Tiler::External("geojson"));
-        assert_eq!(tiler_for("gpkg").unwrap(), Tiler::External("gpkg"));
-        assert_eq!(tiler_for("kml").unwrap(), Tiler::External("kml"));
+        for extension in [
+            "geojson", "json", "topojson", "gpkg", "kml", "kmz", "shp", "gdb",
+        ] {
+            assert_eq!(tiler_for(extension).unwrap(), Tiler::Vector);
+        }
     }
 
     const UNITLESS_TRIANGLE_DXF: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n\

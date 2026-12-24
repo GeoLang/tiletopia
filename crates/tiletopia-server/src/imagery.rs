@@ -43,8 +43,10 @@ use crate::analysis_tiles::{
 };
 use crate::asset_tiles::LinkKey;
 use crate::elevation::BUILD_BUDGET_BYTES;
+use crate::hosted_documents;
 use crate::http_cache::CachePolicy;
 use crate::jp2;
+use crate::raster_files;
 use crate::terrain_api::Refusal;
 use crate::users::to_hex;
 use crate::{AppState, AssetType};
@@ -214,7 +216,7 @@ pub(crate) fn takes_imagery_form(extension: &str) -> bool {
     matches!(
         extension,
         "jpg" | "jpeg" | "png" | "tif" | "tiff" | "jp2" | "j2k"
-    )
+    ) || raster_files::is_raster_file(extension)
 }
 
 pub(crate) fn prepare_upload(
@@ -246,7 +248,12 @@ pub(crate) fn prepare_upload(
             })
         }
         "tif" | "tiff" => prepare_tiff_upload(input_path, asset_dir, form),
-        "czml" => crate::czml::check_document(input_path).map(|()| PreparedUpload {
+        "asc" | "flt" | "img" => prepare_raster_upload(input_path, asset_dir, form),
+        extension if hosted_documents::may_host(extension) && form.asset_type.is_some() => {
+            let requested = form.asset_type.as_deref().unwrap_or_default();
+            hosted_documents::prepare(input_path, asset_dir, form, requested)
+        }
+        "czml" => crate::czml::store_document(input_path).map(|()| PreparedUpload {
             asset_type: AssetType::Czml,
             tiles_ready: true,
         }),
@@ -306,6 +313,79 @@ fn prepare_tiff_upload(
         asset_type,
         tiles_ready: true,
     })
+}
+
+fn prepare_raster_upload(
+    input_path: &FilePath,
+    asset_dir: &FilePath,
+    form: &ImageryForm,
+) -> Result<PreparedUpload, String> {
+    let is_imagery = match requested_asset_type(form)? {
+        Some(requested) => requested == AssetType::Imagery,
+        None => raster_files::band_count(input_path)? > 1,
+    };
+    if !is_imagery {
+        return terrain_upload(form);
+    }
+    prepare_raster_file(input_path, asset_dir, form)?;
+    Ok(PreparedUpload {
+        asset_type: AssetType::Imagery,
+        tiles_ready: true,
+    })
+}
+
+fn prepare_raster_file(
+    input_path: &FilePath,
+    asset_dir: &FilePath,
+    form: &ImageryForm,
+) -> Result<(), String> {
+    let raster = raster_files::read(input_path, BUILD_BUDGET_BYTES)?;
+    let format = raster_files::sample_format(&raster.bands)?;
+    let samples = raster.bands.len();
+    let (cols, rows) = (raster.bands[0].width(), raster.bands[0].height());
+    let embedded = EmbeddedPlacement {
+        grid: Some(PixelGrid {
+            origin_x: raster.west,
+            origin_y: raster.north,
+            pixel_width: raster.cell_width,
+            pixel_height: raster.cell_height,
+        }),
+        epsg: raster.crs.as_ref().and_then(Crs::epsg),
+        source: "the raster and its .prj",
+    };
+    let georeference = form_or_embedded_georeference(form, cols, rows, embedded)?;
+    if !georeference.grid.is_positive() {
+        return Err("the georeferencing has a pixel size that is not positive".into());
+    }
+    let pixel_bytes = samples * format.bytes() as usize;
+    check_decoded_size(cols, rows, pixel_bytes)?;
+    let scratch = ScratchRaster::create(asset_dir, DECODED_SCRATCH_FILE, cols, rows, pixel_bytes)?;
+    let mut pixels = Vec::with_capacity(cols * pixel_bytes);
+    for row in 0..rows {
+        pixels.clear();
+        for index in row * cols..(row + 1) * cols {
+            for band in &raster.bands {
+                format
+                    .encode(raster_files::sample(band, index), &mut pixels)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        scratch
+            .write_pixels(row, 0, &pixels)
+            .map_err(|e| e.to_string())?;
+    }
+    let decoded = DecodedRaster {
+        scratch,
+        samples,
+        format,
+        nodata: cog_nodata(format, raster.nodata),
+    };
+    write_source_cog(
+        asset_dir,
+        decoded,
+        georeference,
+        band_layout(samples, false, format),
+    )
 }
 
 fn form_georeference(

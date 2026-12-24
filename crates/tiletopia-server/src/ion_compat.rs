@@ -26,8 +26,8 @@ use crate::labels::{self, Label};
 use crate::osm_buildings::OsmBuildings;
 use crate::world_imagery::WorldImagery;
 use crate::{
-    AppState, AssetType, czml, global_terrain, imagery, ion_upload, may_modify_asset,
-    may_view_asset, osm_buildings, terrain_bundle, users, world_imagery,
+    AppState, AssetType, czml, global_terrain, hosted_documents, imagery, ion_upload,
+    may_modify_asset, may_view_asset, osm_buildings, terrain_bundle, users, world_imagery,
 };
 
 // ─── Ion-format response types ───────────────────────────────────────────────
@@ -96,6 +96,8 @@ pub(crate) fn map_asset_type(asset_type: &AssetType) -> String {
         AssetType::Terrain => "TERRAIN".to_string(),
         AssetType::Imagery => "IMAGERY".to_string(),
         AssetType::Czml => "CZML".to_string(),
+        AssetType::Kml => "KML".to_string(),
+        AssetType::Geojson => "GEOJSON".to_string(),
     }
 }
 
@@ -367,6 +369,20 @@ async fn get_endpoint(
         }
         // CzmlDataSource.load reads the endpoint url as the CZML document itself
         AssetType::Czml => format!("{base_url}{}", czml::document_path(asset.id)),
+        AssetType::Kml | AssetType::Geojson => {
+            let path =
+                hosted_documents::document_path(&state.data_dir, asset.id, &asset.asset_type)
+                    .ok_or_else(|| {
+                        ion_error(
+                            StatusCode::NOT_FOUND,
+                            format!(
+                                "asset {id} has no document, its status is {:?}",
+                                asset.status
+                            ),
+                        )
+                    })?;
+            format!("{base_url}{path}")
+        }
         _ => format!("{base_url}/api/v1/assets/{}/tileset.json", asset.id),
     };
 

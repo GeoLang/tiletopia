@@ -20,6 +20,7 @@ pub mod splat_record;
 pub mod splat_store;
 pub mod splat_tiler;
 pub mod tiling_progress;
+pub mod vector_tiler;
 pub mod voxel_tiler;
 
 use serde::{Deserialize, Serialize};

@@ -9,7 +9,6 @@ use tiletopia_core::tiling_progress::TilingProgress;
 
 use crate::asset_failure::AssetFailure;
 use crate::db::ModelPlacement;
-use crate::job_queue::{Tiler, tiler_for};
 use crate::upload::lowercase_extension;
 
 /// 3D Tiles version asked of the external tiler.
@@ -155,7 +154,7 @@ fn run_mago(mut command: Command, progress: &TilingProgress<'_>) -> Result<(), A
     )))
 }
 
-// mago takes one format a run and no topojson, so the files of a merge are gathered in one directory
+// mago takes one format a run, so the files of a merge are gathered in one directory
 fn gather_vector_files(
     vector_files: &[PathBuf],
     directory: &Path,
@@ -165,25 +164,25 @@ fn gather_vector_files(
     let mut shared_type: Option<&'static str> = None;
     for (index, path) in vector_files.iter().enumerate() {
         let extension = lowercase_extension(path);
-        let Ok(Tiler::External(input_type)) = tiler_for(&extension) else {
-            return Err(AssetFailure::UploadedData(format!(
-                "{}: not a vector file",
-                path.display()
-            )));
+        let input_type = match extension.as_str() {
+            "geojson" | "json" => "geojson",
+            "gpkg" => "gpkg",
+            "kml" => "kml",
+            _ => {
+                return Err(AssetFailure::UploadedData(format!(
+                    "{}: a {extension} file cannot share an asset with polygons that have a height attribute or a KML that places models",
+                    path.file_name().unwrap_or_default().display()
+                )));
+            }
         };
         if shared_type.is_some_and(|shared| shared != input_type) {
             return Err(AssetFailure::UploadedData(format!(
-                "{input_type} and {} files cannot share an asset: the vector tiler reads one format a run, so convert them to one",
+                "{input_type} and {} files cannot share an asset: the tiler of extruded polygons and KML models reads one format a run, so convert them to one",
                 shared_type.unwrap_or_default()
             )));
         }
         shared_type = Some(input_type);
         let name = path.file_stem().unwrap_or_default().display();
-        if extension == "topojson" {
-            let decoded = directory.join(format!("{index}-{name}.geojson"));
-            crate::topojson::write_geojson(path, &decoded)?;
-            continue;
-        }
         let linked = directory.join(format!("{index}-{name}.{extension}"));
         std::fs::hard_link(path, &linked)
             .map_err(|error| format!("could not link {}: {error}", linked.display()))?;
@@ -206,9 +205,7 @@ pub(crate) fn tile_vector_files(
     let input_type = gather_vector_files(vector_files, &gathered_dir)?;
     let input_dir = match vector_files {
         // a kml's overlays and models are beside it
-        [only_file] if lowercase_extension(only_file) != "topojson" => {
-            only_file.parent().unwrap_or(only_file)
-        }
+        [only_file] => only_file.parent().unwrap_or(only_file),
         _ => &gathered_dir,
     };
     let command = mago_command(

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: Shapefile, file geodatabase, KMZ and `.json` uploads tile to 3D Tiles, zipped on `POST /api/v1/assets` and under `VECTOR_DATA` in Ion's upload flow.
+- 2026-12-23: Erdas Imagine, Arc/Info ASCII grid and floating point rasters upload as imagery or terrain, alone or merged.
+- 2026-12-23: KML, KMZ and GeoJSON can be hosted as uploaded, with `asset_type` or Ion's `KML` and `GEOJSON` types. Ion's flow takes `CZML` too.
 - 2026-12-23: binary DXF uploads tile, from R12 on.
 - 2026-12-23: DXF colours, transparency and layer states. Hidden, invisible and paper space entities are left out.
 - 2026-12-23: DXF lines, polylines, circles, arcs, solids and traces with a thickness are extruded.
@@ -40,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: points, lines and polygons are tiled natively as vector 3D Tiles with their attributes, which need CesiumJS 1.142 or later. Points, KML placemarks and features with differing attributes failed in mago-3d-tiler. It still extrudes polygons with a `height` and draws KML models.
+- 2026-12-23: vector files of several formats merge into one asset, one layer each.
+- 2026-12-23: a vector upload with `longitude` and `latitude` answers 400.
 - 2026-12-23: coarser Gaussian splat tiles hold merged splats and have an eighth of the geometric error. CesiumJS draws up to 27 times fewer splats of a capture of 6 million.
 - 2026-12-23: Gaussian splat tiling sorts on disk, so 12 million splats at degree 3 take 46 MB of memory. A server job takes 100 million at most.
 - 2026-12-23: a job interrupted by a restart is queued again, up to three starts, where it failed.

@@ -240,6 +240,7 @@ pub fn is_asset_tile_read(method: &Method, path: &str) -> bool {
     };
     match rest {
         ["tileset.json" | "czml"] => true,
+        ["documents", _, ..] => true,
         // the external tiler references its tile content as "data/RC0000.glb"
         ["tiles" | "data", _] => true,
         [
@@ -908,6 +909,7 @@ mod tests {
             "/api/v1/assets/8d1f/imagery/tms",
             "/api/v1/assets/8d1f/imagery/tms/12/2132/2602.png",
             "/api/v1/assets/8d1f/czml",
+            "/api/v1/assets/8d1f/documents/icons/pin.png",
         ] {
             assert!(is_asset_tile_read(&Method::GET, path), "GET {path}");
             assert!(!is_public_read(&Method::GET, path), "GET {path}");

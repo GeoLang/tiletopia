@@ -35,6 +35,7 @@ mod external_tiler;
 pub mod geoprocessing;
 pub mod geostatistics;
 pub mod global_terrain;
+pub mod hosted_documents;
 pub mod http_cache;
 pub mod ids_check;
 pub mod imagery;
@@ -63,6 +64,7 @@ pub(crate) mod passwords;
 mod past_disconnect;
 pub mod photogrammetry;
 pub mod premium_routes;
+mod raster_files;
 pub mod realtime;
 pub(crate) mod request_limits;
 pub mod rfc3339;
@@ -72,6 +74,7 @@ mod section;
 pub(crate) mod sessions;
 pub mod sign_in;
 pub(crate) mod single_sign_on;
+mod source_sets;
 pub mod stac;
 pub mod static_map;
 pub mod stories_api;
@@ -87,6 +90,7 @@ pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
 pub mod users;
+mod vector_files;
 mod voxels;
 pub mod webhooks;
 pub mod world_imagery;
@@ -233,6 +237,8 @@ pub enum AssetType {
     Vector,
     Czml,
     Voxels,
+    Kml,
+    Geojson,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +390,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(imagery::imagery_routes())
         .merge(imagery_services::imagery_service_routes())
         .merge(czml::czml_routes())
+        .merge(hosted_documents::hosted_document_routes())
         .merge(terrain_bundle::terrain_bundle_routes())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

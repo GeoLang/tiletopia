@@ -19,6 +19,7 @@ use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::ModelPlacement;
+use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::job_queue::{Tiler, stored_input_path, tiler_for};
@@ -26,6 +27,7 @@ use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
 use crate::scratch_files::UploadDir;
+use crate::source_sets;
 use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
@@ -34,7 +36,8 @@ use tiletopia_ingest::dxf_reader::DrawingUnit;
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, topojson, gpkg, kml, gml, czml, jpg, jpeg, png, jp2, j2k, nc, nc4, zip";
+     asc, img, gltf, glb, obj, fbx, dae, dxf, ifc, ifczip, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
 /// Axum's own default is 2 MB, which is smaller than most of what either takes.
@@ -236,7 +239,20 @@ async fn store_upload(
     };
     let asset_name = name.unwrap_or_else(|| "unnamed".into());
 
-    let Some(detected_type) = detect_asset_type(&asset_name) else {
+    let zipped_extension = if lowercase_extension(Path::new(&asset_name)) == "zip" {
+        let zip_path = streamed_path.clone();
+        tokio::task::spawn_blocking(move || source_sets::zipped_source_extension(&zip_path))
+            .await
+            .expect("zip listing task panicked")
+            .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
+    } else {
+        None
+    };
+    let source_name = match &zipped_extension {
+        Some(extension) => format!("source.{extension}"),
+        None => asset_name.clone(),
+    };
+    let Some(detected_type) = detect_asset_type(&source_name) else {
         return Err(bad_request(format!(
             "{asset_name}: unrecognised extension. accepted extensions are {ACCEPTED_EXTENSIONS}"
         )));
@@ -253,8 +269,20 @@ async fn store_upload(
         crs: crs.clone(),
         asset_type: requested_asset_type,
     };
-    let extension = lowercase_extension(Path::new(&asset_name));
-    let is_photo_set = photogrammetry::is_photo_set(Path::new(&asset_name));
+    let extension = lowercase_extension(Path::new(&source_name));
+    if zipped_extension.is_none()
+        && let Some(reason) = source_sets::needs_its_other_files(&extension)
+    {
+        return Err(bad_request(format!(
+            "{asset_name}: {reason}, so upload all of it as one zip"
+        )));
+    }
+    if longitude.is_some() && tiler_for(&extension) == Ok(Tiler::Vector) {
+        return Err(bad_request(format!(
+            "{asset_name}: longitude and latitude place a model, and a vector file has coordinates of its own"
+        )));
+    }
+    let is_photo_set = photogrammetry::is_photo_set(Path::new(&source_name));
     if let Some(refusal) = photo_set_refusal(
         &state,
         is_photo_set,
@@ -300,9 +328,15 @@ async fn store_upload(
             "{asset_name}: units applies to dxf uploads"
         )));
     }
-    if imagery_form.places_a_raster() && !imagery::takes_imagery_form(&extension) {
+    let chooses_hosting = hosted_documents::may_host(&extension)
+        && imagery_form.world_file.is_none()
+        && imagery_form.bounds.is_none();
+    if imagery_form.places_a_raster()
+        && !imagery::takes_imagery_form(&extension)
+        && !chooses_hosting
+    {
         return Err(bad_request(format!(
-            "{asset_name}: world_file, bounds and asset_type apply to tif, tiff, jpg, jpeg, png, jp2 and j2k uploads"
+            "{asset_name}: world_file, bounds and asset_type apply to tif, tiff, asc, flt, img, jpg, jpeg, png, jp2 and j2k uploads, and asset_type also to kml, kmz, geojson, json and topojson uploads"
         )));
     }
 
@@ -317,6 +351,13 @@ async fn store_upload(
                 .await
                 .expect("IFC zip unpack task panicked");
         unpacked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
+    } else if zipped_extension.is_some() {
+        let zip_path = input_path;
+        let scratch_dir = upload_dir.path().join("zip_unpacked");
+        tokio::task::spawn_blocking(move || source_sets::unpack_sources(&zip_path, &scratch_dir))
+            .await
+            .expect("source zip unpack task panicked")
+            .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
     } else {
         input_path
     };
@@ -769,11 +810,15 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
     let ext = lowercase_extension(Path::new(name));
     match ext.as_str() {
         "las" | "laz" | "e57" | "ply" | "spz" => Some(AssetType::PointCloud),
-        "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" => Some(AssetType::Terrain),
+        "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" | "asc" | "flt" | "img" => {
+            Some(AssetType::Terrain)
+        }
         "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "zip" => {
             Some(AssetType::Model)
         }
-        "geojson" | "topojson" | "gpkg" | "kml" | "gml" => Some(AssetType::Vector),
+        "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "gml" | "shp" | "gdb" => {
+            Some(AssetType::Vector)
+        }
         "jpg" | "jpeg" | "png" | "jp2" | "j2k" => Some(AssetType::Imagery),
         "czml" => Some(AssetType::Czml),
         _ if voxels::VOXEL_EXTENSIONS.contains(&ext.as_str()) => Some(AssetType::Voxels),
@@ -987,7 +1032,9 @@ mod tests {
                 Some(AssetType::PointCloud)
             );
         }
-        for ext in ["tif", "tiff", "hgt", "dt0", "dt1", "dt2"] {
+        for ext in [
+            "tif", "tiff", "hgt", "dt0", "dt1", "dt2", "asc", "flt", "img",
+        ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),
                 Some(AssetType::Terrain)
@@ -1001,7 +1048,9 @@ mod tests {
                 Some(AssetType::Model)
             );
         }
-        for ext in ["geojson", "topojson", "gpkg", "kml", "gml"] {
+        for ext in [
+            "geojson", "json", "topojson", "gpkg", "kml", "kmz", "gml", "shp", "gdb",
+        ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),
                 Some(AssetType::Vector)

@@ -75,7 +75,7 @@
 <li>meshopt simplification builds the lower LODs of a mesh tile. Tile geometry is compressed with EXT_meshopt_compression by default, or KHR_draco_mesh_compression on request. Textures can be written as KTX2 through KHR_texture_basisu</li>
 <li>Native mesh tiling preserves UVs, diffuse textures and diffuse colours. Place meshes with longitude and latitude or a supported EPSG code.</li>
 <li>A tile holding part of a textured mesh carries the crop of the texture its triangles reach</li>
-<li>Vector files tiled by mago-3d-tiler (MPL-2.0) only, bundled in the image, needing TILETOPIA_MAGO_JAR</li>
+<li>Polygons extruded by a <code>height</code> attribute and KML models tiled by mago-3d-tiler (MPL-2.0), bundled in the image, needing TILETOPIA_MAGO_JAR</li>
 <li>IFC placement uses upload coordinates, map conversion, or IfcSite coordinates</li>
 </ul>
 </div>
@@ -86,7 +86,7 @@
 <li>LAS, LAZ, E57, and PLY point clouds use the native tiler. A 3D Gaussian splat PLY uses the splat tiler.</li>
 <li>glTF, GLB, OBJ, FBX, COLLADA 1.4.1, DXF surfaces, and CityGML (<code>.gml</code>) use the native mesh tiler</li>
 <li>Zip of geotagged JPEG photos: reconstructed by OpenDroneMap on a NodeODM server you run, then the native mesh tiler</li>
-<li>GeoJSON, TopoJSON, GeoPackage, and KML use mago-3d-tiler</li>
+<li>Shapefile, file geodatabase, GeoPackage, KML, KMZ, GeoJSON and TopoJSON tile to 3D Tiles with their attributes, drawn as vector data by CesiumJS 1.142 or later</li>
 <li>IFC and IFCZIP use the native mesh tiler. Use the model's georeferencing or provide longitude and latitude. Sending an upload <code>crs</code> field returns 400.</li>
 <li>CZML is served as uploaded</li>
 <li>GeoTIFF, HGT and DTED rasters are tiled to a quantized-mesh terrain bundle</li>
@@ -156,9 +156,9 @@
 </thead>
 <tbody>
 <tr><td>Point cloud, mesh and CAD inputs</td><td>LAS, LAZ, E57, PLY, glTF, GLB, OBJ, FBX, DAE, DXF, CityGML, IFC</td><td>LAS, LAZ, PLY, glTF, GLB, OBJ, FBX, DAE, CityGML, IFC, RVT, DWG, DXF, DGN</td></tr>
-<tr><td>Vector inputs</td><td>GeoJSON, TopoJSON, GeoPackage, KML, through mago-3d-tiler. CZML hosted as uploaded</td><td>GeoJSON, TopoJSON, KML, KMZ, Shapefile, geodatabase. KML, CZML and GeoJSON can be hosted as uploaded</td></tr>
-<tr><td>Raster and terrain inputs</td><td>GeoTIFF, COG, JPEG, PNG and JPEG 2000 as imagery. GeoTIFF, DTED, HGT and USGS DEM as terrain</td><td>GeoTIFF, JPEG, PNG, Erdas Imagine, Arc/Info ASCII grid, FLT, DTED, USGS DEM, terraindb</td></tr>
-<tr><td>Several files in one asset</td><td>Point clouds, meshes, rasters, DEMs, and vector files of one format. Not IFC</td><td>Merged into one asset</td></tr>
+<tr><td>Vector inputs</td><td>GeoJSON, TopoJSON, GeoPackage, KML, KMZ, Shapefile, file geodatabase, as vector 3D Tiles with attributes. KML, CZML and GeoJSON hosted as uploaded</td><td>GeoJSON, TopoJSON, KML, KMZ, Shapefile, geodatabase. KML, CZML and GeoJSON can be hosted as uploaded</td></tr>
+<tr><td>Raster and terrain inputs</td><td>GeoTIFF, COG, JPEG, PNG and JPEG 2000 as imagery. GeoTIFF, DTED, HGT and USGS DEM as terrain. Erdas Imagine, Arc/Info ASCII grid and FLT as either</td><td>GeoTIFF, JPEG, PNG, Erdas Imagine, Arc/Info ASCII grid, FLT, DTED, USGS DEM, terraindb</td></tr>
+<tr><td>Several files in one asset</td><td>Point clouds, meshes, rasters, DEMs, and vector files of any formats. Not IFC</td><td>Merged into one asset</td></tr>
 <tr><td>NetCDF voxels</td><td>A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables</td><td>Tiled to 3D Tiles</td></tr>
 <tr><td>Gaussian splats</td><td>PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels</td><td>PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones</td></tr>
 <tr><td>Outputs</td><td>3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the <code>martin</code> feature</td><td>3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB</td></tr>

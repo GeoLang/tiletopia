@@ -9,12 +9,14 @@ use tiletopia_terrain::global_dem::{TerrainTileCoord, sampled_terrain_tile};
 
 use crate::asset_failure::AssetFailure;
 use crate::job_schedule::MEMORY_LIMIT_VAR;
+use crate::raster_files;
 use crate::terrain_api::{AvailableRange, terrain_grid_size};
 use crate::terrain_bundle::{
     DEM_PEAK_BYTES_PER_SAMPLE, UNCOVERED_GROUND_ELEVATION_METRES, WORLD_BOUNDS,
     bundle_write_failed, dem_upload_epsg, level_of_spacing, replace_bundle, sample_spacing_degrees,
     write_bundle_layer, write_bundle_tile,
 };
+use crate::upload::lowercase_extension;
 
 // samples this close to weight 1 are on the outer samples, moved off them by rounding
 const INSIDE_WEIGHT: f64 = 1.0 - 1e-6;
@@ -239,7 +241,11 @@ const OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE: f64 = 8_450.0;
 pub(crate) fn merged_dem_bytes(paths: &[PathBuf]) -> Result<u64, IngestError> {
     let mut most_samples = 0;
     for path in paths {
-        most_samples = most_samples.max(sample_count(path)?);
+        let samples = match raster_files::is_raster_file(&lowercase_extension(path)) {
+            true => raster_files::cell_count(path).map_err(IngestError::DemRefused)?,
+            false => sample_count(path)?,
+        };
+        most_samples = most_samples.max(samples);
     }
     let open_tile_bytes = OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE
         * (most_samples as f64).sqrt()
