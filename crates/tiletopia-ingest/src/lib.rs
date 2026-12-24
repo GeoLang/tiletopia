@@ -1,3 +1,4 @@
+pub mod acis;
 pub mod citygml_reader;
 pub mod cityjson_reader;
 pub mod crs_detect;

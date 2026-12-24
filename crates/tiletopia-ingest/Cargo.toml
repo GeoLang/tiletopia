@@ -20,6 +20,7 @@ ply-rs = { workspace = true }
 tobj = { workspace = true }
 quick-xml = { workspace = true }
 earcutr = { workspace = true }
+spade = { workspace = true }
 fbxcel-dom = { workspace = true }
 dae-parser = { workspace = true }
 percent-encoding = { workspace = true }

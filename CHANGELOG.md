@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: 3DSOLID, BODY, REGION and surface entities of DXF and DWG drawings tile from their ACIS data, with the colours of their faces. A finished job names the solids and faces it could not draw in `error`.
 - 2026-12-23: the distinct values of an element property, in Ion's and CesiumJS's form.
 - 2026-12-23: Ion's snap route, which CesiumJS's `IonSnapService` calls, on an IFC element's edges, arcs and faces.
 - 2026-12-23: `GET /v1/assets/{id}/ecef`, the model's ECEF transform.

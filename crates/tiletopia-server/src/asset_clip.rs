@@ -223,7 +223,7 @@ pub(crate) fn for_each_placed_batch(
         return Ok(());
     }
 
-    let mut meshes = read_model(&source.job, JOB_BUDGET_BYTES)?;
+    let mut meshes = read_model(&source.job, JOB_BUDGET_BYTES)?.meshes;
     turn_z_up(&mut meshes, source.source_is_z_up);
     let to_ecef = match source.job.placement.crs.as_deref() {
         None => root_transform_of(asset_dir)?,

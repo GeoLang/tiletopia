@@ -2,10 +2,12 @@ mod appearance;
 mod dwg;
 mod extrusion;
 mod groups;
+mod solids;
 
 use self::appearance::{Appearance, Layers, ResolvedAppearance, table_key};
 use self::extrusion::{BulgeVertex, FlatPolyline};
 use self::groups::{EntityAttributes, Group, GroupReader, is_dwg, is_end_of_section, open_groups};
+use self::solids::{Losses, Solid};
 use crate::fbx_reader::Affine;
 use crate::ifc_reader::bytes_held_by_mesh;
 use crate::{BYTES_HELD_PER_VERTEX, IngestError, MeshData};
@@ -14,9 +16,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::path::Path;
 use tiletopia_core::mesh_tiler::DrawingProperties;
-
-// ACIS entities carry their shape as SAT or SAB modeler data, not as faces
-const ACIS_ENTITY_TYPES: [&str; 3] = ["3DSOLID", "BODY", "REGION"];
 
 const FACE: &str = "3DFACE";
 
@@ -152,11 +151,28 @@ pub fn drawing_unit(
     }
 }
 
+pub struct DrawingElements {
+    pub meshes: Vec<MeshData>,
+    pub lost_geometry: Option<String>,
+}
+
 pub fn read(
     path: &Path,
     max_bytes_held: u64,
     upload_unit: Option<DrawingUnit>,
 ) -> Result<Vec<MeshData>, IngestError> {
+    let elements = read_elements(path, max_bytes_held, upload_unit)?;
+    if let Some(summary) = elements.lost_geometry {
+        tracing::warn!("{}: {summary}", path.display());
+    }
+    Ok(elements.meshes)
+}
+
+pub fn read_elements(
+    path: &Path,
+    max_bytes_held: u64,
+    upload_unit: Option<DrawingUnit>,
+) -> Result<DrawingElements, IngestError> {
     let unit = drawing_unit(path, max_bytes_held, upload_unit)?;
     let mut reader = open_groups(path, max_bytes_held)?;
     let mut stored = StoredEntities {
@@ -177,6 +193,7 @@ pub fn read(
         max_bytes_held,
         placed_blocks: 0,
         on_hidden_layers: 0,
+        losses: Losses::default(),
         meshes: Vec::new(),
     };
     placement.place(
@@ -213,14 +230,18 @@ pub fn read(
         );
     }
 
+    let lost_geometry = placement.losses.summary();
     if placement.meshes.is_empty() {
+        if let Some(lost_geometry) = lost_geometry {
+            return Err(IngestError::ParseError(lost_geometry));
+        }
         let mut skipped = stored.flat;
         for (kind, count) in stored.unread_thickness {
             *skipped.entry(kind).or_default() += count;
         }
         return Err(IngestError::ParseError(format!(
-            "the drawing has no 3D geometry: no 3DFACE, polyface or polygon mesh POLYLINE, MESH or 2D \
-             entity with a thickness is drawn in model space. Skipped: {}. Invisible or in paper \
+            "the drawing has no 3D geometry: no solid, 3DFACE, polyface or polygon mesh POLYLINE, MESH \
+             or 2D entity with a thickness is drawn in model space. Skipped: {}. Invisible or in paper \
              space: {}. On layers that are off or frozen: {}",
             describe(&skipped),
             describe(&stored.left_out),
@@ -238,7 +259,10 @@ pub fn read(
         placement.meshes.len(),
         path.display()
     );
-    Ok(placement.meshes)
+    Ok(DrawingElements {
+        meshes: placement.meshes,
+        lost_geometry,
+    })
 }
 
 fn describe(counts: &BTreeMap<String, usize>) -> String {
@@ -256,6 +280,7 @@ fn describe(counts: &BTreeMap<String, usize>) -> String {
 struct StoredEntities {
     max_bytes_held: u64,
     bytes: u64,
+    shape_data_bytes: u64,
     flat: BTreeMap<String, usize>,
     unread_thickness: BTreeMap<String, usize>,
     wide: BTreeMap<String, usize>,
@@ -334,6 +359,7 @@ impl StoredEntities {
 #[derive(Default)]
 struct Geometry {
     positions: Vec<[f64; 3]>,
+    normals: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
 }
 
@@ -354,6 +380,7 @@ impl Geometry {
     fn append(&mut self, other: &Geometry) {
         let first = self.positions.len() as u32;
         self.positions.extend(&other.positions);
+        self.normals.extend(&other.normals);
         self.triangles.extend(
             other
                 .triangles
@@ -375,7 +402,7 @@ struct Part {
     surfaces: Vec<Surface>,
     face_surfaces: HashMap<Appearance, usize>,
     inserts: Vec<Insert>,
-    acis_solids: Vec<(String, Appearance)>,
+    solids: Vec<Solid>,
 }
 
 impl Part {
@@ -474,6 +501,7 @@ fn read_drawing<R: BufRead>(
     stored: &mut StoredEntities,
 ) -> Result<Drawing, IngestError> {
     let mut drawing = Drawing::default();
+    let mut binary_shapes = solids::BinaryShapes::new();
     while let Some(group) = reader.next_group()? {
         // group 999 is a comment, allowed between sections
         if group.code == 999 {
@@ -502,9 +530,16 @@ fn read_drawing<R: BufRead>(
             "TABLES" => drawing.layers.read_from_tables(reader)?,
             "BLOCKS" => read_blocks(reader, &mut drawing.blocks, stored)?,
             "ENTITIES" => read_entity_list(reader, "ENDSEC", &mut drawing.model_space, stored)?,
+            "ACDSDATA" => solids::read_binary_shapes(reader, &mut binary_shapes, stored)?,
             _ => skip_section(reader)?,
         }
     }
+    let parts = drawing.blocks.values_mut().map(|block| &mut block.part);
+    solids::shape_solids(
+        parts.chain([&mut drawing.model_space]),
+        &binary_shapes,
+        stored,
+    )?;
     Ok(drawing)
 }
 
@@ -589,6 +624,11 @@ fn read_entity_list<R: BufRead>(
                 }
                 continue;
             }
+            kind if let Some(kind) = solids::entity_type(kind) => {
+                part.solids
+                    .extend(solids::read_solid(kind, reader, stored)?);
+                continue;
+            }
             kind => {
                 reader.rest_of_entity(&mut attributes)?;
                 if kind == end {
@@ -597,10 +637,7 @@ fn read_entity_list<R: BufRead>(
                 if kind == "SEQEND" || stored.leaves_out(kind, &attributes) {
                     continue;
                 }
-                if ACIS_ENTITY_TYPES.contains(&kind) {
-                    part.acis_solids
-                        .push((kind.to_string(), attributes.appearance));
-                } else if attributes.thickness == 0.0 {
+                if attributes.thickness == 0.0 {
                     count_one(&mut stored.flat, kind);
                 } else {
                     count_one(&mut stored.unread_thickness, kind);
@@ -904,6 +941,7 @@ struct Placement<'a> {
     max_bytes_held: u64,
     placed_blocks: usize,
     on_hidden_layers: usize,
+    losses: Losses,
     meshes: Vec<MeshData>,
 }
 
@@ -922,15 +960,15 @@ impl<'a> Placement<'a> {
                 .resolve(appearance, within.map(|insert| insert.appearance))
         };
 
-        for (kind, appearance) in &part.acis_solids {
-            if resolve(appearance).layer.is_hidden() {
+        for solid in &part.solids {
+            if resolve(&solid.appearance).layer.is_hidden() {
                 self.on_hidden_layers += 1;
                 continue;
             }
-            return Err(IngestError::ParseError(format!(
-                "the drawing holds a {kind}, an ACIS solid whose geometry is SAT or SAB modeler data \
-                 and is not read: export the drawing with its solids converted to meshes"
-            )));
+            self.losses.record(solid);
+            for surface in &solid.surfaces {
+                self.place_surface(surface, transform, resolve(&surface.appearance), within)?;
+            }
         }
         for surface in &part.surfaces {
             let appearance = resolve(&surface.appearance);
@@ -1005,7 +1043,16 @@ impl<'a> Placement<'a> {
                 .iter()
                 .map(|&position| transform.apply(position))
                 .collect(),
-            normals: Vec::new(),
+            normals: surface
+                .geometry
+                .normals
+                .iter()
+                .map(|&normal| {
+                    transform
+                        .apply_normal(normal)
+                        .map(|component| component as f32)
+                })
+                .collect(),
             texcoords: Vec::new(),
             indices: surface
                 .geometry
@@ -1046,6 +1093,8 @@ impl<'a> Placement<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acis::decipher;
+    use crate::acis::tests::{PIPE, as_sab, sat};
     use tiletopia_core::mesh_tiler::{MeshTilingConfig, tile_meshes};
 
     const MILLIMETRES: &str = "4";
@@ -1153,7 +1202,7 @@ mod tests {
     fn a_polygon_mesh_whose_size_overflows_is_refused() {
         let mut geometry = Geometry {
             positions: vec![[0.0; 3]; 4],
-            triangles: Vec::new(),
+            ..Geometry::default()
         };
 
         let refused = add_polygon_mesh(&mut geometry, (1 << 62) + 1, 4, 0);
@@ -1232,17 +1281,6 @@ mod tests {
         assert!(error.contains("no 3D geometry"), "{error}");
         assert!(error.contains("1 LINE"), "{error}");
         assert!(error.contains("1 TEXT"), "{error}");
-    }
-
-    #[test]
-    fn an_acis_solid_fails_naming_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let solid: Groups = &[(0, "3DSOLID"), (70, "1"), (1, "sat data")];
-        let path = write_dxf(dir.path(), MILLIMETRES, &[], &[THREE_CORNERED_FACE, solid]);
-
-        let error = read(&path, u64::MAX, None).unwrap_err().to_string();
-        assert!(error.contains("3DSOLID"), "{error}");
-        assert!(error.contains("ACIS"), "{error}");
     }
 
     fn largest_x(meshes: &[MeshData]) -> f64 {
@@ -1343,6 +1381,14 @@ mod tests {
                 bytes.extend((code as i16).to_le_bytes());
             }
             match code {
+                310 => {
+                    bytes.push((value.len() / 2) as u8);
+                    bytes.extend(
+                        (0..value.len())
+                            .step_by(2)
+                            .map(|digit| u8::from_str_radix(&value[digit..digit + 2], 16).unwrap()),
+                    );
+                }
                 10..=59 | 210..=239 => bytes.extend(value.parse::<f64>().unwrap().to_le_bytes()),
                 60..=79 => bytes.extend(value.parse::<i16>().unwrap().to_le_bytes()),
                 90..=99 | 420..=449 | 1071 => {
@@ -1577,6 +1623,141 @@ mod tests {
             read_bytes(&text_dxf(&drawing_groups(BLOCK_OF_THREE_LINES, entities))).unwrap();
         let drawn: Vec<_> = meshes.iter().map(drawing_of).collect();
         assert_eq!(drawn, [("Walls", Some("B3"), "LINE", Some("Column"))]);
+    }
+
+    fn drawing_with_a_pipe(shape_is_binary: bool) -> Vec<(i32, String)> {
+        let shape = sat(PIPE);
+        let cipher = String::from_utf8(decipher(&shape)).unwrap();
+        #[rustfmt::skip]
+        let entities: Groups = &[
+            (0, "INSERT"), (2, "Column"), (8, "Pipes"), (10, "10"), (20, "0"), (30, "0"),
+            // a negative scale turns the block inside out
+            (41, "-1"), (42, "1"), (43, "1"),
+        ];
+        let mut groups: Vec<(i32, String)> = drawing_groups(&[], &[])
+            .into_iter()
+            .map(|(code, value)| (code, value.to_string()))
+            .collect();
+        let entities_at = groups
+            .iter()
+            .position(|group| group.1 == "ENTITIES")
+            .unwrap()
+            + 1;
+        let blocks_at = groups.iter().position(|group| group.1 == "BLOCKS").unwrap() + 1;
+        let end = groups.len() - 1;
+        let owned = |groups: &[(i32, &str)]| -> Vec<(i32, String)> {
+            groups
+                .iter()
+                .map(|(code, value)| (*code, value.to_string()))
+                .collect()
+        };
+        if shape_is_binary {
+            let mut section = owned(&[
+                (0, "SECTION"),
+                (2, "ACDSDATA"),
+                (0, "ACDSRECORD"),
+                (90, "1"),
+                (2, "AcDbDs::ID"),
+                (320, "0A1"),
+                (2, "ASM_Data"),
+            ]);
+            for bytes in as_sab(&shape).chunks(100) {
+                let digits = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+                section.push((310, digits));
+            }
+            section.push((0, "ENDSEC".to_string()));
+            groups.splice(end..end, section);
+        }
+        groups.splice(entities_at..entities_at, owned(entities));
+        let mut block = owned(&[
+            (0, "BLOCK"),
+            (2, "Column"),
+            (0, "3DSOLID"),
+            (5, "A1"),
+            (8, "0"),
+        ]);
+        if !shape_is_binary {
+            for line in cipher.lines() {
+                // group 3 carries on a line too long for one group
+                let (start, rest) = line.split_at(line.len().min(20));
+                block.push((1, start.replace('^', "^ ")));
+                block.push((3, rest.replace('^', "^ ")));
+            }
+        }
+        block.push((0, "ENDBLK".to_string()));
+        groups.splice(blocks_at..blocks_at, block);
+        groups
+    }
+
+    #[test]
+    fn a_solid_in_a_mirrored_block_keeps_its_volume_layer_handle_and_face_colors() {
+        for shape_is_binary in [false, true] {
+            let groups = drawing_with_a_pipe(shape_is_binary);
+            let groups: Vec<(i32, &str)> = groups
+                .iter()
+                .map(|(code, value)| (*code, value.as_str()))
+                .collect();
+            for bytes in [text_dxf(&groups), binary_dxf(&groups, false)] {
+                let meshes = read_bytes(&bytes).unwrap();
+                let block = Some("Column");
+                let drawn: Vec<_> = meshes
+                    .iter()
+                    .map(|mesh| (drawing_of(mesh), mesh.element_color.unwrap()))
+                    .collect();
+                assert_eq!(
+                    drawn,
+                    [
+                        (("Pipes", Some("A1"), "3DSOLID", block), [55, 0, 0, 255]),
+                        (("Pipes", Some("A1"), "3DSOLID", block), [255, 0, 8, 255]),
+                    ]
+                );
+                let volume: f64 = meshes.iter().map(enclosed_volume).sum();
+                assert_close(volume, 15.0 * std::f64::consts::PI, 0.5);
+                assert_eq!(meshes[1].normals.len(), meshes[1].positions.len());
+                for (position, normal) in meshes[1].positions.iter().zip(&meshes[1].normals) {
+                    // the hole's outside faces its axis, at x = 10
+                    assert_close(f64::from(normal[0]), 10.0 - position[0], 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_solid_that_cannot_be_drawn_is_named_and_the_rest_is_drawn() {
+        let read_solids = |solids: &[(i32, &str)], face: Groups| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("drawing.dxf");
+            let groups = drawing_groups(&[], &[]);
+            let at = groups
+                .iter()
+                .position(|group| group.1 == "ENTITIES")
+                .unwrap()
+                + 1;
+            let groups = [&groups[..at], solids, face, &groups[at..]].concat();
+            std::fs::write(&path, text_dxf(&groups)).unwrap();
+            read_elements(&path, u64::MAX, None)
+        };
+        let solids = [
+            (0, "3DSOLID"),
+            (5, "2B"),
+            (1, "no shape"),
+            (0, "BODY"),
+            (5, "2C"),
+        ];
+        let elements = read_solids(&solids, THREE_CORNERED_FACE).unwrap();
+        assert_eq!(elements.meshes.len(), 1);
+        let lost = elements.lost_geometry.unwrap();
+        assert!(
+            lost.starts_with("1 3DSOLID, 1 BODY lost geometry"),
+            "{lost}"
+        );
+        assert!(
+            lost.contains("BODY 2C: the drawing has no ACIS data for it"),
+            "{lost}"
+        );
+
+        let error = read_solids(&solids, &[]).err().unwrap().to_string();
+        assert!(error.contains("3DSOLID 2B: damaged ACIS data"), "{error}");
     }
 
     #[test]

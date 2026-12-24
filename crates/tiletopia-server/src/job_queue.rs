@@ -1121,11 +1121,16 @@ pub(crate) fn turn_z_up(meshes: &mut [tiletopia_ingest::MeshData], source_is_z_u
     }
 }
 
+pub(crate) struct ModelRead {
+    pub(crate) meshes: Vec<tiletopia_ingest::MeshData>,
+    lost_geometry: Option<String>,
+}
+
 fn read_model_file(
     path: &Path,
     upload_unit: Option<&str>,
     max_bytes_held: u64,
-) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
+) -> Result<ModelRead, IngestError> {
     if tiletopia_capture::takes(path) {
         let bytes =
             tiletopia_capture::bytes_read_into_memory(path).map_err(|error| match error {
@@ -1139,12 +1144,19 @@ fn read_model_file(
         }
     }
     if !tiletopia_ingest::dxf_reader::is_drawing(&lowercase_extension(path)) {
-        return tiletopia_ingest::read_mesh(path, max_bytes_held);
+        return Ok(ModelRead {
+            meshes: tiletopia_ingest::read_mesh(path, max_bytes_held)?,
+            lost_geometry: None,
+        });
     }
     let upload_unit = upload_unit
         .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
         .transpose()?;
-    tiletopia_ingest::dxf_reader::read(path, max_bytes_held, upload_unit)
+    let drawing = tiletopia_ingest::dxf_reader::read_elements(path, max_bytes_held, upload_unit)?;
+    Ok(ModelRead {
+        meshes: drawing.meshes,
+        lost_geometry: drawing.lost_geometry,
+    })
 }
 
 fn passes_the_job_budget(model_files: &[PathBuf]) -> Result<bool, AssetFailure> {
@@ -1161,10 +1173,7 @@ fn passes_the_job_budget(model_files: &[PathBuf]) -> Result<bool, AssetFailure> 
     Ok(bytes > JOB_BUDGET_BYTES)
 }
 
-pub(crate) fn read_model(
-    job: &JobRecord,
-    max_bytes_held: u64,
-) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
+pub(crate) fn read_model(job: &JobRecord, max_bytes_held: u64) -> Result<ModelRead, IngestError> {
     let input_path = Path::new(&job.input_path);
     let upload_unit = job.placement.units.as_deref();
     if lowercase_extension(input_path) != MERGED_FILES_EXTENSION {
@@ -1174,13 +1183,14 @@ pub(crate) fn read_model(
     let model_files = main_files(input_path)?;
     let list_dir = input_path.parent().unwrap_or(input_path);
     let mut merged = Vec::new();
+    let mut lost_geometry = Vec::new();
     let mut bytes_held = 0;
     for path in &model_files {
         let model_file = slash_separated(path.strip_prefix(list_dir).unwrap_or(path));
         let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&lowercase_extension(path)) else {
             return Err(IngestError::UnsupportedFormat(model_file));
         };
-        let mut meshes =
+        let read =
             read_model_file(path, upload_unit, max_bytes_held - bytes_held).map_err(|error| {
                 match error {
                     IngestError::TooLarge(reason) => {
@@ -1193,6 +1203,11 @@ pub(crate) fn read_model(
                     error => IngestError::ParseError(format!("{model_file}: {error}")),
                 }
             })?;
+        lost_geometry.extend(
+            read.lost_geometry
+                .map(|lost| format!("{model_file}: {lost}")),
+        );
+        let mut meshes = read.meshes;
         if meshes.is_empty() {
             return Err(IngestError::ParseError(format!(
                 "{model_file} holds no geometry"
@@ -1211,7 +1226,10 @@ pub(crate) fn read_model(
         }
         merged.append(&mut meshes);
     }
-    Ok(merged)
+    Ok(ModelRead {
+        meshes: merged,
+        lost_geometry: join_dropped(&lost_geometry),
+    })
 }
 
 const MAX_IFC_PIECE_BYTES: u64 = 32 * 1024 * 1024;
@@ -1253,7 +1271,10 @@ fn tile_native(
         });
     }
 
-    let mut read = read_model(job, run.memory_bytes)?;
+    let ModelRead {
+        meshes: mut read,
+        lost_geometry,
+    } = read_model(job, run.memory_bytes)?;
     run.progress.reach(0.3)?;
     if read.is_empty() {
         return Err(AssetFailure::UploadedData(format!(
@@ -1306,7 +1327,7 @@ fn tile_native(
     )?;
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
-        dropped_elements: None,
+        dropped_elements: lost_geometry,
     })
 }
 
@@ -2286,6 +2307,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dxf_job_names_the_solid_it_could_not_draw() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("face.dxf");
+        let with_a_solid = UNITLESS_TRIANGLE_DXF
+            .replace("ENTITIES\n", "ENTITIES\n0\n3DSOLID\n5\n2B\n1\nno shape\n");
+        std::fs::write(&input, with_a_solid).unwrap();
+        let tiled = tile(
+            &AssetType::Model,
+            &dxf_job(&input, Some("millimetres")),
+            &run_into(&dir.path().join("asset"), &dir.path().join("bundle")),
+        )
+        .unwrap();
+        let dropped = tiled.dropped_elements.unwrap();
+        assert!(dropped.contains("3DSOLID 2B"), "{dropped}");
+    }
+
+    #[test]
     fn a_quarter_turn_points_the_model_x_axis_north() {
         let east_north_up = tiletopia_core::spatial::enu_to_ecef_matrix(
             20f64.to_radians(),
@@ -2557,8 +2595,8 @@ pub(crate) mod tests {
         let job = dxf_job(&list, None);
         let texture_bytes = texture.metadata().unwrap().len();
 
-        assert_eq!(read_model(&job, texture_bytes * 3).unwrap().len(), 2);
-        let refusal = read_model(&job, texture_bytes * 2 - 1).unwrap_err();
+        assert_eq!(read_model(&job, texture_bytes * 3).unwrap().meshes.len(), 2);
+        let refusal = read_model(&job, texture_bytes * 2 - 1).err().unwrap();
         assert!(
             matches!(&refusal, IngestError::TooLarge(reason) if reason.contains("second.obj")),
             "{refusal}"

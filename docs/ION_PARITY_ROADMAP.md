@@ -73,8 +73,8 @@ Each item below says whether it is done or still open.
 - **Impact**: 3DGS captures stream to CesiumJS as they do from Ion
 
 ### 2.7 CAD and vector inputs
-- **Done**: Text and binary DXF tile natively from 3DFACE, polyface and polygon mesh POLYLINE, MESH, 2D entities with a thickness and nested INSERT blocks, scaled by `$INSUNITS`, with colours, layer states and a layer, handle, entity type and block per feature. DWG from AutoCAD 2000 on tiles the same way. Shapefile, file geodatabase, GeoPackage, KML, KMZ, GeoJSON and TopoJSON tile natively to vector 3D Tiles, and mago-3d-tiler still extrudes polygons with a `height` and draws KML models. CZML, KML and GeoJSON can be served as uploaded and resolve through the Ion endpoint under their type
-- **Left**: ACIS solids (3DSOLID, BODY, REGION) in DXF, polyline widths, DWG before AutoCAD 2000, DGN and RVT. Heights and styles of vector features
+- **Done**: Text and binary DXF tile natively from 3DFACE, polyface and polygon mesh POLYLINE, MESH, 2D entities with a thickness and nested INSERT blocks, scaled by `$INSUNITS`, with colours, layer states and a layer, handle, entity type and block per feature. DWG from AutoCAD 2000 on tiles the same way. ACIS solids and surfaces (SAT and SAB) tile with their face colours. Shapefile, file geodatabase, GeoPackage, KML, KMZ, GeoJSON and TopoJSON tile natively to vector 3D Tiles, and mago-3d-tiler still extrudes polygons with a `height` and draws KML models. CZML, KML and GeoJSON can be served as uploaded and resolve through the Ion endpoint under their type
+- **Left**: ACIS sweeps, variable blends and helices stored without a spline, polyline widths, DWG before AutoCAD 2000, DGN and RVT. Heights and styles of vector features
 - **Impact**: CAD drawings and CZML scenes from Ion workflows load without conversion
 
 ---

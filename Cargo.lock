@@ -7454,6 +7454,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "spade",
  "tempfile",
  "thiserror 2.0.21",
  "tiff 0.9.1",

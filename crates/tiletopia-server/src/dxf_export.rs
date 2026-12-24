@@ -167,7 +167,7 @@ impl<'a> TilesetMeshes<'a> {
         // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
         self.complete_model = ifc_lite_processing::run_on_geometry_pool(|| {
             let Some(source) = &self.ifc_source else {
-                let meshes = read_model(self.job, self.max_batch_bytes)?;
+                let meshes = read_model(self.job, self.max_batch_bytes)?.meshes;
                 on_batch(&meshes)?;
                 return Ok(Some(meshes));
             };

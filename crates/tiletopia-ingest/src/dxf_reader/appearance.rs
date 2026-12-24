@@ -62,6 +62,14 @@ impl Appearance {
         Ok(())
     }
 
+    pub(super) fn with_color_index(self, index: i64) -> Result<Self, String> {
+        Ok(Self {
+            color: EntityColor::Rgb(indexed_color(index)?),
+            has_true_color: false,
+            ..self
+        })
+    }
+
     pub(super) fn set_true_color(&mut self, value: i64) {
         self.has_true_color = true;
         self.color = EntityColor::Rgb(true_color(value));

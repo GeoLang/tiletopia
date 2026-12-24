@@ -201,10 +201,13 @@ impl<R: BufRead> GroupReader<R> {
             }
             310..320 | 1004 => {
                 let [length] = self.bytes::<1>()?;
+                let mut hexadecimal = String::with_capacity(2 * usize::from(length));
                 for _ in 0..length {
-                    self.bytes::<1>()?;
+                    let [byte] = self.bytes::<1>()?;
+                    // a text DXF has the same bytes as hexadecimal digits
+                    hexadecimal.push_str(&format!("{byte:02X}"));
                 }
-                String::new()
+                hexadecimal
             }
             _ => {
                 let mut bytes = Vec::new();
@@ -367,6 +370,22 @@ impl<R: BufRead> GroupReader<R> {
                 group.code, group.value
             ))
         })
+    }
+
+    pub(super) fn hexadecimal(&self, group: &Group) -> Result<Vec<u8>, IngestError> {
+        let digits = group.value.trim().as_bytes();
+        digits
+            .chunks(2)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .filter(|pair| pair.len() == 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .ok_or_else(|| {
+                        self.error(format!("group {} is not hexadecimal bytes", group.code))
+                    })
+            })
+            .collect()
     }
 
     pub(super) fn count(&self, group: &Group) -> Result<usize, IngestError> {

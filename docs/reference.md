@@ -59,9 +59,13 @@ A LINE, LWPOLYLINE, 2D POLYLINE, CIRCLE, ARC, SOLID or TRACE with a thickness is
 
 A feature has its entity's colour: true colour, colour index in AutoCAD's palette, `BYLAYER` or `BYBLOCK`, with the entity's or the layer's transparency. Entities of a block on layer 0 take the layer of the INSERT. Entities on a layer that is off or frozen, invisible entities and paper space entities are left out. Freezing an INSERT's layer leaves out its whole block, and turning it off leaves out the block's layer 0 entities. The colours of single polyface faces are not read.
 
+A 3DSOLID, BODY, REGION, SURFACE or other surface entity has its shape as ACIS data: SAT text, or SAB in files saved as AutoCAD 2013 or later. Its faces on planes, cylinders, cones, spheres, tori and stored splines are drawn with normals. Triangles are about 1/2000 of the solid's diagonal or less from the true surface, and a circle has at least 24 sides. Neighbouring faces have the same points along their common edge, so a closed solid has no cracks. A face with a colour of its own keeps it, and a solid is then one feature per colour, each with the solid's handle.
+
+A face that cannot be drawn is left out, and the finished job names the solid, the number of missing faces and the first reason in `error`. The job fails when nothing else is drawn. Left out are sweeps, variable blends and helices the file stores without a spline, faces whose edges are not on their surface, faces that need more than 100,000 vertices, and solids with damaged or no ACIS data. Two curved faces closer together than the drawn distance can cross each other in the tiles.
+
 Each entity is one feature, with the string properties `layer`, `handle`, `entity_type` and, inside an INSERT, `block` in `EXT_structural_metadata`. `getProperty('layer')` on a picked `Cesium3DTileFeature` returns the layer. `handle` is the handle of the entity inside its block, so every INSERT of the block repeats it. The 3DFACEs of one layer, colour and block are one feature, which has no `handle` when it has more than one face. Materials are double sided.
 
-Entities with no surface, such as TEXT, HATCH and a LINE with no thickness, are skipped with a warning that counts them. A MESH is tiled as its control mesh, unsmoothed. These fail the job naming the reason: a drawing with nothing 3D drawn in model space, a drawn 3DSOLID, BODY or REGION (ACIS solids, SAT or SAB data), a smoothed polygon mesh, and a drawn INSERT of a block the file does not define. A drawing also fails when its stored surfaces plus the features its INSERTs place pass a third of the 1 GiB task, at 104 bytes a vertex and about 1.3 KB a feature. The tiles are untextured.
+Entities with no surface, such as TEXT, HATCH and a LINE with no thickness, are skipped with a warning that counts them. A MESH is tiled as its control mesh, unsmoothed. These fail the job naming the reason: a drawing with nothing 3D drawn in model space, a smoothed polygon mesh, and a drawn INSERT of a block the file does not define. A drawing also fails when its stored surfaces plus the features its INSERTs place pass a third of the 1 GiB task, at 104 bytes a vertex and about 1.3 KB a feature. The tiles are untextured.
 
 A CityGML file is read as polygons with their holes, and each `cityObjectMember` is tiled at its highest level of detail. A `BuildingPart`, `BridgePart` or `TunnelPart` is tiled at its highest level whatever the rest of its building has, and so is each object in a `featureMembers`. `srsName` is not read, so the upload names `crs` or `longitude` and `latitude`.
 
@@ -522,7 +526,7 @@ These exist in the code or answer on a route, and do not do what their names say
 
 | Subsystem | State |
 |-----------|-------|
-| DXF and DWG solids | A DXF or DWG upload with a known unit answers 201 whatever entities it holds. Its job fails on a 3DSOLID, BODY or REGION that is drawn |
+| DXF and DWG solids | A DXF or DWG upload with a known unit answers 201 whatever entities it holds. Its job leaves out the faces of a solid it cannot draw and names them in `error` |
 | Global terrain below level 7 | `/api/v1/terrain/global/` answers levels 0 to 6 with the geoid surface and no relief, unless `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` names the file `tiletopia build-coarse-dem` writes |
 
 The `gui/` globe extrudes OpenStreetMap building footprints in the browser from Overpass. That path does not use the server.
