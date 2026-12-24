@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 2026-12-24: point clouds are compressed with meshopt, by default and with Ion's `geometryCompression` on `POINT_CLOUD`. Positions are rounded to a quarter of a millimetre. `draco` and `quantization` on a point cloud answer 400, where they were ignored.
+- 2026-12-24: the upload field `height_reference`, `mean_sea_level` or `wgs84`, replaces the vertical datum of a DEM.
+- 2026-12-24: the Docker image has the geoid grids of EGM2008, EGM96 and NAVD88, and `tiletopia tile` reads grids from `PROJ_DATA` too.
 
 ### Changed
 

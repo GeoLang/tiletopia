@@ -35,6 +35,16 @@ RUN curl -fsSL -o /tmp/manby.tar.gz \
     mkdir /opt/manby && \
     tar -xzf /tmp/manby.tar.gz -C /opt/manby --strip-components=1
 
+FROM debian:bookworm-slim AS geoid-grids
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/geoid-grids
+COPY docker/geoid-grids.sha256 /tmp/geoid-grids.sha256
+RUN cut -d ' ' -f 3 /tmp/geoid-grids.sha256 | sed 's|.*|url = "https://cdn.proj.org/&"|' | \
+      curl -fsSL --retry 3 --remote-name-all --config - && \
+    sha256sum -c /tmp/geoid-grids.sha256
+
 FROM node:22-bookworm-slim AS dashboard
 WORKDIR /gui
 RUN corepack enable
@@ -86,6 +96,7 @@ RUN mkdir -p /opt/mago && \
 COPY --from=builder /app/target/release/tiletopia /usr/local/bin/tiletopia
 COPY --from=dashboard /gui/dist /opt/tiletopia/gui
 COPY --from=cesium /opt/cesium /opt/tiletopia/cesium
+COPY --from=geoid-grids /opt/geoid-grids /opt/tiletopia/geoid-grids
 
 USER tiletopia
 
@@ -95,6 +106,7 @@ ENV TILETOPIA_TILESET_DIR=/data/tilesets
 ENV TILETOPIA_PORT=3000
 ENV TILETOPIA_GUI_DIR=/opt/tiletopia/gui
 ENV TILETOPIA_CESIUM_DIR=/opt/tiletopia/cesium
+ENV PROJ_DATA=/opt/tiletopia/geoid-grids
 ENV RUST_LOG=info,tiletopia=debug
 
 EXPOSE 3000

@@ -28,7 +28,7 @@ use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
 use crate::scratch_files::UploadDir;
-use crate::source_options::SourceOptions;
+use crate::source_options::{HeightReference, SourceOptions};
 use crate::source_sets;
 use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
@@ -223,6 +223,7 @@ async fn store_upload(
         base_asset_id,
         carries_ids,
         voxel_options,
+        height_reference,
     } = fields;
 
     let base_asset = match &base_asset_id {
@@ -242,6 +243,14 @@ async fn store_upload(
         return Err(bad_request(
             "height is the height of the longitude and latitude, so without them it is refused",
         ));
+    }
+
+    if height_reference == Some(HeightReference::MeanSeaLevel)
+        && let Some(missing) = state.global_terrain.missing_configuration()
+    {
+        return Err(bad_request(format!(
+            "height_reference mean_sea_level takes the geoid of global terrain: {missing}"
+        )));
     }
 
     let Some(streamed_path) = streamed_path else {
@@ -392,7 +401,10 @@ async fn store_upload(
         ellipsoid_height: height,
         crs,
         units: units.map(|unit| unit.name.to_string()),
-        source_options: SourceOptions::default(),
+        source_options: SourceOptions {
+            height_reference,
+            ..SourceOptions::default()
+        },
     };
     if is_voxels {
         voxel_options
@@ -419,6 +431,11 @@ async fn store_upload(
     )
     .await
     .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
+    if height_reference.is_some() && asset_type != AssetType::Terrain {
+        return Err(bad_request(format!(
+            "{asset_name}: height_reference applies to elevation uploads"
+        )));
+    }
 
     let id = Uuid::new_v4();
     let asset_dir = state.data_dir.join(id.to_string());
@@ -540,6 +557,7 @@ struct UploadFields {
     base_asset_id: Option<String>,
     carries_ids: bool,
     voxel_options: VoxelOptions,
+    height_reference: Option<HeightReference>,
 }
 
 async fn read_fields(
@@ -563,6 +581,7 @@ async fn read_fields(
         base_asset_id: None,
         carries_ids: false,
         voxel_options: VoxelOptions::default(),
+        height_reference: None,
     };
 
     while let Some(mut field) = multipart.next_field().await? {
@@ -644,6 +663,19 @@ async fn read_fields(
                         "time_step {text}: expected a number counted from 0"
                     ))
                 })?;
+            }
+            "height_reference" => {
+                let text =
+                    read_text_field(&mut field, "height_reference", MAX_TEXT_FIELD_BYTES).await?;
+                fields.height_reference = Some(match text.trim() {
+                    "mean_sea_level" => HeightReference::MeanSeaLevel,
+                    "wgs84" => HeightReference::Wgs84,
+                    other => {
+                        return Err(bad_request(format!(
+                            "height_reference {other}: accepted values are mean_sea_level and wgs84"
+                        )));
+                    }
+                });
             }
             "photogrammetry_preset" => {
                 let text =

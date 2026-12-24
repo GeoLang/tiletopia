@@ -33,18 +33,18 @@ fn editor() -> String {
     common::token("terrain-editor", "editor")
 }
 
-async fn upload_dem(
+async fn post_upload(
     state: &Arc<AppState>,
     file_name: &str,
     contents: &[u8],
-    crs: Option<&str>,
-) -> serde_json::Value {
+    fields: &[(&str, &str)],
+) -> axum::response::Response {
     let boundary = "tiletopiaterrainboundary";
     let mut body = Vec::new();
-    if let Some(crs) = crs {
+    for (name, value) in fields {
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"crs\"\r\n\r\n{crs}\r\n"
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
             )
             .as_bytes(),
         );
@@ -58,7 +58,7 @@ async fn upload_dem(
     body.extend_from_slice(contents);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let response = router(Arc::clone(state))
+    router(Arc::clone(state))
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -72,7 +72,17 @@ async fn upload_dem(
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn upload_dem(
+    state: &Arc<AppState>,
+    file_name: &str,
+    contents: &[u8],
+    crs: Option<&str>,
+) -> serde_json::Value {
+    let fields: Vec<(&str, &str)> = crs.map(|crs| ("crs", crs)).into_iter().collect();
+    let response = post_upload(state, file_name, contents, &fields).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     serde_json::from_slice(&response_bytes(response).await).unwrap()
 }
@@ -545,6 +555,77 @@ async fn a_geotiff_that_names_a_geoid_is_tiled_at_heights_above_the_ellipsoid() 
             geographic_ramp_elevation(longitude, latitude) + undulation(longitude, latitude)
         });
         assert!(inside > 100, "{inside}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_height_reference_replaces_the_datum_the_file_names() {
+    const NAVD88_HEIGHT: u16 = 5703;
+    let state = common::test_state_with_a_flat_geoid().await;
+    Arc::clone(&state.job_queue).start().await;
+    let tiff = geographic_tiff(&[
+        (GEOGRAPHIC_TYPE_GEO_KEY, 4326),
+        (VERTICAL_GEO_KEY, NAVD88_HEIGHT),
+    ]);
+    let half = GEOGRAPHIC_SCALE / 2.0;
+    let span = f64::from(GEOGRAPHIC_SIDE) * GEOGRAPHIC_SCALE;
+    let longitudes = GEOGRAPHIC_WEST + half..GEOGRAPHIC_WEST + span - half;
+    let latitudes = GEOGRAPHIC_NORTH - span + half..GEOGRAPHIC_NORTH - half;
+    for (height_reference, undulation) in [("wgs84", 0.0), ("mean_sea_level", common::GEOID_METRES)]
+    {
+        let fields = [("height_reference", height_reference)];
+        let response = post_upload(&state, "navd88.tif", &tiff, &fields).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let uploaded = serde_json::from_slice(&response_bytes(response).await).unwrap();
+        let job = settled_job(&state, job_id_of(&uploaded)).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+
+        let root = terrain_root(&state, asset_id_of(&uploaded)).await;
+        let layer = layer_json(&state, &root).await;
+        let coord = deepest_tile_at(&layer, 7.5, 43.5);
+        let tile = fetch_tile(&state, &root, &coord).await;
+        let mut inside = 0;
+        for [longitude, latitude, height] in tile.vertices(&coord) {
+            if !longitudes.contains(&longitude) || !latitudes.contains(&latitude) {
+                continue;
+            }
+            inside += 1;
+            let expected = geographic_ramp_elevation(longitude, latitude) + undulation;
+            assert!(
+                (height - expected).abs() < HEIGHT_TOLERANCE_METRES,
+                "height {height} at ({longitude}, {latitude}), expected {expected}"
+            );
+        }
+        assert!(inside > 100, "{inside}");
+    }
+}
+
+#[tokio::test]
+async fn a_height_reference_that_cannot_apply_is_refused() {
+    let state = started_state().await;
+    let tiff = geographic_tiff(&[(GEOGRAPHIC_TYPE_GEO_KEY, 4326)]);
+    let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let refusals: [(&str, &[u8], &str, &str); 3] = [
+        (
+            "alps.tif",
+            &tiff,
+            "navd88",
+            "accepted values are mean_sea_level and wgs84",
+        ),
+        (
+            "alps.tif",
+            &tiff,
+            "mean_sea_level",
+            "TILETOPIA_GLOBAL_TERRAIN_GEOID_URL",
+        ),
+        ("model.obj", obj, "wgs84", "applies to elevation uploads"),
+    ];
+    for (file_name, contents, height_reference, reason) in refusals {
+        let fields = [("height_reference", height_reference)];
+        let response = post_upload(&state, file_name, contents, &fields).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(response_bytes(response).await).unwrap();
+        assert!(body.contains(reason), "{body}");
     }
 }
 

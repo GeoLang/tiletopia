@@ -91,7 +91,7 @@ impl ToEllipsoid<'_> {
 
 fn cannot_convert_heights(path: &Path, error: ReprojError) -> IngestError {
     IngestError::DemRefused(format!(
-        "dem_vertical_crs_unsupported: {}: {error}: heightReference on an Ion upload overrides the vertical CRS of the file",
+        "dem_vertical_crs_unsupported: {}: {error}: height_reference, or heightReference on an Ion upload, replaces the vertical datum of the file",
         file_name(path)
     ))
 }
