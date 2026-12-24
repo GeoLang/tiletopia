@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: Global terrain and DEM upload bundles have vertex normals and a water mask, sent when the client asks for them. The mask is Copernicus' water body mask.
+- 2026-12-23: `tiletopia build-coarse-dem` builds the world elevation file for levels 0 to 6 from Copernicus GLO-90 and the ETOPO 2022 sea floor.
+- 2026-12-23: `/api/v1/terrain/bathymetry/` serves the sea floor from that file, and `TILETOPIA_GLOBAL_BATHYMETRY_ION_ASSET_ID` gives it an ion id.
 - 2026-12-23: Ion's archives: full zips of any asset, rectangle and polygon clips as 3D Tiles or GLB, and downloads with `Range`.
 - 2026-12-23: Ion's exports to S3 and imports from S3. Private addresses are refused unless `TILETOPIA_S3_ALLOW_PRIVATE_HOSTS=true`.
 - 2026-12-23: `archives:read`, `archives:write`, `exports:read` and `exports:write` scopes on access tokens.
@@ -47,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: breaking: `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` takes the file `build-coarse-dem` writes and no other DEM. It can be a `file://` path.
+- 2026-12-23: Generated terrain tiles are 65 by 65 vertices at every level, and compressed.
+- 2026-12-23: A read of a global terrain source that fails in passing is repeated once.
 - 2026-12-23: a zip or export of an asset that is tiled again meanwhile has the files of one tiling. The data directory needs a file system with hard links.
 - 2026-12-23: the offline viewer export and the Docker image use CesiumJS 1.148.1. Vector tilesets need 1.142 or later.
 - 2026-12-23: points, lines and polygons are tiled natively as vector 3D Tiles with their attributes, which need CesiumJS 1.142 or later. Points, KML placemarks and features with differing attributes failed in mago-3d-tiler. It still extrudes polygons with a `height` and draws KML models.
@@ -73,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: Armenia and Azerbaijan are land in global terrain when the coarse DEM is set. GLO-30 has no cells there.
+- 2026-12-23: The horizon occlusion point of terrain tiles is in the units the format asks for.
 - 2026-12-23: a DXF polygon mesh whose row and column counts overflow is refused. The job never ended.
 - 2026-12-23: a splat PLY with infinite opacity is read as opaque. The job refused it.
 - 2026-12-23: memory freed by a tiling job goes back to the system. Fifty small jobs could end a 1 GiB container.

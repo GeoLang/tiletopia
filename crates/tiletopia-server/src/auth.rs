@@ -586,6 +586,7 @@ pub fn request_token<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str
 
 pub(crate) fn names_global_layer(state: &AppState, ion_id: &str) -> bool {
     state.global_terrain.is_named_by_ion_id(ion_id)
+        || state.global_terrain.bathymetry_is_named_by_ion_id(ion_id)
         || state.osm_buildings.is_named_by_ion_id(ion_id)
         || state
             .world_imagery

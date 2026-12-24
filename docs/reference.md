@@ -447,7 +447,7 @@ These exist in the code or answer on a route, and do not do what their names say
 | Subsystem | State |
 |-----------|-------|
 | DXF solids | A DXF upload with a known unit answers 201 whatever entities it holds. Its job fails on a 3DSOLID, BODY or REGION that is drawn |
-| Global terrain below level 7 | `/api/v1/terrain/global/` answers levels 0 to 6 with the geoid surface and no relief, unless `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` names one global DEM |
+| Global terrain below level 7 | `/api/v1/terrain/global/` answers levels 0 to 6 with the geoid surface and no relief, unless `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` names the file `tiletopia build-coarse-dem` writes |
 
 The `gui/` globe extrudes OpenStreetMap building footprints in the browser from Overpass. That path does not use the server.
 
@@ -659,7 +659,8 @@ A terrain asset in the Ion-compat layer resolves to a bundle too. Name the bundl
 
 A DEM upload writes that bundle itself. `POST /api/v1/assets` with a tif, tiff, hgt, dt0, dt1, dt2, asc or img file, or a zip of a flt and its hdr, queues a job, and `POST /api/v1/assets/{id}/tile` rebuilds the bundle with the `crs` of the asset's latest job. When the job is done, the asset's endpoint answers as above.
 
-- The tile tree runs from both root tiles down to the first level as dense as the DEM's coarser axis, at most level 23. Tiles are not gzipped.
+- The tile tree runs from both root tiles down to the first level as dense as the DEM's coarser axis, at most level 23. Tiles are not gzipped on disk.
+- Tiles have vertex normals. They have a water mask too when [global terrain](#global-terrain) is configured, from the same Copernicus water bodies, and a mask that cannot be read fails the job. `layer.json` lists what the bundle has, and a tile goes out with the extensions the client asks for.
 - Ground the DEM does not cover is flat at height 0, so a tile straddling the DEM's edge has a step there. A void within 100 samples of a valid sample takes the mean of its nearest filled neighbours, before any reprojection, and the fill is logged with no message on the job. A void farther out is flat at height 0 too. Heights pass through unchanged, with no geoid correction.
 - HGT takes its location from the file name (`N47E011.hgt`), so keep that name in the upload. DTED takes its location from the file header. A GeoTIFF takes it from its ModelTiepoint or ModelTransformation tags and its GeoKeys, and the upload's `crs` field (an EPSG code) names the CRS for a file with none. The file's own CRS wins over the field. Anything but EPSG:4326 is reprojected through projicio.
 - An `.asc`, `.flt` or `.img` takes its CRS from its `.prj` or its own projection record, and from the `crs` field when it has none. Zip an `.asc` with its `.prj` to send both. Each is converted to a GeoTIFF for the job and counts the memory given under [Imagery tiles](#imagery-tiles), against the job's share.
@@ -672,28 +673,57 @@ A DEM upload writes that bundle itself. `POST /api/v1/assets` with a tif, tiff, 
 
 `/api/v1/terrain/global/` is quantized-mesh terrain for the whole Earth, generated on request from Copernicus DEM GLO-30 with no Ion account. A tile reads the one-degree Copernicus cells under it over HTTP `Range`: a header read per cell, then one read per run of adjacent internal tiles its window touches, from the coarsest overview still as fine as the tile's sample spacing. Heights are converted from EGM2008 to height above the WGS84 ellipsoid with a geoid grid, since CesiumJS places quantized-mesh heights on the ellipsoid.
 
-- `TILETOPIA_GLOBAL_TERRAIN_DEM_URL`: root of the GLO-30 COGs, `https://copernicus-dem-30m.s3.amazonaws.com` for the AWS Open Data bucket. A cell is read from `<root>/<name>/<name>.tif`, with names like `Copernicus_DSM_COG_10_N46_00_E007_00_DEM`.
+- `TILETOPIA_GLOBAL_TERRAIN_DEM_URL`: root of the GLO-30 COGs, `https://copernicus-dem-30m.s3.amazonaws.com` for the AWS Open Data bucket. A cell is read from `<root>/<name>/<name>.tif`, with names like `Copernicus_DSM_COG_10_N46_00_E007_00_DEM`, and its water body mask from `<root>/<name>/AUXFILES/`, in `Copernicus_DSM_COG_10_N46_00_E007_00_WBM.tif`. A mirror needs both files. A cell with heights and no mask answers 503 naming the mask.
 - `TILETOPIA_GLOBAL_TERRAIN_GEOID_URL`: a geoid undulation grid covering the globe, as a pixel-is-point COG, read whole into memory on first use. `https://cdn.proj.org/us_nga_egm96_15.tif` is EGM96 at 15 minutes, 1440x721 samples in 2.7 MB. A grid over 2,000,000 samples is refused, which rules out EGM2008 at 2.5 minutes.
-- `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL`: optional. One COG of orthometric heights covering the globe, the same layout as the geoid grid. Levels 0 to 6 sample it instead of the geoid alone, from the coarsest overview still as fine as the tile, and add the geoid. A sample with no height is sea level. Unset, those levels stay the geoid surface. A tile that needs more than 2,000,000 samples from the chosen level answers 503 naming the file, which happens with a fine grid that has no overviews, such as a level 0 tile of a 15 arc-second grid. A file that does not cover the globe, or that answers 404, makes those tiles answer 503 naming the file.
+- `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL`: optional, the world elevation COG that `tiletopia build-coarse-dem` writes (see [Coarse DEM](#coarse-dem)), as an `http(s)://` URL on a host that answers `Range`, or as `file:///path`. Levels 0 to 6 take their heights and water mask from it, from the coarsest overview still as fine as the tile, and the [bathymetry layer](#global-bathymetry) needs it. Unset, levels 0 to 6 are the geoid surface with no water mask. A file that does not cover the globe, does not have the three bands, has samples with no value or answers 404 makes those tiles answer 503 naming the file.
 - `TILETOPIA_GLOBAL_TERRAIN_CACHE_DIR`: where generated tiles are written, as `{source}/{z}/{x}/{y}.terrain`. `{source}` is 16 hex digits of a SHA-256 of the tile version and the DEM, geoid and coarse URLs, so tiles built from other URLs or by an older version are never served. Their directories are not deleted and do not count toward the cap.
-- `TILETOPIA_GLOBAL_TERRAIN_CACHE_MB`: size cap of the current `{source}` directory, 1024 by default. Past it the oldest tiles are deleted. A value that is not a whole number above 0 refuses startup.
+- `TILETOPIA_GLOBAL_TERRAIN_CACHE_MB`: size cap of the current `{source}` directory, 1024 by default, and of the bathymetry layer's `{source}-bathymetry` beside it. Past it the oldest tiles are deleted. A value that is not a whole number above 0 refuses startup.
 - `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`: an Ion asset id that resolves to this layer. New assets never take it, and startup is refused, naming the variable and the asset, when an asset already holds it. `Cesium.createWorldTerrainAsync()` asks for id 1 in the CesiumJS 1.147 source, so with `1` this layer answers that request once `Cesium.Ion.defaultServer` points at this server. `GET /v1/assets/{that id}/endpoint` takes no token. A headed CesiumJS 1.147 run over Bern on 2026-11-13 loaded it through `Cesium.Terrain.fromWorldTerrain()`.
 
-With the DEM URL, the geoid URL or the cache directory unset, both routes answer 503 naming what is missing. A failed read answers 503 naming the file.
+- `TILETOPIA_GLOBAL_BATHYMETRY_ION_ASSET_ID`: the same for the bathymetry layer. `Cesium.createWorldBathymetryAsync()` asks for id 2426648 in the CesiumJS 1.148 source.
+
+With the DEM URL, the geoid URL or the cache directory unset, both routes answer 503 naming what is missing. A read that times out, loses its connection or gets a 5xx or 429 is repeated once after half a second. A read that still fails answers 503 naming the file.
 
 ```javascript
 const terrain = await Cesium.CesiumTerrainProvider.fromUrl(
-    'http://localhost:3000/api/v1/terrain/global/'
+    'http://localhost:3000/api/v1/terrain/global/',
+    { requestVertexNormals: true, requestWaterMask: true }
 )
 ```
 
 - Levels 7 to 14 read the one-degree DEM. Level 14 is the first whose samples are finer than GLO-30's one arc-second, and CesiumJS upsamples past it. Levels 0 to 6 read `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` when it is set, and otherwise carry the geoid alone. A level 6 tile spans up to 16 one-degree cells and a level 0 tile 32,400, which is why those levels do not open a cell each.
-- Ocean has no Copernicus cell, and the [AWS registry entry](https://registry.opendata.aws/copernicus-dem/) says to take its height as 0. A cell that answers 404 is read that way. Cells Copernicus has not released to the public answer 404 too, so they read as sea level, N40 E044 over Yerevan among them.
+- Ocean has no Copernicus cell, and the [AWS registry entry](https://registry.opendata.aws/copernicus-dem/) says to take its height as 0. The 25 land cells GLO-30 has not released, over Armenia and Azerbaijan, answer 404 too. Both are read from the coarse DEM when it is set, so Yerevan is land at 60 arc-seconds. Without it they are sea level and water.
 - Copernicus heights are on EGM2008 and the suggested grid is EGM96, so the difference between the two geoid models stays in the heights.
 - One tile build reads at most nine cells, one after another. Counted from its buffers it peaks near 30 MB: the compressed internal tiles of one cell, about 10 MB at full resolution, and one decoded 1024-pixel tile, 16 MB. Fetched bytes are kept in memory up to 96 MiB, so neighbouring tiles share their reads, and the EGM96 grid takes 8 MB. A build takes one of the two slots the SRTM terrain builds share.
-- Tiles carry no vertex normals, water mask or metadata extension.
+- GLO-30 overviews stop at 8 arc-seconds. Levels 7 to 9 step 79 to 20, so a vertex there is the mean of the overview pixels around it.
+- Every tile is 65 by 65 vertices. Tiles go out gzip or brotli compressed to a client that accepts it.
+- `layer.json` lists `octvertexnormals` and `watermask` under `extensions`. A tile has the ones the client asks for, in `Accept: application/vnd.quantized-mesh;extensions=octvertexnormals-watermask` or in `?extensions=octvertexnormals-watermask`, which is what CesiumJS sends for an Ion asset. The disk cache has both.
+- A vertex normal comes from the heights one vertex to each side of it, past the tile edge too, so two tiles of a level have the same normal at a shared vertex. At the poles it is the axis.
+- The water mask is 256 by 256 bytes from the north-west corner, 0 for land and 255 for water, or one byte for a tile that is all one of them. It comes from the Copernicus water body mask, which has ocean, lakes and rivers and is part of GLO-30 under the same licence.
+- The horizon occlusion point in the tile header is the one the format describes, so CesiumJS draws and refines fewer tiles behind the horizon. A level 0 tile spans half the globe and has none, and its point is NaN.
+- There is no metadata extension, since `available` in `layer.json` lists every tile.
 
-GLO-30 is published under the [Copernicus DEM GLO-30 licence](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM), free, full and open, which allows reproduction, distribution and adaptation. Article 6(b) requires this notice on adapted data, and layer.json `attribution` and the Ion endpoint carry it: "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved". Article 6(c) asks a deployment that serves the data to state in its terms: "The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30". The PROJ EGM96 grid is marked "Derived from work by NGA. Public Domain".
+GLO-30 is published under the [Copernicus DEM GLO-30 licence](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM), free, full and open, which allows reproduction, distribution and adaptation. Article 6(b) requires this notice on adapted data, and layer.json `attribution` and the Ion endpoint carry it, with the same notice for WorldDEM-90 when the coarse DEM is set: "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved". Article 6(c) asks a deployment that serves the data to state in its terms: "The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30". The PROJ EGM96 grid is marked "Derived from work by NGA. Public Domain".
+
+#### Coarse DEM
+
+`tiletopia build-coarse-dem` writes the file for `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL`:
+
+```bash
+curl -LO https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/ETOPO_2022_v1_60s_N90W180_surface.tif
+tiletopia build-coarse-dem --etopo ETOPO_2022_v1_60s_N90W180_surface.tif --output copernicus-etopo-coarse-60s.tif
+```
+
+It is a 21600 by 10800 COG of three 16-bit bands on EGM2008, in metres and percent: the surface, the floor under sea and lakes, and the share of water. The ETOPO download is 466 MB, and the command reads about 5 GB of overviews from the Copernicus GLO-90 bucket.
+
+- The surface and the share of water are Copernicus GLO-90, which has the cells over Armenia and Azerbaijan that GLO-30 does not. Ocean is 0.
+- The floor is [ETOPO 2022](https://doi.org/10.25921/fd45-gt74) in pixels that are all sea or all lake, and only where every 15 arc-second source of the pixel is GEBCO, GMRT, BlueTopo, BOEM or a NOAA model, by the source id tiles of ETOPO. No land height of ETOPO is in the file, because most of it is FABDEM, which is [CC BY-NC-SA 4.0](https://data.bris.ac.uk/data/dataset/s5hqmjcdj8yo2ibzi9b4ew3sn).
+- Other sea and lake pixels are interpolated from the ETOPO floor beside them and the land, which has a depth of 0, up to three pixels away. They are the shore, and water where ETOPO took FABDEM, Copernicus or Shallow Bathymetry Everywhere, the last of which states no licence. A shore pixel takes the depth times its share of water. Farther from the ETOPO floor, in a lake it has no depths for and in every river, the floor is the water surface.
+- The file needs the two credits the layers below carry: the Copernicus GLO-90 notice, and for the floor ETOPO 2022 with GEBCO and [GMRT](https://www.gmrt.org/about/terms_of_use.php), which is CC BY 4.0.
+
+#### Global bathymetry
+
+`/api/v1/terrain/bathymetry/` is the floor band of the coarse DEM: Copernicus GLO-90 land with the ETOPO 2022 sea floor and lake beds in place of the water surface. It has levels 0 to 8, vertex normals and no water mask. Land in it is at 60 arc-seconds, not GLO-30. Without `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` it answers 503.
 
 ### World imagery
 
@@ -821,7 +851,7 @@ tiletopia/
 │   ├── tiletopia-ingest/     # Point cloud, DEM and mesh readers
 │   ├── tiletopia-terrain/    # Quantized mesh terrain generation
 │   ├── tiletopia-store/      # Local filesystem storage
-│   └── tiletopia-cli/        # tiletopia binary: tile, serve, info, validate, set-role, edge
+│   └── tiletopia-cli/        # tiletopia binary: tile, serve, info, validate, set-role, build-coarse-dem, edge
 ├── gui/                      # Web dashboard (Vite + CesiumJS)
 └── docs/                     # GitHub Pages site
 ```
@@ -870,6 +900,8 @@ tiletopia/
 | `GET` | `/api/v1/terrain/{z}/{x}/{y}.terrain` | Quantized-mesh tile, generated from the DEM |
 | `GET` | `/api/v1/terrain/global/layer.json` | Global terrain layer metadata |
 | `GET` | `/api/v1/terrain/global/{z}/{x}/{y}.terrain` | Global quantized-mesh tile from Copernicus GLO-30 |
+| `GET` | `/api/v1/terrain/bathymetry/layer.json` | Global bathymetry layer metadata |
+| `GET` | `/api/v1/terrain/bathymetry/{z}/{x}/{y}.terrain` | Quantized-mesh tile of the sea floor from ETOPO 2022 and land from Copernicus |
 | `GET` | `/api/v1/terrain/bundles` | Prebuilt terrain bundles |
 | `GET` | `/api/v1/terrain/bundles/{name}/layer.json` | A bundle's layer metadata |
 | `GET` | `/api/v1/terrain/bundles/{name}/{z}/{x}/{y}.terrain` | A bundle's quantized-mesh tile |
@@ -983,7 +1015,7 @@ These are all the `GET` routes that take no token:
 | `/martin/{source}` and its tiles, for a tileset from `POST /api/v1/tilesets` | the key in the tile URL of its TileJSON, or its owner |
 | `/api/v1/terrain/bundles/{name}/...`, any other name | anyone |
 | `/api/v1/terrain/bundles` | anyone. No token lists the bundles not named after an asset |
-| `/api/v1/terrain/layer.json`, `/{z}/{x}/{y}`, `/rgb/...`, `/global/...` | anyone |
+| `/api/v1/terrain/layer.json`, `/{z}/{x}/{y}`, `/rgb/...`, `/global/...`, `/bathymetry/...` | anyone |
 | `/api/v1/buildings/osm/tileset.json`, `/subtrees/...`, `/content/...` | anyone |
 | `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | anyone. The rest of `/api/v1/analysis/` needs a token |
 | `/v1/assets/{id}/endpoint` for world terrain, imagery and buildings | anyone, for the ids below and no other |
@@ -1001,7 +1033,7 @@ The key is a secret in a URL. The audit trail records paths without their query,
 More routes that take no token:
 
 - `/api/v1/auth/signup`, `/login`, `/methods`, `/password/forgot`, `/password/reset`, `/sso/start`, `/sso/callback` and `/sso/exchange`, see [Accounts](#accounts)
-- `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, for 2, 3 and 4 when [World imagery](#world-imagery) is set, and no other id
+- `GET /v1/assets/{id}/endpoint` for the ids in `TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID`, `TILETOPIA_GLOBAL_BATHYMETRY_ION_ASSET_ID` and `TILETOPIA_OSM_BUILDINGS_ION_ASSET_ID`, for 2, 3 and 4 when [World imagery](#world-imagery) is set, and no other id
 
 `/tiletopia_ion_uploads/...` takes no JWT. Its requests are signed with the credentials `POST /v1/assets` issued, and those credentials write only under their own asset's prefix.
 
@@ -1117,7 +1149,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | MCP server | At `/mcp` with 23 tools, with a login or an access token. No OAuth sign-in | Hosted, since 2026-10-12, with OAuth sign-in |
 | Self-hosting | AGPL-3.0 binary or Docker image | Cesium ion Self-Hosted on Kubernetes, sold through Cesium's sales team |
 | Presence, cursors, chat | WebSocket relay | Not found in Ion's docs |
-| Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14. Below level 7 the geoid surface, or the coarse DEM when `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` is set. No normals or water mask | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |
+| Global base terrain | Copernicus GLO-30 quantized-mesh generated on request, levels 0 to 14, with vertex normals and a water mask. Levels 0 to 6 need the file `tiletopia build-coarse-dem` writes, and are the geoid surface without it. The sea floor from ETOPO 2022 at 60 arc-seconds, levels 0 to 8. No Moon or Mars | Cesium World Terrain, the asset `createWorldTerrainAsync` loads, and World Bathymetry, Moon and Mars |
 | Global buildings | OpenStreetMap buildings with parts, courtyards, six roof shapes, colours and Cesium OSM Buildings' property names, from a local `.osm.pbf` or an Overpass server. Coarser levels need the `.osm.pbf` | Cesium OSM Buildings, the asset `createOsmBuildingsAsync` loads |
 | Global imagery and city models | One imagery tile URL you configure, see [World imagery](#world-imagery) | Bing Maps until June 2028 at the latest, Google Maps, Sentinel-2, Google Photorealistic 3D Tiles, Vexcel 3D Cities |
 

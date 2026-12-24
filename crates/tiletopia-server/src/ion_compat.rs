@@ -299,6 +299,9 @@ async fn get_endpoint(
     if state.global_terrain.is_named_by_ion_id(&id) {
         return global_terrain_endpoint(&state);
     }
+    if state.global_terrain.bathymetry_is_named_by_ion_id(&id) {
+        return global_bathymetry_endpoint(&state);
+    }
     if state.osm_buildings.is_named_by_ion_id(&id) {
         return osm_buildings_endpoint(&state);
     }
@@ -428,6 +431,10 @@ pub fn fixed_ion_ids(
             global_terrain.ion_asset_id(),
         ),
         (
+            global_terrain::BATHYMETRY_ION_ASSET_ID_VAR,
+            global_terrain.bathymetry_ion_asset_id(),
+        ),
+        (
             osm_buildings::ION_ASSET_ID_VAR,
             osm_buildings.ion_asset_id(),
         ),
@@ -473,18 +480,37 @@ fn global_terrain_endpoint(state: &AppState) -> Result<Json<IonEndpoint>, IonErr
     if let Some(missing) = state.global_terrain.missing_configuration() {
         return Err(ion_error(StatusCode::SERVICE_UNAVAILABLE, missing));
     }
-    Ok(Json(IonEndpoint {
+    Ok(Json(terrain_layer_endpoint(
+        state,
+        global_terrain::ROUTE_ROOT,
+        state.global_terrain.terrain_credits(),
+    )))
+}
+
+fn global_bathymetry_endpoint(state: &AppState) -> Result<Json<IonEndpoint>, IonError> {
+    if let Some(missing) = state.global_terrain.missing_bathymetry_configuration() {
+        return Err(ion_error(StatusCode::SERVICE_UNAVAILABLE, missing));
+    }
+    Ok(Json(terrain_layer_endpoint(
+        state,
+        global_terrain::BATHYMETRY_ROUTE_ROOT,
+        &global_terrain::BATHYMETRY_CREDITS,
+    )))
+}
+
+fn terrain_layer_endpoint(state: &AppState, route_root: &str, credits: &[&str]) -> IonEndpoint {
+    IonEndpoint {
         endpoint_type: map_asset_type(&AssetType::Terrain),
-        url: format!("{}{}", state.ion_base_url, global_terrain::ROUTE_ROOT),
+        url: format!("{}{route_root}", state.ion_base_url),
         access_token: String::new(),
         // cesium shows an ion attribution on screen only when collapsible is false
-        attributions: vec![json!({
-            "html": global_terrain::COPERNICUS_NOTICE,
-            "collapsible": false,
-        })],
+        attributions: credits
+            .iter()
+            .map(|credit| json!({ "html": credit, "collapsible": false }))
+            .collect(),
         external_type: None,
         options: None,
-    }))
+    }
 }
 
 fn world_imagery_endpoint(imagery: &WorldImagery) -> IonEndpoint {

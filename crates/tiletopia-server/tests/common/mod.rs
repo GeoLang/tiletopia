@@ -339,6 +339,7 @@ pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::Global
             cache_dir: None,
             cache_bytes: 1 << 30,
             ion_asset_id: None,
+            bathymetry_ion_asset_id: None,
         },
     )
 }
@@ -403,6 +404,7 @@ async fn build_state_with_account_limits(
         Arc::clone(&elevation_store),
         ids_check.clone(),
         TILING_MEMORY_BYTES,
+        global_terrain.water_masks(),
     ));
 
     let export_engine = Arc::new(tiletopia_server::export::ExportEngine::new());
@@ -467,6 +469,8 @@ pub struct DecodedTile {
     pub v: Vec<u16>,
     pub heights: Vec<u16>,
     pub edge_vertex_counts: Vec<usize>,
+    pub octahedral_normals: Option<Vec<[u8; 2]>>,
+    pub water_mask: Option<Vec<u8>>,
 }
 
 impl DecodedTile {
@@ -535,7 +539,20 @@ pub fn decode_tile(bytes: &[u8]) -> DecodedTile {
         pos += 4 + count * 2;
         edge_vertex_counts.push(count);
     }
-    assert_eq!(pos, bytes.len(), "the tile has bytes past its edge lists");
+    let (mut octahedral_normals, mut water_mask) = (None, None);
+    while pos < bytes.len() {
+        let length = u32_at(pos + 1);
+        let content = &bytes[pos + 5..pos + 5 + length];
+        match bytes[pos] {
+            1 => {
+                assert_eq!(length, vertex_count * 2);
+                octahedral_normals = Some(content.chunks(2).map(|c| [c[0], c[1]]).collect());
+            }
+            2 => water_mask = Some(content.to_vec()),
+            other => panic!("extension {other}"),
+        }
+        pos += 5 + length;
+    }
 
     let heights = channels.pop().unwrap();
     let v = channels.pop().unwrap();
@@ -547,6 +564,8 @@ pub fn decode_tile(bytes: &[u8]) -> DecodedTile {
         v,
         heights,
         edge_vertex_counts,
+        octahedral_normals,
+        water_mask,
     }
 }
 

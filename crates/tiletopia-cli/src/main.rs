@@ -79,6 +79,28 @@ enum Commands {
         data_dir: PathBuf,
     },
 
+    /// Build the world elevation COG that TILETOPIA_GLOBAL_TERRAIN_COARSE_URL names
+    BuildCoarseDem {
+        /// ETOPO 2022 surface elevation GeoTIFF at 60 arc-seconds
+        #[arg(long)]
+        etopo: PathBuf,
+
+        /// Root of the ETOPO 2022 source id tiles at 15 arc-seconds
+        #[arg(
+            long,
+            default_value = "https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/15s/15s_surface_sid_gtif"
+        )]
+        etopo_source_ids_url: String,
+
+        /// Root of the Copernicus GLO-90 COGs
+        #[arg(long, default_value = "https://copernicus-dem-90m.s3.amazonaws.com")]
+        glo90_url: String,
+
+        /// Path of the COG to write
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
     /// Show information about a tileset or source file
     Info {
         /// Path to tileset.json or source file
@@ -256,6 +278,11 @@ async fn main() -> anyhow::Result<()> {
 
             let elevation_store = Arc::new(tiletopia_server::elevation::DemStore::new());
 
+            let global_terrain = tiletopia_server::global_terrain::GlobalTerrain::new(
+                tiletopia_server::global_terrain::GlobalTerrainSettings::from_env()
+                    .map_err(anyhow::Error::msg)?,
+            );
+
             let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
                 Arc::clone(&db),
                 data_dir.clone(),
@@ -267,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
                 ids_check.clone(),
                 tiletopia_server::job_schedule::tiling_memory_from_env()
                     .map_err(anyhow::Error::msg)?,
+                global_terrain.water_masks(),
             ));
             let interrupted_jobs = job_queue
                 .recover_interrupted_jobs()
@@ -356,10 +384,6 @@ async fn main() -> anyhow::Result<()> {
             let account_limits =
                 tiletopia_server::users::AccountLimits::from_env().map_err(anyhow::Error::msg)?;
 
-            let global_terrain = tiletopia_server::global_terrain::GlobalTerrain::new(
-                tiletopia_server::global_terrain::GlobalTerrainSettings::from_env()
-                    .map_err(anyhow::Error::msg)?,
-            );
             let osm_buildings = tiletopia_server::osm_buildings::OsmBuildings::new(
                 tiletopia_server::osm_buildings::OsmBuildingsSettings::from_env()
                     .map_err(anyhow::Error::msg)?,
@@ -461,6 +485,26 @@ async fn main() -> anyhow::Result<()> {
             u.role = role;
             db.set_user_role(u.id, &u.role).await?;
             println!("set {} ({}) to role {:?}", u.email, u.id, u.role);
+        }
+
+        Commands::BuildCoarseDem {
+            etopo,
+            etopo_source_ids_url,
+            glo90_url,
+            output,
+        } => {
+            let sources = tiletopia_server::coarse_dem::CoarseDemSources {
+                etopo,
+                etopo_source_ids_url,
+                glo90_url,
+            };
+            // reqwest's blocking client panics inside the runtime
+            let report = tokio::task::spawn_blocking(move || {
+                tiletopia_server::coarse_dem::build(&sources, &output)
+            })
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            println!("{report}");
         }
 
         Commands::Info { path } => {

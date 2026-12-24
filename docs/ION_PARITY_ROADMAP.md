@@ -52,8 +52,9 @@ Each item below says whether it is done or still open.
 ### 2.2 DEM tile download & caching
 - **Done**: `/api/v1/terrain/` reads DEM files under `<data-dir>/dem` first, then downloads and caches SRTM tiles. A failed download answers 503 naming the tile rather than a flat mesh. Analysis tiles can read Copernicus GLO-30 over STAC instead, see `TILETOPIA_ANALYSIS_DEM_BBOX`. A DEM upload builds a quantized-mesh bundle named after the asset id
 - **Done**: `/api/v1/terrain/global/` serves the whole Earth from Copernicus GLO-30 COGs read by `Range`, with ellipsoidal heights through a geoid grid and a capped disk cache, the counterpart of Cesium World Terrain
-- **Done**: levels 0 to 6 read `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` when it names one global COG of orthometric heights, sampled from the overview that matches the tile, and carry the geoid alone when it is unset. A missing height in that COG is sea level
-- **Left**: that coarse COG is not built or shipped. No vertex normals or water mask
+- **Done**: levels 0 to 6 read `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` when it names the file `tiletopia build-coarse-dem` writes, and carry the geoid alone when it is unset
+- **Done**: vertex normals, water mask, the coarse DEM builder and a bathymetry layer
+- **Left**: the built coarse file is not published
 
 ### 2.3 3D Tiles Next output (EXT_structural_metadata)
 - **Done**: `glb_writer` declares `EXT_structural_metadata` and writes per-feature properties into the tile. An IFC element's GlobalId rides there as `asset_id`, so a client picking a tile feature reads the id back

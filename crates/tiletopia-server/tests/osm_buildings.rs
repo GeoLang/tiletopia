@@ -287,6 +287,7 @@ async fn the_buildings_ion_id_resolves_without_a_token_and_new_assets_skip_both_
         cache_dir: None,
         cache_bytes: 1 << 30,
         ion_asset_id: Some(5),
+        bathymetry_ion_asset_id: None,
     });
     let served = serve(
         Vec::new(),

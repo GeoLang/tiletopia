@@ -256,7 +256,6 @@ pub fn sampled_terrain_tile(
 ) -> TerrainMesh {
     let bounds = coord.bounds();
     let mut vertices = Vec::new();
-    let mut indices = Vec::new();
 
     let dx = (bounds[2] - bounds[0]) / (grid_size - 1) as f64;
     let dy = (bounds[3] - bounds[1]) / (grid_size - 1) as f64;
@@ -270,7 +269,17 @@ pub fn sampled_terrain_tile(
         }
     }
 
-    // Generate triangle indices
+    TerrainMesh {
+        vertices,
+        indices: grid_triangles(grid_size),
+        earth_centred_normals: None,
+        bounds,
+        zoom: coord.zoom,
+    }
+}
+
+pub(crate) fn grid_triangles(grid_size: u32) -> Vec<[u32; 3]> {
+    let mut indices = Vec::new();
     for row in 0..(grid_size - 1) {
         for col in 0..(grid_size - 1) {
             let south_west = row * grid_size + col;
@@ -282,13 +291,7 @@ pub fn sampled_terrain_tile(
             indices.push([south_east, north_east, north_west]);
         }
     }
-
-    TerrainMesh {
-        vertices,
-        indices,
-        bounds,
-        zoom: coord.zoom,
-    }
+    indices
 }
 
 /// A generated terrain mesh.
@@ -296,6 +299,7 @@ pub fn sampled_terrain_tile(
 pub struct TerrainMesh {
     pub vertices: Vec<[f64; 3]>, // [lon, lat, elevation]
     pub indices: Vec<[u32; 3]>,
+    pub earth_centred_normals: Option<Vec<[f64; 3]>>,
     pub bounds: [f64; 4],
     pub zoom: u32,
 }

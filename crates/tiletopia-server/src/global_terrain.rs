@@ -1,24 +1,33 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, State},
-    http::{HeaderValue, StatusCode, header},
+    extract::{Path as UrlPath, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
     routing::get,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use terrano_core::{CogReader, Error as TerranoError, RangeRead};
-use tiletopia_terrain::global_dem::{DemSource, TerrainTileCoord, sampled_terrain_tile};
+use tiletopia_terrain::global_dem::{DemSource, TerrainTileCoord};
+use tiletopia_terrain::vertex_normals::terrain_tile_with_normals;
+use tower_http::compression::CompressionLayer;
 
 use crate::AppState;
+use crate::coarse_dem::{BUILD_COMMAND, CoarseBand, WATER_PERCENT_FULL};
 use crate::http_cache::CachePolicy;
 use crate::ion_compat::ion_asset_id_setting;
+use crate::quantized_mesh_extensions::{
+    ExtensionQuery, RequestedExtensions, VERTEX_NORMALS, WATER_MASK, WaterMask, water_mask_spacing,
+};
 use crate::terrain_api::{
-    TERRAIN_TILE_VERSION, encode_quantized_mesh, full_availability, terrain_grid_size,
+    TERRAIN_GRID_SIZE, TERRAIN_TILE_VERSION, encode_quantized_mesh, full_availability,
 };
 use crate::terrain_bundle::cache_headers;
 use crate::tile_cache::{TileAddress, TileCache, cache_bytes_setting, setting_text};
@@ -29,17 +38,29 @@ pub const COARSE_URL_VAR: &str = "TILETOPIA_GLOBAL_TERRAIN_COARSE_URL";
 pub const CACHE_DIR_VAR: &str = "TILETOPIA_GLOBAL_TERRAIN_CACHE_DIR";
 pub const CACHE_MEGABYTES_VAR: &str = "TILETOPIA_GLOBAL_TERRAIN_CACHE_MB";
 pub const ION_ASSET_ID_VAR: &str = "TILETOPIA_GLOBAL_TERRAIN_ION_ASSET_ID";
+pub const BATHYMETRY_ION_ASSET_ID_VAR: &str = "TILETOPIA_GLOBAL_BATHYMETRY_ION_ASSET_ID";
 
 pub const ROUTE_ROOT: &str = "/api/v1/terrain/global/";
+pub const BATHYMETRY_ROUTE_ROOT: &str = "/api/v1/terrain/bathymetry/";
+
+// gmrt, a source of the etopo sea floor, asks for this credit under cc by 4.0
+pub const SEA_FLOOR_CREDIT: &str = "sea floor from ETOPO 2022, NOAA National Centers for Environmental Information, https://doi.org/10.25921/fd45-gt74, with the GEBCO 2022 Grid, the Global Multi-Resolution Topography Synthesis (GMRT, https://doi.org/10.1029/2008GC002332, CC BY 4.0) and lake outlines from HydroLAKES";
 
 // the glo-30 licence asks for this notice wherever adapted or modified data is communicated to the public
 pub const COPERNICUS_NOTICE: &str = "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved";
+
+// the coarse dem has its land from glo-90, whose licence asks for the same notice with its own name
+pub const COPERNICUS_90_NOTICE: &str = "produced using Copernicus WorldDEM-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved";
+
+pub(crate) const BATHYMETRY_CREDITS: [&str; 2] = [COPERNICUS_90_NOTICE, SEA_FLOOR_CREDIT];
 
 // a level 7 tile spans 1.40625 degrees, so it touches at most three by three one-degree cells
 const FIRST_DEM_LEVEL: u32 = 7;
 const ONE_ARC_SECOND: f64 = 1.0 / 3600.0;
 // level 14 is the first whose 65 samples per tile step finer than glo-30's one arc-second
 const DEEPEST_LEVEL: u32 = 14;
+// level 8 is the first whose 65 samples per tile step finer than etopo's 60 arc-seconds
+const DEEPEST_BATHYMETRY_LEVEL: u32 = 8;
 
 // copernicus glo-30 cells measured 1256 header bytes and the proj egm96 grid 1085
 const HEADER_BYTES: u64 = 16 * 1024;
@@ -54,7 +75,7 @@ const GLOBE_TOLERANCE_DEGREES: f64 = 1e-6;
 // sampled vertex positions land a few ulps past a tile edge that sits on a whole degree
 const CELL_EDGE_TOLERANCE_DEGREES: f64 = 1e-9;
 
-type TileFailure = (StatusCode, String);
+pub(crate) type TileFailure = (StatusCode, String);
 
 fn unavailable(message: String) -> TileFailure {
     (StatusCode::SERVICE_UNAVAILABLE, message)
@@ -71,6 +92,7 @@ pub struct GlobalTerrainSettings {
     pub cache_dir: Option<PathBuf>,
     pub cache_bytes: u64,
     pub ion_asset_id: Option<i64>,
+    pub bathymetry_ion_asset_id: Option<i64>,
 }
 
 impl GlobalTerrainSettings {
@@ -82,6 +104,7 @@ impl GlobalTerrainSettings {
             cache_dir: setting_text(CACHE_DIR_VAR).map(PathBuf::from),
             cache_bytes: cache_bytes_setting(CACHE_MEGABYTES_VAR)?,
             ion_asset_id: ion_asset_id_setting(ION_ASSET_ID_VAR)?,
+            bathymetry_ion_asset_id: ion_asset_id_setting(BATHYMETRY_ION_ASSET_ID_VAR)?,
         })
     }
 }
@@ -89,6 +112,19 @@ impl GlobalTerrainSettings {
 pub struct GlobalTerrain {
     source: Result<Arc<TerrainSource>, String>,
     ion_asset_id: Option<i64>,
+    bathymetry_ion_asset_id: Option<i64>,
+}
+
+#[derive(Clone)]
+pub struct WaterMasks(Arc<TerrainSource>);
+
+impl WaterMasks {
+    pub(crate) fn of_tile(
+        &self,
+        coord: &TerrainTileCoord,
+    ) -> Result<Option<WaterMask>, TileFailure> {
+        self.0.water_mask(coord)
+    }
 }
 
 impl GlobalTerrain {
@@ -100,12 +136,19 @@ impl GlobalTerrain {
                     "{TERRAIN_TILE_VERSION}\n{dem_url}\n{geoid_url}\n{:?}",
                     settings.coarse_url
                 ));
-                let cache_dir = cache_dir.join(crate::users::to_hex(&source_digest[..8]));
+                let source_name = crate::users::to_hex(&source_digest[..8]);
+                let bathymetry_cache_dir = cache_dir.join(format!("{source_name}-bathymetry"));
+                let cache_dir = cache_dir.join(source_name);
                 Ok(Arc::new(TerrainSource {
                     dem_url,
                     geoid_url,
                     coarse_url: settings.coarse_url,
                     cache: TileCache::new(cache_dir, settings.cache_bytes, "terrain"),
+                    bathymetry_cache: TileCache::new(
+                        bathymetry_cache_dir,
+                        settings.cache_bytes,
+                        "terrain",
+                    ),
                     ranges: Arc::new(Mutex::new(RangeCache::default())),
                     absent_cells: Mutex::new(HashSet::new()),
                     geoid: Mutex::new(None),
@@ -129,7 +172,12 @@ impl GlobalTerrain {
         GlobalTerrain {
             source,
             ion_asset_id: settings.ion_asset_id,
+            bathymetry_ion_asset_id: settings.bathymetry_ion_asset_id,
         }
+    }
+
+    pub fn water_masks(&self) -> Option<WaterMasks> {
+        self.source.as_ref().ok().map(Arc::clone).map(WaterMasks)
     }
 
     pub(crate) fn is_named_by_ion_id(&self, ion_id: &str) -> bool {
@@ -141,8 +189,39 @@ impl GlobalTerrain {
         self.ion_asset_id
     }
 
+    pub(crate) fn bathymetry_is_named_by_ion_id(&self, ion_id: &str) -> bool {
+        self.bathymetry_ion_asset_id
+            .is_some_and(|configured| ion_id.parse::<i64>() == Ok(configured))
+    }
+
+    pub fn bathymetry_ion_asset_id(&self) -> Option<i64> {
+        self.bathymetry_ion_asset_id
+    }
+
+    pub(crate) fn missing_bathymetry_configuration(&self) -> Option<String> {
+        self.bathymetry_source().err().map(|(_, missing)| missing)
+    }
+
+    fn bathymetry_source(&self) -> Result<Arc<TerrainSource>, TileFailure> {
+        let source = self.source()?;
+        if source.coarse_url.is_none() {
+            return Err(unavailable(format!(
+                "global bathymetry is not configured, set {COARSE_URL_VAR}"
+            )));
+        }
+        Ok(source)
+    }
+
     pub(crate) fn missing_configuration(&self) -> Option<&str> {
         self.source.as_ref().err().map(String::as_str)
+    }
+
+    pub(crate) fn terrain_credits(&self) -> &'static [&'static str] {
+        if self.uses_coarse_dem() {
+            &[COPERNICUS_NOTICE, COPERNICUS_90_NOTICE]
+        } else {
+            &[COPERNICUS_NOTICE]
+        }
     }
 
     pub(crate) fn uses_coarse_dem(&self) -> bool {
@@ -168,6 +247,15 @@ pub fn global_terrain_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/terrain/global/layer.json", get(global_layer_json))
         .route("/api/v1/terrain/global/{z}/{x}/{y}", get(global_tile))
+        .route(
+            "/api/v1/terrain/bathymetry/layer.json",
+            get(bathymetry_layer_json),
+        )
+        .route(
+            "/api/v1/terrain/bathymetry/{z}/{x}/{y}",
+            get(bathymetry_tile),
+        )
+        .layer(CompressionLayer::new())
 }
 
 async fn global_layer_json(
@@ -179,58 +267,143 @@ async fn global_layer_json(
     } else {
         "Levels below 7 carry the geoid alone"
     };
-    let layer = json!({
+    Ok(layer_json(&LayerDescription {
+        name: "TileTopia Global Terrain",
+        description: format!(
+            "Copernicus DEM GLO-30 as heights above the WGS84 ellipsoid through the configured geoid. {relief}"
+        ),
+        attribution: &state.global_terrain.terrain_credits().join(", "),
+        deepest_level: DEEPEST_LEVEL,
+        extensions: &[VERTEX_NORMALS, WATER_MASK],
+    }))
+}
+
+async fn bathymetry_layer_json(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, TileFailure> {
+    state.global_terrain.bathymetry_source()?;
+    Ok(layer_json(&LayerDescription {
+        name: "TileTopia Global Bathymetry",
+        description: "Copernicus DEM GLO-90 land with the ETOPO 2022 sea floor and lake beds at 60 arc-seconds as heights above the WGS84 ellipsoid through the configured geoid".to_string(),
+        attribution: &BATHYMETRY_CREDITS.join(", "),
+        deepest_level: DEEPEST_BATHYMETRY_LEVEL,
+        extensions: &[VERTEX_NORMALS],
+    }))
+}
+
+struct LayerDescription<'a> {
+    name: &'static str,
+    description: String,
+    attribution: &'a str,
+    deepest_level: u32,
+    extensions: &'static [&'static str],
+}
+
+fn layer_json(layer: &LayerDescription<'_>) -> impl IntoResponse + use<> {
+    let document = json!({
         "tilejson": "2.1.0",
-        "name": "TileTopia Global Terrain",
-        "description": format!("Copernicus DEM GLO-30 as heights above the WGS84 ellipsoid through the configured geoid. {relief}"),
+        "name": layer.name,
+        "description": layer.description,
         "version": TERRAIN_TILE_VERSION,
         "format": "quantized-mesh-1.0",
-        "attribution": COPERNICUS_NOTICE,
+        "attribution": layer.attribution,
         "scheme": "tms",
         "projection": "EPSG:4326",
         "tiles": ["{z}/{x}/{y}.terrain?v={version}"],
         "minzoom": 0,
-        "maxzoom": DEEPEST_LEVEL,
+        "maxzoom": layer.deepest_level,
         "bounds": [-180.0, -90.0, 180.0, 90.0],
-        "available": full_availability(DEEPEST_LEVEL),
+        "available": full_availability(layer.deepest_level),
+        "extensions": layer.extensions,
     });
-    Ok((cache_headers(CachePolicy::metadata()), Json(layer)))
+    (cache_headers(CachePolicy::metadata()), Json(document))
 }
 
 async fn global_tile(
     State(state): State<Arc<AppState>>,
     UrlPath((z, x, y)): UrlPath<(u32, u32, String)>,
+    Query(query): Query<ExtensionQuery>,
+    request_headers: HeaderMap,
 ) -> Result<impl IntoResponse, TileFailure> {
-    let bytes = serve_tile(&state, z, x, &y)
-        .await
-        .inspect_err(|(status, message)| {
-            if *status == StatusCode::SERVICE_UNAVAILABLE {
-                tracing::warn!("global terrain tile {z}/{x}/{y} refused: {message}");
-            }
-        })?;
+    let bytes = serve_tile(&state, GlobalLayer::Terrain, z, x, &y).await?;
+    let requested = RequestedExtensions::new(&request_headers, &query);
+    Ok((tile_headers(), requested.drop_others(bytes)))
+}
+
+async fn bathymetry_tile(
+    State(state): State<Arc<AppState>>,
+    UrlPath((z, x, y)): UrlPath<(u32, u32, String)>,
+    Query(query): Query<ExtensionQuery>,
+    request_headers: HeaderMap,
+) -> Result<impl IntoResponse, TileFailure> {
+    let bytes = serve_tile(&state, GlobalLayer::Bathymetry, z, x, &y).await?;
+    let requested = RequestedExtensions::new(&request_headers, &query);
+    Ok((tile_headers(), requested.drop_others(bytes)))
+}
+
+fn tile_headers() -> HeaderMap {
     let mut headers = cache_headers(CachePolicy::tile());
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/vnd.quantized-mesh"),
     );
-    Ok((headers, bytes))
+    headers.insert(header::VARY, HeaderValue::from_static("accept"));
+    headers
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GlobalLayer {
+    Terrain,
+    Bathymetry,
+}
+
+impl GlobalLayer {
+    fn deepest_level(self) -> u32 {
+        match self {
+            GlobalLayer::Terrain => DEEPEST_LEVEL,
+            GlobalLayer::Bathymetry => DEEPEST_BATHYMETRY_LEVEL,
+        }
+    }
 }
 
 async fn serve_tile(
     state: &AppState,
+    layer: GlobalLayer,
     z: u32,
     x: u32,
     y_segment: &str,
 ) -> Result<Vec<u8>, TileFailure> {
-    let source = state.global_terrain.source()?;
-    let coord = tile_coord(z, x, y_segment)?;
-    if let Some(bytes) = source.cache.read(tile_address(&coord)).await? {
+    cached_or_built_tile(state, layer, z, x, y_segment)
+        .await
+        .inspect_err(|(status, message)| {
+            if *status == StatusCode::SERVICE_UNAVAILABLE {
+                tracing::warn!("global {layer:?} tile {z}/{x}/{y_segment} refused: {message}");
+            }
+        })
+}
+
+async fn cached_or_built_tile(
+    state: &AppState,
+    layer: GlobalLayer,
+    z: u32,
+    x: u32,
+    y_segment: &str,
+) -> Result<Vec<u8>, TileFailure> {
+    let source = match layer {
+        GlobalLayer::Terrain => state.global_terrain.source()?,
+        GlobalLayer::Bathymetry => state.global_terrain.bathymetry_source()?,
+    };
+    let coord = tile_coord(z, x, y_segment, layer.deepest_level())?;
+    if let Some(bytes) = source.cache_of(layer).read(tile_address(&coord)).await? {
         return Ok(bytes);
     }
     let _build_slot = state.elevation_store.build_slot().await;
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TileFailure> {
-        let bytes = source.build_tile(&coord)?;
-        source.cache.store(tile_address(&coord), &bytes)?;
+        let bytes = match layer {
+            GlobalLayer::Terrain => source.build_tile(&coord)?,
+            GlobalLayer::Bathymetry => source.build_bathymetry_tile(&coord)?,
+        };
+        source.cache_of(layer).store(tile_address(&coord), &bytes)?;
         Ok(bytes)
     })
     .await
@@ -245,7 +418,12 @@ fn tile_address(coord: &TerrainTileCoord) -> TileAddress {
     }
 }
 
-fn tile_coord(z: u32, x: u32, y_segment: &str) -> Result<TerrainTileCoord, TileFailure> {
+fn tile_coord(
+    z: u32,
+    x: u32,
+    y_segment: &str,
+    deepest_level: u32,
+) -> Result<TerrainTileCoord, TileFailure> {
     let not_a_tile = || {
         (
             StatusCode::BAD_REQUEST,
@@ -257,10 +435,10 @@ fn tile_coord(z: u32, x: u32, y_segment: &str) -> Result<TerrainTileCoord, TileF
         .unwrap_or(y_segment)
         .parse()
         .map_err(|_| not_a_tile())?;
-    if z > DEEPEST_LEVEL {
+    if z > deepest_level {
         return Err((
             StatusCode::NOT_FOUND,
-            format!("level {z} is past level {DEEPEST_LEVEL}, the deepest this layer serves"),
+            format!("level {z} is past level {deepest_level}, the deepest this layer serves"),
         ));
     }
     let (x_tiles, y_tiles) = TerrainTileCoord::grid_at_zoom(z);
@@ -275,12 +453,72 @@ struct TerrainSource {
     geoid_url: String,
     coarse_url: Option<String>,
     cache: TileCache,
+    bathymetry_cache: TileCache,
     ranges: Arc<Mutex<RangeCache>>,
     absent_cells: Mutex<HashSet<(i32, i32)>>,
     geoid: Mutex<Option<Arc<Geoid>>>,
 }
 
-fn coarsest_level_as_fine_as(reader: &CogReader<RemoteCog>, spacing: f64) -> usize {
+#[derive(Clone, Copy)]
+enum CopernicusLayer {
+    Height,
+    Water,
+}
+
+impl CopernicusLayer {
+    fn url(self, dem_url: &str, latitude: i32, longitude: i32) -> String {
+        let name = DemSource::Copernicus30.tile_name(latitude, longitude);
+        match self {
+            CopernicusLayer::Height => format!("{dem_url}/{name}/{name}.tif"),
+            CopernicusLayer::Water => water_body_mask_url(dem_url, &name),
+        }
+    }
+
+    // the aws registry entry for copernicus dem says ocean has no cells and a height of zero
+    fn value_without_cell(self) -> f64 {
+        match self {
+            CopernicusLayer::Height => 0.0,
+            CopernicusLayer::Water => 1.0,
+        }
+    }
+
+    fn value_of_sample(self, sample: f64) -> f64 {
+        match self {
+            CopernicusLayer::Height => sample,
+            // copernicus water body masks have 0 for land, 1 for ocean, 2 for lake and 3 for river
+            CopernicusLayer::Water => f64::from(u8::from(sample != 0.0)),
+        }
+    }
+
+    fn coarse_band(self) -> CoarseBand {
+        match self {
+            CopernicusLayer::Height => CoarseBand::Surface,
+            CopernicusLayer::Water => CoarseBand::Water,
+        }
+    }
+}
+
+pub(crate) fn water_body_mask_url(dem_url: &str, cell_name: &str) -> String {
+    let stem = cell_name.trim_end_matches("_DEM");
+    format!("{dem_url}/{cell_name}/AUXFILES/{stem}_WBM.tif")
+}
+
+fn within_one_step(bounds: [f64; 4], step: f64) -> [f64; 4] {
+    let [west, south, east, north] = bounds;
+    [
+        west - step,
+        (south - step).max(-90.0),
+        east + step,
+        (north + step).min(90.0),
+    ]
+}
+
+fn vertex_spacing(coord: &TerrainTileCoord) -> f64 {
+    let [_, south, _, north] = coord.bounds();
+    (north - south) / f64::from(TERRAIN_GRID_SIZE - 1)
+}
+
+pub(crate) fn coarsest_level_as_fine_as(reader: &CogReader<RemoteCog>, spacing: f64) -> usize {
     let levels = reader.levels();
     (0..levels.len())
         .filter(|&level| levels[level].pixel_height <= spacing * (1.0 + 1e-9))
@@ -289,31 +527,83 @@ fn coarsest_level_as_fine_as(reader: &CogReader<RemoteCog>, spacing: f64) -> usi
 }
 
 impl TerrainSource {
+    fn cache_of(&self, layer: GlobalLayer) -> &TileCache {
+        match layer {
+            GlobalLayer::Terrain => &self.cache,
+            GlobalLayer::Bathymetry => &self.bathymetry_cache,
+        }
+    }
+
     fn build_tile(&self, coord: &TerrainTileCoord) -> Result<Vec<u8>, TileFailure> {
-        let geoid = self.geoid()?;
-        let grid = terrain_grid_size(coord.zoom);
-        let mesh = if coord.zoom < FIRST_DEM_LEVEL {
+        let mut tile = if coord.zoom < FIRST_DEM_LEVEL {
             match &self.coarse_url {
-                Some(url) => {
-                    let window = self.read_coarse(url, coord, grid)?;
-                    sampled_terrain_tile(coord, grid, |latitude, longitude| {
-                        window.height(latitude, longitude) + geoid.undulation(latitude, longitude)
-                    })
-                }
-                None => sampled_terrain_tile(coord, grid, |latitude, longitude| {
-                    geoid.undulation(latitude, longitude)
-                }),
+                Some(url) => self.build_coarse_tile(url, CoarseBand::Surface, coord)?,
+                None => self.encode_on_geoid(coord, |_, _| 0.0)?,
             }
         } else {
-            let bounds = coord.bounds();
-            let spacing = (bounds[3] - bounds[1]) / (grid - 1) as f64;
-            let cells = self.read_cells(bounds, spacing)?;
-            sampled_terrain_tile(coord, grid, |latitude, longitude| {
-                orthometric_height(&cells, latitude, longitude)
-                    + geoid.undulation(latitude, longitude)
-            })
+            let spacing = vertex_spacing(coord);
+            let bounds = within_one_step(coord.bounds(), spacing);
+            let cells = self.read_cells(CopernicusLayer::Height, bounds, spacing)?;
+            self.encode_on_geoid(coord, |latitude, longitude| {
+                cells.value(latitude, longitude)
+            })?
         };
+        if let Some(mask) = self.water_mask(coord)? {
+            mask.append_to(&mut tile);
+        }
+        Ok(tile)
+    }
+
+    fn build_bathymetry_tile(&self, coord: &TerrainTileCoord) -> Result<Vec<u8>, TileFailure> {
+        let url = self
+            .coarse_url
+            .as_ref()
+            .expect("bathymetry_source refuses a source with no coarse url");
+        self.build_coarse_tile(url, CoarseBand::Floor, coord)
+    }
+
+    fn build_coarse_tile(
+        &self,
+        url: &str,
+        band: CoarseBand,
+        coord: &TerrainTileCoord,
+    ) -> Result<Vec<u8>, TileFailure> {
+        let spacing = vertex_spacing(coord);
+        let bounds = within_one_step(coord.bounds(), spacing);
+        let window = self.read_coarse(url, band, bounds, spacing)?;
+        self.encode_on_geoid(coord, |latitude, longitude| {
+            window.value(latitude, longitude)
+        })
+    }
+
+    fn encode_on_geoid(
+        &self,
+        coord: &TerrainTileCoord,
+        orthometric_height: impl Fn(f64, f64) -> f64,
+    ) -> Result<Vec<u8>, TileFailure> {
+        let geoid = self.geoid()?;
+        let mesh = terrain_tile_with_normals(coord, TERRAIN_GRID_SIZE, |latitude, longitude| {
+            orthometric_height(latitude, longitude) + geoid.undulation(latitude, longitude)
+        });
         Ok(encode_quantized_mesh(&mesh, coord))
+    }
+
+    fn water_mask(&self, coord: &TerrainTileCoord) -> Result<Option<WaterMask>, TileFailure> {
+        let bounds = coord.bounds();
+        let spacing = water_mask_spacing(coord);
+        if coord.zoom >= FIRST_DEM_LEVEL {
+            let cells = self.read_cells(CopernicusLayer::Water, bounds, spacing)?;
+            return Ok(Some(WaterMask::sampled(coord, |latitude, longitude| {
+                cells.value(latitude, longitude)
+            })));
+        }
+        let Some(url) = &self.coarse_url else {
+            return Ok(None);
+        };
+        let window = self.read_coarse(url, CoarseBand::Water, bounds, spacing)?;
+        Ok(Some(WaterMask::sampled(coord, |latitude, longitude| {
+            window.value(latitude, longitude)
+        })))
     }
 
     fn geoid(&self) -> Result<Arc<Geoid>, TileFailure> {
@@ -340,78 +630,147 @@ impl TerrainSource {
                 bounds[3].max(latitude),
             ];
         }
-        let cells = self.read_cells(bounds, ONE_ARC_SECOND)?;
+        let cells = self.read_cells(CopernicusLayer::Height, bounds, ONE_ARC_SECOND)?;
         Ok(points
             .iter()
             .map(|&[longitude, latitude]| {
-                orthometric_height(&cells, latitude, longitude)
-                    + geoid.undulation(latitude, longitude)
+                cells.value(latitude, longitude) + geoid.undulation(latitude, longitude)
             })
             .collect())
     }
 
-    fn read_cells(&self, bounds: [f64; 4], spacing: f64) -> Result<Vec<DemCell>, TileFailure> {
+    fn read_cells(
+        &self,
+        layer: CopernicusLayer,
+        bounds: [f64; 4],
+        spacing: f64,
+    ) -> Result<CopernicusCells, TileFailure> {
         let [west, south, east, north] = bounds;
         let mut cells = Vec::new();
         for latitude in cell_latitude(south)..=cell_latitude(north) {
-            for longitude in cell_longitude(west)..=cell_longitude(east) {
+            for unwrapped_longitude in cell_longitude(west)..=cell_longitude(east) {
+                let longitude = (unwrapped_longitude + 180).rem_euclid(360) - 180;
+                let wrap = f64::from(longitude - unwrapped_longitude);
                 let overlap = [
-                    (longitude as f64).max(west),
+                    (unwrapped_longitude as f64).max(west) + wrap,
                     (latitude as f64).max(south),
-                    ((longitude + 1) as f64).min(east),
+                    ((unwrapped_longitude + 1) as f64).min(east) + wrap,
                     ((latitude + 1) as f64).min(north),
                 ];
                 cells.push(DemCell {
                     latitude,
                     longitude,
-                    window: self.read_cell(latitude, longitude, overlap, spacing)?,
+                    window: self.read_cell(layer, latitude, longitude, overlap, spacing)?,
                 });
             }
         }
-        Ok(cells)
+        Ok(CopernicusCells {
+            cells,
+            value_without_cell: layer.value_without_cell(),
+        })
     }
 
     fn read_cell(
         &self,
+        layer: CopernicusLayer,
         latitude: i32,
         longitude: i32,
         overlap: [f64; 4],
         spacing: f64,
     ) -> Result<Option<CellWindow>, TileFailure> {
-        if lock(&self.absent_cells).contains(&(latitude, longitude)) {
-            return Ok(None);
+        if self.is_absent(latitude, longitude)? {
+            return self.read_coarse_cell(layer.coarse_band(), latitude, longitude);
         }
-        let name = DemSource::Copernicus30.tile_name(latitude, longitude);
-        let url = format!("{}/{name}/{name}.tif", self.dem_url);
-        let Some(reader) = self.open_cog(&url)? else {
-            lock(&self.absent_cells).insert((latitude, longitude));
+        let url = layer.url(&self.dem_url, latitude, longitude);
+        let reader = self
+            .open_cog(&url)?
+            .ok_or_else(|| unavailable(format!("{url} answered 404")))?;
+        sample_window(&reader, &url, overlap, spacing, |sample| {
+            layer.value_of_sample(sample)
+        })
+        .map(Some)
+    }
+
+    fn is_absent(&self, latitude: i32, longitude: i32) -> Result<bool, TileFailure> {
+        if lock(&self.absent_cells).contains(&(latitude, longitude)) {
+            return Ok(true);
+        }
+        let url = CopernicusLayer::Height.url(&self.dem_url, latitude, longitude);
+        if self.open_cog(&url)?.is_some() {
+            return Ok(false);
+        }
+        lock(&self.absent_cells).insert((latitude, longitude));
+        Ok(true)
+    }
+
+    // copernicus has not released some land cells, and those answer 404 like ocean
+    fn read_coarse_cell(
+        &self,
+        band: CoarseBand,
+        latitude: i32,
+        longitude: i32,
+    ) -> Result<Option<CellWindow>, TileFailure> {
+        let Some(url) = &self.coarse_url else {
             return Ok(None);
         };
-        let (level, window) = self.sample_window(&reader, &url, overlap, spacing)?;
-        if window.heights.iter().any(|height| !height.is_finite()) {
+        let reader = self.open_coarse(url)?;
+        let globe = PointGrid::of_level(&reader, url, 0)?;
+        let first_sample_from = |edge: f64, first: f64, step: f64| {
+            ((edge - first) / step - GLOBE_TOLERANCE_DEGREES)
+                .ceil()
+                .max(0.0) as usize
+        };
+        let (west, north) = (f64::from(longitude), f64::from(latitude + 1));
+        let first_column = first_sample_from(west, globe.first_x, globe.step_x);
+        let end_column = first_sample_from(west + 1.0, globe.first_x, globe.step_x);
+        let first_row = first_sample_from(-north, -globe.first_y, globe.step_y);
+        let end_row = first_sample_from(1.0 - north, -globe.first_y, globe.step_y);
+        let (columns, rows) = (end_column - first_column, end_row - first_row);
+        if columns == 0 || rows == 0 {
             return Err(unavailable(format!(
-                "{url} has no height somewhere in rows {} to {} and columns {} to {} of level {level}",
-                window.first_row,
-                window.first_row + window.rows - 1,
-                window.first_column,
-                window.first_column + window.columns - 1
+                "{url} has no sample inside the one-degree cell at {latitude}, {longitude}"
             )));
         }
-        Ok(Some(window))
+        let values = read_coarse_band(
+            &reader,
+            url,
+            band,
+            0,
+            [first_column, first_row, columns, rows],
+        )?;
+        Ok(Some(CellWindow {
+            grid: PointGrid {
+                first_x: globe.first_x + first_column as f64 * globe.step_x,
+                first_y: globe.first_y - first_row as f64 * globe.step_y,
+                last_column: (columns - 1) as f64,
+                last_row: (rows - 1) as f64,
+                ..globe
+            },
+            first_column: 0,
+            first_row: 0,
+            columns,
+            rows,
+            values,
+        }))
+    }
+
+    fn open_coarse(&self, url: &str) -> Result<CogReader<RemoteCog>, TileFailure> {
+        let reader = self
+            .open_cog(url)?
+            .ok_or_else(|| unavailable(format!("{url} answered 404")))?;
+        require_globe(&reader, url)?;
+        Ok(reader)
     }
 
     fn read_coarse(
         &self,
         url: &str,
-        coord: &TerrainTileCoord,
-        grid: u32,
+        band: CoarseBand,
+        bounds: [f64; 4],
+        spacing: f64,
     ) -> Result<CellWindow, TileFailure> {
-        let reader = self
-            .open_cog(url)?
-            .ok_or_else(|| unavailable(format!("{url} answered 404")))?;
-        require_globe(&reader, url)?;
-        let [west, south, east, north] = coord.bounds();
-        let spacing = (north - south) / (grid - 1) as f64;
+        let reader = self.open_coarse(url)?;
+        let [west, south, east, north] = bounds;
         let level = coarsest_level_as_fine_as(&reader, spacing);
         let globe = PointGrid::of_level(&reader, url, level)?;
         let width = reader.levels()[level].width;
@@ -423,31 +782,21 @@ impl TerrainSource {
         let rows = last_row - first_row + 1;
         if columns * rows > MAX_COARSE_WINDOW_SAMPLES {
             return Err(unavailable(format!(
-                "{url} needs {columns}x{rows} samples of level {level} for tile {}/{}/{}, more than the {MAX_COARSE_WINDOW_SAMPLES} read for one tile, add overviews to it",
-                coord.zoom, coord.x, coord.y
+                "{url} needs {columns}x{rows} samples of level {level} for one tile, more than the {MAX_COARSE_WINDOW_SAMPLES} read for one, add overviews to it"
             )));
         }
-        let mut heights = vec![0.0; columns * rows];
+        let mut values = vec![0.0; columns * rows];
         let mut column = first_column;
         while column <= last_column {
             let offset = (column - first_column) as usize;
             // global grids continue past the antimeridian from their first column
             let start = column.rem_euclid(width as i64) as usize;
             let run = (width - start).min(columns - offset);
-            let piece = reader
-                .read_window(level, start, first_row, run, rows)
-                .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?
-                .into_data();
+            let piece = read_coarse_band(&reader, url, band, level, [start, first_row, run, rows])?;
             for row in 0..rows {
-                heights[row * columns + offset..][..run]
-                    .copy_from_slice(&piece[row * run..][..run]);
+                values[row * columns + offset..][..run].copy_from_slice(&piece[row * run..][..run]);
             }
             column += run as i64;
-        }
-        for height in &mut heights {
-            if !height.is_finite() {
-                *height = 0.0;
-            }
         }
         Ok(CellWindow {
             grid: PointGrid {
@@ -459,54 +808,116 @@ impl TerrainSource {
             first_row,
             columns,
             rows,
-            heights,
+            values,
         })
     }
 
-    fn sample_window(
-        &self,
-        reader: &CogReader<RemoteCog>,
-        url: &str,
-        overlap: [f64; 4],
-        spacing: f64,
-    ) -> Result<(usize, CellWindow), TileFailure> {
-        let level = coarsest_level_as_fine_as(reader, spacing);
-        let grid = PointGrid::of_level(reader, url, level)?;
-        let [west, south, east, north] = overlap;
-        let first_column = grid.column(west).floor() as usize;
-        let last_column = grid.column(east).ceil() as usize;
-        let first_row = grid.row(north).floor() as usize;
-        let last_row = grid.row(south).ceil() as usize;
-        let (columns, rows) = (last_column - first_column + 1, last_row - first_row + 1);
-        let heights = reader
-            .read_window(level, first_column, first_row, columns, rows)
-            .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?
-            .into_data();
-        Ok((
-            level,
-            CellWindow {
-                grid,
-                first_column,
-                first_row,
-                columns,
-                rows,
-                heights,
-            },
-        ))
-    }
-
     fn open_cog(&self, url: &str) -> Result<Option<CogReader<RemoteCog>>, TileFailure> {
-        let unreadable = |e: TerranoError| unavailable(format!("{url} could not be read: {e}"));
-        let Some(header) = cached_header(&self.ranges, url).map_err(unreadable)? else {
-            return Ok(None);
-        };
-        let cog = RemoteCog {
-            url: url.to_string(),
-            header,
-            ranges: Arc::clone(&self.ranges),
-        };
-        CogReader::open(cog).map(Some).map_err(unreadable)
+        open_cog(&self.ranges, url)
     }
+}
+
+fn read_coarse_band(
+    reader: &CogReader<RemoteCog>,
+    url: &str,
+    band: CoarseBand,
+    level: usize,
+    [first_column, first_row, columns, rows]: [usize; 4],
+) -> Result<Vec<f64>, TileFailure> {
+    let read = reader
+        .read_window_bands(level, first_column, first_row, columns, rows)
+        .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?;
+    if read.bands().len() != CoarseBand::COUNT {
+        return Err(unavailable(format!(
+            "{url} has {} bands and not the {} that {BUILD_COMMAND} writes",
+            read.bands().len(),
+            CoarseBand::COUNT
+        )));
+    }
+    let samples = read.bands()[band as usize].data();
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(unavailable(format!("{url} has samples with no value")));
+    }
+    Ok(match band {
+        CoarseBand::Surface | CoarseBand::Floor => samples.to_vec(),
+        CoarseBand::Water => samples
+            .iter()
+            .map(|percent| percent / WATER_PERCENT_FULL)
+            .collect(),
+    })
+}
+
+fn largest_divisor_up_to(count: usize, most: f64) -> usize {
+    (1..=(most as usize).max(1))
+        .rev()
+        .find(|divisor| count.is_multiple_of(*divisor))
+        .expect("one divides every count")
+}
+
+pub(crate) fn sample_window(
+    reader: &CogReader<RemoteCog>,
+    url: &str,
+    overlap: [f64; 4],
+    spacing: f64,
+    value_of_sample: impl Fn(f64) -> f64,
+) -> Result<CellWindow, TileFailure> {
+    let level = coarsest_level_as_fine_as(reader, spacing);
+    let pixels = PointGrid::of_level(reader, url, level)?;
+    let (width, height) = (reader.levels()[level].width, reader.levels()[level].height);
+    // glo-30 overviews stop at 8 arc-seconds and level 7 steps 79, so one pixel per vertex would skip most of the ground
+    let across = largest_divisor_up_to(width, spacing / pixels.step_x);
+    let down = largest_divisor_up_to(height, spacing / pixels.step_y);
+    let grid = pixels.averaged(across, down);
+
+    let [west, south, east, north] = overlap;
+    let first_column = grid.column(west).floor() as usize;
+    let last_column = grid.column(east).ceil() as usize;
+    let first_row = grid.row(north).floor() as usize;
+    let last_row = grid.row(south).ceil() as usize;
+    let (columns, rows) = (last_column - first_column + 1, last_row - first_row + 1);
+    let samples = reader
+        .read_window(
+            level,
+            first_column * across,
+            first_row * down,
+            columns * across,
+            rows * down,
+        )
+        .map_err(|e| unavailable(format!("{url} could not be read: {e}")))?
+        .into_data();
+    let mut values = vec![0.0; columns * rows];
+    for (at, sample) in samples.into_iter().enumerate() {
+        if !sample.is_finite() {
+            return Err(unavailable(format!("{url} has samples with no value")));
+        }
+        let column = at % (columns * across) / across;
+        let row = at / (columns * across) / down;
+        values[row * columns + column] += value_of_sample(sample) / (across * down) as f64;
+    }
+    Ok(CellWindow {
+        grid,
+        first_column,
+        first_row,
+        columns,
+        rows,
+        values,
+    })
+}
+
+pub(crate) fn open_cog(
+    ranges: &Arc<Mutex<RangeCache>>,
+    url: &str,
+) -> Result<Option<CogReader<RemoteCog>>, TileFailure> {
+    let unreadable = |e: TerranoError| unavailable(format!("{url} could not be read: {e}"));
+    let Some(header) = cached_header(ranges, url).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    let cog = RemoteCog {
+        url: url.to_string(),
+        header,
+        ranges: Arc::clone(ranges),
+    };
+    CogReader::open(cog).map(Some).map_err(unreadable)
 }
 
 fn cell_latitude(latitude: f64) -> i32 {
@@ -515,19 +926,40 @@ fn cell_latitude(latitude: f64) -> i32 {
 }
 
 fn cell_longitude(longitude: f64) -> i32 {
-    ((longitude + CELL_EDGE_TOLERANCE_DEGREES).floor() as i32).clamp(-180, 179)
+    (longitude + CELL_EDGE_TOLERANCE_DEGREES).floor() as i32
 }
 
-fn orthometric_height(cells: &[DemCell], latitude: f64, longitude: f64) -> f64 {
-    let (wanted_latitude, wanted_longitude) = (cell_latitude(latitude), cell_longitude(longitude));
-    let cell = cells
-        .iter()
-        .find(|cell| cell.latitude == wanted_latitude && cell.longitude == wanted_longitude)
-        .expect("every cell under the tile is read before it is sampled");
-    // the aws registry entry for copernicus dem says ocean has no cells and a height of zero
-    cell.window
-        .as_ref()
-        .map_or(0.0, |window| window.height(latitude, longitude))
+fn on_the_first_turn(longitude: f64) -> f64 {
+    if longitude >= 180.0 - CELL_EDGE_TOLERANCE_DEGREES {
+        longitude - 360.0
+    } else if longitude < -180.0 - CELL_EDGE_TOLERANCE_DEGREES {
+        longitude + 360.0
+    } else {
+        longitude
+    }
+}
+
+struct CopernicusCells {
+    cells: Vec<DemCell>,
+    value_without_cell: f64,
+}
+
+impl CopernicusCells {
+    fn value(&self, latitude: f64, longitude: f64) -> f64 {
+        let longitude = on_the_first_turn(longitude);
+        let (wanted_latitude, wanted_longitude) =
+            (cell_latitude(latitude), cell_longitude(longitude));
+        let cell = self
+            .cells
+            .iter()
+            .find(|cell| cell.latitude == wanted_latitude && cell.longitude == wanted_longitude)
+            .expect("every cell under the tile is read before it is sampled");
+        cell.window
+            .as_ref()
+            .map_or(self.value_without_cell, |window| {
+                window.value(latitude, longitude)
+            })
+    }
 }
 
 struct DemCell {
@@ -536,23 +968,29 @@ struct DemCell {
     window: Option<CellWindow>,
 }
 
-struct CellWindow {
+pub(crate) struct CellWindow {
     grid: PointGrid,
     first_column: usize,
     first_row: usize,
     columns: usize,
     rows: usize,
-    heights: Vec<f64>,
+    values: Vec<f64>,
 }
 
 impl CellWindow {
-    fn height(&self, latitude: f64, longitude: f64) -> f64 {
+    pub(crate) fn nearest_value(&self, latitude: f64, longitude: f64) -> f64 {
+        let column = self.grid.column(longitude).round() as usize - self.first_column;
+        let row = self.grid.row(latitude).round() as usize - self.first_row;
+        self.values[row * self.columns + column]
+    }
+
+    fn value(&self, latitude: f64, longitude: f64) -> f64 {
         let column = self.grid.column(longitude) - self.first_column as f64;
         let row = self.grid.row(latitude) - self.first_row as f64;
         let (left, top) = (column.floor() as usize, row.floor() as usize);
         let right = (left + 1).min(self.columns - 1);
         let bottom = (top + 1).min(self.rows - 1);
-        let at = |x: usize, y: usize| self.heights[y * self.columns + x];
+        let at = |x: usize, y: usize| self.values[y * self.columns + x];
         bilinear(
             [
                 at(left, top),
@@ -610,6 +1048,18 @@ impl PointGrid {
         })
     }
 
+    fn averaged(&self, across: usize, down: usize) -> PointGrid {
+        let (across, down) = (across as f64, down as f64);
+        PointGrid {
+            first_x: self.first_x + (across - 1.0) / 2.0 * self.step_x,
+            first_y: self.first_y - (down - 1.0) / 2.0 * self.step_y,
+            step_x: self.step_x * across,
+            step_y: self.step_y * down,
+            last_column: (self.last_column + 1.0) / across - 1.0,
+            last_row: (self.last_row + 1.0) / down - 1.0,
+        }
+    }
+
     fn column(&self, longitude: f64) -> f64 {
         ((longitude - self.first_x) / self.step_x).clamp(0.0, self.last_column)
     }
@@ -622,9 +1072,13 @@ impl PointGrid {
 fn require_globe<R: RangeRead>(reader: &CogReader<R>, url: &str) -> Result<(), TileFailure> {
     let level = &reader.levels()[0];
     let grid = PointGrid::of_level(reader, url, 0)?;
-    let covers_globe = (level.width as f64 * grid.step_x - 360.0).abs() < GLOBE_TOLERANCE_DEGREES
-        && (grid.first_y - 90.0).abs() < GLOBE_TOLERANCE_DEGREES
-        && ((level.height - 1) as f64 * grid.step_y - 180.0).abs() < GLOBE_TOLERANCE_DEGREES;
+    let is_near = |a: f64, b: f64| (a - b).abs() < GLOBE_TOLERANCE_DEGREES;
+    let height = level.height as f64 * grid.step_y;
+    let has_samples_on_poles = is_near(grid.first_y, 90.0) && is_near(height - grid.step_y, 180.0);
+    let has_edges_on_poles =
+        is_near(grid.first_y + grid.step_y / 2.0, 90.0) && is_near(height, 180.0);
+    let covers_globe = is_near(level.width as f64 * grid.step_x, 360.0)
+        && (has_samples_on_poles || has_edges_on_poles);
     if covers_globe {
         Ok(())
     } else {
@@ -688,7 +1142,7 @@ impl Geoid {
     }
 }
 
-struct RemoteCog {
+pub(crate) struct RemoteCog {
     url: String,
     header: Arc<Vec<u8>>,
     ranges: Arc<Mutex<RangeCache>>,
@@ -731,7 +1185,7 @@ struct CachedRange {
 }
 
 #[derive(Default)]
-struct RangeCache {
+pub(crate) struct RangeCache {
     entries: HashMap<RangeKey, CachedRange>,
     total_bytes: usize,
     tick: u64,
@@ -859,30 +1313,75 @@ fn cached_ranges(
         .collect())
 }
 
+fn read_file_range(path: &str, offset: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(len).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 fn fetch_range(url: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, TerranoError> {
     let failed = |detail: String| TerranoError::Format(format!("{url}: {detail}"));
+    if let Some(path) = url.strip_prefix("file://") {
+        return read_file_range(path, offset, len).map_err(|e| failed(e.to_string()));
+    }
+    match request_range(url, offset, len) {
+        Err(RangeFailure::Passing(detail)) => {
+            tracing::warn!("reading {url} again after {detail}");
+            std::thread::sleep(RETRY_PAUSE);
+            request_range(url, offset, len)
+        }
+        outcome => outcome,
+    }
+    .map_err(|failure| match failure {
+        RangeFailure::Passing(detail) | RangeFailure::Lasting(detail) => failed(detail),
+    })
+}
+
+enum RangeFailure {
+    Passing(String),
+    Lasting(String),
+}
+
+impl From<reqwest::Error> for RangeFailure {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_builder() || error.is_redirect() {
+            RangeFailure::Lasting(error.to_string())
+        } else {
+            RangeFailure::Passing(error.to_string())
+        }
+    }
+}
+
+fn request_range(url: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, RangeFailure> {
     let last = offset + len - 1;
     let response = crate::cog::http_client()
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={offset}-{last}"))
-        .send()
-        .map_err(|e| failed(e.to_string()))?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        .send()?;
+    let status = response.status();
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(RangeFailure::Passing(format!("answered {status}")));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(failed(format!(
-            "answered {} to a range request, reading a COG needs a host that honours Range",
-            response.status()
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(RangeFailure::Lasting(format!(
+            "answered {status} to a range request, reading a COG needs a host that honours Range"
         )));
     }
-    let bytes = response
-        .bytes()
-        .map_err(|e| failed(e.to_string()))?
-        .to_vec();
+    let bytes = response.bytes()?.to_vec();
     // http answers a range running past the end of a file with the bytes up to the end
     if bytes.is_empty() || bytes.len() as u64 > len {
-        return Err(failed(format!(
+        return Err(RangeFailure::Lasting(format!(
             "answered {} bytes for a range of {len}",
             bytes.len()
         )));

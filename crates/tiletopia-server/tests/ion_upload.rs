@@ -2540,3 +2540,104 @@ async fn ascii_grids_and_floating_point_rasters_merge_into_one_terrain_and_one_i
         assert!((bounds[2] - 7.06).abs() < 0.006, "{bounds:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_dems_have_normals_that_match_across_tiles_and_a_water_mask() {
+    use tiletopia_server::global_terrain::{GlobalTerrain, GlobalTerrainSettings};
+
+    // no copernicus cell answers here, which copernicus documents as ocean
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+    let cache = tempfile::tempdir().unwrap();
+    let state = common::test_state_with_global_terrain(GlobalTerrain::new(GlobalTerrainSettings {
+        dem_url: Some(base.clone()),
+        geoid_url: Some(format!("{base}/geoid.tif")),
+        coarse_url: None,
+        cache_dir: Some(cache.path().to_path_buf()),
+        cache_bytes: 1 << 20,
+        ion_asset_id: None,
+        bathymetry_ion_asset_id: None,
+    }))
+    .await;
+    Arc::clone(&state.job_queue).start().await;
+
+    let rough = |seed: u32| -> Vec<u8> {
+        let west = RASTER_WEST + f64::from(seed) * f64::from(RASTER_SIDE) * RASTER_PIXEL_METRES;
+        let heights: Vec<f32> = (0..RASTER_SIDE * RASTER_SIDE)
+            .map(|index| ((index + seed) * 7919 % 97) as f32)
+            .collect();
+        utm_raster::<tiff::encoder::colortype::Gray32Float>(west, &heights)
+    };
+    let created = completed_merge(
+        &state,
+        "TERRAIN",
+        "RASTER_TERRAIN",
+        &[("west.tif", rough(0)), ("east.tif", rough(1))],
+    )
+    .await;
+
+    let bundle = state
+        .data_dir
+        .join("terrain_bundles")
+        .join(created_asset_id(&created).to_string());
+    let layer: Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap();
+    assert_eq!(
+        layer["extensions"],
+        serde_json::json!(["octvertexnormals", "watermask"])
+    );
+
+    let edge = |tile: &common::DecodedTile, across: &[u16], at: u16, along: &[u16]| {
+        let normals = tile.octahedral_normals.as_ref().unwrap();
+        let mut edge: Vec<(u16, [u8; 2])> = (0..normals.len())
+            .filter(|&vertex| across[vertex] == at)
+            .map(|vertex| (along[vertex], normals[vertex]))
+            .collect();
+        edge.sort();
+        edge
+    };
+    let mut shared_edges = 0;
+    let mut bent_edges = 0;
+    for level in 7..=layer["maxzoom"].as_u64().unwrap() {
+        let read = |x: u64, y: u64| {
+            std::fs::read(bundle.join(format!("{level}/{x}/{y}.terrain")))
+                .ok()
+                .map(|bytes| common::decode_tile(&bytes))
+        };
+        for range in layer["available"][level as usize].as_array().unwrap() {
+            let bound = |name: &str| range[name].as_u64().unwrap();
+            for x in bound("startX")..=bound("endX") {
+                for y in bound("startY")..=bound("endY") {
+                    let tile = read(x, y).unwrap();
+                    assert_eq!(tile.water_mask.as_deref(), Some(&[255][..]));
+                    let sides = [
+                        read(x + 1, y).map(|east| {
+                            (
+                                edge(&tile, &tile.u, 32767, &tile.v),
+                                edge(&east, &east.u, 0, &east.v),
+                            )
+                        }),
+                        read(x, y + 1).map(|north| {
+                            (
+                                edge(&tile, &tile.v, 32767, &tile.u),
+                                edge(&north, &north.v, 0, &north.u),
+                            )
+                        }),
+                    ];
+                    for (here, there) in sides.into_iter().flatten() {
+                        assert_eq!(here, there, "{level}/{x}/{y}");
+                        shared_edges += 1;
+                        let distinct: std::collections::HashSet<[u8; 2]> =
+                            here.into_iter().map(|(_, normal)| normal).collect();
+                        bent_edges += usize::from(distinct.len() > 5);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        shared_edges > 10 && bent_edges > 5,
+        "{shared_edges} shared edges, {bent_edges} over rough ground"
+    );
+}

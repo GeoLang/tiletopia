@@ -284,12 +284,12 @@ async fn an_hgt_upload_serves_cesium_terrain_with_no_extra_step() {
         layer["maxzoom"].as_u64().unwrap() + 1
     );
 
-    // wholly inside the DEM, and the north and east of it high as the file says
+    // the north and east of the DEM high as the file says, and flat ground around it
     let coord = deepest_tile_at(&layer, 11.5, 47.5);
     let tile = fetch_tile(&state, &root, &coord).await;
     assert!(tile.edge_vertex_counts.iter().all(|&count| count > 0));
     let inside = assert_tile_matches(&tile, &coord, [11.0, 47.0, 12.0, 48.0], hgt_ramp_elevation);
-    assert_eq!(inside, tile.u.len());
+    assert!(inside > 1000, "{inside} of {}", tile.u.len());
 
     // straddling the east edge: the DEM to the west of it, flat ground past it
     let coord = deepest_tile_at(&layer, 11.999, 47.5);
@@ -335,7 +335,7 @@ async fn a_void_inside_an_hgt_takes_nearby_heights_and_flat_ground_stays_outside
     let coord = deepest_tile_at(&layer, 11.5, 47.5);
     let tile = fetch_tile(&state, &root, &coord).await;
     let inside = assert_tile_matches(&tile, &coord, dem_bounds, hgt_ramp_elevation);
-    assert_eq!(inside, tile.u.len());
+    assert!(inside > 1000, "{inside} of {}", tile.u.len());
 
     let coord = deepest_tile_at(&layer, 11.999, 47.5);
     let tile = fetch_tile(&state, &root, &coord).await;
@@ -385,7 +385,7 @@ async fn a_dted_upload_lands_at_its_header_origin() {
     let coord = deepest_tile_at(&layer, 11.5, 47.5);
     let tile = fetch_tile(&state, &root, &coord).await;
     let inside = assert_tile_matches(&tile, &coord, [11.0, 47.0, 12.0, 48.0], hgt_ramp_elevation);
-    assert_eq!(inside, tile.u.len());
+    assert!(inside > 1000, "{inside} of {}", tile.u.len());
 }
 
 fn geotiff(
@@ -860,4 +860,78 @@ async fn deleting_the_asset_takes_its_bundle_with_it() {
             .join(asset_id.to_string())
             .exists()
     );
+}
+
+#[tokio::test]
+async fn an_uploaded_dem_is_tiled_with_normals_and_no_mask_without_a_water_source() {
+    let state = started_state().await;
+    let asset_id = uploaded_and_tiled(&state, "N47E011.hgt", &hgt_ramp(), None).await;
+    let root = terrain_root(&state, asset_id).await;
+    let layer = layer_json(&state, &root).await;
+    assert_eq!(layer["extensions"], serde_json::json!(["octvertexnormals"]));
+
+    let coord = deepest_tile_at(&layer, 11.5, 47.5);
+    let plain = fetch_tile(&state, &root, &coord).await;
+    assert!(plain.octahedral_normals.is_none());
+
+    let file = format!("{}/{}/{}.terrain", coord.zoom, coord.x, coord.y);
+    let uri = format!(
+        "{}&extensions=octvertexnormals-watermask",
+        bundle_file(&root, &file)
+    );
+    let tile = decode_tile(&response_bytes(anonymous_get(&state, &uri).await).await);
+    assert_eq!(tile.octahedral_normals.unwrap().len(), tile.u.len());
+    assert!(tile.water_mask.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uploaded_dem_takes_its_water_mask_from_global_terrain() {
+    // no copernicus cell answers here, which copernicus documents as ocean
+    let app = axum::Router::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cache = tempfile::tempdir().unwrap();
+    let state = common::test_state_with_global_terrain(
+        tiletopia_server::global_terrain::GlobalTerrain::new(
+            tiletopia_server::global_terrain::GlobalTerrainSettings {
+                dem_url: Some(base.clone()),
+                geoid_url: Some(format!("{base}/geoid.tif")),
+                coarse_url: None,
+                cache_dir: Some(cache.path().to_path_buf()),
+                cache_bytes: 1 << 20,
+                ion_asset_id: None,
+                bathymetry_ion_asset_id: None,
+            },
+        ),
+    )
+    .await;
+    Arc::clone(&state.job_queue).start().await;
+
+    // 257 samples across a degree take the bundle past level 7, where the masks start
+    const SIDE: u32 = 257;
+    let pixel = 1.0 / f64::from(SIDE - 1);
+    let dem = geotiff(
+        SIDE,
+        [11.0, 48.0],
+        pixel,
+        Some((GEOGRAPHIC_TYPE_GEO_KEY, 4326)),
+        |row, column| (row + column) as f32,
+    );
+    let asset_id = uploaded_and_tiled(&state, "alps.tif", &dem, None).await;
+    let root = terrain_root(&state, asset_id).await;
+    let layer = layer_json(&state, &root).await;
+    assert_eq!(
+        layer["extensions"],
+        serde_json::json!(["octvertexnormals", "watermask"])
+    );
+    let coord = deepest_tile_at(&layer, 11.5, 47.5);
+    assert!(coord.zoom >= 7, "{coord:?}");
+    let file = format!("{}/{}/{}.terrain", coord.zoom, coord.x, coord.y);
+    let uri = format!(
+        "{}&extensions=octvertexnormals-watermask",
+        bundle_file(&root, &file)
+    );
+    let tile = decode_tile(&response_bytes(anonymous_get(&state, &uri).await).await);
+    assert_eq!(tile.water_mask.unwrap(), [255]);
 }

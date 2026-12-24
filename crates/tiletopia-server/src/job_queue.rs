@@ -12,6 +12,7 @@ use crate::asset_failure::AssetFailure;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
+use crate::global_terrain::WaterMasks;
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobPlace, JobSchedule};
 use crate::photogrammetry::{
@@ -67,6 +68,7 @@ pub struct JobQueue {
     webhooks: Arc<WebhookQueue>,
     elevation_store: Arc<DemStore>,
     ids_check: Option<crate::ids_check::IdsCheckSidecar>,
+    water_masks: Option<WaterMasks>,
     #[cfg(test)]
     tiler_overlap_probe: Arc<tiler_overlap::Probe>,
 }
@@ -166,6 +168,7 @@ impl JobQueue {
         elevation_store: Arc<DemStore>,
         ids_check: Option<crate::ids_check::IdsCheckSidecar>,
         tiling_memory_bytes: u64,
+        water_masks: Option<WaterMasks>,
     ) -> Self {
         Self {
             db,
@@ -177,6 +180,7 @@ impl JobQueue {
             webhooks,
             elevation_store,
             ids_check,
+            water_masks,
             #[cfg(test)]
             tiler_overlap_probe: Arc::default(),
         }
@@ -501,6 +505,7 @@ impl JobQueue {
         let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, job.asset_id);
         let tiling_job = job_with_input_in_asset_dir(job, &asset_dir);
         let jar = self.external_tiler_jar.clone();
+        let water_masks = self.water_masks.clone();
         let cancellation = place.cancellation.clone();
         let progress = Arc::clone(progress);
         self.run_tiler(move || {
@@ -521,6 +526,7 @@ impl JobQueue {
                         bundle_dir: &bundle_dir,
                         external_tiler_jar: jar.as_deref(),
                         memory_bytes,
+                        water_masks: water_masks.as_ref(),
                         progress: TilingProgress::new(&report),
                     },
                 )
@@ -820,6 +826,7 @@ struct TilingRun<'a> {
     bundle_dir: &'a Path,
     external_tiler_jar: Option<&'a Path>,
     memory_bytes: u64,
+    water_masks: Option<&'a WaterMasks>,
     progress: TilingProgress<'a>,
 }
 
@@ -867,6 +874,7 @@ fn tile(
                     run.bundle_dir,
                     crs,
                     run.memory_bytes,
+                    run.water_masks,
                     &run.progress,
                 )?,
                 dems => terrain_mosaic::write_merged_dem_bundle(
@@ -875,6 +883,7 @@ fn tile(
                     run.bundle_dir,
                     crs,
                     run.memory_bytes,
+                    run.water_masks,
                     &run.progress,
                 )?,
             };
@@ -1946,6 +1955,7 @@ pub(crate) mod tests {
             bundle_dir,
             external_tiler_jar: None,
             memory_bytes: JOB_BUDGET_BYTES,
+            water_masks: None,
             progress: TilingProgress::unreported(),
         }
     }
@@ -2012,6 +2022,7 @@ pub(crate) mod tests {
             Arc::new(DemStore::new()),
             None,
             tiling_memory_bytes,
+            None,
         ));
         let jobs = [
             queue_with_point_cloud_job(&queue, dir.path()).await,

@@ -7,7 +7,8 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, Uri, header};
 use common::decode_tile;
 use terrano_core::{
-    CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat, write_cog,
+    BandedRaster, CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat,
+    write_cog_bands,
 };
 use tiletopia_core::spatial::geodetic_to_ecef;
 use tiletopia_server::global_terrain::{GlobalTerrain, GlobalTerrainSettings};
@@ -26,6 +27,28 @@ fn cell_path() -> String {
     format!("/{CELL}/{CELL}.tif")
 }
 
+fn water_body_mask_path() -> String {
+    format!("/{CELL}/AUXFILES/{}_WBM.tif", CELL.trim_end_matches("_DEM"))
+}
+
+// inside the longitudes of INSIDE_CELL
+const LAKE_WEST_SHORE: f64 = 7.1;
+
+fn water_body_mask() -> Vec<u8> {
+    let pixel = 1.0 / CELL_PIXELS as f64;
+    let half_pixel = pixel / 2.0;
+    let origin = (7.0 - half_pixel, 47.0 + half_pixel);
+    float_cog(CELL_PIXELS, CELL_PIXELS, origin, pixel, 0, |_, column| {
+        let longitude = 7.0 + column as f64 * pixel;
+        // copernicus water body masks have 2 for a lake
+        if longitude > LAKE_WEST_SHORE {
+            2.0
+        } else {
+            0.0
+        }
+    })
+}
+
 fn dem_height(latitude: f64, longitude: f64) -> f64 {
     500.0 + 1000.0 * (latitude - 46.0) + 300.0 * (longitude - 7.0)
 }
@@ -42,11 +65,33 @@ fn float_cog(
     overview_levels: u32,
     value_at: impl Fn(usize, usize) -> f64,
 ) -> Vec<u8> {
-    let data = (0..height)
-        .flat_map(|row| (0..width).map(move |column| (row, column)))
-        .map(|(row, column)| value_at(row, column))
+    banded_float_cog(
+        width,
+        height,
+        origin,
+        pixel,
+        overview_levels,
+        |row, column| [value_at(row, column)],
+    )
+}
+
+fn banded_float_cog<const BANDS: usize>(
+    width: usize,
+    height: usize,
+    origin: (f64, f64),
+    pixel: f64,
+    overview_levels: u32,
+    values_at: impl Fn(usize, usize) -> [f64; BANDS],
+) -> Vec<u8> {
+    let bands = (0..BANDS)
+        .map(|band| {
+            let data = (0..height * width)
+                .map(|at| values_at(at / width, at % width)[band])
+                .collect();
+            Raster::from_vec(width, height, data, pixel, f64::NAN).unwrap()
+        })
         .collect();
-    let raster = Raster::from_vec(width, height, data, pixel, f64::NAN).unwrap();
+    let raster = BandedRaster::new(bands).unwrap();
     let params = CogParams {
         tile_width: 128,
         tile_height: 128,
@@ -65,7 +110,7 @@ fn float_cog(
         mask: false,
     };
     let mut bytes = Vec::new();
-    write_cog(&raster, &params, &mut bytes).unwrap();
+    write_cog_bands(&raster, &params, &mut bytes).unwrap();
     bytes
 }
 
@@ -93,12 +138,14 @@ fn geoid_grid() -> Vec<u8> {
     geoid_samples((-180.5, 90.5))
 }
 
-fn coarse_dem(value_at: impl Fn(f64, f64) -> f64) -> Vec<u8> {
-    let pixel = 1.0;
-    float_cog(360, 181, (-180.5, 90.5), pixel, 0, |row, column| {
-        let latitude = 90.5 - (row as f64 + 0.5) * pixel;
-        let longitude = -180.5 + (column as f64 + 0.5) * pixel;
-        value_at(latitude, longitude)
+const SEA_FLOOR_BELOW_SURFACE: f64 = 4000.0;
+
+fn coarse_dem(surface_at: impl Fn(f64, f64) -> f64) -> Vec<u8> {
+    banded_float_cog(360, 181, (-180.5, 90.5), 1.0, 0, |row, column| {
+        let (latitude, longitude) = (90.0 - row as f64, -180.0 + column as f64);
+        let surface = surface_at(latitude, longitude);
+        let water_percent = if longitude < 0.0 { 100.0 } else { 0.0 };
+        [surface, surface - SEA_FLOOR_BELOW_SURFACE, water_percent]
     })
 }
 
@@ -202,6 +249,7 @@ impl Harness {
         let dem_cell_bytes = dem_cell.len();
         let mut files = HashMap::from([
             (cell_path(), dem_cell),
+            (water_body_mask_path(), water_body_mask()),
             ("/geoid.tif".to_string(), geoid_grid),
         ]);
         let coarse_is_set = coarse.is_some();
@@ -217,6 +265,7 @@ impl Harness {
             cache_dir: Some(cache.path().to_path_buf()),
             cache_bytes,
             ion_asset_id,
+            bathymetry_ion_asset_id: None,
         });
         Harness {
             state: common::test_state_with_global_terrain(global_terrain).await,
@@ -259,6 +308,27 @@ impl Harness {
             .await
             .unwrap();
         (status, body.to_vec())
+    }
+
+    async fn refusal(&self, coord: &TerrainTileCoord) -> String {
+        let (status, body) = self
+            .get(&format!(
+                "/api/v1/terrain/global/{}/{}/{}.terrain",
+                coord.zoom, coord.x, coord.y
+            ))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    async fn extended_tile(&self, layer: &str, coord: &TerrainTileCoord) -> common::DecodedTile {
+        let uri = format!(
+            "/api/v1/terrain/{layer}/{}/{}/{}.terrain?extensions=octvertexnormals-watermask",
+            coord.zoom, coord.x, coord.y
+        );
+        let (status, body) = self.get(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        decode_tile(&body)
     }
 
     async fn tile(&self, coord: &TerrainTileCoord) -> Vec<u8> {
@@ -462,7 +532,7 @@ async fn levels_below_seven_read_the_coarse_dem() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_gap_in_the_coarse_dem_is_sea_level_on_the_geoid() {
+async fn a_gap_in_the_coarse_dem_names_the_file() {
     let harness = Harness::open(
         dem_cell(),
         geoid_grid(),
@@ -472,8 +542,17 @@ async fn a_gap_in_the_coarse_dem_is_sea_level_on_the_geoid() {
     )
     .await;
     let coord = tile_containing(3, 7.5, 46.5);
-    let bytes = harness.tile(&coord).await;
-    assert_heights(&bytes, &coord, |latitude, _| geoid_undulation(latitude));
+    let refusal = harness.refusal(&coord).await;
+    assert!(refusal.contains("/coarse.tif"), "{refusal}");
+    assert!(refusal.contains("no value"), "{refusal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coarse_dem_with_one_band_names_the_command_that_builds_one() {
+    let one_band = float_cog(360, 181, (-180.5, 90.5), 1.0, 0, |_, _| 10.0);
+    let harness = Harness::open(dem_cell(), geoid_grid(), Some(one_band), 1 << 30, None).await;
+    let refusal = harness.refusal(&tile_containing(3, 7.5, 46.5)).await;
+    assert!(refusal.contains("tiletopia build-coarse-dem"), "{refusal}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -496,13 +575,13 @@ async fn a_coarse_dem_that_does_not_cover_the_globe_names_the_file() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coarse_dem_with_no_overviews_too_fine_for_a_tile_names_the_file() {
     let pixel = 0.125;
-    let fine = float_cog(
+    let fine = banded_float_cog(
         2880,
         1441,
         (-180.0 - pixel / 2.0, 90.0 + pixel / 2.0),
         pixel,
         0,
-        |_, _| 10.0,
+        |_, _| [10.0, 10.0, 0.0],
     );
     let harness = Harness::open(dem_cell(), geoid_grid(), Some(fine), 1 << 30, None).await;
     let (status, body) = harness.get("/api/v1/terrain/global/0/0/0.terrain").await;
@@ -576,6 +655,7 @@ async fn a_new_coarse_url_is_not_answered_from_tiles_cached_before_it() {
                 cache_dir: Some(cache.path().to_path_buf()),
                 cache_bytes: 1 << 30,
                 ion_asset_id: None,
+                bathymetry_ion_asset_id: None,
             }))
             .await;
         let response = router(state)
@@ -652,6 +732,7 @@ async fn an_unconfigured_layer_names_what_is_missing() {
         cache_dir: None,
         cache_bytes: 1 << 30,
         ion_asset_id: None,
+        bathymetry_ion_asset_id: None,
     });
     let message =
         layer_refusal(common::test_state_with_global_terrain(partly_configured).await).await;
@@ -751,6 +832,7 @@ async fn startup_refuses_an_ion_id_an_asset_already_holds() {
         cache_dir: None,
         cache_bytes: 1 << 30,
         ion_asset_id: Some(5),
+        bathymetry_ion_asset_id: None,
     });
     let refusal = tiletopia_server::ion_compat::reserve_ion_ids(
         &state.db,
@@ -786,6 +868,7 @@ async fn buildings_stand_on_the_lowest_terrain_under_their_corners() {
         cache_dir: Some(terrain_cache.path().to_path_buf()),
         cache_bytes: 1 << 30,
         ion_asset_id: None,
+        bathymetry_ion_asset_id: None,
     });
     let tiles = f64::from(1u32 << 15);
     let x = ((7.45 + 180.0) / 360.0 * tiles).floor();
@@ -876,4 +959,389 @@ async fn buildings_stand_on_the_lowest_terrain_under_their_corners() {
             .unwrap()
             .contains("global terrain")
     );
+}
+
+fn edge_normals(
+    tile: &common::DecodedTile,
+    along: impl Fn(&common::DecodedTile, usize) -> Option<u16>,
+) -> Vec<(u16, [u8; 2])> {
+    let normals = tile.octahedral_normals.as_ref().unwrap();
+    let mut edge: Vec<(u16, [u8; 2])> = (0..normals.len())
+        .filter_map(|vertex| Some((along(tile, vertex)?, normals[vertex])))
+        .collect();
+    edge.sort();
+    edge
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighbouring_tiles_have_the_same_normals_on_their_shared_edge() {
+    let rough = |latitude: f64, longitude: f64| {
+        ((latitude * 5.0).floor() * 7919.0 + (longitude * 3.0).floor() * 104729.0)
+            .rem_euclid(3000.0)
+    };
+    let harness = Harness::open(
+        dem_cell(),
+        geoid_grid(),
+        Some(coarse_dem(rough)),
+        1 << 30,
+        None,
+    )
+    .await;
+    let east_edge = |tile: &common::DecodedTile, vertex: usize| {
+        (f64::from(tile.u[vertex]) == QUANTIZED_MAX).then(|| tile.v[vertex])
+    };
+    let west_edge =
+        |tile: &common::DecodedTile, vertex: usize| (tile.u[vertex] == 0).then(|| tile.v[vertex]);
+    let last_column = TerrainTileCoord::grid_at_zoom(4).0 - 1;
+    // the third pair meets on the antimeridian and the last one inside the copernicus cell
+    for (zoom, west, east, y) in [
+        (4, 16, 17, 12),
+        (6, 66, 67, 48),
+        (4, last_column, 0, 12),
+        (10, 1064, 1065, 778),
+    ] {
+        let west_tile = harness
+            .extended_tile("global", &TerrainTileCoord { zoom, x: west, y })
+            .await;
+        let east_tile = harness
+            .extended_tile("global", &TerrainTileCoord { zoom, x: east, y })
+            .await;
+        let shared = edge_normals(&west_tile, east_edge);
+        assert_eq!(shared.len(), 65);
+        assert_eq!(shared, edge_normals(&east_tile, west_edge), "level {zoom}");
+        let distinct: std::collections::HashSet<_> = shared.iter().map(|(_, n)| n).collect();
+        assert!(zoom > 6 || distinct.len() > 5, "{distinct:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_the_extensions_its_accept_header_lists() {
+    let harness = Harness::new(1 << 30, None).await;
+    let (_, layer) = harness.get("/api/v1/terrain/global/layer.json").await;
+    let layer: serde_json::Value = serde_json::from_slice(&layer).unwrap();
+    assert_eq!(
+        layer["extensions"],
+        serde_json::json!(["octvertexnormals", "watermask"])
+    );
+
+    let uri = "/api/v1/terrain/global/10/1064/778.terrain";
+    for (accept, has_normals, has_mask) in [
+        ("*/*", false, false),
+        (
+            "application/vnd.quantized-mesh;extensions=octvertexnormals,*/*;q=0.01",
+            true,
+            false,
+        ),
+        (
+            "application/vnd.quantized-mesh;extensions=octvertexnormals-watermask,*/*;q=0.01",
+            true,
+            true,
+        ),
+    ] {
+        let response = router(Arc::clone(&harness.state))
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let varies_on_accept = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .any(|value| value == "accept");
+        assert!(varies_on_accept, "{:?}", response.headers());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let tile = decode_tile(&body);
+        assert_eq!(tile.octahedral_normals.is_some(), has_normals, "{accept}");
+        assert_eq!(tile.water_mask.is_some(), has_mask, "{accept}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_water_mask_follows_the_copernicus_water_bodies() {
+    let harness = Harness::new(1 << 30, None).await;
+    let mask = harness
+        .extended_tile("global", &INSIDE_CELL)
+        .await
+        .water_mask
+        .unwrap();
+    assert_eq!(mask.len(), 256 * 256);
+    let [west, _, east, _] = INSIDE_CELL.bounds();
+    let shore = ((LAKE_WEST_SHORE - west) / (east - west) * 256.0) as usize;
+    for row in [0, 100, 255] {
+        assert_eq!(mask[row * 256 + shore - 5], 0);
+        assert_eq!(mask[row * 256 + shore + 5], 255);
+    }
+
+    let ocean = harness
+        .extended_tile("global", &tile_containing(10, 10.1, 46.8))
+        .await;
+    assert_eq!(ocean.water_mask.unwrap(), [255]);
+    // without a coarse dem there is nothing to say where water is
+    let low = harness
+        .extended_tile("global", &tile_containing(3, 7.5, 46.5))
+        .await;
+    assert_eq!(low.water_mask, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_copernicus_has_not_released_reads_the_coarse_dem() {
+    let harness = Harness::open(
+        dem_cell(),
+        geoid_grid(),
+        Some(coarse_dem(|latitude, longitude| {
+            if latitude == 41.0 && longitude == 44.0 {
+                1000.0
+            } else {
+                0.0
+            }
+        })),
+        1 << 30,
+        None,
+    )
+    .await;
+    let coord = tile_containing(10, 44.5, 40.5);
+    let tile = harness.extended_tile("global", &coord).await;
+    assert_eq!(tile.water_mask.as_deref(), Some(&[0][..]));
+    // the cell has one coarse sample, which is its north west corner
+    assert_heights(&harness.tile(&coord).await, &coord, |latitude, _| {
+        1000.0 + geoid_undulation(latitude)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_with_heights_and_no_water_body_mask_names_the_missing_file() {
+    let (base, _) = serve_files(HashMap::from([
+        (cell_path(), dem_cell()),
+        ("/geoid.tif".to_string(), geoid_grid()),
+    ]))
+    .await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = common::test_state_with_global_terrain(GlobalTerrain::new(GlobalTerrainSettings {
+        dem_url: Some(base.clone()),
+        geoid_url: Some(format!("{base}/geoid.tif")),
+        coarse_url: None,
+        cache_dir: Some(cache.path().to_path_buf()),
+        cache_bytes: 1 << 30,
+        ion_asset_id: None,
+        bathymetry_ion_asset_id: None,
+    }))
+    .await;
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/terrain/global/10/1064/778.terrain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let message = String::from_utf8_lossy(&body);
+    assert!(message.contains("_WBM.tif answered 404"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bathymetry_serves_the_sea_floor_of_a_coarse_dem_on_disk() {
+    let (base, _) = serve_files(HashMap::from([
+        (cell_path(), dem_cell()),
+        ("/geoid.tif".to_string(), geoid_grid()),
+    ]))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let coarse = directory.path().join("coarse.tif");
+    std::fs::write(&coarse, coarse_dem(|_, _| 0.0)).unwrap();
+    let state = common::test_state_with_global_terrain(GlobalTerrain::new(GlobalTerrainSettings {
+        dem_url: Some(base.clone()),
+        geoid_url: Some(format!("{base}/geoid.tif")),
+        coarse_url: Some(format!("file://{}", coarse.display())),
+        cache_dir: Some(directory.path().join("cache")),
+        cache_bytes: 1 << 30,
+        ion_asset_id: None,
+        bathymetry_ion_asset_id: Some(2426648),
+    }))
+    .await;
+    let harness = Harness {
+        state,
+        requests: Arc::default(),
+        dem_cell_bytes: 0,
+        cache: directory,
+    };
+
+    let (status, body) = harness.get("/v1/assets/2426648/endpoint").await;
+    assert_eq!(status, StatusCode::OK);
+    let endpoint: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        endpoint["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/api/v1/terrain/bathymetry/")
+    );
+    let (status, body) = harness.get("/api/v1/terrain/bathymetry/layer.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let layer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(layer["extensions"], serde_json::json!(["octvertexnormals"]));
+    assert!(
+        layer["attribution"]
+            .as_str()
+            .unwrap()
+            .contains("ETOPO 2022")
+    );
+
+    let coord = tile_containing(8, -40.0, 30.0);
+    let floor = harness.extended_tile("bathymetry", &coord).await;
+    assert!(floor.octahedral_normals.is_some());
+    assert_eq!(floor.water_mask, None);
+    for [_, latitude, height] in floor.vertices(&coord) {
+        let want = geoid_undulation(latitude) - SEA_FLOOR_BELOW_SURFACE;
+        assert!((height - want).abs() < 0.1, "{height}, expected {want}");
+    }
+    // the same tile of the terrain layer is the sea surface
+    let surface = harness.extended_tile("global", &coord).await;
+    assert!(surface.min_height > 0.0, "{}", surface.min_height);
+
+    let (status, _) = harness
+        .get("/api/v1/terrain/bathymetry/9/0/0.terrain")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let without_coarse = Harness::new(1 << 30, None).await;
+    let (status, body) = without_coarse
+        .get("/api/v1/terrain/bathymetry/layer.json")
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let message = String::from_utf8_lossy(&body);
+    assert!(
+        message.contains("TILETOPIA_GLOBAL_TERRAIN_COARSE_URL"),
+        "{message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tile_wider_than_the_overviews_averages_the_ground_between_its_vertices() {
+    // columns alternate between 1000 metres and zero, so a vertex that takes one pixel is far from 500
+    let pixel = 1.0 / CELL_PIXELS as f64;
+    let origin = (7.0 - pixel / 2.0, 47.0 + pixel / 2.0);
+    let ridges = float_cog(CELL_PIXELS, CELL_PIXELS, origin, pixel, 0, |_, column| {
+        if column % 2 == 0 { 1000.0 } else { 0.0 }
+    });
+    let harness = Harness::serving(ridges, geoid_grid(), 1 << 30, None).await;
+    let coord = tile_containing(7, 7.5, 46.5);
+    let tile = harness.extended_tile("global", &coord).await;
+    let mut inside = 0;
+    for [longitude, latitude, height] in tile.vertices(&coord) {
+        if (7.01..7.99).contains(&longitude) && (46.01..46.99).contains(&latitude) {
+            inside += 1;
+            let above_geoid = height - geoid_undulation(latitude);
+            assert!((above_geoid - 500.0).abs() < 1.0, "{above_geoid}");
+        }
+    }
+    assert!(inside > 1000, "{inside}");
+}
+
+async fn serve_after_failures(
+    file: Vec<u8>,
+    failures: Vec<StatusCode>,
+) -> (String, Arc<Mutex<usize>>) {
+    let requests: Arc<Mutex<usize>> = Arc::default();
+    let counter = Arc::clone(&requests);
+    let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+        let (file, failures, counter) = (file.clone(), failures.clone(), Arc::clone(&counter));
+        async move {
+            let mut requests = counter.lock().unwrap();
+            *requests += 1;
+            if let Some(&failure) = failures.get(*requests - 1) {
+                return (failure, Vec::new());
+            }
+            let (first, last) = requested_range(&headers);
+            let last = last.min(file.len() as u64 - 1);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                file[first as usize..=last as usize].to_vec(),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}/geoid.tif"), requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_fails_in_passing_is_repeated_once() {
+    const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    const TOO_MANY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+    let (geoid_url, requests) = serve_after_failures(geoid_grid(), Vec::new()).await;
+    assert_eq!(geoid_only_status(geoid_url).await, StatusCode::OK);
+    let whole_file_requests = *requests.lock().unwrap();
+    for (failures, status, expected_requests) in [
+        (vec![UNAVAILABLE], StatusCode::OK, whole_file_requests + 1),
+        (vec![TOO_MANY], StatusCode::OK, whole_file_requests + 1),
+        (vec![UNAVAILABLE, UNAVAILABLE], UNAVAILABLE, 2),
+        (vec![StatusCode::FORBIDDEN], UNAVAILABLE, 1),
+        (vec![StatusCode::NOT_FOUND], UNAVAILABLE, 1),
+    ] {
+        let (geoid_url, requests) = serve_after_failures(geoid_grid(), failures.clone()).await;
+        assert_eq!(geoid_only_status(geoid_url).await, status, "{failures:?}");
+        assert_eq!(*requests.lock().unwrap(), expected_requests, "{failures:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_whose_connection_drops_is_repeated_once() {
+    let (geoid_url, _) = serve_after_failures(geoid_grid(), Vec::new()).await;
+    let upstream = geoid_url
+        .trim_start_matches("http://")
+        .trim_end_matches("/geoid.tif")
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (dropped, _) = listener.accept().await.unwrap();
+        drop(dropped);
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let status = geoid_only_status(format!("http://{address}/geoid.tif")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// a level 3 tile with no coarse dem reads the geoid and nothing else
+async fn geoid_only_status(geoid_url: String) -> StatusCode {
+    let cache = tempfile::tempdir().unwrap();
+    let state = common::test_state_with_global_terrain(GlobalTerrain::new(GlobalTerrainSettings {
+        dem_url: Some("http://127.0.0.1:9".to_string()),
+        geoid_url: Some(geoid_url),
+        coarse_url: None,
+        cache_dir: Some(cache.path().to_path_buf()),
+        cache_bytes: 1 << 30,
+        ion_asset_id: None,
+        bathymetry_ion_asset_id: None,
+    }))
+    .await;
+    router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/terrain/global/3/8/6.terrain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
 }

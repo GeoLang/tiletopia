@@ -5,12 +5,14 @@ use rayon::prelude::*;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::dem_wgs84::{DemSample, PlacedDem, sample_count};
-use tiletopia_terrain::global_dem::{TerrainTileCoord, sampled_terrain_tile};
+use tiletopia_terrain::global_dem::TerrainTileCoord;
+use tiletopia_terrain::vertex_normals::{terrain_tile_from_ring, vertices_and_ring};
 
 use crate::asset_failure::AssetFailure;
+use crate::global_terrain::WaterMasks;
 use crate::job_schedule::MEMORY_LIMIT_VAR;
 use crate::raster_files;
-use crate::terrain_api::{AvailableRange, terrain_grid_size};
+use crate::terrain_api::{AvailableRange, TERRAIN_GRID_SIZE};
 use crate::terrain_bundle::{
     DEM_PEAK_BYTES_PER_SAMPLE, UNCOVERED_GROUND_ELEVATION_METRES, WORLD_BOUNDS,
     bundle_write_failed, dem_upload_epsg, level_of_spacing, replace_bundle, sample_spacing_degrees,
@@ -101,6 +103,8 @@ impl MergedSample {
     }
 }
 
+const SAMPLES_OF_A_TILE: usize = (TERRAIN_GRID_SIZE as usize + 2).pow(2);
+
 type TileKey = (u32, u32, u32);
 
 fn tile_key(coord: &TerrainTileCoord) -> TileKey {
@@ -126,6 +130,29 @@ impl DemOutline {
             east + self.spacing,
             north + self.spacing,
         ]
+    }
+
+    // vertex normals take heights one vertex past the edge of a tile, over the antimeridian too
+    fn reached_tiles(&self, level: u32) -> Vec<TerrainTileCoord> {
+        let vertex_step = 180.0 / 2f64.powi(level as i32) / f64::from(TERRAIN_GRID_SIZE - 1);
+        let [west, south, east, north] = self.reached_bounds();
+        let mut tiles: Vec<TerrainTileCoord> = [-360.0, 0.0, 360.0]
+            .into_iter()
+            .flat_map(|turn| {
+                TerrainTileCoord::tiles_in_bounds(
+                    level,
+                    [
+                        west - vertex_step + turn,
+                        south - vertex_step,
+                        east + vertex_step + turn,
+                        north + vertex_step,
+                    ],
+                )
+            })
+            .collect();
+        tiles.sort_by_key(tile_key);
+        tiles.dedup_by_key(|coord| tile_key(coord));
+        tiles
     }
 }
 
@@ -159,7 +186,7 @@ impl TilePlan {
         }
         for (file, outline) in outlines.iter().enumerate() {
             for level in 0..=deepest_level {
-                for coord in TerrainTileCoord::tiles_in_bounds(level, outline.reached_bounds()) {
+                for coord in outline.reached_tiles(level) {
                     if let Some(files) = files_of_tile.get_mut(&tile_key(&coord)) {
                         *files = Some(FilesOfTile {
                             first: files.map_or(file, |files| files.first),
@@ -178,12 +205,11 @@ impl TilePlan {
     fn most_bytes_open(&self, file_count: usize) -> u64 {
         let mut opened = vec![0u64; file_count];
         let mut closed = vec![0u64; file_count];
-        for (&(level, _, _), files) in &self.files_of_tile {
+        let bytes = (SAMPLES_OF_A_TILE * std::mem::size_of::<MergedSample>()) as u64;
+        for files in self.files_of_tile.values() {
             let Some(files) = files.filter(|files| files.first != files.last) else {
                 continue;
             };
-            let bytes = u64::from(terrain_grid_size(level)).pow(2)
-                * std::mem::size_of::<MergedSample>() as u64;
             opened[files.first] += bytes;
             closed[files.last] += bytes;
         }
@@ -235,8 +261,8 @@ fn available_ranges(mut rows_and_columns: Vec<(u32, u32)>) -> Vec<AvailableRange
     ranges
 }
 
-// a border tile has 65 by 65 samples of 16 bytes for 64 along the border, doubled for the levels above, for tiles up to twice as dense as the DEM, and for the two borders of a row
-const OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE: f64 = 8_450.0;
+// a border tile has 67 by 67 samples of 16 bytes for 64 along the border, doubled for the levels above, for tiles up to twice as dense as the DEM, and for the two borders of a row
+const OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE: f64 = 8_978.0;
 
 pub(crate) fn merged_dem_bytes(paths: &[PathBuf]) -> Result<u64, IngestError> {
     let mut most_samples = 0;
@@ -365,16 +391,17 @@ fn add_file_to_tile(
     dem: &PlacedDem,
     spacing: f32,
 ) {
-    let grid_size = terrain_grid_size(coord.zoom);
-    let [west, south, east, north] = coord.bounds();
-    let column_step = (east - west) / f64::from(grid_size - 1);
-    let row_step = (north - south) / f64::from(grid_size - 1);
-    for (index, sample) in samples.iter_mut().enumerate() {
-        let column = index as u32 % grid_size;
-        let row = index as u32 / grid_size;
-        let longitude = west + f64::from(column) * column_step;
-        let latitude = south + f64::from(row) * row_step;
-        if let Some(found) = dem.sample(longitude, latitude) {
+    for (vertex, sample) in vertices_and_ring(coord, TERRAIN_GRID_SIZE)
+        .into_iter()
+        .zip(samples)
+    {
+        let Some([longitude, latitude]) = vertex else {
+            continue;
+        };
+        let found = dem
+            .sample(longitude, latitude)
+            .or_else(|| dem.sample(longitude - 360f64.copysign(longitude), latitude));
+        if let Some(found) = found {
             sample.add(&found, spacing);
         }
     }
@@ -384,23 +411,15 @@ fn write_merged_tile(
     dir: &Path,
     coord: &TerrainTileCoord,
     samples: &[MergedSample],
-) -> std::io::Result<()> {
-    let next_sample = std::cell::Cell::new(0);
-    // sampled_terrain_tile asks for its vertices west to east in rows from the south, the order of the samples
-    let mesh = sampled_terrain_tile(
-        coord,
-        terrain_grid_size(coord.zoom),
-        |_latitude, _longitude| {
-            let index = next_sample.replace(next_sample.get() + 1);
-            samples[index].elevation_metres()
-        },
-    );
-    write_bundle_tile(dir, &mesh, coord)
+    water_masks: Option<&WaterMasks>,
+) -> Result<(), AssetFailure> {
+    let elevations: Vec<f64> = samples.iter().map(MergedSample::elevation_metres).collect();
+    let mesh = terrain_tile_from_ring(coord, TERRAIN_GRID_SIZE, &elevations);
+    write_bundle_tile(dir, &mesh, coord, water_masks)
 }
 
-fn empty_tile(coord: &TerrainTileCoord) -> Vec<MergedSample> {
-    let grid_size = terrain_grid_size(coord.zoom) as usize;
-    vec![MergedSample::UNCOVERED; grid_size * grid_size]
+fn empty_tile() -> Vec<MergedSample> {
+    vec![MergedSample::UNCOVERED; SAMPLES_OF_A_TILE]
 }
 
 pub(crate) fn write_merged_dem_bundle(
@@ -409,6 +428,7 @@ pub(crate) fn write_merged_dem_bundle(
     bundle_dir: &Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
+    water_masks: Option<&WaterMasks>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let fallback_source_epsg = dem_upload_epsg(upload_crs)?;
@@ -437,8 +457,7 @@ pub(crate) fn write_merged_dem_bundle(
     for (&(zoom, x, y), files) in &plan.files_of_tile {
         if files.is_none() {
             let coord = TerrainTileCoord { zoom, x, y };
-            write_merged_tile(staging_dir, &coord, &empty_tile(&coord))
-                .map_err(bundle_write_failed)?;
+            write_merged_tile(staging_dir, &coord, &empty_tile(), water_masks)?;
         }
     }
 
@@ -449,7 +468,7 @@ pub(crate) fn write_merged_dem_bundle(
             .part(file as f64 / outlines.len() as f64..(file + 1) as f64 / outlines.len() as f64);
         let dem = PlacedDem::read(&outline.path, fallback_source_epsg, max_samples)?;
         let reached: Vec<(TerrainTileCoord, FilesOfTile)> = (0..=plan.deepest_level)
-            .flat_map(|level| TerrainTileCoord::tiles_in_bounds(level, outline.reached_bounds()))
+            .flat_map(|level| outline.reached_tiles(level))
             .filter_map(|coord| {
                 let files = plan.files_of_tile.get(&tile_key(&coord)).copied()??;
                 Some((coord, files))
@@ -468,18 +487,17 @@ pub(crate) fn write_merged_dem_bundle(
                 .into_par_iter()
                 .map(|(coord, is_last_file, mut samples)| {
                     if samples.is_empty() {
-                        samples = empty_tile(coord);
+                        samples = empty_tile();
                     }
                     add_file_to_tile(&mut samples, coord, &dem, outline.spacing as f32);
                     sampled_tiles.finish(1)?;
                     if !is_last_file {
                         return Ok(Some((tile_key(coord), samples)));
                     }
-                    write_merged_tile(staging_dir, coord, &samples)?;
+                    write_merged_tile(staging_dir, coord, &samples, water_masks)?;
                     Ok(None)
                 })
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(bundle_write_failed)?;
+                .collect::<Result<Vec<_>, AssetFailure>>()?;
             open_tiles.extend(still_open.into_iter().flatten());
         }
     }
@@ -500,7 +518,8 @@ pub(crate) fn write_merged_dem_bundle(
             ]
         },
     );
-    write_bundle_layer(staging_dir, bounds, plan.available()).map_err(bundle_write_failed)?;
+    write_bundle_layer(staging_dir, bounds, plan.available(), water_masks)
+        .map_err(bundle_write_failed)?;
     replace_bundle(staging_dir, bundle_dir)?;
     Ok(plan.files_of_tile.len() as u64)
 }

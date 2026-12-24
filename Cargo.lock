@@ -7543,6 +7543,7 @@ dependencies = [
  "reqwest",
  "serde",
  "thiserror 2.0.21",
+ "tiletopia-core",
  "tiletopia-ingest",
  "tokio",
  "tracing",

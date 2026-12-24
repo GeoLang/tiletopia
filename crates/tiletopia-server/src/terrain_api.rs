@@ -15,6 +15,8 @@ use std::sync::Arc;
 use tiletopia_terrain::global_dem::{TerrainTileCoord, generate_terrain_tile};
 
 use crate::AppState;
+use crate::horizon_occlusion::{NEVER_OCCLUDED, horizon_occlusion_point};
+use crate::quantized_mesh_extensions::append_vertex_normals;
 
 /// Deepest zoom the tile route serves, and the deepest level layer.json
 /// advertises as available.
@@ -35,6 +37,8 @@ pub struct TerrainLayerInfo {
     pub maxzoom: u32,
     pub bounds: [f64; 4],
     pub available: Vec<Vec<AvailableRange>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,7 +61,7 @@ pub fn terrain_routes() -> Router<Arc<AppState>> {
 }
 
 // browsers and the global terrain cache reuse old tiles until this changes
-pub(crate) const TERRAIN_TILE_VERSION: &str = "1.0.2";
+pub(crate) const TERRAIN_TILE_VERSION: &str = "1.1.1";
 
 /// Terrain layer metadata endpoint.
 async fn terrain_layer_info() -> impl IntoResponse {
@@ -75,6 +79,7 @@ async fn terrain_layer_info() -> impl IntoResponse {
         maxzoom: MAX_TERRAIN_ZOOM,
         bounds: [-180.0, -90.0, 180.0, 90.0],
         available: full_availability(MAX_TERRAIN_ZOOM),
+        extensions: Vec::new(),
     };
     axum::response::Json(info)
 }
@@ -115,7 +120,7 @@ async fn serve_terrain_tile(
         .tiles;
 
     // Generate terrain mesh (uses flat elevation if no DEM tiles found)
-    let mesh = generate_terrain_tile(&coord, &dem_tiles, terrain_grid_size(z));
+    let mesh = generate_terrain_tile(&coord, &dem_tiles, TERRAIN_GRID_SIZE);
 
     // Encode as quantized mesh
     let qm_bytes = encode_quantized_mesh(&mesh, &coord);
@@ -133,14 +138,8 @@ async fn serve_terrain_tile(
     Ok((headers, qm_bytes))
 }
 
-pub(crate) fn terrain_grid_size(zoom: u32) -> u32 {
-    match zoom {
-        0..=4 => 16,
-        5..=8 => 32,
-        9..=12 => 64,
-        _ => 65, // CesiumJS standard: 65×65 per terrain tile
-    }
-}
+// cesium estimates the error of every level from 65 samples a side
+pub(crate) const TERRAIN_GRID_SIZE: u32 = 65;
 
 /// Parse a tile coordinate from the path, where Cesium sends y as `{y}.terrain`.
 fn parse_tile_coord(z: u32, x: u32, y: &str) -> Option<TerrainTileCoord> {
@@ -189,7 +188,11 @@ pub(crate) fn encode_quantized_mesh(
 
     // Cesium decodes indices with a high-water mark, which only works when
     // vertices are numbered in order of first use.
-    let (positions, flat_indices) = reorder_by_first_use(mesh);
+    let (source_vertices, flat_indices) = reorder_by_first_use(mesh);
+    let positions: Vec<[f64; 3]> = source_vertices
+        .iter()
+        .map(|&vertex| mesh.vertices[vertex as usize])
+        .collect();
 
     // --- Header (88 bytes) ---
     // Center of tile in ECEF (approximate)
@@ -216,10 +219,14 @@ pub(crate) fn encode_quantized_mesh(
     buf.extend_from_slice(&cz.to_le_bytes()); // BoundingSphereCenterZ
     buf.extend_from_slice(&radius.to_le_bytes()); // BoundingSphereRadius
 
-    // Horizon occlusion point (same as center for simplicity)
-    buf.extend_from_slice(&cx.to_le_bytes()); // HorizonOcclusionPointX
-    buf.extend_from_slice(&cy.to_le_bytes()); // HorizonOcclusionPointY
-    buf.extend_from_slice(&cz.to_le_bytes()); // HorizonOcclusionPointZ
+    let vertices = positions.iter().map(|&[longitude, latitude, height]| {
+        let (x, y, z) = geodetic_to_ecef(latitude, longitude, height);
+        [x, y, z]
+    });
+    let occlusion_point = horizon_occlusion_point([cx, cy, cz], vertices).unwrap_or(NEVER_OCCLUDED);
+    for part in occlusion_point {
+        buf.extend_from_slice(&part.to_le_bytes());
+    }
 
     // --- Vertex Data ---
     buf.extend_from_slice(&(positions.len() as u32).to_le_bytes());
@@ -272,31 +279,37 @@ pub(crate) fn encode_quantized_mesh(
         }
     }
 
+    if let Some(normals) = &mesh.earth_centred_normals {
+        let reordered: Vec<[f64; 3]> = source_vertices
+            .iter()
+            .map(|&vertex| normals[vertex as usize])
+            .collect();
+        append_vertex_normals(&mut buf, &reordered);
+    }
+
     buf
 }
 
 /// Renumber the mesh's vertices in order of first use by its triangle list,
-/// returning the reordered positions and the flat index list.
+/// returning the old number of each vertex and the flat index list.
 ///
 /// High-water-mark encoding can only express an index that has been seen
 /// before or is exactly the next unused one, so any other numbering decodes to
 /// garbage. Vertices no triangle references are dropped.
-fn reorder_by_first_use(
-    mesh: &tiletopia_terrain::global_dem::TerrainMesh,
-) -> (Vec<[f64; 3]>, Vec<u32>) {
+fn reorder_by_first_use(mesh: &tiletopia_terrain::global_dem::TerrainMesh) -> (Vec<u32>, Vec<u32>) {
     let mut new_of_old = vec![u32::MAX; mesh.vertices.len()];
-    let mut positions = Vec::with_capacity(mesh.vertices.len());
+    let mut source_vertices = Vec::with_capacity(mesh.vertices.len());
     let mut flat = Vec::with_capacity(mesh.indices.len() * 3);
 
     for old in mesh.indices.iter().flatten().copied() {
         let slot = &mut new_of_old[old as usize];
         if *slot == u32::MAX {
-            *slot = positions.len() as u32;
-            positions.push(mesh.vertices[old as usize]);
+            *slot = source_vertices.len() as u32;
+            source_vertices.push(old);
         }
         flat.push(*slot);
     }
-    (positions, flat)
+    (source_vertices, flat)
 }
 
 /// Vertices lying on one tile edge, sorted along the edge as the quantized-mesh
@@ -459,6 +472,7 @@ mod tests {
                 [10.0, 45.5, 150.0],
             ],
             indices: vec![[0, 1, 2]],
+            earth_centred_normals: None,
             bounds: [10.0, 45.0, 11.0, 46.0],
             zoom: 5,
         };
@@ -561,7 +575,11 @@ mod tests {
         assert!(decoded.indices.iter().all(|&i| (i as usize) < vertex_count));
 
         // decoded triangles must address the same positions the mesh had
-        let (positions, _) = reorder_by_first_use(&mesh);
+        let (source_vertices, _) = reorder_by_first_use(&mesh);
+        let positions: Vec<[f64; 3]> = source_vertices
+            .iter()
+            .map(|&vertex| mesh.vertices[vertex as usize])
+            .collect();
         for (triangle, decoded) in mesh.indices.iter().zip(decoded.indices.chunks(3)) {
             for (&old, &new) in triangle.iter().zip(decoded) {
                 assert_eq!(positions[new as usize], mesh.vertices[old as usize]);

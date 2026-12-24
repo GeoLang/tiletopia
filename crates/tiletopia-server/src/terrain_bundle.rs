@@ -1,6 +1,6 @@
 use axum::{
     Extension, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Json},
     routing::get,
@@ -9,14 +9,20 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tiletopia_core::tiling_progress::TilingProgress;
-use tiletopia_terrain::global_dem::{TerrainMesh, TerrainTileCoord, sampled_terrain_tile};
+use tiletopia_terrain::global_dem::{TerrainMesh, TerrainTileCoord};
+use tiletopia_terrain::vertex_normals::terrain_tile_with_normals;
+use tower_http::compression::CompressionLayer;
 use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::LinkKey;
+use crate::global_terrain::WaterMasks;
+use crate::quantized_mesh_extensions::{
+    ExtensionQuery, RequestedExtensions, VERTEX_NORMALS, WATER_MASK,
+};
 use crate::terrain_api::{
-    AvailableRange, TERRAIN_TILE_VERSION, TerrainLayerInfo, encode_quantized_mesh,
-    terrain_grid_size,
+    AvailableRange, TERRAIN_GRID_SIZE, TERRAIN_TILE_VERSION, TerrainLayerInfo,
+    encode_quantized_mesh,
 };
 use crate::{AppState, http_cache::CachePolicy, may_view_asset, users};
 
@@ -60,7 +66,7 @@ pub fn terrain_bundle_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/terrain/bundles/{bundle}/{z}/{x}/{y}",
-            get(bundle_tile),
+            get(bundle_tile).layer(CompressionLayer::new()),
         )
     // /api/v1/terrain/{z}/{x}/{y} also matches three segments, but axum
     // prefers the literal "bundles" over its {z}, the same way the terrain-rgb
@@ -170,6 +176,8 @@ async fn bundle_tile(
     State(state): State<Arc<AppState>>,
     link_key: Option<Extension<LinkKey>>,
     Path((bundle, z, x, y)): Path<(String, u32, u32, String)>,
+    Query(query): Query<ExtensionQuery>,
+    request_headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     let dir = bundle_dir(&state, &bundle)?;
     let y: u32 = y
@@ -195,8 +203,11 @@ async fn bundle_tile(
     // written rather than decompressed on every read
     if bytes.starts_with(&GZIP_MAGIC) {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        return Ok((headers, bytes));
     }
-    Ok((headers, bytes))
+    headers.insert(header::VARY, HeaderValue::from_static("accept"));
+    let requested = RequestedExtensions::new(&request_headers, &query);
+    Ok((headers, requested.drop_others(bytes)))
 }
 
 fn tile_path(bundle_dir: &std::path::Path, z: u32, x: u32, y: u32) -> std::path::PathBuf {
@@ -352,6 +363,7 @@ pub(crate) fn write_dem_bundle(
     bundle_dir: &std::path::Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
+    water_masks: Option<&WaterMasks>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let dem = tiletopia_ingest::dem_wgs84::read_dem_wgs84(
@@ -360,8 +372,7 @@ pub(crate) fn write_dem_bundle(
         max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE,
     )?;
     progress.reach(0.2)?;
-    let tiles = write_tile_tree(&dem, staging_dir, &progress.part(0.2..1.0))
-        .map_err(bundle_write_failed)?;
+    let tiles = write_tile_tree(&dem, staging_dir, water_masks, &progress.part(0.2..1.0))?;
     replace_bundle(staging_dir, bundle_dir)?;
     Ok(tiles)
 }
@@ -399,19 +410,34 @@ pub(crate) fn write_bundle_tile(
     dir: &std::path::Path,
     mesh: &TerrainMesh,
     coord: &TerrainTileCoord,
-) -> std::io::Result<()> {
+    water_masks: Option<&WaterMasks>,
+) -> Result<(), AssetFailure> {
+    let mut tile = encode_quantized_mesh(mesh, coord);
+    if let Some(water_masks) = water_masks {
+        let mask = water_masks.of_tile(coord).map_err(|(_, reason)| {
+            AssetFailure::Server(format!("the water mask could not be built: {reason}"))
+        })?;
+        if let Some(mask) = mask {
+            mask.append_to(&mut tile);
+        }
+    }
     let path = tile_path(dir, coord.zoom, coord.x, coord.y);
     if let Some(column) = path.parent() {
-        std::fs::create_dir_all(column)?;
+        std::fs::create_dir_all(column).map_err(bundle_write_failed)?;
     }
-    std::fs::write(path, encode_quantized_mesh(mesh, coord))
+    std::fs::write(path, tile).map_err(bundle_write_failed)
 }
 
 pub(crate) fn write_bundle_layer(
     dir: &std::path::Path,
     bounds: [f64; 4],
     available: Vec<Vec<AvailableRange>>,
+    water_masks: Option<&WaterMasks>,
 ) -> std::io::Result<()> {
+    let mut extensions = vec![VERTEX_NORMALS];
+    if water_masks.is_some() {
+        extensions.push(WATER_MASK);
+    }
     let layer = TerrainLayerInfo {
         tilejson: "2.1.0",
         name: "TileTopia uploaded DEM",
@@ -425,6 +451,7 @@ pub(crate) fn write_bundle_layer(
         maxzoom: available.len() as u32 - 1,
         bounds,
         available,
+        extensions,
     };
     std::fs::write(dir.join(LAYER_JSON), serde_json::to_vec(&layer)?)
 }
@@ -434,12 +461,13 @@ pub(crate) const UNCOVERED_GROUND_ELEVATION_METRES: f64 = 0.0;
 fn write_tile_tree(
     dem: &tiletopia_ingest::Heightmap,
     dir: &std::path::Path,
+    water_masks: Option<&WaterMasks>,
     progress: &TilingProgress<'_>,
-) -> std::io::Result<u64> {
+) -> Result<u64, AssetFailure> {
     if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+        std::fs::remove_dir_all(dir).map_err(bundle_write_failed)?;
     }
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir).map_err(bundle_write_failed)?;
 
     let levels: Vec<Vec<TerrainTileCoord>> = (0..=deepest_level(dem))
         .map(|level| {
@@ -452,15 +480,15 @@ fn write_tile_tree(
     let written_tiles = progress.steps(tiles);
     let mut available = Vec::new();
     for coords in &levels {
-        let level = coords[0].zoom;
-        let grid_size = terrain_grid_size(level);
         for coord in coords {
             // read_dem_wgs84 fills voids near valid samples, so None is ground with no sample
-            let mesh = sampled_terrain_tile(coord, grid_size, |lat, lon| {
+            let mesh = terrain_tile_with_normals(coord, TERRAIN_GRID_SIZE, |lat, lon| {
                 dem.elevation_at(lon, lat)
+                    // normals on the antimeridian take heights from both sides of it
+                    .or_else(|| dem.elevation_at(lon - 360f64.copysign(lon), lat))
                     .unwrap_or(UNCOVERED_GROUND_ELEVATION_METRES)
             });
-            write_bundle_tile(dir, &mesh, coord)?;
+            write_bundle_tile(dir, &mesh, coord, water_masks)?;
             written_tiles.finish(1)?;
         }
         let (first, last) = (&coords[0], &coords[coords.len() - 1]);
@@ -472,7 +500,7 @@ fn write_tile_tree(
         }]);
     }
 
-    write_bundle_layer(dir, dem.bounds, available)?;
+    write_bundle_layer(dir, dem.bounds, available, water_masks).map_err(bundle_write_failed)?;
     Ok(tiles as u64)
 }
 
@@ -489,7 +517,7 @@ pub(crate) fn level_of_spacing(dem_spacing: f64) -> u32 {
     (0..MAX_BUNDLE_LEVEL)
         .find(|&level| {
             let tile_span = 180.0 / 2f64.powi(level as i32);
-            tile_span / (terrain_grid_size(level) - 1) as f64 <= dem_spacing
+            tile_span / (TERRAIN_GRID_SIZE - 1) as f64 <= dem_spacing
         })
         .unwrap_or(MAX_BUNDLE_LEVEL)
 }

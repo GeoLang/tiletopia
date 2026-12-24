@@ -1041,6 +1041,7 @@ async fn state_with_global_terrain() -> Arc<AppState> {
         cache_dir: Some(std::env::temp_dir().join(format!("asset_access_{}", Uuid::new_v4()))),
         cache_bytes: 1 << 20,
         ion_asset_id: Some(GLOBAL_TERRAIN_ION_ID),
+        bathymetry_ion_asset_id: None,
     }))
     .await
 }
@@ -1106,6 +1107,7 @@ async fn startup_refuses_a_terrain_id_that_world_imagery_needs() {
         cache_dir: None,
         cache_bytes: 1 << 20,
         ion_asset_id: Some(3),
+        bathymetry_ion_asset_id: None,
     });
 
     let refusal = reserve_ion_ids(
