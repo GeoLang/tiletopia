@@ -959,12 +959,15 @@ const GRID_NORTH_PROBE_CRS_UNITS: f64 = 1000.0;
 fn map_conversion_crs(
     georef: &GeoReference,
     details: &GeoReferenceDetails,
+    upload_crs: Option<&CrsDef>,
 ) -> Result<CrsDef, IngestError> {
     let crs_name = georef.crs_name.as_deref();
-    let crs = match (crs_name.and_then(parse_epsg_code), &details.well_known_text) {
-        (Some(epsg), _) => CrsDef::Epsg(epsg),
-        (None, Some(well_known_text)) => CrsDef::Wkt(well_known_text.clone()),
-        (None, None) => {
+    let epsg_in_file = crs_name.and_then(parse_epsg_code);
+    let crs = match (upload_crs, epsg_in_file, &details.well_known_text) {
+        (Some(upload_crs), _, _) => upload_crs.clone(),
+        (None, Some(epsg), _) => CrsDef::Epsg(epsg),
+        (None, None, Some(well_known_text)) => CrsDef::Wkt(well_known_text.clone()),
+        (None, None, None) => {
             return Err(IngestError::ParseError(format!(
                 "the IFC's map conversion targets the CRS {}, which has no EPSG code or WKT",
                 crs_name.unwrap_or("with no name")
@@ -1044,7 +1047,10 @@ fn placement_at(georef: &GeoReference, position: &MapPosition) -> SitePlacement 
     }
 }
 
-pub fn site_placement(source: &[u8]) -> Result<Option<SitePlacement>, IngestError> {
+pub fn site_placement(
+    source: &[u8],
+    upload_crs: Option<&CrsDef>,
+) -> Result<Option<SitePlacement>, IngestError> {
     let declared = read_declared_georeference(source)?;
     let site_position = |x_axis_from_east_radians: f64| {
         declared.site.as_ref().map(|site| SitePlacement {
@@ -1056,9 +1062,15 @@ pub fn site_placement(source: &[u8]) -> Result<Option<SitePlacement>, IngestErro
     };
 
     let Some((georef, details)) = &declared.map_conversion else {
+        if upload_crs.is_some() {
+            return Err(IngestError::ParseError(
+                "the IFC has no IfcMapConversion, so it has no coordinates in a CRS and the upload's CRS cannot place it: upload it with longitude and latitude"
+                    .to_string(),
+            ));
+        }
         return Ok(site_position(declared.true_north_from_y_axis_radians));
     };
-    let crs = match map_conversion_crs(georef, details) {
+    let crs = match map_conversion_crs(georef, details, upload_crs) {
         Ok(crs) => crs,
         Err(reason) => {
             return match site_position(georef.rotation()) {
@@ -1079,7 +1091,7 @@ pub fn x_axis_from_east_radians(source: &[u8]) -> Result<f64, IngestError> {
     let Some((georef, details)) = &declared.map_conversion else {
         return Ok(declared.true_north_from_y_axis_radians);
     };
-    let position = map_conversion_crs(georef, details)
+    let position = map_conversion_crs(georef, details, None)
         .and_then(|crs| map_position(georef, crs, declared.length_unit_metres));
     match position {
         Ok(position) => Ok(georef.rotation() - position.grid_north_from_true_north_radians),
@@ -1108,13 +1120,14 @@ pub struct MapConversionPlacement {
 
 pub fn map_conversion_placement(
     source: &[u8],
+    upload_crs: Option<&CrsDef>,
 ) -> Result<Option<MapConversionPlacement>, IngestError> {
     let declared = read_declared_georeference(source)?;
     let Some((georef, details)) = &declared.map_conversion else {
         return Ok(None);
     };
     // site_placement places a model by its IfcSite when its map CRS has no code or WKT
-    let Ok(crs) = map_conversion_crs(georef, details) else {
+    let Ok(crs) = map_conversion_crs(georef, details, upload_crs) else {
         return Ok(None);
     };
     let position = map_position(georef, crs.clone(), declared.length_unit_metres)?;
@@ -1414,7 +1427,7 @@ ENDSEC;
 END-ISO-10303-21;
 ";
 
-        let placement = site_placement(ifc_content.as_bytes())
+        let placement = site_placement(ifc_content.as_bytes(), None)
             .unwrap()
             .expect("a site placement");
         assert!((placement.latitude - 51.5).abs() < 1e-6, "{placement:?}");
@@ -1442,7 +1455,7 @@ ENDSEC;
 END-ISO-10303-21;
 ";
 
-        assert_eq!(site_placement(ifc_content.as_bytes()).unwrap(), None);
+        assert_eq!(site_placement(ifc_content.as_bytes(), None).unwrap(), None);
     }
 
     #[test]
@@ -1968,7 +1981,9 @@ END-ISO-10303-21;
              #2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),12500.,$,$);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a site placement");
+        let placement = site_placement(&source, None)
+            .unwrap()
+            .expect("a site placement");
 
         assert!(
             (placement.elevation - 12.5).abs() < HEIGHT_TOLERANCE_METRES,
@@ -1989,7 +2004,9 @@ END-ISO-10303-21;
              #2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),$,$,$);\n",
         );
 
-        let placement = site_placement(&source).unwrap().expect("a site placement");
+        let placement = site_placement(&source, None)
+            .unwrap()
+            .expect("a site placement");
 
         assert!(
             (placement.x_axis_from_east_radians - std::f64::consts::FRAC_PI_2).abs()
@@ -2017,7 +2034,9 @@ END-ISO-10303-21;
         );
         let thirty_degrees = std::f64::consts::FRAC_PI_6;
 
-        let placement = site_placement(&source).unwrap().expect("a site placement");
+        let placement = site_placement(&source, None)
+            .unwrap()
+            .expect("a site placement");
 
         assert!(
             (placement.x_axis_from_east_radians - thirty_degrees).abs() < ANGLE_TOLERANCE_RADIANS,
@@ -2041,7 +2060,7 @@ END-ISO-10303-21;
             "{PROJECT_IN_METRES}{MAP_CONVERSION_TURNED_A_QUARTER}"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2066,7 +2085,7 @@ END-ISO-10303-21;
              #2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),$,$,$);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(placement.latitude.abs() < DEGREE_TOLERANCE, "{placement:?}");
     }
@@ -2079,7 +2098,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,600000.,5000000.,0.,1.,0.,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         // UTM convergence there is about 0.9 degrees, and it turns the model clockwise
         assert!(
@@ -2097,7 +2116,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,500000000.,0.,100000.,1.,0.,0.001);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2118,7 +2137,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,500000.,0.,100.,1.,0.,0.001);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2145,7 +2164,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,1640419.9475,0.,328.0839895,1.,0.,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2168,7 +2187,7 @@ END-ISO-10303-21;
              #63=IFCWELLKNOWNTEXT('{UTM_32N_IN_FEET_WKT}',#60);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2194,7 +2213,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,1268515.15,489532.10,100.,1.,0.,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude + 77.154).abs() < DEGREE_TOLERANCE,
@@ -2219,8 +2238,8 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,155000.,463000.,10.,1.,0.,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
-        let one_metre_up = map_conversion_placement(&source)
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
+        let one_metre_up = map_conversion_placement(&source, None)
             .unwrap()
             .expect("a map conversion placement")
             .east_north_up_of([0.0, 0.0, 1.0])
@@ -2258,7 +2277,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,1268515.15,489532.10,100.,1.,0.,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         // one international foot is 0.999998 US survey feet
         // echo 1268512.6129697 489531.1209358 99.9998 | PROJ_DATA=<proj.db and proj.ini> PROJ_NETWORK=OFF cs2cs -d 12 EPSG:8747 EPSG:4979
@@ -2283,7 +2302,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSION(#10,#60,1000.,2000.,0.,0.,1.,1.);\n"
         ));
 
-        let error = site_placement(&source).unwrap_err().to_string();
+        let error = site_placement(&source, None).unwrap_err().to_string();
 
         assert!(error.contains("EPSG:99999"), "{error}");
         assert!(error.contains("longitude and latitude"), "{error}");
@@ -2320,7 +2339,7 @@ END-ISO-10303-21;
 
         assert_extents(&meshes[0], [1.2192, 0.09144, 0.762]);
         assert!((volume(&meshes[0]) - 3.0 * 0.3048f64.powi(3)).abs() < 1e-3);
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
             "{placement:?}"
@@ -2408,7 +2427,7 @@ END-ISO-10303-21;
              #61=IFCMAPCONVERSIONSCALED(#10,#60,500000.,0.,0.,1.,0.,$,0.9996,0.9996,1.);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!(
             (placement.longitude - 9.0).abs() < DEGREE_TOLERANCE,
@@ -2472,7 +2491,7 @@ END-ISO-10303-21;
             "A[".repeat(1000)
         ));
 
-        let error = site_placement(&source).unwrap_err().to_string();
+        let error = site_placement(&source, None).unwrap_err().to_string();
 
         assert!(error.contains("nesting"), "{error}");
         let rotation = x_axis_from_east_radians(&source).unwrap();
@@ -2490,7 +2509,7 @@ END-ISO-10303-21;
             "{PROJECT_IN_METRES}{CONVERSION_TO_A_CRS_WITH_NO_CODE}"
         ));
 
-        let error = site_placement(&source).unwrap_err().to_string();
+        let error = site_placement(&source, None).unwrap_err().to_string();
 
         assert!(error.contains("LocalGrid"), "{error}");
     }
@@ -2502,7 +2521,7 @@ END-ISO-10303-21;
              #2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),$,$,$);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!((placement.latitude - 51.5).abs() < 1e-6, "{placement:?}");
         assert!(
@@ -2521,7 +2540,7 @@ END-ISO-10303-21;
              #2=IFCSITE('0Site00000000000000000',$,'Site',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,40),$,$,$);\n"
         ));
 
-        let placement = site_placement(&source).unwrap().expect("a placement");
+        let placement = site_placement(&source, None).unwrap().expect("a placement");
 
         assert!((placement.latitude - 51.5).abs() < 1e-6, "{placement:?}");
     }

@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer};
+use tiletopia_core::spatial::GeodeticPosition;
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
 pub const WGS84_GEOGRAPHIC_3D_EPSG: u32 = 4979;
@@ -25,6 +26,8 @@ pub enum DetectedCrs {
     /// Any other EPSG code
     Epsg(u32),
     WellKnownText(String),
+    ProjString(String),
+    EastNorthUp(GeodeticPosition),
     /// Could not determine CRS
     Unknown,
 }
@@ -42,14 +45,27 @@ impl DetectedCrs {
                 }
             }
             Self::Epsg(code) => Some(*code),
-            Self::WellKnownText(_) | Self::Unknown => None,
+            Self::WellKnownText(_) | Self::ProjString(_) | Self::EastNorthUp(_) | Self::Unknown => {
+                None
+            }
         }
     }
 
     pub fn definition(&self) -> Option<CrsDef> {
         match self {
             Self::WellKnownText(text) => Some(CrsDef::Wkt(text.clone())),
+            Self::ProjString(text) => Some(CrsDef::Proj(text.clone())),
             _ => self.to_epsg().map(CrsDef::Epsg),
+        }
+    }
+}
+
+impl From<CrsDef> for DetectedCrs {
+    fn from(definition: CrsDef) -> Self {
+        match definition {
+            CrsDef::Epsg(code) => classify_epsg(code),
+            CrsDef::Proj(text) => Self::ProjString(text),
+            CrsDef::Wkt(text) => Self::WellKnownText(text),
         }
     }
 }
@@ -63,6 +79,96 @@ pub fn parse_epsg_code(text: &str) -> Option<u32> {
         _ => text,
     };
     code.parse().ok()
+}
+
+pub fn parse_crs_definition(text: &str) -> Result<CrsDef, String> {
+    const MOST_NAMED_CHARACTERS: usize = 80;
+    let text = text.trim();
+    let named = || {
+        let start: String = text.chars().take(MOST_NAMED_CHARACTERS).collect();
+        if start.len() < text.len() {
+            format!("{start}...")
+        } else {
+            start
+        }
+    };
+    let epsg_codes = text.get(..EPSG_PREFIX.len()).map_or(text, |prefix| {
+        if prefix.eq_ignore_ascii_case(EPSG_PREFIX) {
+            &text[EPSG_PREFIX.len()..]
+        } else {
+            text
+        }
+    });
+    let has_horizontal_and_vertical_code =
+        epsg_codes
+            .split_once('+')
+            .is_some_and(|(horizontal, vertical)| {
+                horizontal.parse::<u32>().is_ok() && vertical.parse::<u32>().is_ok()
+            });
+    let crs = if let Some(code) = parse_epsg_code(text) {
+        CrsDef::Epsg(code)
+    } else if has_horizontal_and_vertical_code {
+        // projicio takes EPSG:horizontal+vertical as a definition
+        CrsDef::Proj(format!("{EPSG_PREFIX}{epsg_codes}"))
+    } else if text.starts_with('+') {
+        CrsDef::Proj(text.to_string())
+    } else if text.contains('[') {
+        CrsDef::Wkt(text.to_string())
+    } else {
+        return Err(format!(
+            "{}: expected an EPSG code such as EPSG:32632, WKT, or a PROJ string that starts with +",
+            named()
+        ));
+    };
+    Transformer::new(crs.clone(), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
+        .route()
+        .map_err(|error| format!("{} cannot be converted to WGS 84: {error}", named()))?;
+    Ok(crs)
+}
+
+pub struct SrsNameCrs {
+    pub crs: CrsDef,
+    pub latitude_comes_first: bool,
+}
+
+pub fn crs_of_srs_name(srs_name: &str) -> Result<SrsNameCrs, String> {
+    // AdV, the German surveying authorities, names its zones with no EPSG code
+    const ADV_ZONES: [(&str, u32); 3] = [
+        ("ETRS89_UTM31", 25831),
+        ("ETRS89_UTM32", 25832),
+        ("ETRS89_UTM33", 25833),
+    ];
+    let srs_name = srs_name.trim();
+    let is_short_name = parse_epsg_code(srs_name);
+    // compound URNs list the horizontal CRS first, then the vertical one after a comma
+    let horizontal = srs_name
+        .split(',')
+        .find(|part| part.contains("EPSG") || part.contains("epsg"));
+    let from_epsg = horizontal.and_then(|name| {
+        let after = &name[name.to_ascii_lowercase().find("epsg")? + "epsg".len()..];
+        after
+            .rsplit([':', '/', '#'])
+            .find_map(|part| part.parse().ok())
+    });
+    let from_adv = ADV_ZONES
+        .iter()
+        .find(|(zone, _)| srs_name.contains(zone))
+        .map(|(_, code)| *code);
+    let code = is_short_name
+        .or(from_epsg)
+        .or(from_adv)
+        .ok_or("no EPSG code was found in it")?;
+    let crs = CrsDef::Epsg(code);
+    let is_geographic = crs
+        .axis_units()
+        .map_err(|error| error.to_string())?
+        .metres_per_projected_unit
+        .is_none();
+    Ok(SrsNameCrs {
+        crs,
+        // OGC URNs and URLs keep the axis order of EPSG, and every geographic CRS there starts with latitude
+        latitude_comes_first: is_geographic && is_short_name.is_none(),
+    })
 }
 
 /// Classify an EPSG code into a DetectedCrs variant.
@@ -85,6 +191,13 @@ fn classify_epsg(code: u32) -> DetectedCrs {
 pub fn point_cloud_route_to_ecef(source: CrsDef) -> Result<PointCloudRoute, ReprojError> {
     // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
     PointCloudRoute::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG))
+}
+
+pub(crate) fn route_to_ecef(system: &DetectedCrs) -> Option<Result<PointCloudRoute, ReprojError>> {
+    if let DetectedCrs::EastNorthUp(origin) = system {
+        return Some(Ok(PointCloudRoute::from_east_north_up(origin)));
+    }
+    system.definition().map(point_cloud_route_to_ecef)
 }
 
 const LOCAL_WKT_KEYWORDS: [&str; 3] = ["LOCAL_CS", "ENGCRS", "ENGINEERINGCRS"];
@@ -242,6 +355,79 @@ mod tests {
         assert_eq!(parse_epsg_code("epsg:32632"), Some(32632));
         assert_eq!(parse_epsg_code(" 32632 "), Some(32632));
         assert_eq!(parse_epsg_code("utm32"), None);
+    }
+
+    #[test]
+    fn crs_definitions_are_codes_wkt_or_proj_strings() {
+        assert_eq!(
+            parse_crs_definition(" epsg:32632 "),
+            Ok(CrsDef::Epsg(32632))
+        );
+        assert_eq!(
+            parse_crs_definition("EPSG:28355+5773"),
+            Ok(CrsDef::Proj("EPSG:28355+5773".to_string()))
+        );
+        let utm = "+proj=utm +zone=32 +datum=WGS84 +units=m";
+        assert_eq!(parse_crs_definition(utm), Ok(CrsDef::Proj(utm.to_string())));
+        let wkt = r#"PROJCS["UTM 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        assert_eq!(parse_crs_definition(wkt), Ok(CrsDef::Wkt(wkt.to_string())));
+        let origin = Coord3D {
+            x: 600_000.0,
+            y: 5_300_000.0,
+            z: 20.0,
+        };
+        let expected = Transformer::new(CrsDef::Epsg(32632), CrsDef::Epsg(4979))
+            .transform(origin)
+            .unwrap();
+        for definition in [utm, wkt] {
+            let placed = Transformer::new(
+                parse_crs_definition(definition).unwrap(),
+                CrsDef::Epsg(4979),
+            )
+            .transform(origin)
+            .unwrap();
+            assert!((placed.x - expected.x).abs() < 1e-9, "{placed:?}");
+            assert!((placed.y - expected.y).abs() < 1e-9, "{placed:?}");
+            assert_eq!(placed.z, 20.0);
+        }
+        for refused in [
+            "utm32",
+            "EPSG:999999",
+            "+proj=nonsense",
+            "PROJCS[\"cut off\"",
+        ] {
+            assert!(parse_crs_definition(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn srs_names_of_city_models_give_their_horizontal_crs_and_axis_order() {
+        for (srs_name, code, latitude_comes_first) in [
+            ("EPSG:25832", 25832, false),
+            ("EPSG:4326", 4326, false),
+            ("urn:ogc:def:crs:EPSG::4979", 4979, true),
+            ("urn:ogc:def:crs:EPSG:6.12:28992", 28992, false),
+            (
+                "urn:ogc:def:crs,crs:EPSG::25833,crs:EPSG::5783",
+                25833,
+                false,
+            ),
+            ("http://www.opengis.net/def/crs/EPSG/0/6697", 6697, true),
+            (
+                "http://www.opengis.net/gml/srs/epsg.xml#31467",
+                31467,
+                false,
+            ),
+            ("urn:adv:crs:ETRS89_UTM32*DE_DHHN2016_NH", 25832, false),
+        ] {
+            let named = crs_of_srs_name(srs_name).unwrap();
+            assert_eq!(named.crs, CrsDef::Epsg(code), "{srs_name}");
+            assert_eq!(
+                named.latitude_comes_first, latitude_comes_first,
+                "{srs_name}"
+            );
+        }
+        assert!(crs_of_srs_name("urn:local:site").is_err());
     }
 
     #[test]

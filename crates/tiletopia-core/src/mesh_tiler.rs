@@ -4182,6 +4182,20 @@ mod tests {
         &json["bufferViews"][view as usize]
     }
 
+    fn positions_in_metres(quantized: &[[u16; 4]], json: &serde_json::Value) -> Vec<[f32; 3]> {
+        let node = &json["nodes"][0];
+        let translation = |axis: usize| node["translation"][axis].as_f64().unwrap();
+        let scale = |axis: usize| node["scale"][axis].as_f64().unwrap();
+        quantized
+            .iter()
+            .map(|position| {
+                [0, 1, 2].map(|axis| {
+                    (translation(axis) + scale(axis) * f64::from(position[axis])) as f32
+                })
+            })
+            .collect()
+    }
+
     fn decoded_positions_and_indices(
         tile: &[u8],
         json: &serde_json::Value,
@@ -4211,22 +4225,25 @@ mod tests {
                 let quantized: Vec<[u16; 4]> =
                     meshopt::decode_vertex_buffer(bin_slice(bin, positions), count(positions))
                         .expect("meshopt decodes the positions");
-                let node = &json["nodes"][0];
-                let translation = |axis: usize| node["translation"][axis].as_f64().unwrap();
-                let scale = |axis: usize| node["scale"][axis].as_f64().unwrap();
                 (
-                    quantized
-                        .iter()
-                        .map(|position| {
-                            [0, 1, 2].map(|axis| {
-                                (translation(axis) + scale(axis) * f64::from(position[axis])) as f32
-                            })
-                        })
-                        .collect(),
+                    positions_in_metres(&quantized, json),
                     meshopt::decode_index_sequence(bin_slice(bin, indices), count(indices))
                         .expect("meshopt decodes the indices"),
                 )
             }
+            MeshCompression::Quantization => (
+                positions_in_metres(
+                    &bytemuck::pod_collect_to_vec(bin_slice(
+                        bin,
+                        accessor_view(json, &primitive["attributes"]["POSITION"]),
+                    )),
+                    json,
+                ),
+                bytemuck::pod_collect_to_vec(bin_slice(
+                    bin,
+                    accessor_view(json, &primitive["indices"]),
+                )),
+            ),
             MeshCompression::Draco => {
                 let geometry = draco_gltf::parse(tile, draco_gltf::ValidationProfile::Gltf20)
                     .expect("draco-gltf parses the tile")
@@ -4260,6 +4277,7 @@ mod tests {
             MeshCompression::None,
             MeshCompression::Meshopt,
             MeshCompression::Draco,
+            MeshCompression::Quantization,
         ] {
             for fixture in [face_split_box("box"), welded_box.clone()] {
                 let config = MeshTilingConfig {

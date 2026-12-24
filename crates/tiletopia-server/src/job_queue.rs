@@ -9,37 +9,40 @@ use uuid::Uuid;
 
 use crate::AssetType;
 use crate::asset_failure::AssetFailure;
+use crate::base_terrain::TerrainAccess;
+use crate::citygml_tiling;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
-use crate::global_terrain::WaterMasks;
+use crate::global_terrain::GlobalGround;
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobPlace, JobSchedule};
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
 use crate::reality_capture;
+use crate::source_options::SourceOptions;
+use crate::terrain_mosaic::DemMeaning;
 use crate::tiling_output::{self, JobProgress, has_finished_tiles, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic};
 use tiletopia_capture::{CaptureError, UpAxis};
+use tiletopia_core::crs::CrsDef;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
 use tiletopia_ingest::splat_reader;
+use tiletopia_ingest::{UploadCrs, crs_detect::DetectedCrs, crs_detect::parse_crs_definition};
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 use tiletopia_store::TileStore;
 
 /// What a native mesh job says when nothing tells it where the model sits.
 const NO_PLACEMENT_ERROR: &str = "the native mesh tiler has no coordinates for this model: \
-     upload it with longitude and latitude";
-
-const NO_SPLAT_PLACEMENT_ERROR: &str = "the splat tiler has no coordinates for this capture: \
      upload it with longitude and latitude";
 
 // a small spz can name billions of splats, and this many take 16 GB of temporary disk
@@ -70,7 +73,7 @@ pub struct JobQueue {
     webhooks: Arc<WebhookQueue>,
     elevation_store: Arc<DemStore>,
     ids_check: Option<crate::ids_check::IdsCheckSidecar>,
-    water_masks: Option<WaterMasks>,
+    global_ground: Option<GlobalGround>,
     #[cfg(test)]
     tiler_overlap_probe: Arc<tiler_overlap::Probe>,
 }
@@ -170,7 +173,7 @@ impl JobQueue {
         elevation_store: Arc<DemStore>,
         ids_check: Option<crate::ids_check::IdsCheckSidecar>,
         tiling_memory_bytes: u64,
-        water_masks: Option<WaterMasks>,
+        global_ground: Option<GlobalGround>,
     ) -> Self {
         Self {
             db,
@@ -182,7 +185,7 @@ impl JobQueue {
             webhooks,
             elevation_store,
             ids_check,
-            water_masks,
+            global_ground,
             #[cfg(test)]
             tiler_overlap_probe: Arc::default(),
         }
@@ -507,7 +510,10 @@ impl JobQueue {
         let bundle_dir = terrain_bundle::asset_bundle_dir(&self.data_dir, job.asset_id);
         let tiling_job = job_with_input_in_asset_dir(job, &asset_dir);
         let jar = self.external_tiler_jar.clone();
-        let water_masks = self.water_masks.clone();
+        let terrain = TerrainAccess {
+            data_dir: self.data_dir.clone(),
+            global_ground: self.global_ground.clone(),
+        };
         let cancellation = place.cancellation.clone();
         let progress = Arc::clone(progress);
         self.run_tiler(move || {
@@ -528,7 +534,7 @@ impl JobQueue {
                         bundle_dir: &bundle_dir,
                         external_tiler_jar: jar.as_deref(),
                         memory_bytes,
-                        water_masks: water_masks.as_ref(),
+                        terrain: &terrain,
                         progress: TilingProgress::new(&report),
                     },
                 )
@@ -810,9 +816,11 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
             }
             tiletopia_ingest::bytes_held_by_point_cloud_tiling(&files).unwrap_or(0)
         }
-        AssetType::Terrain => terrain_mosaic::merged_dem_bytes(&files)
-            .unwrap_or(0)
-            .max(raster_files::most_bytes_held(&files)),
+        AssetType::Terrain => {
+            terrain_mosaic::merged_dem_bytes(&files, &job.placement.source_options)
+                .unwrap_or(0)
+                .max(raster_files::most_bytes_held(&files))
+        }
         AssetType::Vector => JOB_BUDGET_BYTES
             .max(stored_bytes(&files).saturating_mul(VECTOR_PEAK_PER_SOURCE_BYTE))
             .max(vector_files::bytes_held(&files).unwrap_or(0)),
@@ -836,7 +844,7 @@ struct TilingRun<'a> {
     bundle_dir: &'a Path,
     external_tiler_jar: Option<&'a Path>,
     memory_bytes: u64,
-    water_masks: Option<&'a WaterMasks>,
+    terrain: &'a TerrainAccess,
     progress: TilingProgress<'a>,
 }
 
@@ -861,6 +869,7 @@ fn tile(
                         &main_files(input_path)?,
                         run.output_dir,
                         placement,
+                        run.terrain,
                         run.external_tiler_jar,
                         run.memory_bytes,
                         &run.progress,
@@ -889,14 +898,15 @@ fn tile(
                 &converted_dir,
                 run.memory_bytes,
             )?;
+            let has_plain_heights = placement.source_options == SourceOptions::default();
             let tiles_written = match dems.as_slice() {
-                [dem] => terrain_bundle::write_dem_bundle(
+                [dem] if has_plain_heights => terrain_bundle::write_dem_bundle(
                     dem,
                     &staging_dir,
                     run.bundle_dir,
                     crs,
                     run.memory_bytes,
-                    run.water_masks,
+                    run.terrain.global_ground.as_ref(),
                     &run.progress,
                 )?,
                 dems => terrain_mosaic::write_merged_dem_bundle(
@@ -905,7 +915,7 @@ fn tile(
                     run.bundle_dir,
                     crs,
                     run.memory_bytes,
-                    run.water_masks,
+                    &DemMeaning::of(&placement.source_options, run.terrain)?,
                     &run.progress,
                 )?,
             };
@@ -946,17 +956,11 @@ fn tile_point_cloud_upload(
 ) -> Result<u64, AssetFailure> {
     let is_merged = lowercase_extension(input_path) == MERGED_FILES_EXTENSION;
     if is_merged || !splat_reader::is_splat_capture(input_path)? {
-        return tile_point_cloud(&main_files(input_path)?, placement.crs.as_deref(), run);
+        return tile_point_cloud(&main_files(input_path)?, placement, run);
     }
-    let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) else {
-        return Err(AssetFailure::UploadedData(
-            NO_SPLAT_PLACEMENT_ERROR.to_string(),
-        ));
-    };
     let tiles = splat_reader::tile(
         input_path,
-        longitude,
-        latitude,
+        placement.position().as_ref(),
         MAXIMUM_SPLATS_PER_JOB,
         run.output_dir,
         &run.progress,
@@ -964,26 +968,31 @@ fn tile_point_cloud_upload(
     Ok(tiles as u64)
 }
 
-pub(crate) fn point_cloud_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, String> {
-    upload_crs
-        .map(|crs| {
-            tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
-                format!("crs {crs}: point clouds take an EPSG code, such as EPSG:32632")
-            })
-        })
-        .transpose()
+pub(crate) fn point_cloud_upload_crs(
+    placement: &ModelPlacement,
+) -> Result<Option<UploadCrs>, String> {
+    let system = match (&placement.crs, placement.position()) {
+        (Some(crs), _) => parse_crs_definition(crs)
+            .map_err(|reason| format!("crs {reason}"))?
+            .into(),
+        (None, Some(position)) => DetectedCrs::EastNorthUp(position),
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(UploadCrs {
+        system,
+        overrides_the_files: placement.source_options.crs_overrides_the_files,
+    }))
 }
 
 fn tile_point_cloud(
     input_files: &[PathBuf],
-    upload_crs: Option<&str>,
+    placement: &ModelPlacement,
     run: &TilingRun<'_>,
 ) -> Result<u64, AssetFailure> {
-    let fallback_source_epsg =
-        point_cloud_upload_epsg(upload_crs).map_err(AssetFailure::UploadedData)?;
+    let upload_crs = point_cloud_upload_crs(placement).map_err(AssetFailure::UploadedData)?;
     let scan = tiletopia_ingest::read_merged_point_cloud(
         input_files,
-        fallback_source_epsg,
+        upload_crs.as_ref(),
         run.memory_bytes,
         &run.progress.part(0.0..0.6),
     )?;
@@ -1051,11 +1060,22 @@ pub(crate) fn map_conversion_of_unplaced_upload(
     placement: &ModelPlacement,
     ifc_source: &[u8],
 ) -> Result<Option<MapConversionPlacement>, IngestError> {
-    let upload_places_the_model = placement.longitude.is_some() && placement.latitude.is_some();
-    if upload_places_the_model {
+    if placement.position().is_some() {
         return Ok(None);
     }
-    tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source)
+    let upload_crs = ifc_upload_crs(placement)?;
+    tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source, upload_crs.as_ref())
+}
+
+fn ifc_upload_crs(placement: &ModelPlacement) -> Result<Option<CrsDef>, IngestError> {
+    placement
+        .crs
+        .as_deref()
+        .map(|crs| {
+            parse_crs_definition(crs)
+                .map_err(|reason| IngestError::ParseError(format!("crs {reason}")))
+        })
+        .transpose()
 }
 
 pub(crate) fn east_north_up_placement(
@@ -1257,6 +1277,9 @@ fn tile_native(
         return tile_ifc(job, &source, source_is_z_up, JOB_BUDGET_BYTES, run);
     }
 
+    if citygml_tiling::takes(input_path)? {
+        return tile_city_model(job, run);
+    }
     let model_files = main_files(input_path)?;
     if passes_the_job_budget(&model_files)? {
         return Ok(TiledAsset {
@@ -1283,16 +1306,13 @@ fn tile_native(
     }
     let (meshes, config) = match job.placement.crs.as_deref() {
         Some(crs) => {
-            let epsg = tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
-                AssetFailure::UploadedData(format!(
-                    "crs {crs}: meshes take an EPSG code, such as EPSG:32632"
-                ))
-            })?;
+            let crs = parse_crs_definition(crs)
+                .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?;
             turn_z_up(&mut read, source_is_z_up);
             let root_transform = crate::photogrammetry::placement::place_in_east_north_up(
                 &mut read,
                 &crate::photogrammetry::placement::Georeference {
-                    epsg,
+                    crs,
                     east_offset: 0.0,
                     north_offset: 0.0,
                 },
@@ -1328,6 +1348,29 @@ fn tile_native(
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: lost_geometry,
+    })
+}
+
+fn tile_city_model(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, AssetFailure> {
+    let model = citygml_tiling::placed_city_model(job, run.terrain, run.memory_bytes)?;
+    run.progress.reach(0.3)?;
+    let config = tiletopia_core::mesh_tiler::MeshTilingConfig {
+        root_transform: Some(model.east_north_up_to_ecef),
+        content_y_up: true,
+        mesh_compression: job.mesh_compression,
+        texture_compression: job.texture_compression,
+        ..Default::default()
+    };
+    let meshes: Vec<TiledMesh> = model.meshes.into_iter().map(Into::into).collect();
+    let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+        &meshes,
+        run.output_dir,
+        &config,
+        &run.progress.part(0.3..1.0),
+    )?;
+    Ok(TiledAsset {
+        tiles_written: stats.tile_count as u64,
+        dropped_elements: model.note,
     })
 }
 
@@ -1970,21 +2013,19 @@ fn with_x_axis_from_east(east_north_up: [f64; 16], x_axis_from_east_radians: f64
     rotated
 }
 
-/// Longitude, latitude and height the mesh's local coordinates sit at. The
-/// upload's placement wins, at height 0, and an IFC's own site answers otherwise.
 fn mesh_origin(
     ifc_source: Option<&[u8]>,
     placement: &ModelPlacement,
 ) -> Result<SitePlacement, AssetFailure> {
-    if let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) {
+    if let Some(position) = placement.position() {
         let x_axis_from_east_radians = ifc_source
             .map(tiletopia_ingest::ifc_reader::x_axis_from_east_radians)
             .transpose()?
             .unwrap_or(0.0);
         return Ok(SitePlacement {
-            longitude,
-            latitude,
-            elevation: 0.0,
+            longitude: position.longitude_degrees,
+            latitude: position.latitude_degrees,
+            elevation: position.ellipsoid_height,
             x_axis_from_east_radians,
         });
     }
@@ -1993,11 +2034,13 @@ fn mesh_origin(
     let source =
         ifc_source.ok_or_else(|| AssetFailure::UploadedData(NO_PLACEMENT_ERROR.to_string()))?;
 
-    tiletopia_ingest::ifc_reader::site_placement(source)?.ok_or_else(|| {
-        AssetFailure::UploadedData(
-            "the IFC has no site coordinates, upload it with longitude and latitude".to_string(),
-        )
-    })
+    tiletopia_ingest::ifc_reader::site_placement(source, ifc_upload_crs(placement)?.as_ref())?
+        .ok_or_else(|| {
+            AssetFailure::UploadedData(
+                "the IFC has no site coordinates, upload it with longitude and latitude"
+                    .to_string(),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -2056,12 +2099,16 @@ pub(crate) mod tests {
     use crate::elevation::TASK_MEMORY_BYTES;
 
     fn run_into<'a>(output_dir: &'a Path, bundle_dir: &'a Path) -> TilingRun<'a> {
+        static NO_TERRAIN: TerrainAccess = TerrainAccess {
+            data_dir: PathBuf::new(),
+            global_ground: None,
+        };
         TilingRun {
             output_dir,
             bundle_dir,
             external_tiler_jar: None,
             memory_bytes: JOB_BUDGET_BYTES,
-            water_masks: None,
+            terrain: &NO_TERRAIN,
             progress: TilingProgress::unreported(),
         }
     }
@@ -2263,8 +2310,8 @@ pub(crate) mod tests {
             placement: ModelPlacement {
                 longitude: Some(10.0),
                 latitude: Some(20.0),
-                crs: None,
                 units: units.map(str::to_string),
+                ..Default::default()
             },
             mesh_compression: MeshCompression::None,
             texture_compression: TextureCompression::None,
@@ -2948,11 +2995,19 @@ pub(crate) mod tests {
         writer.close().unwrap();
     }
 
+    fn placed_by_crs(crs: Option<&str>) -> ModelPlacement {
+        ModelPlacement {
+            crs: crs.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
     fn tile_fixture(dir: &Path, epsg: Option<u16>, upload_crs: Option<&str>) -> PathBuf {
         let input = dir.join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, epsg);
         let asset_dir = dir.join("asset");
-        tile_point_cloud(&[input], upload_crs, &run_into(&asset_dir, &asset_dir)).unwrap();
+        let placement = placed_by_crs(upload_crs);
+        tile_point_cloud(&[input], &placement, &run_into(&asset_dir, &asset_dir)).unwrap();
         asset_dir
     }
 
@@ -3007,11 +3062,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn point_cloud_upload_crs_that_is_not_an_epsg_code_fails_naming_it() {
+    fn a_point_cloud_crs_that_is_no_definition_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join(FIXTURE_FILE_NAME);
         write_fixture_las(&input, None);
-        let error = tile_point_cloud(&[input], Some("utm32"), &run_into(dir.path(), dir.path()))
+        let placement = placed_by_crs(Some("utm32"));
+        let error = tile_point_cloud(&[input], &placement, &run_into(dir.path(), dir.path()))
             .unwrap_err()
             .to_string();
         assert!(error.contains("utm32"), "{error}");
@@ -3087,9 +3143,13 @@ pub(crate) mod tests {
         write_fixture_las(&input, None);
         let asset_dir = dir.path().join("asset");
 
-        let error = tile_point_cloud(&[input], None, &run_into(&asset_dir, &asset_dir))
-            .unwrap_err()
-            .to_string();
+        let error = tile_point_cloud(
+            &[input],
+            &placed_by_crs(None),
+            &run_into(&asset_dir, &asset_dir),
+        )
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("upload it with crs"), "{error}");
         assert!(!asset_dir.join("tileset.json").exists());
@@ -3109,7 +3169,7 @@ pub(crate) mod tests {
 
         let error = tile_point_cloud(
             &[input],
-            Some(UTM_32_NORTH_UPLOAD_CRS),
+            &placed_by_crs(Some(UTM_32_NORTH_UPLOAD_CRS)),
             &run_into(dir.path(), dir.path()),
         )
         .unwrap_err()
@@ -3190,8 +3250,7 @@ pub(crate) mod tests {
         let placement = ModelPlacement {
             longitude: Some(10.0),
             latitude: Some(20.0),
-            crs: None,
-            units: None,
+            ..Default::default()
         };
 
         tile_point_cloud_upload(&input, &placement, &run_into(&asset_dir, &asset_dir)).unwrap();

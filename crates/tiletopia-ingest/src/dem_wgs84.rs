@@ -133,14 +133,21 @@ pub fn read_dem_wgs84(
 
 pub struct DemSample {
     pub elevation: f64,
-    // 1 between the outer samples, falling to 0 one sample spacing past them
+    // 1 between the outer samples, falling to 0 one sample spacing past them, or beside a kept void
     pub weight: f64,
     pub is_measured: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Voids {
+    Filled,
+    Kept,
+}
+
 pub struct PlacedDem {
     grid: Heightmap,
-    is_filled: Vec<bool>,
+    is_void: Vec<bool>,
+    voids: Voids,
     to_source: Option<Route>,
     pub bounds_degrees: [f64; 4],
 }
@@ -150,11 +157,14 @@ impl PlacedDem {
         path: &Path,
         fallback_source_epsg: Option<u32>,
         max_samples: u64,
+        voids: Voids,
     ) -> Result<Self, IngestError> {
         let SourceDem { mut grid, epsg } =
             read_source_dem(path, fallback_source_epsg, max_samples)?;
         let is_void: Vec<bool> = grid.elevations.iter().map(|value| value.is_nan()).collect();
-        fill_voids(path, &mut grid);
+        if voids == Voids::Filled {
+            fill_voids(path, &mut grid);
+        }
         let (bounds_degrees, to_source) = if epsg == WGS84_GEODETIC_EPSG {
             (grid.bounds, None)
         } else {
@@ -166,7 +176,8 @@ impl PlacedDem {
         check_degrees(path, bounds_degrees)?;
         Ok(Self {
             grid,
-            is_filled: is_void,
+            is_void,
+            voids,
             to_source,
             bounds_degrees,
         })
@@ -180,7 +191,7 @@ impl PlacedDem {
         self.grid.height
     }
 
-    pub fn sample(&self, longitude: f64, latitude: f64) -> Option<DemSample> {
+    fn column_and_row(&self, longitude: f64, latitude: f64) -> Option<(f64, f64)> {
         let (x, y) = match &self.to_source {
             None => (longitude, latitude),
             Some(route) => {
@@ -195,10 +206,28 @@ impl PlacedDem {
             }
         };
         let [west, south, east, north] = self.grid.bounds;
+        Some((
+            (x - west) / (east - west) * (self.grid.width - 1) as f64,
+            (north - y) / (north - south) * (self.grid.height - 1) as f64,
+        ))
+    }
+
+    pub fn nearest_elevation(&self, longitude: f64, latitude: f64) -> Option<f64> {
+        let (column, row) = self.column_and_row(longitude, latitude)?;
+        let (column, row) = (column.round(), row.round());
+        let is_on_the_grid = (0.0..self.grid.width as f64).contains(&column)
+            && (0.0..self.grid.height as f64).contains(&row);
+        if !is_on_the_grid {
+            return None;
+        }
+        let elevation = self.grid.elevations[row as usize * self.grid.width + column as usize];
+        elevation.is_finite().then_some(elevation)
+    }
+
+    pub fn sample(&self, longitude: f64, latitude: f64) -> Option<DemSample> {
+        let (column, row) = self.column_and_row(longitude, latitude)?;
         let last_column = (self.grid.width - 1) as f64;
         let last_row = (self.grid.height - 1) as f64;
-        let column = (x - west) / (east - west) * last_column;
-        let row = (north - y) / (north - south) * last_row;
         let nearest_column = column.clamp(0.0, last_column);
         let nearest_row = row.clamp(0.0, last_row);
         let weight = (1.0 - (column - nearest_column).abs()).max(0.0)
@@ -208,18 +237,32 @@ impl PlacedDem {
             return None;
         }
 
-        let elevation = self
-            .grid
-            .elevation_at(x.clamp(west, east), y.clamp(south, north))?;
-        let is_measured = [nearest_row.floor(), nearest_row.ceil()]
-            .into_iter()
-            .flat_map(|row| {
-                [nearest_column.floor(), nearest_column.ceil()].map(|column| (row, column))
-            })
-            .all(|(row, column)| !self.is_filled[row as usize * self.grid.width + column as usize]);
+        let (left, top) = (nearest_column.floor(), nearest_row.floor());
+        let (from_left, from_top) = (nearest_column - left, nearest_row - top);
+        let mut elevation = 0.0;
+        let mut found_weight = 0.0;
+        let mut is_measured = true;
+        for (row, row_weight) in [(top, 1.0 - from_top), (top + 1.0, from_top)] {
+            for (column, column_weight) in [(left, 1.0 - from_left), (left + 1.0, from_left)] {
+                let corner_weight = row_weight * column_weight;
+                if corner_weight == 0.0 {
+                    continue;
+                }
+                let index = row as usize * self.grid.width + column as usize;
+                if self.grid.elevations[index].is_nan() {
+                    continue;
+                }
+                is_measured &= !self.is_void[index];
+                elevation += self.grid.elevations[index] * corner_weight;
+                found_weight += corner_weight;
+            }
+        }
+        if found_weight == 0.0 || (self.voids == Voids::Filled && found_weight < 1.0 - 1e-9) {
+            return None;
+        }
         Some(DemSample {
-            elevation,
-            weight,
+            elevation: elevation / found_weight,
+            weight: weight * found_weight,
             is_measured,
         })
     }
@@ -575,6 +618,27 @@ mod tests {
         assert_eq!(dem.elevations[0], 2.5);
         assert_eq!(dem.elevation_at(10.25, 49.75), Some(2.5));
         assert_eq!(dem.elevation_at(10.75, 49.25), Some(4.0));
+    }
+
+    #[test]
+    fn a_kept_void_takes_weight_from_the_samples_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        write_wgs84_geotiff(&path, &[1.0, -9999.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
+        let dem = PlacedDem::read(&path, None, NO_SAMPLE_LIMIT, Voids::Kept).unwrap();
+
+        let between = dem.sample(10.375, 49.75).unwrap();
+        assert_eq!((between.elevation, between.weight), (1.0, 0.75));
+        assert!(between.is_measured);
+        assert!(dem.sample(10.75, 49.75).is_none());
+        assert_eq!(dem.nearest_elevation(10.76, 49.74), None);
+        assert_eq!(dem.nearest_elevation(10.3, 49.7), Some(1.0));
+        assert_eq!(dem.nearest_elevation(9.9, 49.7), None);
+
+        let filled = PlacedDem::read(&path, None, NO_SAMPLE_LIMIT, Voids::Filled).unwrap();
+        let sample = filled.sample(10.75, 49.75).unwrap();
+        assert_eq!((sample.elevation, sample.weight), (2.5, 1.0));
+        assert!(!sample.is_measured);
     }
 
     #[test]

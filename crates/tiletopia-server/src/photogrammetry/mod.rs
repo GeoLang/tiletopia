@@ -9,7 +9,6 @@ use std::path::Path;
 use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
 use tiletopia_capture::{Placement, UpAxis};
-use tiletopia_core::crs::CrsDef;
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -177,7 +176,7 @@ fn tile_downloaded_result(
 
     let place = |center| {
         let frame = placement::GridFrame::around(
-            CrsDef::Epsg(georeference.epsg),
+            georeference.crs.clone(),
             [georeference.east_offset, georeference.north_offset, 0.0],
             center,
         )?;

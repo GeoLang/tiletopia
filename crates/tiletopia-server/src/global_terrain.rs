@@ -58,7 +58,7 @@ pub(crate) const BATHYMETRY_CREDITS: [&str; 2] = [COPERNICUS_90_NOTICE, SEA_FLOO
 const FIRST_DEM_LEVEL: u32 = 7;
 const ONE_ARC_SECOND: f64 = 1.0 / 3600.0;
 // level 14 is the first whose 65 samples per tile step finer than glo-30's one arc-second
-const DEEPEST_LEVEL: u32 = 14;
+pub(crate) const DEEPEST_LEVEL: u32 = 14;
 // level 8 is the first whose 65 samples per tile step finer than etopo's 60 arc-seconds
 const DEEPEST_BATHYMETRY_LEVEL: u32 = 8;
 
@@ -116,14 +116,45 @@ pub struct GlobalTerrain {
 }
 
 #[derive(Clone)]
-pub struct WaterMasks(Arc<TerrainSource>);
+pub struct GlobalGround(Arc<TerrainSource>);
 
-impl WaterMasks {
-    pub(crate) fn of_tile(
+impl GlobalGround {
+    pub(crate) fn water_mask_of_tile(
         &self,
         coord: &TerrainTileCoord,
     ) -> Result<Option<WaterMask>, TileFailure> {
         self.0.water_mask(coord)
+    }
+
+    pub(crate) fn mean_sea_level_heights(
+        &self,
+        longitude_latitude_points: &[[f64; 2]],
+    ) -> Result<Vec<f64>, TileFailure> {
+        let geoid = self.0.geoid()?;
+        Ok(longitude_latitude_points
+            .iter()
+            .map(|&[longitude, latitude]| geoid.undulation(latitude, longitude))
+            .collect())
+    }
+
+    pub(crate) fn heights_at_level(
+        &self,
+        longitude_latitude_points: &[[f64; 2]],
+        level: u32,
+    ) -> Result<Vec<f64>, TileFailure> {
+        self.0.heights_at_level(longitude_latitude_points, level)
+    }
+
+    pub(crate) fn uses_coarse_dem(&self) -> bool {
+        self.0.coarse_url.is_some()
+    }
+
+    pub(crate) fn credits(&self) -> &'static [&'static str] {
+        if self.uses_coarse_dem() {
+            &[COPERNICUS_NOTICE, COPERNICUS_90_NOTICE]
+        } else {
+            &[COPERNICUS_NOTICE]
+        }
     }
 }
 
@@ -176,8 +207,8 @@ impl GlobalTerrain {
         }
     }
 
-    pub fn water_masks(&self) -> Option<WaterMasks> {
-        self.source.as_ref().ok().map(Arc::clone).map(WaterMasks)
+    pub fn ground(&self) -> Option<GlobalGround> {
+        self.source.as_ref().ok().map(Arc::clone).map(GlobalGround)
     }
 
     pub(crate) fn is_named_by_ion_id(&self, ion_id: &str) -> bool {
@@ -217,15 +248,11 @@ impl GlobalTerrain {
     }
 
     pub(crate) fn terrain_credits(&self) -> &'static [&'static str] {
-        if self.uses_coarse_dem() {
-            &[COPERNICUS_NOTICE, COPERNICUS_90_NOTICE]
-        } else {
-            &[COPERNICUS_NOTICE]
-        }
+        self.ground().map_or(&[], |ground| ground.credits())
     }
 
     pub(crate) fn uses_coarse_dem(&self) -> bool {
-        matches!(&self.source, Ok(source) if source.coarse_url.is_some())
+        self.ground().is_some_and(|ground| ground.uses_coarse_dem())
     }
 
     pub(crate) fn ellipsoid_heights(
@@ -513,6 +540,20 @@ fn within_one_step(bounds: [f64; 4], step: f64) -> [f64; 4] {
     ]
 }
 
+fn bounds_of(points: &[[f64; 2]]) -> [f64; 4] {
+    points.iter().fold(
+        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+        |[west, south, east, north], &[longitude, latitude]| {
+            [
+                west.min(longitude),
+                south.min(latitude),
+                east.max(longitude),
+                north.max(latitude),
+            ]
+        },
+    )
+}
+
 fn vertex_spacing(coord: &TerrainTileCoord) -> f64 {
     let [_, south, _, north] = coord.bounds();
     (north - south) / f64::from(TERRAIN_GRID_SIZE - 1)
@@ -619,17 +660,35 @@ impl TerrainSource {
         Ok(geoid)
     }
 
+    fn heights_at_level(&self, points: &[[f64; 2]], level: u32) -> Result<Vec<f64>, TileFailure> {
+        let spacing = 180.0 / 2f64.powi(level as i32) / f64::from(TERRAIN_GRID_SIZE - 1);
+        let bounds = bounds_of(points);
+        let orthometric_heights: Vec<f64> = if level >= FIRST_DEM_LEVEL {
+            let cells = self.read_cells(CopernicusLayer::Height, bounds, spacing)?;
+            points
+                .iter()
+                .map(|&[longitude, latitude]| cells.value(latitude, longitude))
+                .collect()
+        } else if let Some(url) = &self.coarse_url {
+            let window = self.read_coarse(url, CoarseBand::Surface, bounds, spacing)?;
+            points
+                .iter()
+                .map(|&[longitude, latitude]| window.value(latitude, longitude))
+                .collect()
+        } else {
+            vec![0.0; points.len()]
+        };
+        let geoid = self.geoid()?;
+        Ok(points
+            .iter()
+            .zip(orthometric_heights)
+            .map(|(&[longitude, latitude], height)| height + geoid.undulation(latitude, longitude))
+            .collect())
+    }
+
     fn ellipsoid_heights(&self, points: &[[f64; 2]]) -> Result<Vec<f64>, TileFailure> {
         let geoid = self.geoid()?;
-        let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for &[longitude, latitude] in points {
-            bounds = [
-                bounds[0].min(longitude),
-                bounds[1].min(latitude),
-                bounds[2].max(longitude),
-                bounds[3].max(latitude),
-            ];
-        }
+        let bounds = bounds_of(points);
         let cells = self.read_cells(CopernicusLayer::Height, bounds, ONE_ARC_SECOND)?;
         Ok(points
             .iter()

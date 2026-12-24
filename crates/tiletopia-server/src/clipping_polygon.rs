@@ -20,6 +20,7 @@ use crate::asset_clip::{
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
+use crate::base_terrain::TerrainAccess;
 use crate::clip_area::transformed;
 use crate::db::{JobRecord, JobStatus};
 use crate::elements::{invalid_parameter, readable_asset, server_failure};
@@ -28,7 +29,7 @@ use crate::footprint::FootprintGrid;
 use crate::hosted_documents::{CLIPPING_POLYGON_DOCUMENT, DOCUMENT_DIRECTORY};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, to_ion_asset};
 use crate::ion_upload::refuse_limited_token;
-use crate::job_queue::{main_files, point_cloud_upload_epsg};
+use crate::job_queue::{main_files, point_cloud_upload_crs};
 use crate::photogrammetry::placement::to_east_north_up;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 
@@ -150,6 +151,7 @@ impl Footprint {
 fn mesh_footprint(
     source: &crate::dxf_export::MeshSource,
     asset_dir: &Path,
+    terrain: &TerrainAccess,
     options: ClippingPolygonOptions,
 ) -> Result<Footprint, AssetFailure> {
     let root = root_tile_of(asset_dir)?;
@@ -166,7 +168,7 @@ fn mesh_footprint(
     let mut grid =
         FootprintGrid::new(low, high, cell, MOST_GRID_CELLS).map_err(AssetFailure::UploadedData)?;
     let mut placement = None;
-    for_each_placed_batch(source, asset_dir, |batch, to_ecef| {
+    for_each_placed_batch(source, asset_dir, terrain, |batch, to_ecef| {
         placement = Some(*to_ecef);
         for mesh in batch {
             for triangle in mesh.indices.as_chunks::<3>().0 {
@@ -194,11 +196,10 @@ fn point_footprint(
     job: &JobRecord,
     options: ClippingPolygonOptions,
 ) -> Result<Footprint, AssetFailure> {
-    let upload_epsg = point_cloud_upload_epsg(job.placement.crs.as_deref())
-        .map_err(AssetFailure::UploadedData)?;
+    let upload_crs = point_cloud_upload_crs(&job.placement).map_err(AssetFailure::UploadedData)?;
     let located = tiletopia_ingest::read_merged_point_cloud(
         &main_files(Path::new(&job.input_path))?,
-        upload_epsg,
+        upload_crs.as_ref(),
         JOB_BUDGET_BYTES,
         &TilingProgress::unreported(),
     )?;
@@ -246,12 +247,15 @@ fn point_footprint(
 
 fn write_document(
     source: &ClipSource,
+    terrain: &TerrainAccess,
     options: ClippingPolygonOptions,
     name: &str,
     directory: &Path,
 ) -> Result<u64, AssetFailure> {
     let footprint = match source {
-        ClipSource::Meshes { source, asset_dir } => mesh_footprint(source, asset_dir, options)?,
+        ClipSource::Meshes { source, asset_dir } => {
+            mesh_footprint(source, asset_dir, terrain, options)?
+        }
         ClipSource::PointCloud { job } => point_footprint(job, options)?,
         ClipSource::Splats { .. } | ClipSource::DrapedTerrain { .. } => {
             return Err(AssetFailure::Server(
@@ -345,10 +349,11 @@ async fn run_clipping_polygon(
     let asset_dir: PathBuf = state.data_dir.join(asset.id.to_string());
     let directory = asset_dir.join(DOCUMENT_DIRECTORY);
     let name = asset.name.clone();
+    let terrain = state.terrain_access();
     let build_slot = state.elevation_store.build_slot().await;
     let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        write_document(&source, options, &name, &directory)
+        write_document(&source, &terrain, options, &name, &directory)
     })
     .await
     .unwrap_or_else(|error| {

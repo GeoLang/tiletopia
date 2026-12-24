@@ -32,6 +32,7 @@ pub enum MeshCompression {
     None,
     Meshopt,
     Draco,
+    Quantization,
 }
 
 pub const KTX2_MIME_TYPE: &str = "image/ktx2";
@@ -1575,6 +1576,74 @@ fn apply_meshopt(
     Ok(packed)
 }
 
+fn byte_normals(float_normals: &[u8]) -> Vec<u8> {
+    float_normals
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .flat_map(|normal| {
+            let [x, y, z]: [f32; 3] = bytemuck::pod_read_unaligned(normal);
+            let byte = |part: f32| (part * f32::from(i8::MAX)).round() as i8 as u8;
+            // gltf aligns every vertex attribute to four bytes
+            [byte(x), byte(y), byte(z), 0]
+        })
+        .collect()
+}
+
+const BYTE_NORMAL_STRIDE: usize = 4;
+
+fn apply_quantization(
+    document: &mut serde_json::Value,
+    bin: &[u8],
+    position_step: Option<f64>,
+) -> Vec<u8> {
+    let normal_views =
+        primitive_accessor_views(document, |primitive| &primitive["attributes"]["NORMAL"]);
+    let position_views = quantize_direct_positions(document, bin, position_step);
+    let mut packed = Vec::new();
+    let views = document["bufferViews"]
+        .as_array_mut()
+        .expect("a bufferViews array");
+    for (index, view) in views.iter_mut().enumerate() {
+        let view_index = index as u64;
+        let bytes = view_bytes(view, bin);
+        let quantized = if let Some(positions) = position_views.get(&view_index) {
+            Some((positions.clone(), QUANTIZED_POSITION_STRIDE))
+        } else if normal_views.contains(&view_index) {
+            Some((byte_normals(bytes), BYTE_NORMAL_STRIDE))
+        } else {
+            None
+        };
+        // FLOAT64 metadata starts at a multiple of eight
+        packed.resize(packed.len().next_multiple_of(8), 0);
+        match quantized {
+            Some((quantized, stride)) => {
+                view["byteLength"] = serde_json::json!(quantized.len());
+                view["byteStride"] = serde_json::json!(stride);
+                view["byteOffset"] = serde_json::json!(append_aligned(&mut packed, &quantized));
+            }
+            None => view["byteOffset"] = serde_json::json!(append_aligned(&mut packed, bytes)),
+        }
+    }
+    for accessor in document["accessors"]
+        .as_array_mut()
+        .expect("an accessors array")
+    {
+        let is_normal = accessor["bufferView"]
+            .as_u64()
+            .is_some_and(|view| normal_views.contains(&view));
+        if is_normal {
+            accessor["componentType"] = serde_json::json!(COMPONENT_BYTE);
+            accessor["normalized"] = serde_json::json!(true);
+        }
+    }
+    if !normal_views.is_empty() || !position_views.is_empty() {
+        require_extension(document, KHR_MESH_QUANTIZATION);
+    }
+    document["buffers"] = serde_json::json!([{ "byteLength": packed.len() }]);
+    packed
+}
+
 const HIGHEST_FLOAT_FEATURE_ID: u32 = 1 << 24;
 
 fn packed_draco_geometry(geometry: &PrimitiveGeometry<'_>) -> io::Result<PackedGeometry> {
@@ -1930,10 +1999,16 @@ pub fn write_styled_glb<W: Write>(
         return write_container(&document, &bin, writer);
     }
     let geometries = primitive_geometries(mesh);
-    let packed = if compression == MeshCompression::Draco {
-        apply_draco(&mut document, &bin, &geometries, style.position_step)?
-    } else {
-        apply_meshopt(&mut document, &bin, &geometries, style.position_step)?
+    let packed = match compression {
+        MeshCompression::Draco => {
+            apply_draco(&mut document, &bin, &geometries, style.position_step)?
+        }
+        MeshCompression::Quantization => {
+            apply_quantization(&mut document, &bin, style.position_step)
+        }
+        MeshCompression::Meshopt | MeshCompression::None => {
+            apply_meshopt(&mut document, &bin, &geometries, style.position_step)?
+        }
     };
     write_container(&document, &packed, writer)
 }

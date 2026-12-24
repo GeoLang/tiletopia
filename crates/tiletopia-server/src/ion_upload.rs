@@ -11,9 +11,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
-use tiletopia_ingest::crs_detect::parse_epsg_code;
+use tiletopia_ingest::crs_detect::parse_crs_definition;
 use tiletopia_ingest::dxf_reader::{drawing_unit, is_drawing};
-use tiletopia_ingest::splat_reader::is_splat_capture;
+use tiletopia_ingest::splat_reader::{self, is_splat_capture};
 use uuid::Uuid;
 
 use crate::asset_details::MOST_ATTRIBUTION_CHARS;
@@ -21,6 +21,7 @@ use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
+use crate::base_terrain::TerrainBundle;
 use crate::db::{Database, ModelPlacement};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
@@ -34,8 +35,10 @@ use crate::s3_import::{
     AssetFrom, MOST_WAITING_IMPORTS_PER_OWNER, S3Import, opened_import, run_import,
     waiting_imports_of,
 };
+use crate::source_options::{BaseTerrain, HeightReference, SourceOptions};
 use crate::source_sets::with_geodatabases_as_one_file;
 use crate::story_content::check_length;
+use crate::terrain_bundle::asset_bundle_dir;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
 use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
@@ -59,6 +62,22 @@ const PARTS_DIR: &str = "ion_upload_parts";
 const UNPACK_DIR: &str = "ion_upload_unpacked";
 
 const MESH_OPTIONS: &[&str] = &["position", "geometryCompression", "textureFormat"];
+const CITYGML_OPTIONS: &[&str] = &[
+    "position",
+    "geometryCompression",
+    "textureFormat",
+    "disableColors",
+    "disableTextures",
+    "clampToTerrain",
+    BASE_TERRAIN_OPTION,
+];
+const TERRAIN_OPTIONS: &[&str] = &[
+    "heightReference",
+    "toMeters",
+    BASE_TERRAIN_OPTION,
+    "waterMask",
+];
+const BASE_TERRAIN_OPTION: &str = "baseTerrainId";
 const CAPTURE_SOURCE_TYPE: &str = "3D_CAPTURE";
 const CAPTURE_OPTIONS: &[&str] = &[
     "position",
@@ -66,8 +85,10 @@ const CAPTURE_OPTIONS: &[&str] = &[
     "geometryCompression",
     "textureFormat",
 ];
+const BIM_CAD_SOURCE_TYPE: &str = "BIM_CAD";
 const BIM_CAD_OPTIONS: &[&str] = &[
     "position",
+    "inputCrs",
     "geometryCompression",
     "textureFormat",
     BASE_ASSET_OPTION,
@@ -107,7 +128,7 @@ static ION_SOURCES: [IonSource; 14] = [
         options: CAPTURE_OPTIONS,
     },
     IonSource {
-        source_type: "BIM_CAD",
+        source_type: BIM_CAD_SOURCE_TYPE,
         ion_type: "3DTILES",
         asset_type: AssetType::Model,
         extensions: &["ifc", "gltf", "glb", "obj", "dxf", "dwg"],
@@ -118,14 +139,14 @@ static ION_SOURCES: [IonSource; 14] = [
         ion_type: "3DTILES",
         asset_type: AssetType::Model,
         extensions: &["gml"],
-        options: MESH_OPTIONS,
+        options: CITYGML_OPTIONS,
     },
     IonSource {
         source_type: "KML",
         ion_type: "3DTILES",
         asset_type: AssetType::Vector,
         extensions: &["kml", "kmz"],
-        options: &[],
+        options: &[BASE_TERRAIN_OPTION],
     },
     IonSource {
         source_type: "VECTOR_DATA",
@@ -188,7 +209,7 @@ static ION_SOURCES: [IonSource; 14] = [
         extensions: &[
             "tif", "tiff", "hgt", "dt0", "dt1", "dt2", "asc", "flt", "img",
         ],
-        options: &[],
+        options: TERRAIN_OPTIONS,
     },
 ];
 
@@ -247,6 +268,16 @@ struct IonSourceOptions {
     geometry_compression: Option<String>,
     texture_format: Option<String>,
     gaussian_splats: Option<bool>,
+    #[serde(default)]
+    disable_colors: bool,
+    #[serde(default)]
+    disable_textures: bool,
+    #[serde(default)]
+    clamp_to_terrain: bool,
+    base_terrain_id: Option<i64>,
+    height_reference: Option<HeightReference>,
+    to_meters: Option<f64>,
+    water_mask: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -295,9 +326,13 @@ fn accepted_sources() -> String {
         .join(", ")
 }
 
-fn requested_source(
-    request: &CreateIonAssetRequest,
-) -> Result<(&'static IonSource, IonTiling), IonError> {
+struct RequestedSource {
+    source: &'static IonSource,
+    tiling: IonTiling,
+    base_terrain_ion_id: Option<i64>,
+}
+
+fn requested_source(request: &CreateIonAssetRequest) -> Result<RequestedSource, IonError> {
     let ion_type = match request.asset_type.as_deref() {
         Some(ion_type @ ("3DTILES" | "IMAGERY" | "TERRAIN" | "KML" | "CZML" | "GEOJSON")) => {
             ion_type
@@ -363,12 +398,62 @@ fn requested_source(
 
     let options: IonSourceOptions = serde_json::from_value(serde_json::Value::Object(options))
         .map_err(|error| bad_request(format!("options: {error}")))?;
-    Ok((source, tiling_settings(source, options)?))
+    let base_terrain_ion_id = options.base_terrain_id;
+    if base_terrain_ion_id.is_some()
+        && source.options.contains(&"clampToTerrain")
+        && !options.clamp_to_terrain
+    {
+        return Err(bad_request(format!(
+            "{BASE_TERRAIN_OPTION} applies only alongside clampToTerrain true"
+        )));
+    }
+    Ok(RequestedSource {
+        source,
+        tiling: tiling_settings(source, options)?,
+        base_terrain_ion_id,
+    })
+}
+
+async fn checked_base_terrain(
+    state: &AppState,
+    caller: &AssetReader,
+    ion_id: i64,
+) -> Result<BaseTerrain, IonError> {
+    let named = ion_id.to_string();
+    if state.global_terrain.is_named_by_ion_id(&named) {
+        return match state.global_terrain.missing_configuration() {
+            Some(missing) => Err(bad_request(format!(
+                "{BASE_TERRAIN_OPTION} {ion_id}: {missing}"
+            ))),
+            None => Ok(BaseTerrain::Global),
+        };
+    }
+    let (asset, _) = resolve_asset(state, &named)
+        .await
+        .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?
+        .filter(|(asset, ion_id)| caller.may_view(asset, *ion_id))
+        .ok_or_else(|| {
+            ion_error(
+                StatusCode::NOT_FOUND,
+                format!("{BASE_TERRAIN_OPTION}: no asset {ion_id}"),
+            )
+        })?;
+    if asset.asset_type != AssetType::Terrain {
+        return Err(bad_request(format!(
+            "{BASE_TERRAIN_OPTION} {ion_id}: the asset is no terrain"
+        )));
+    }
+    let bundle_dir = asset_bundle_dir(&state.data_dir, asset.id);
+    tokio::task::spawn_blocking(move || TerrainBundle::open(&bundle_dir))
+        .await
+        .expect("base terrain check task panicked")
+        .map_err(|reason| bad_request(format!("{BASE_TERRAIN_OPTION} {ion_id}: {reason}")))?;
+    Ok(BaseTerrain::Asset(asset.id))
 }
 
 fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonTiling, IonError> {
-    let (longitude, latitude) = match options.position {
-        None => (None, None),
+    let (longitude, latitude, ellipsoid_height) = match options.position {
+        None => (None, None, None),
         Some([longitude, latitude, height]) => {
             let on_the_globe = (-180.0..=180.0).contains(&longitude)
                 && (-90.0..=90.0).contains(&latitude)
@@ -378,28 +463,26 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
                     "position [{longitude}, {latitude}, {height}]: expected longitude, latitude and height in EPSG:4326 degrees and metres"
                 )));
             }
-            if height != 0.0 {
-                return Err(bad_request(format!(
-                    "position height {height}: models are placed on the ellipsoid, send a height of 0"
-                )));
-            }
-            (Some(longitude), Some(latitude))
+            (Some(longitude), Some(latitude), Some(height))
         }
     };
 
-    if let Some(crs) = &options.input_crs
-        && parse_epsg_code(crs).is_none()
+    if let Some(crs) = &options.input_crs {
+        parse_crs_definition(crs).map_err(|reason| bad_request(format!("inputCrs {reason}")))?;
+    }
+    if let Some(factor) = options.to_meters
+        && !(factor.is_finite() && factor > 0.0)
     {
         return Err(bad_request(format!(
-            "inputCrs {crs}: expected an EPSG code such as EPSG:32632"
+            "toMeters {factor}: expected a factor above 0"
         )));
     }
-    if source.source_type == CAPTURE_SOURCE_TYPE
+    if [CAPTURE_SOURCE_TYPE, BIM_CAD_SOURCE_TYPE].contains(&source.source_type)
         && options.input_crs.is_some()
         && options.position.is_some()
     {
         return Err(bad_request(
-            "inputCrs already places the capture, so position does not apply",
+            "inputCrs already places the model, so position does not apply",
         ));
     }
 
@@ -414,9 +497,10 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
         Some("NONE") => MeshCompression::None,
         Some("DRACO") => MeshCompression::Draco,
         Some("MESHOPT") => MeshCompression::Meshopt,
+        Some("QUANTIZATION") => MeshCompression::Quantization,
         Some(other) => {
             return Err(bad_request(format!(
-                "geometryCompression {other}: accepted values are NONE, DRACO and MESHOPT"
+                "geometryCompression {other}: accepted values are NONE, DRACO, MESHOPT and QUANTIZATION"
             )));
         }
     };
@@ -436,8 +520,19 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
         placement: ModelPlacement {
             longitude,
             latitude,
-            crs: options.input_crs,
+            ellipsoid_height,
             units: None,
+            source_options: SourceOptions {
+                base_terrain: None,
+                clamps_to_terrain: options.clamp_to_terrain,
+                height_reference: options.height_reference,
+                metres_per_height_unit: options.to_meters,
+                water_at_sea_level: options.water_mask,
+                crs_overrides_the_files: options.input_crs.is_some(),
+                ignores_colors: options.disable_colors,
+                ignores_textures: options.disable_textures,
+            },
+            crs: options.input_crs,
         },
         mesh_compression,
         texture_compression,
@@ -510,7 +605,22 @@ pub(crate) async fn create_asset(
     refuse_limited_token(&caller)?;
     let claims = caller.claims().clone();
 
-    let (source, tiling) = requested_source(&request)?;
+    let RequestedSource {
+        source,
+        mut tiling,
+        base_terrain_ion_id,
+    } = requested_source(&request)?;
+    let options = &mut tiling.placement.source_options;
+    if let Some(ion_id) = base_terrain_ion_id {
+        options.base_terrain = Some(checked_base_terrain(&state, &caller, ion_id).await?);
+    }
+    if options.height_reference == Some(HeightReference::MeanSeaLevel)
+        && let Some(missing) = state.global_terrain.missing_configuration()
+    {
+        return Err(bad_request(format!(
+            "heightReference MEAN_SEA_LEVEL takes the geoid of global terrain: {missing}"
+        )));
+    }
     let base_asset = match requested_base_ion_id(&request)? {
         Some(base_ion_id) => Some(
             model_versions::checked_base_asset(&state, &claims, &base_ion_id.to_string())
@@ -876,15 +986,9 @@ fn check_main_file(
             !is_splat
         )));
     }
-    if is_splat && !has_position {
+    if is_splat && !has_position && !splat_reader::may_have_georeference(main_path)? {
         return Err(AssetFailure::UploadedData(
-            "a Gaussian splat capture has no georeference, so POINT_CLOUD needs options.position for one"
-                .to_string(),
-        ));
-    }
-    if !is_splat && has_position {
-        return Err(AssetFailure::UploadedData(
-            "options.position places Gaussian splat captures, and a point cloud is placed by its CRS"
+            "the Gaussian splat capture has no georeference of its own, so POINT_CLOUD needs options.position"
                 .to_string(),
         ));
     }

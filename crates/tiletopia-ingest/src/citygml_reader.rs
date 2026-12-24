@@ -1,20 +1,135 @@
 //! CityGML mesh reader.
 
-use crate::{IngestError, MeshData};
+use crate::{BYTES_HELD_PER_VERTEX, IngestError, Material, MeshData, texture_image};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IgnoredAppearance {
+    pub colors: bool,
+    pub textures: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GroundContact {
+    StandsOnGroundSurface,
+    StandsOnLowestCorners,
+    Lies,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VertexOfCityObject {
+    pub city_object: u32,
+    pub is_of_ground_surface: bool,
+}
+
+pub struct CityModel {
+    pub meshes: Vec<MeshData>,
+    pub vertices_of_meshes: Vec<Vec<VertexOfCityObject>>,
+    pub city_objects: Vec<GroundContact>,
+    pub srs_name: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct Ring {
+    id: Option<Rc<str>>,
+    corners: Vec<[f64; 3]>,
+}
+
+#[derive(Default, Clone)]
 struct CityPolygon {
     level_of_detail: Option<u8>,
-    rings: Vec<Vec<[f64; 3]>>,
+    is_of_ground_surface: bool,
+    surface_ids_from_the_innermost: Vec<Rc<str>>,
+    rings: Vec<Ring>,
+}
+
+// GML nests a polygon in a surface, a composite and a solid, and files can nest them without end
+const MOST_SURFACES_AROUND_A_POLYGON: usize = 8;
+
+struct OpenCityObject {
+    city_object: u32,
+    polygons: Vec<CityPolygon>,
+}
+
+#[derive(Default)]
+struct ImplicitGeometry {
+    shape_id: Option<Rc<str>>,
+    polygons: Vec<CityPolygon>,
+    shape_of_another: Option<String>,
+    matrix: Vec<f64>,
+    reference_point: Vec<f64>,
+}
+
+impl ImplicitGeometry {
+    fn placed(
+        self,
+        shapes: &mut HashMap<String, Vec<CityPolygon>>,
+        corners_left: &mut u64,
+    ) -> Result<Vec<CityPolygon>, IngestError> {
+        let mut polygons = match self.shape_of_another {
+            Some(id) => {
+                let shape = shapes.get(&id).ok_or_else(|| {
+                    IngestError::ParseError(format!(
+                        "CityGML: an implicit geometry takes the shape {id}, which the file has not named before it"
+                    ))
+                })?;
+                // rings and polygons without corners take memory too
+                let corners: usize = shape
+                    .iter()
+                    .map(|polygon| {
+                        let corners = polygon.rings.iter().map(|ring| ring.corners.len().max(1));
+                        corners.sum::<usize>().max(1)
+                    })
+                    .sum();
+                // small files can name a large shape any number of times
+                *corners_left = corners_left.checked_sub(corners as u64).ok_or_else(|| {
+                    IngestError::TooLarge(
+                        "the repeated shapes of the CityGML are past the memory of its job"
+                            .to_string(),
+                    )
+                })?;
+                shape.clone()
+            }
+            None => self.polygons,
+        };
+        if let Some(id) = self.shape_id {
+            shapes.insert(id.to_string(), polygons.clone());
+        }
+        // CityGML matrices are row major, https://docs.ogc.org/is/12-019/12-019.html
+        let (Some(rows), Some(&point)) = (
+            self.matrix.first_chunk::<16>(),
+            self.reference_point.first_chunk::<3>(),
+        ) else {
+            return Err(IngestError::ParseError(
+                "CityGML: an implicit geometry has no transformation matrix or reference point"
+                    .to_string(),
+            ));
+        };
+        let corners = polygons
+            .iter_mut()
+            .flat_map(|polygon| &mut polygon.rings)
+            .flat_map(|ring| &mut ring.corners);
+        for corner in corners {
+            let [x, y, z] = *corner;
+            *corner = std::array::from_fn(|row| {
+                let at = row * 4;
+                rows[at] * x + rows[at + 1] * y + rows[at + 2] * z + rows[at + 3] + point[row]
+            });
+        }
+        Ok(polygons)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum ElementKind {
     Member,
     CityObject,
+    GroundSurface,
     Other,
 }
 
@@ -22,16 +137,262 @@ fn element_kind(name: &[u8], parent: Option<ElementKind>) -> ElementKind {
     match name {
         b"BuildingPart" | b"BridgePart" | b"TunnelPart" => ElementKind::CityObject,
         b"cityObjectMember" | b"featureMember" | b"featureMembers" => ElementKind::Member,
+        b"GroundSurface" => ElementKind::GroundSurface,
         _ if parent == Some(ElementKind::Member) => ElementKind::CityObject,
         _ => ElementKind::Other,
     }
 }
 
+// cesium ion clamps these types, https://api.cesium.com CityGmlOptions
+fn ground_contact(name: &[u8]) -> GroundContact {
+    match name {
+        b"CityFurniture" => GroundContact::StandsOnLowestCorners,
+        b"Track"
+        | b"Road"
+        | b"Railway"
+        | b"Square"
+        | b"ReliefFeature"
+        | b"LandUse"
+        | b"TransportationComplex" => GroundContact::Lies,
+        _ => GroundContact::Unknown,
+    }
+}
+
+struct RingTexture {
+    image: usize,
+    texcoords: Vec<[f32; 2]>,
+}
+
+#[derive(Default)]
+struct Appearances {
+    drawn_theme: Option<String>,
+    color_of_surface: HashMap<String, [f32; 4]>,
+    texture_of_ring: HashMap<String, RingTexture>,
+    images: Vec<String>,
+    index_of_image: HashMap<String, usize>,
+}
+
+enum SurfaceData {
+    Material {
+        color: [f32; 3],
+        transparency: f32,
+        targets: Vec<String>,
+    },
+    Texture {
+        image: Option<usize>,
+        rings: Vec<(String, Vec<[f32; 2]>)>,
+    },
+}
+
+fn numbers(text: &str) -> Option<Vec<f32>> {
+    text.split_whitespace()
+        .map(|number| number.parse::<f32>().ok().filter(|value| value.is_finite()))
+        .collect()
+}
+
+fn attribute(element: &BytesStart<'_>, name: &[u8]) -> Option<String> {
+    let found = element
+        .attributes()
+        .flatten()
+        .find(|attribute| local_name(attribute.key.as_ref()) == name)?;
+    Some(String::from_utf8_lossy(&found.value).into_owned())
+}
+
+fn without_hash(reference: &str) -> String {
+    reference.trim().trim_start_matches('#').to_string()
+}
+
+impl Appearances {
+    fn read_appearance_after_its_start(
+        &mut self,
+        reader: &mut Reader<&[u8]>,
+    ) -> Result<(), IngestError> {
+        let mut is_drawn = true;
+        let mut surface_data: Option<SurfaceData> = None;
+        let mut ring = String::new();
+        let mut text = String::new();
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                Event::Start(element) => {
+                    text.clear();
+                    match local_name(element.name().as_ref()) {
+                        b"X3DMaterial" => {
+                            surface_data = Some(SurfaceData::Material {
+                                color: [0.8; 3],
+                                transparency: 0.0,
+                                targets: Vec::new(),
+                            });
+                        }
+                        b"ParameterizedTexture" => {
+                            surface_data = Some(SurfaceData::Texture {
+                                image: None,
+                                rings: Vec::new(),
+                            });
+                        }
+                        b"textureCoordinates" => {
+                            ring = attribute(&element, b"ring").unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Text(part) => text.push_str(&part.decode().unwrap_or_default()),
+                Event::End(element) => {
+                    match local_name(element.name().as_ref()) {
+                        b"Appearance" => return Ok(()),
+                        b"theme" => {
+                            let theme = text.trim();
+                            is_drawn =
+                                *self.drawn_theme.get_or_insert_with(|| theme.to_string()) == theme;
+                        }
+                        b"X3DMaterial" | b"ParameterizedTexture" => {
+                            if let Some(finished) = surface_data.take()
+                                && is_drawn
+                            {
+                                self.keep(finished);
+                            }
+                        }
+                        name => self.read_field(name, &text, &ring, &mut surface_data),
+                    }
+                    text.clear();
+                }
+                Event::Eof => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_field(
+        &mut self,
+        name: &[u8],
+        text: &str,
+        ring: &str,
+        surface_data: &mut Option<SurfaceData>,
+    ) {
+        match (name, surface_data) {
+            (b"diffuseColor", Some(SurfaceData::Material { color, .. })) => {
+                if let Some(&[red, green, blue]) = numbers(text).as_deref() {
+                    *color = [red, green, blue].map(|part| part.clamp(0.0, 1.0));
+                }
+            }
+            (b"transparency", Some(SurfaceData::Material { transparency, .. })) => {
+                if let Some(&[value]) = numbers(text).as_deref() {
+                    *transparency = value.clamp(0.0, 1.0);
+                }
+            }
+            (b"target", Some(SurfaceData::Material { targets, .. })) => {
+                targets.push(without_hash(text));
+            }
+            (b"imageURI", Some(SurfaceData::Texture { image, .. })) => {
+                let name = text.trim();
+                let index = self.index_of_image.entry(name.to_string());
+                *image = Some(*index.or_insert_with(|| {
+                    self.images.push(name.to_string());
+                    self.images.len() - 1
+                }));
+            }
+            (b"textureCoordinates", Some(SurfaceData::Texture { rings, .. })) => {
+                let texcoords = numbers(text).map(|values| {
+                    values
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        // CityGML counts t from the bottom of the image and glTF from the top
+                        .map(|&[s, t]| [s, 1.0 - t])
+                        .collect()
+                });
+                rings.push((without_hash(ring), texcoords.unwrap_or_default()));
+            }
+            _ => {}
+        }
+    }
+
+    fn keep(&mut self, surface_data: SurfaceData) {
+        match surface_data {
+            SurfaceData::Material {
+                color: [red, green, blue],
+                transparency,
+                targets,
+            } => {
+                for target in targets {
+                    self.color_of_surface.entry(target).or_insert([
+                        red,
+                        green,
+                        blue,
+                        1.0 - transparency,
+                    ]);
+                }
+            }
+            SurfaceData::Texture { image, rings } => {
+                let Some(image) = image else {
+                    return;
+                };
+                for (ring, texcoords) in rings {
+                    self.texture_of_ring
+                        .entry(ring)
+                        .or_insert(RingTexture { image, texcoords });
+                }
+            }
+        }
+    }
+
+    fn color(&self, polygon: &CityPolygon) -> Option<[f32; 4]> {
+        polygon
+            .surface_ids_from_the_innermost
+            .iter()
+            .find_map(|id| self.color_of_surface.get(id.as_ref()))
+            .copied()
+    }
+
+    fn ring_texture(&self, ring: &Ring) -> Option<&RingTexture> {
+        let texture = self.texture_of_ring.get(ring.id.as_deref()?)?;
+        // CityGML repeats the first corner of a ring, and ring_corners drops the repetition
+        (texture.texcoords.len() == ring.corners.len() + 1).then_some(texture)
+    }
+
+    fn image(&self, polygon: &CityPolygon) -> Option<usize> {
+        let mut images = polygon
+            .rings
+            .iter()
+            .map(|ring| self.ring_texture(ring).map(|texture| texture.image));
+        let image = images.next()??;
+        images.all(|other| other == Some(image)).then_some(image)
+    }
+}
+
+fn xml_error(error: quick_xml::Error) -> IngestError {
+    IngestError::ParseError(format!("CityGML XML parse error: {error}"))
+}
+
 #[derive(Default)]
 struct Triangles {
     positions: Vec<[f64; 3]>,
+    texcoords: Vec<[f32; 2]>,
     indices: Vec<u32>,
-    skipped_polygons: usize,
+    vertices: Vec<VertexOfCityObject>,
+}
+
+struct DrawnPolygon {
+    city_object: u32,
+    polygon: CityPolygon,
+}
+
+fn keep_highest_level(drawn: &mut Vec<DrawnPolygon>, city_object: OpenCityObject) {
+    let highest = city_object
+        .polygons
+        .iter()
+        .map(|polygon| polygon.level_of_detail)
+        .max()
+        .flatten();
+    drawn.extend(
+        city_object
+            .polygons
+            .into_iter()
+            .filter(|polygon| polygon.level_of_detail == highest)
+            .map(|polygon| DrawnPolygon {
+                city_object: city_object.city_object,
+                polygon,
+            }),
+    );
 }
 
 fn level_of_detail(element: &[u8]) -> Option<u8> {
@@ -40,16 +401,19 @@ fn level_of_detail(element: &[u8]) -> Option<u8> {
     digit.is_ascii_digit().then(|| digit - b'0')
 }
 
-fn ring_corners(text: &str) -> Result<Vec<[f64; 3]>, IngestError> {
-    let numbers = text
-        .split_whitespace()
+fn coordinates(text: &str) -> Result<Vec<f64>, IngestError> {
+    text.split_whitespace()
         .map(|number| {
             let value = number.parse::<f64>().ok().filter(|value| value.is_finite());
             value.ok_or_else(|| {
                 IngestError::ParseError(format!("CityGML: {number} is not a coordinate"))
             })
         })
-        .collect::<Result<Vec<f64>, IngestError>>()?;
+        .collect()
+}
+
+fn ring_corners(text: &str) -> Result<Vec<[f64; 3]>, IngestError> {
+    let numbers = coordinates(text)?;
     let (corners, rest) = numbers.as_chunks::<3>();
     if !rest.is_empty() {
         return Err(IngestError::ParseError(format!(
@@ -81,24 +445,20 @@ fn ring_normal(corners: &[[f64; 3]]) -> [f64; 3] {
 }
 
 impl Triangles {
-    fn add_highest_level(&mut self, city_object: Vec<CityPolygon>) {
-        let highest = city_object
-            .iter()
-            .map(|polygon| polygon.level_of_detail)
-            .max()
-            .flatten();
-        for polygon in city_object {
-            if polygon.level_of_detail == highest {
-                self.add_polygon(polygon.rings);
-            }
-        }
-    }
-
-    fn add_polygon(&mut self, mut rings: Vec<Vec<[f64; 3]>>) {
+    fn add_polygon(
+        &mut self,
+        city_object: u32,
+        mut polygon: CityPolygon,
+        textured_by: Option<&Appearances>,
+    ) -> bool {
         const FEWEST_CORNERS: usize = 3;
-        let Some(exterior) = rings.first().filter(|ring| ring.len() >= FEWEST_CORNERS) else {
-            self.skipped_polygons += 1;
-            return;
+        let Some(exterior) = polygon
+            .rings
+            .first()
+            .map(|ring| ring.corners.as_slice())
+            .filter(|corners| corners.len() >= FEWEST_CORNERS)
+        else {
+            return false;
         };
         let origin = exterior[0];
         let normal = ring_normal(exterior);
@@ -109,13 +469,16 @@ impl Triangles {
             }
         });
         if normal[steepest] == 0.0 {
-            self.skipped_polygons += 1;
-            return;
+            return false;
         }
-        rings.retain(|ring| ring.len() >= FEWEST_CORNERS);
+        let rings = &mut polygon.rings;
+        rings.retain(|ring| ring.corners.len() >= FEWEST_CORNERS);
 
         let (across, along) = ((steepest + 1) % 3, (steepest + 2) % 3);
-        let corners = rings.concat();
+        let corners: Vec<[f64; 3]> = rings
+            .iter()
+            .flat_map(|ring| ring.corners.iter().copied())
+            .collect();
         let plan: Vec<[f64; 2]> = corners
             .iter()
             .map(|corner| {
@@ -128,7 +491,7 @@ impl Triangles {
         let mut next_ring_start = 0;
         let mut hole_starts: Vec<usize> = Vec::new();
         for ring in &rings[..rings.len() - 1] {
-            next_ring_start += ring.len();
+            next_ring_start += ring.corners.len();
             hole_starts.push(next_ring_start);
         }
         let flat: Vec<f64> = plan.iter().flatten().copied().collect();
@@ -136,7 +499,21 @@ impl Triangles {
             earcutr::earcut(&flat, &hole_starts, 2).expect("earcut takes finite flat rings");
 
         let base = self.positions.len() as u32;
+        self.vertices
+            .extend(corners.iter().map(|_| VertexOfCityObject {
+                city_object,
+                is_of_ground_surface: polygon.is_of_ground_surface,
+            }));
         self.positions.extend(corners);
+        if let Some(appearances) = textured_by {
+            for ring in rings.iter() {
+                let texture = appearances
+                    .ring_texture(ring)
+                    .expect("Appearances::image checked every ring");
+                self.texcoords
+                    .extend(&texture.texcoords[..ring.corners.len()]);
+            }
+        }
         for &[a, b, c] in triangles.as_chunks::<3>().0 {
             let turn = (plan[b][0] - plan[a][0]) * (plan[c][1] - plan[a][1])
                 - (plan[b][1] - plan[a][1]) * (plan[c][0] - plan[a][0]);
@@ -145,41 +522,115 @@ impl Triangles {
             self.indices
                 .extend([a, b, c].map(|corner| base + corner as u32));
         }
+        true
     }
 }
 
-/// Read meshes from a CityGML (GML) file.
-pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Look {
+    image: Option<usize>,
+    // f32 has no Eq
+    color_bits: Option<[u32; 4]>,
+}
+
+pub fn read(path: &Path, max_bytes_held: u64) -> Result<Vec<MeshData>, IngestError> {
+    Ok(read_city_model(path, max_bytes_held, IgnoredAppearance::default())?.meshes)
+}
+
+pub fn read_city_model(
+    path: &Path,
+    max_bytes_held: u64,
+    ignored: IgnoredAppearance,
+) -> Result<CityModel, IngestError> {
     let data = std::fs::read_to_string(path)?;
     let mut reader = Reader::from_str(&data);
 
-    let mut triangles = Triangles::default();
+    let mut drawn: Vec<DrawnPolygon> = Vec::new();
+    let mut appearances = Appearances::default();
+    let mut city_objects: Vec<GroundContact> = Vec::new();
+    let mut srs_name: Option<String> = None;
     let mut open_elements: Vec<ElementKind> = Vec::new();
+    let mut open_ids: Vec<Option<Rc<str>>> = Vec::new();
     let mut outside_city_objects: Vec<CityPolygon> = Vec::new();
-    let mut open_city_objects: Vec<Vec<CityPolygon>> = Vec::new();
+    let mut open_city_objects: Vec<OpenCityObject> = Vec::new();
     let mut polygon = CityPolygon::default();
     let mut current_level_of_detail = None;
+    let mut implicit: Option<ImplicitGeometry> = None;
+    let mut implicit_shapes: HashMap<String, Vec<CityPolygon>> = HashMap::new();
+    let mut repeated_corners_left = max_bytes_held / BYTES_HELD_PER_VERTEX;
+    let mut open_ground_surfaces = 0;
     let mut in_position = false;
+    let mut ring_id = None;
     let mut ring_text = String::new();
 
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(ref e) => {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
+                if name == b"Appearance" {
+                    appearances.read_appearance_after_its_start(&mut reader)?;
+                    continue;
+                }
+                if srs_name.is_none() {
+                    srs_name = attribute(e, b"srsName");
+                }
                 let kind = element_kind(name, open_elements.last().copied());
                 open_elements.push(kind);
+                let id: Option<Rc<str>> = attribute(e, b"id").map(Rc::from);
+                open_ids.push(id.clone());
+                open_ground_surfaces += u32::from(kind == ElementKind::GroundSurface);
                 if kind == ElementKind::CityObject {
-                    open_city_objects.push(Vec::new());
+                    let city_object = match open_city_objects.last() {
+                        Some(outer) => outer.city_object,
+                        None => {
+                            city_objects.push(ground_contact(name));
+                            city_objects.len() as u32 - 1
+                        }
+                    };
+                    open_city_objects.push(OpenCityObject {
+                        city_object,
+                        polygons: Vec::new(),
+                    });
                 }
                 match name {
                     b"Polygon" | b"PolygonPatch" | b"Triangle" | b"Rectangle" => {
+                        let is_of_ground_surface = open_ground_surfaces > 0;
+                        if is_of_ground_surface
+                            && let Some(open) = open_city_objects.last()
+                            && let contact = &mut city_objects[open.city_object as usize]
+                            && *contact == GroundContact::Unknown
+                        {
+                            *contact = GroundContact::StandsOnGroundSurface;
+                        }
                         polygon = CityPolygon {
                             level_of_detail: current_level_of_detail,
+                            is_of_ground_surface,
+                            surface_ids_from_the_innermost: open_ids
+                                .iter()
+                                .rev()
+                                .flatten()
+                                .take(MOST_SURFACES_AROUND_A_POLYGON)
+                                .cloned()
+                                .collect(),
                             rings: Vec::new(),
                         };
                     }
-                    b"LinearRing" => ring_text.clear(),
+                    b"ImplicitGeometry" => implicit = Some(ImplicitGeometry::default()),
+                    b"relativeGMLGeometry" => {
+                        if let Some(implicit) = &mut implicit {
+                            implicit.shape_of_another =
+                                attribute(e, b"href").map(|href| without_hash(&href));
+                        }
+                    }
+                    b"transformationMatrix" | b"referencePoint" => {
+                        ring_text.clear();
+                        in_position = name == b"transformationMatrix";
+                    }
+                    b"LinearRing" => {
+                        ring_id = id;
+                        ring_text.clear();
+                    }
                     b"posList" | b"pos" => {
                         in_position = true;
                         ring_text.push(' ');
@@ -187,23 +638,63 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
                     element => {
                         if let Some(level) = level_of_detail(element) {
                             current_level_of_detail = Some(level);
+                        } else if let Some(implicit) = &mut implicit
+                            && implicit.shape_id.is_none()
+                            && implicit.polygons.is_empty()
+                        {
+                            implicit.shape_id = id;
                         }
                     }
                 }
             }
-            Ok(Event::Text(ref e)) if in_position => {
+            Event::Empty(ref e) if local_name(e.name().as_ref()) == b"relativeGMLGeometry" => {
+                if let Some(implicit) = &mut implicit {
+                    implicit.shape_of_another =
+                        attribute(e, b"href").map(|href| without_hash(&href));
+                }
+            }
+            Event::Text(ref e) if in_position => {
                 ring_text.push_str(&e.decode().unwrap_or_default());
             }
-            Ok(Event::End(ref e)) => {
+            Event::End(ref e) => {
                 let qname = e.name();
                 match local_name(qname.as_ref()) {
                     b"posList" | b"pos" => in_position = false,
-                    b"LinearRing" => polygon.rings.push(ring_corners(&ring_text)?),
+                    b"LinearRing" => polygon.rings.push(Ring {
+                        id: ring_id.take(),
+                        corners: ring_corners(&ring_text)?,
+                    }),
                     b"Polygon" | b"PolygonPatch" | b"Triangle" | b"Rectangle" => {
-                        open_city_objects
-                            .last_mut()
-                            .unwrap_or(&mut outside_city_objects)
-                            .push(std::mem::take(&mut polygon));
+                        let finished = std::mem::take(&mut polygon);
+                        match &mut implicit {
+                            Some(implicit) => implicit.polygons.push(finished),
+                            None => open_city_objects
+                                .last_mut()
+                                .map_or(&mut outside_city_objects, |open| &mut open.polygons)
+                                .push(finished),
+                        }
+                    }
+                    b"transformationMatrix" => {
+                        in_position = false;
+                        if let Some(implicit) = &mut implicit {
+                            implicit.matrix = coordinates(&ring_text)?;
+                        }
+                    }
+                    b"referencePoint" => {
+                        if let Some(implicit) = &mut implicit {
+                            implicit.reference_point = coordinates(&ring_text)?;
+                        }
+                    }
+                    b"ImplicitGeometry" => {
+                        if let Some(implicit) = implicit.take() {
+                            open_city_objects
+                                .last_mut()
+                                .map_or(&mut outside_city_objects, |open| &mut open.polygons)
+                                .extend(
+                                    implicit
+                                        .placed(&mut implicit_shapes, &mut repeated_corners_left)?,
+                                );
+                        }
                     }
                     element => {
                         if level_of_detail(element).is_some() {
@@ -211,49 +702,117 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
                         }
                     }
                 }
-                if open_elements.pop() == Some(ElementKind::CityObject) {
-                    triangles.add_highest_level(
+                open_ids.pop();
+                let closed = open_elements.pop();
+                open_ground_surfaces -= u32::from(closed == Some(ElementKind::GroundSurface));
+                if closed == Some(ElementKind::CityObject) {
+                    keep_highest_level(
+                        &mut drawn,
                         open_city_objects
                             .pop()
                             .expect("each open city object has a polygon list"),
                     );
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(IngestError::ParseError(format!(
-                    "CityGML XML parse error: {e}"
-                )));
-            }
+            Event::Eof => break,
             _ => {}
         }
     }
     // quick-xml reports no error for elements still open at the end of a cut-off file
     for city_object in open_city_objects {
-        triangles.add_highest_level(city_object);
+        keep_highest_level(&mut drawn, city_object);
     }
-    triangles.add_highest_level(outside_city_objects);
-    if triangles.skipped_polygons > 0 {
+    if !outside_city_objects.is_empty() {
+        city_objects.push(GroundContact::Unknown);
+        let outside = OpenCityObject {
+            city_object: city_objects.len() as u32 - 1,
+            polygons: outside_city_objects,
+        };
+        keep_highest_level(&mut drawn, outside);
+    }
+
+    let mesh_dir = path.parent().unwrap_or(Path::new("."));
+    let mut image_bytes = 0;
+    let textures = appearances
+        .images
+        .iter()
+        .map(|name| {
+            if ignored.textures {
+                return Ok(None);
+            }
+            let Some(texture) = texture_image::resolve(mesh_dir, name)
+                .and_then(|path| texture_image::from_file(&path))
+            else {
+                return Ok(None);
+            };
+            image_bytes += texture.image_data.len() as u64;
+            if image_bytes > max_bytes_held {
+                return Err(IngestError::TooLarge(format!(
+                    "the images of its textures are over the {max_bytes_held} bytes of one job: leave them out, or raise the memory for tiling jobs"
+                )));
+            }
+            Ok(Some(texture))
+        })
+        .collect::<Result<Vec<_>, IngestError>>()?;
+
+    let mut skipped_polygons = 0;
+    let mut mesh_of_look: HashMap<Look, usize> = HashMap::new();
+    let mut looks: Vec<(Look, Triangles)> = Vec::new();
+    for DrawnPolygon {
+        city_object,
+        polygon,
+    } in drawn
+    {
+        let image = appearances
+            .image(&polygon)
+            .filter(|&image| textures[image].is_some());
+        let color = match (ignored.colors, image) {
+            (true, _) => Some([1.0; 4]),
+            (false, Some(_)) => Some([1.0; 4]),
+            (false, None) => appearances.color(&polygon),
+        };
+        let look = Look {
+            image,
+            color_bits: color.map(|color| color.map(f32::to_bits)),
+        };
+        let index = *mesh_of_look.entry(look).or_insert_with(|| {
+            looks.push((look, Triangles::default()));
+            looks.len() - 1
+        });
+        let textured_by = image.map(|_| &appearances);
+        let has_area = looks[index]
+            .1
+            .add_polygon(city_object, polygon, textured_by);
+        skipped_polygons += usize::from(!has_area);
+    }
+    if skipped_polygons > 0 {
         tracing::warn!(
-            "{}: skipped {} polygons whose outer ring has no area",
+            "{}: skipped {skipped_polygons} polygons whose outer ring has no area",
             path.display(),
-            triangles.skipped_polygons
         );
     }
 
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("citygml");
     let mut meshes: Vec<MeshData> = Vec::new();
-    if !triangles.positions.is_empty() {
+    let mut vertices = Vec::new();
+    for (look, triangles) in looks {
+        if triangles.positions.is_empty() {
+            continue;
+        }
+        vertices.push(triangles.vertices);
         meshes.push(MeshData {
             positions: triangles.positions,
             normals: Vec::new(),
-            texcoords: Vec::new(),
+            texcoords: triangles.texcoords,
             indices: triangles.indices,
-            name: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("citygml")
-                .to_string(),
-            material: None,
+            name: name.to_string(),
+            material: look.color_bits.map(|bits| Material {
+                base_color_factor: bits.map(f32::from_bits),
+                texture: look.image.and_then(|image| textures[image].clone()),
+            }),
             asset_id: None,
             class: None,
             storey: None,
@@ -269,7 +828,12 @@ pub fn read(path: &Path) -> Result<Vec<MeshData>, IngestError> {
         meshes.iter().map(|m| m.positions.len()).sum::<usize>(),
     );
 
-    Ok(meshes)
+    Ok(CityModel {
+        meshes,
+        vertices_of_meshes: vertices,
+        city_objects,
+        srs_name,
+    })
 }
 
 /// Extract local name from a potentially namespace-prefixed XML name.
@@ -283,6 +847,8 @@ fn local_name(name: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_LIMIT: u64 = u64::MAX;
 
     #[test]
     fn test_read_minimal_citygml() {
@@ -317,7 +883,7 @@ mod tests {
 </CityModel>"#;
         std::fs::write(&path, citygml).unwrap();
 
-        let meshes = read(&path).unwrap();
+        let meshes = read(&path, NO_LIMIT).unwrap();
         assert_eq!(meshes.len(), 1);
         // the closing corner of the ring is the first one again
         assert_eq!(meshes[0].positions.len(), 4);
@@ -335,7 +901,7 @@ mod tests {
         </gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></CityModel>"#;
         std::fs::write(&path, citygml).unwrap();
 
-        let meshes = read(&path).unwrap();
+        let meshes = read(&path, NO_LIMIT).unwrap();
         assert_eq!(meshes[0].positions[0], [500000.125, 5800000.375, 12.5]);
     }
 
@@ -368,7 +934,7 @@ mod tests {
             format!("<CityModel xmlns:gml=\"http://www.opengis.net/gml\">{members}</CityModel>"),
         )
         .unwrap();
-        read(&path).unwrap().swap_remove(0)
+        read(&path, NO_LIMIT).unwrap().swap_remove(0)
     }
 
     struct Facet {
@@ -530,7 +1096,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mesh = read(&path).unwrap().swap_remove(0);
+        let mesh = read(&path, NO_LIMIT).unwrap().swap_remove(0);
 
         assert_eq!(square_heights(&mesh), [10.0, 30.0]);
     }
@@ -541,7 +1107,7 @@ mod tests {
         let path = dir.path().join("flat.gml");
         for (corners, expected) in [("0 0 1 0 1 1 0 0", "8 numbers"), ("0 0 up", "up")] {
             std::fs::write(&path, polygon(&pos_list(corners), &[])).unwrap();
-            let message = read(&path).unwrap_err().to_string();
+            let message = read(&path, NO_LIMIT).unwrap_err().to_string();
             assert!(message.contains(expected), "{message}");
         }
     }
@@ -554,8 +1120,225 @@ mod tests {
         std::fs::write(&path, "<not closed").unwrap();
 
         // quick-xml may or may not error on this; either way should not panic
-        let _ = read(&path);
+        let _ = read(&path, NO_LIMIT);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn city_model(body: &str, ignored: IgnoredAppearance) -> CityModel {
+        let dir = tempfile::tempdir().unwrap();
+        let image = image::RgbImage::from_pixel(2, 2, image::Rgb([200, 10, 10]));
+        image.save(dir.path().join("wall.png")).unwrap();
+        let path = dir.path().join("city.gml");
+        std::fs::write(
+            &path,
+            format!(
+                "<CityModel xmlns:gml=\"http://www.opengis.net/gml\" \
+                 xmlns:app=\"http://www.opengis.net/citygml/appearance/2.0\">{body}</CityModel>"
+            ),
+        )
+        .unwrap();
+        read_city_model(&path, NO_LIMIT, ignored).unwrap()
+    }
+
+    fn identified_square(id: &str, height: u32) -> String {
+        format!(
+            "<gml:Polygon gml:id=\"{id}\"><gml:exterior><gml:LinearRing gml:id=\"{id}_ring\">\
+             <gml:posList>0 0 {height} 1 0 {height} 1 1 {height} 0 1 {height} 0 0 {height}</gml:posList>\
+             </gml:LinearRing></gml:exterior></gml:Polygon>"
+        )
+    }
+
+    fn painted_house() -> String {
+        let house = format!(
+            "<cityObjectMember><Building><lod2MultiSurface><gml:MultiSurface gml:id=\"roof\">{}{}\
+             </gml:MultiSurface></lod2MultiSurface><lod2MultiSurface>{}</lod2MultiSurface>\
+             </Building></cityObjectMember>",
+            identified_square("red", 1),
+            identified_square("tiled", 2),
+            identified_square("bare", 3),
+        );
+        let appearance = "<app:appearanceMember><app:Appearance><app:theme>summer</app:theme>\
+             <app:surfaceDataMember><app:X3DMaterial><app:diffuseColor>1 0 0.5</app:diffuseColor>\
+             <app:transparency>0.25</app:transparency><app:target>#roof</app:target></app:X3DMaterial>\
+             </app:surfaceDataMember><app:surfaceDataMember><app:ParameterizedTexture>\
+             <app:imageURI>wall.png</app:imageURI><app:target uri=\"#tiled\"><app:TexCoordList>\
+             <app:textureCoordinates ring=\"#tiled_ring\">0 0 1 0 1 1 0 1 0 0</app:textureCoordinates>\
+             </app:TexCoordList></app:target></app:ParameterizedTexture></app:surfaceDataMember>\
+             </app:Appearance></app:appearanceMember><app:appearanceMember><app:Appearance>\
+             <app:theme>winter</app:theme><app:surfaceDataMember><app:X3DMaterial>\
+             <app:diffuseColor>0 0 1</app:diffuseColor><app:target>#bare</app:target></app:X3DMaterial>\
+             </app:surfaceDataMember></app:Appearance></app:appearanceMember>";
+        house + appearance
+    }
+
+    fn mesh_at_height(model: &CityModel, height: f64) -> &MeshData {
+        model
+            .meshes
+            .iter()
+            .find(|mesh| mesh.positions.iter().any(|position| position[2] == height))
+            .unwrap()
+    }
+
+    #[test]
+    fn surfaces_have_the_colours_and_textures_of_the_first_theme() {
+        let model = city_model(&painted_house(), IgnoredAppearance::default());
+
+        let red = mesh_at_height(&model, 1.0).material.as_ref().unwrap();
+        assert_eq!(red.base_color_factor, [1.0, 0.0, 0.5, 0.75]);
+        assert!(red.texture.is_none());
+        let tiled = mesh_at_height(&model, 2.0);
+        assert_eq!(
+            tiled.texcoords,
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+        );
+        let material = tiled.material.as_ref().unwrap();
+        assert_eq!(material.base_color_factor, [1.0; 4]);
+        assert_eq!(material.texture.as_ref().unwrap().width, 2);
+        assert!(mesh_at_height(&model, 3.0).material.is_none());
+    }
+
+    #[test]
+    fn ignored_colours_are_white_and_ignored_textures_show_the_colour_below() {
+        let without_colors = city_model(
+            &painted_house(),
+            IgnoredAppearance {
+                colors: true,
+                textures: false,
+            },
+        );
+        for height in [1.0, 3.0] {
+            let material = mesh_at_height(&without_colors, height).material.as_ref();
+            assert_eq!(material.unwrap().base_color_factor, [1.0; 4]);
+        }
+        let tiled = mesh_at_height(&without_colors, 2.0).material.as_ref();
+        assert!(tiled.unwrap().texture.is_some());
+
+        let without_textures = city_model(
+            &painted_house(),
+            IgnoredAppearance {
+                colors: false,
+                textures: true,
+            },
+        );
+        let tiled = mesh_at_height(&without_textures, 2.0);
+        assert!(tiled.texcoords.is_empty());
+        let material = tiled.material.as_ref().unwrap();
+        assert_eq!(material.base_color_factor, [1.0, 0.0, 0.5, 0.75]);
+        assert!(material.texture.is_none());
+    }
+
+    #[test]
+    fn an_implicit_geometry_is_placed_by_its_matrix_and_reference_point() {
+        let placed = |shape: &str, x: u32| {
+            format!(
+                "<cityObjectMember><CityFurniture><lod3ImplicitRepresentation><ImplicitGeometry>\
+                 <transformationMatrix>2 0 0 0 0 2 0 0 0 0 2 1 0 0 0 1</transformationMatrix>{shape}\
+                 <referencePoint><gml:Point><gml:pos>{x} 50 7</gml:pos></gml:Point></referencePoint>\
+                 </ImplicitGeometry></lod3ImplicitRepresentation></CityFurniture></cityObjectMember>"
+            )
+        };
+        let shape = format!(
+            "<relativeGMLGeometry><gml:MultiSurface gml:id=\"lamp\">{}</gml:MultiSurface>\
+             </relativeGMLGeometry>",
+            square_at(3)
+        );
+        let reused = "<relativeGMLGeometry xlink:href=\"#lamp\"/>";
+        let model = city_model(
+            &(placed(&shape, 100) + &placed(reused, 200)),
+            IgnoredAppearance::default(),
+        );
+
+        let positions = &model.meshes[0].positions;
+        assert_eq!(positions[0], [100.0, 50.0, 14.0]);
+        assert_eq!(positions[2], [102.0, 52.0, 14.0]);
+        assert_eq!(positions[4], [200.0, 50.0, 14.0]);
+        assert_eq!(positions.len(), 8);
+        assert_eq!(model.vertices_of_meshes[0][4].city_object, 1);
+    }
+
+    #[test]
+    fn a_shape_repeated_past_the_memory_of_the_job_is_refused() {
+        let implicit = |shape: &str| {
+            format!(
+                "<cityObjectMember><CityFurniture><lod3ImplicitRepresentation><ImplicitGeometry>\
+                 <transformationMatrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</transformationMatrix>{shape}\
+                 <referencePoint><gml:Point><gml:pos>0 0 0</gml:pos></gml:Point></referencePoint>\
+                 </ImplicitGeometry></lod3ImplicitRepresentation></CityFurniture></cityObjectMember>"
+            )
+        };
+        let shape = format!(
+            "<relativeGMLGeometry><gml:MultiSurface gml:id=\"lamp\">{}</gml:MultiSurface>\
+             </relativeGMLGeometry>",
+            square_at(3)
+        );
+        let repeated = implicit("<relativeGMLGeometry xlink:href=\"#lamp\"/>").repeat(100);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lamps.gml");
+        std::fs::write(
+            &path,
+            format!("<CityModel>{}{repeated}</CityModel>", implicit(&shape)),
+        )
+        .unwrap();
+
+        assert!(read(&path, 400 * BYTES_HELD_PER_VERTEX).is_ok());
+        let error = read(&path, 399 * BYTES_HELD_PER_VERTEX).unwrap_err();
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+
+        let empty_shape = "<relativeGMLGeometry><gml:MultiSurface gml:id=\"lamp\">\
+             <gml:Polygon></gml:Polygon></gml:MultiSurface></relativeGMLGeometry>";
+        std::fs::write(
+            &path,
+            format!("<CityModel>{}{repeated}</CityModel>", implicit(empty_shape)),
+        )
+        .unwrap();
+        let error = read(&path, 99 * BYTES_HELD_PER_VERTEX).unwrap_err();
+        assert!(matches!(error, IngestError::TooLarge(_)), "{error}");
+    }
+
+    #[test]
+    fn vertices_name_their_city_object_and_how_it_meets_the_ground() {
+        let ground = format!(
+            "<boundedBy><GroundSurface><lod2MultiSurface>{}</lod2MultiSurface></GroundSurface></boundedBy>",
+            square_at(1)
+        );
+        let members = [
+            format!(
+                "<Building>{}<consistsOfBuildingPart><BuildingPart>{ground}</BuildingPart></consistsOfBuildingPart></Building>",
+                solid(2, 5)
+            ),
+            format!("<Building>{}</Building>", solid(1, 6)),
+            format!("<CityFurniture>{}</CityFurniture>", solid(1, 7)),
+            format!("<LandUse><lod1MultiSurface>{}</lod1MultiSurface></LandUse>", square_at(8)),
+        ]
+        .map(|object| format!("<cityObjectMember>{object}</cityObjectMember>"))
+        .concat();
+        let envelope =
+            "<gml:boundedBy><gml:Envelope srsName=\"EPSG:25832\"></gml:Envelope></gml:boundedBy>";
+        let model = city_model(
+            &format!("{envelope}{members}"),
+            IgnoredAppearance::default(),
+        );
+
+        assert_eq!(model.srs_name.as_deref(), Some("EPSG:25832"));
+        assert_eq!(
+            model.city_objects,
+            [
+                GroundContact::StandsOnGroundSurface,
+                GroundContact::Unknown,
+                GroundContact::StandsOnLowestCorners,
+                GroundContact::Lies,
+            ]
+        );
+        let mesh = &model.meshes[0];
+        for (position, vertex) in mesh.positions.iter().zip(&model.vertices_of_meshes[0]) {
+            let (city_object, is_of_ground_surface) = match position[2] as u32 {
+                1 => (0, true),
+                5 => (0, false),
+                height => (height - 5, false),
+            };
+            assert_eq!(vertex.city_object, city_object);
+            assert_eq!(vertex.is_of_ground_surface, is_of_ground_surface);
+        }
     }
 }

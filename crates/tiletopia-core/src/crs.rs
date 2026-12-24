@@ -11,8 +11,10 @@ use projicio_core::iso19111::{Crs, WktDialect, WktLayout};
 use projicio_core::registry::{self, CrsKind};
 use projicio_core::{Coord3d, Transform};
 
+use crate::spatial::GeodeticPosition;
+
 /// Supported CRS definitions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CrsDef {
     /// EPSG code (e.g., 4326 for WGS84, 32632 for UTM zone 32N)
     Epsg(u32),
@@ -78,6 +80,10 @@ impl CrsDef {
     pub fn metres_per_height_unit(&self) -> Result<f64, ReprojError> {
         // proj passes the z of a 2D CRS through unchanged
         Ok(self.axis_units()?.metres_per_height_unit.unwrap_or(1.0))
+    }
+
+    pub fn is_geocentric(&self) -> Result<bool, ReprojError> {
+        Ok(matches!(self.parsed()?, Crs::Geodetic(_)))
     }
 
     fn definition(&self) -> String {
@@ -148,28 +154,51 @@ impl Route {
     }
 }
 
-pub struct PointCloudRoute {
-    route: Route,
-    route_heights_per_file_height: f64,
+pub struct PointCloudRoute(PointCloudFrame);
+
+enum PointCloudFrame {
+    ReferenceSystem {
+        route: Route,
+        route_heights_per_file_height: f64,
+    },
+    EastNorthUp {
+        to_ecef: [f64; 16],
+    },
 }
 
 impl PointCloudRoute {
     pub fn new(source: CrsDef, target: CrsDef) -> Result<Self, ReprojError> {
         let units = source.axis_units()?;
-        Ok(Self {
+        Ok(Self(PointCloudFrame::ReferenceSystem {
             // projicio takes the z of a 2D CRS as metres, and a scan in feet has its heights in feet
             route_heights_per_file_height: match units.metres_per_height_unit {
                 Some(_) => 1.0,
                 None => units.metres_per_projected_unit.unwrap_or(1.0),
             },
             route: Transformer::new(source, target).route()?,
+        }))
+    }
+
+    pub fn from_east_north_up(origin: &GeodeticPosition) -> Self {
+        Self(PointCloudFrame::EastNorthUp {
+            to_ecef: origin.east_north_up_to_ecef(),
         })
     }
 
     pub fn apply(&self, [x, y, z]: [f64; 3]) -> Result<[f64; 3], ReprojError> {
-        let z = z * self.route_heights_per_file_height;
-        let Coord3D { x, y, z } = self.route.apply(Coord3D { x, y, z })?;
-        Ok([x, y, z])
+        match &self.0 {
+            PointCloudFrame::ReferenceSystem {
+                route,
+                route_heights_per_file_height,
+            } => {
+                let z = z * route_heights_per_file_height;
+                let Coord3D { x, y, z } = route.apply(Coord3D { x, y, z })?;
+                Ok([x, y, z])
+            }
+            PointCloudFrame::EastNorthUp { to_ecef } => Ok([0, 1, 2].map(|row| {
+                to_ecef[row] * x + to_ecef[row + 4] * y + to_ecef[row + 8] * z + to_ecef[row + 12]
+            })),
+        }
     }
 }
 

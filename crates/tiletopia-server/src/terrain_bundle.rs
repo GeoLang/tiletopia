@@ -16,9 +16,9 @@ use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::LinkKey;
-use crate::global_terrain::WaterMasks;
+use crate::global_terrain::GlobalGround;
 use crate::quantized_mesh_extensions::{
-    ExtensionQuery, RequestedExtensions, VERTEX_NORMALS, WATER_MASK,
+    ExtensionQuery, RequestedExtensions, VERTEX_NORMALS, WATER_MASK, WaterMask,
 };
 use crate::terrain_api::{
     AvailableRange, TERRAIN_GRID_SIZE, TERRAIN_TILE_VERSION, TerrainLayerInfo,
@@ -210,7 +210,12 @@ async fn bundle_tile(
     Ok((headers, requested.drop_others(bytes)))
 }
 
-fn tile_path(bundle_dir: &std::path::Path, z: u32, x: u32, y: u32) -> std::path::PathBuf {
+pub(crate) fn tile_path(
+    bundle_dir: &std::path::Path,
+    z: u32,
+    x: u32,
+    y: u32,
+) -> std::path::PathBuf {
     bundle_dir
         .join(z.to_string())
         .join(x.to_string())
@@ -286,7 +291,7 @@ fn normalize_layer_json(layer: &mut Value, link_key: Option<&LinkKey>) -> Result
 
 /// Deepest level the availability walk looks for. Well past what a
 /// quantized-mesh tiler emits, and only a directory probe per level.
-const MAX_BUNDLE_LEVEL: u32 = 23;
+pub(crate) const MAX_BUNDLE_LEVEL: u32 = 23;
 
 /// Availability read off the tile tree, for a bundle whose layer.json carries
 /// none. A quantized-mesh layer with no `available` loads and then throws on
@@ -363,7 +368,7 @@ pub(crate) fn write_dem_bundle(
     bundle_dir: &std::path::Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
-    water_masks: Option<&WaterMasks>,
+    water_from: Option<&GlobalGround>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let dem = tiletopia_ingest::dem_wgs84::read_dem_wgs84(
@@ -372,7 +377,7 @@ pub(crate) fn write_dem_bundle(
         max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE,
     )?;
     progress.reach(0.2)?;
-    let tiles = write_tile_tree(&dem, staging_dir, water_masks, &progress.part(0.2..1.0))?;
+    let tiles = write_tile_tree(&dem, staging_dir, water_from, &progress.part(0.2..1.0))?;
     replace_bundle(staging_dir, bundle_dir)?;
     Ok(tiles)
 }
@@ -410,16 +415,11 @@ pub(crate) fn write_bundle_tile(
     dir: &std::path::Path,
     mesh: &TerrainMesh,
     coord: &TerrainTileCoord,
-    water_masks: Option<&WaterMasks>,
+    water_mask: Option<&WaterMask>,
 ) -> Result<(), AssetFailure> {
     let mut tile = encode_quantized_mesh(mesh, coord);
-    if let Some(water_masks) = water_masks {
-        let mask = water_masks.of_tile(coord).map_err(|(_, reason)| {
-            AssetFailure::Server(format!("the water mask could not be built: {reason}"))
-        })?;
-        if let Some(mask) = mask {
-            mask.append_to(&mut tile);
-        }
+    if let Some(mask) = water_mask {
+        mask.append_to(&mut tile);
     }
     let path = tile_path(dir, coord.zoom, coord.x, coord.y);
     if let Some(column) = path.parent() {
@@ -428,16 +428,41 @@ pub(crate) fn write_bundle_tile(
     std::fs::write(path, tile).map_err(bundle_write_failed)
 }
 
+pub(crate) fn global_water_mask(
+    ground: &GlobalGround,
+    coord: &TerrainTileCoord,
+) -> Result<Option<WaterMask>, AssetFailure> {
+    ground.water_mask_of_tile(coord).map_err(|(_, reason)| {
+        AssetFailure::Server(format!("the water mask could not be built: {reason}"))
+    })
+}
+
+pub(crate) struct BundleLayer {
+    pub(crate) bounds: [f64; 4],
+    pub(crate) available: Vec<Vec<AvailableRange>>,
+    pub(crate) has_vertex_normals: bool,
+    pub(crate) has_water_masks: bool,
+    pub(crate) attribution: String,
+}
+
 pub(crate) fn write_bundle_layer(
     dir: &std::path::Path,
-    bounds: [f64; 4],
-    available: Vec<Vec<AvailableRange>>,
-    water_masks: Option<&WaterMasks>,
+    described: BundleLayer,
 ) -> std::io::Result<()> {
-    let mut extensions = vec![VERTEX_NORMALS];
-    if water_masks.is_some() {
-        extensions.push(WATER_MASK);
-    }
+    let BundleLayer {
+        bounds,
+        available,
+        has_vertex_normals,
+        has_water_masks,
+        attribution,
+    } = described;
+    let extensions = [
+        (has_vertex_normals, VERTEX_NORMALS),
+        (has_water_masks, WATER_MASK),
+    ]
+    .into_iter()
+    .filter_map(|(is_present, name)| is_present.then_some(name))
+    .collect();
     let layer = TerrainLayerInfo {
         tilejson: "2.1.0",
         name: "TileTopia uploaded DEM",
@@ -447,6 +472,7 @@ pub(crate) fn write_bundle_layer(
         projection: "EPSG:4326",
         scheme: "tms",
         tiles: vec![format!("{TILE_TEMPLATE}?v={{version}}")],
+        attribution,
         minzoom: 0,
         maxzoom: available.len() as u32 - 1,
         bounds,
@@ -461,7 +487,7 @@ pub(crate) const UNCOVERED_GROUND_ELEVATION_METRES: f64 = 0.0;
 fn write_tile_tree(
     dem: &tiletopia_ingest::Heightmap,
     dir: &std::path::Path,
-    water_masks: Option<&WaterMasks>,
+    water_from: Option<&GlobalGround>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     if dir.exists() {
@@ -488,7 +514,11 @@ fn write_tile_tree(
                     .or_else(|| dem.elevation_at(lon - 360f64.copysign(lon), lat))
                     .unwrap_or(UNCOVERED_GROUND_ELEVATION_METRES)
             });
-            write_bundle_tile(dir, &mesh, coord, water_masks)?;
+            let water_mask = match water_from {
+                Some(ground) => global_water_mask(ground, coord)?,
+                None => None,
+            };
+            write_bundle_tile(dir, &mesh, coord, water_mask.as_ref())?;
             written_tiles.finish(1)?;
         }
         let (first, last) = (&coords[0], &coords[coords.len() - 1]);
@@ -500,7 +530,14 @@ fn write_tile_tree(
         }]);
     }
 
-    write_bundle_layer(dir, dem.bounds, available, water_masks).map_err(bundle_write_failed)?;
+    let layer = BundleLayer {
+        bounds: dem.bounds,
+        available,
+        has_vertex_normals: true,
+        has_water_masks: water_from.is_some(),
+        attribution: water_from.map_or_else(String::new, |ground| ground.credits().join(", ")),
+    };
+    write_bundle_layer(dir, layer).map_err(bundle_write_failed)?;
     Ok(tiles as u64)
 }
 

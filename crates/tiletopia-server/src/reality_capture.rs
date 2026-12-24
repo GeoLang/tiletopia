@@ -6,9 +6,9 @@ use tiletopia_capture::{
 use tiletopia_core::crs::CrsDef;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
-use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_core::spatial::GeodeticPosition;
 use tiletopia_core::tiling_progress::TilingProgress;
-use tiletopia_ingest::crs_detect::parse_epsg_code;
+use tiletopia_ingest::crs_detect::parse_crs_definition;
 
 use crate::asset_failure::AssetFailure;
 use crate::db::{JobRecord, ModelPlacement};
@@ -112,8 +112,7 @@ fn read_metadata(model: &Path, upload_dir: &Path) -> Result<Option<CaptureMetada
 
 enum ModelFrame {
     EastNorthUp {
-        longitude: f64,
-        latitude: f64,
+        origin: GeodeticPosition,
         offset: [f64; 3],
     },
     Projected {
@@ -126,10 +125,9 @@ fn model_frame(
     placement: &ModelPlacement,
     metadata: Option<CaptureMetadata>,
 ) -> Result<ModelFrame, String> {
-    if let (Some(longitude), Some(latitude)) = (placement.longitude, placement.latitude) {
+    if let Some(origin) = placement.position() {
         return Ok(ModelFrame::EastNorthUp {
-            longitude,
-            latitude,
+            origin,
             offset: [0.0; 3],
         });
     }
@@ -146,36 +144,22 @@ fn model_frame(
             })
             .ok_or_else(|| format!("SRS {srs}: expected ENU:latitude,longitude"))?;
         return Ok(ModelFrame::EastNorthUp {
-            longitude,
-            latitude,
+            origin: GeodeticPosition {
+                longitude_degrees: longitude,
+                latitude_degrees: latitude,
+                ellipsoid_height: 0.0,
+            },
             offset,
         });
     }
-    let codes = srs.strip_prefix("EPSG:").unwrap_or(&srs);
-    let is_horizontal_and_vertical_code =
-        codes.split_once('+').is_some_and(|(horizontal, vertical)| {
-            parse_epsg_code(horizontal).is_some() && parse_epsg_code(vertical).is_some()
-        });
-    let crs = if is_horizontal_and_vertical_code {
-        // projicio takes EPSG:horizontal+vertical as a definition
-        CrsDef::Proj(format!("EPSG:{codes}"))
-    } else {
-        CrsDef::Epsg(parse_epsg_code(&srs).ok_or_else(|| {
-            format!(
-                "SRS {srs}: expected an EPSG code such as EPSG:32632, or ENU:latitude,longitude"
-            )
-        })?)
-    };
+    let crs = parse_crs_definition(&srs)
+        .map_err(|reason| format!("SRS {reason}, or ENU:latitude,longitude"))?;
     Ok(ModelFrame::Projected { crs, offset })
 }
 
 fn placement_in(frame: &ModelFrame, center: [f64; 3]) -> Result<Placement, String> {
     match frame {
-        ModelFrame::EastNorthUp {
-            longitude,
-            latitude,
-            offset,
-        } => {
+        ModelFrame::EastNorthUp { origin, offset } => {
             let offset = *offset;
             let add_offset: Box<PlaceVertices> = Box::new(move |positions| {
                 for position in positions {
@@ -184,11 +168,7 @@ fn placement_in(frame: &ModelFrame, center: [f64; 3]) -> Result<Placement, Strin
                 Ok(())
             });
             Ok(Placement {
-                root_transform: enu_to_ecef_matrix(
-                    latitude.to_radians(),
-                    longitude.to_radians(),
-                    0.0,
-                ),
+                root_transform: origin.east_north_up_to_ecef(),
                 place_vertices: (offset != [0.0; 3]).then_some(add_offset),
             })
         }
@@ -322,12 +302,7 @@ mod tests {
 </ModelMetadata>"#;
 
     fn unplaced() -> ModelPlacement {
-        ModelPlacement {
-            longitude: None,
-            latitude: None,
-            crs: None,
-            units: None,
-        }
+        ModelPlacement::default()
     }
 
     #[test]

@@ -12,11 +12,11 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use tiletopia_ingest::{IngestError, PointsForExport};
+use tiletopia_ingest::{IngestError, PointsForExport, UploadCrs};
 
 use crate::asset_files::{AssetFile, files_below, zip_files};
 use crate::elevation::BUILD_BUDGET_BYTES;
-use crate::job_queue::{MERGED_FILES_LIST, main_files, point_cloud_upload_epsg};
+use crate::job_queue::{MERGED_FILES_LIST, main_files};
 use crate::offline_export::tileset_files;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
 use crate::tiling_output::linked_files;
@@ -134,7 +134,8 @@ pub struct ExportJob {
     pub completed_at: Option<Timestamp>,
     #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
     pub expires_at: Option<Timestamp>,
-    pub upload_crs: Option<String>,
+    #[serde(skip)]
+    pub upload_crs: Option<UploadCrs>,
 }
 
 /// Export engine.
@@ -163,7 +164,7 @@ impl ExportEngine {
         tenant_id: Uuid,
         asset_id: Uuid,
         format: ExportFormat,
-        upload_crs: Option<String>,
+        upload_crs: Option<UploadCrs>,
     ) -> ExportJob {
         let job = ExportJob {
             id: Uuid::new_v4(),
@@ -394,7 +395,6 @@ fn read_asset_points(
             job.asset_id
         ));
     }
-    let upload_epsg = point_cloud_upload_epsg(job.upload_crs.as_deref())?;
     let mut cloud = PointsForExport {
         points: Vec::new(),
         is_wgs84: true,
@@ -403,7 +403,7 @@ fn read_asset_points(
         let bytes_held = std::mem::size_of_val(cloud.points.as_slice()) as u64;
         let read = tiletopia_ingest::read_point_cloud_wgs84(
             input,
-            upload_epsg,
+            job.upload_crs.as_ref(),
             BUILD_BUDGET_BYTES - bytes_held,
         )
         .map_err(|e| format!("failed to read point cloud: {e}"))?;
@@ -656,7 +656,7 @@ mod tests {
         data_dir: &std::path::Path,
         asset_id: Uuid,
         format: ExportFormat,
-        upload_crs: Option<String>,
+        upload_crs: Option<UploadCrs>,
     ) -> std::path::PathBuf {
         let engine = ExportEngine::new();
         let job = engine
@@ -748,7 +748,10 @@ mod tests {
             tmp.path(),
             asset_id,
             ExportFormat::Las,
-            Some("EPSG:32632".to_string()),
+            Some(UploadCrs {
+                system: DetectedCrs::Epsg(32632),
+                overrides_the_files: false,
+            }),
         )
         .await;
         assert_eq!(detect_crs(&placed), DetectedCrs::Wgs84);

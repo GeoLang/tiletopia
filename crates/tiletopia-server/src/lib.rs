@@ -20,11 +20,13 @@ pub(crate) mod asset_listing;
 pub mod asset_tiles;
 pub mod audit;
 pub mod auth;
+mod base_terrain;
 pub mod bcf;
 pub(crate) mod bcf_xml;
 pub mod catalog;
 pub mod change_reports;
 pub mod cicd;
+mod citygml_tiling;
 mod clip_area;
 pub mod clipping_polygon;
 pub mod coarse_dem;
@@ -62,6 +64,7 @@ pub mod job_queue;
 pub mod job_schedule;
 mod jp2;
 pub mod key_usage;
+mod kml_ground;
 pub(crate) mod labels;
 pub(crate) mod link_tokens;
 pub mod mail;
@@ -91,6 +94,7 @@ mod section;
 pub(crate) mod sessions;
 pub mod sign_in;
 pub(crate) mod single_sign_on;
+pub mod source_options;
 mod source_sets;
 pub mod stac;
 pub mod static_map;
@@ -198,6 +202,13 @@ impl AppState {
             self.data_dir.clone(),
             self.srtm_base_url.clone(),
         )
+    }
+
+    pub(crate) fn terrain_access(&self) -> base_terrain::TerrainAccess {
+        base_terrain::TerrainAccess {
+            data_dir: self.data_dir.clone(),
+            global_ground: self.global_terrain.ground(),
+        }
     }
 }
 

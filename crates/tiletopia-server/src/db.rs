@@ -18,11 +18,13 @@ use crate::organizations::OrgRole;
 use crate::photogrammetry::PhotogrammetryPreset;
 use crate::rfc3339;
 use crate::scheduler::{Outcome, RunOutcome, Schedule, ScheduledAction, ScheduledJob};
+use crate::source_options::SourceOptions;
 use crate::users::{Organization, User, UserRole};
 use crate::webhooks::{WebhookEvent, WebhookSubscription};
 use crate::{Asset, AssetStatus, AssetType};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
+use tiletopia_core::spatial::GeodeticPosition;
 
 /// Where a model with local coordinates sits on the globe, and which CRS its
 /// coordinates are in. The uploader supplies these, the external tiler has its
@@ -31,8 +33,21 @@ use tiletopia_core::mesh_tiler::TextureCompression;
 pub struct ModelPlacement {
     pub longitude: Option<f64>,
     pub latitude: Option<f64>,
+    pub ellipsoid_height: Option<f64>,
     pub crs: Option<String>,
     pub units: Option<String>,
+    pub source_options: SourceOptions,
+}
+
+impl ModelPlacement {
+    pub fn position(&self) -> Option<GeodeticPosition> {
+        let (longitude_degrees, latitude_degrees) = self.longitude.zip(self.latitude)?;
+        Some(GeodeticPosition {
+            longitude_degrees,
+            latitude_degrees,
+            ellipsoid_height: self.ellipsoid_height.unwrap_or(0.0),
+        })
+    }
 }
 
 /// Persistent database record for a tiling job.
@@ -159,7 +174,7 @@ pub enum SignupOutcome {
 
 const ASSET_COLUMNS: &str = "id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id, public, tile_key";
 
-const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_format, created_at, started_at, completed_at, error, points_processed, tiles_written, longitude, latitude, crs, mesh_compression, texture_compression, units, photogrammetry_preset";
+const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_format, created_at, started_at, completed_at, error, points_processed, tiles_written, longitude, latitude, crs, mesh_compression, texture_compression, units, photogrammetry_preset, ellipsoid_height, source_options";
 
 const TILESET_COLUMNS: &str = "id, name, status, source_id, object_key, original_filename, layer_name, argv, size_bytes, created_at, started_at, built_at, error, owner_id, tile_key";
 
@@ -311,12 +326,14 @@ impl Database {
                 longitude REAL,
                 latitude REAL,
                 crs TEXT,
-                mesh_compression TEXT NOT NULL DEFAULT 'none' CHECK (mesh_compression IN ('none', 'meshopt', 'draco')),
+                mesh_compression TEXT NOT NULL DEFAULT 'none' CHECK (mesh_compression IN ('none', 'meshopt', 'draco', 'quantization')),
                 texture_compression TEXT NOT NULL DEFAULT 'none'
                     CHECK (texture_compression IN ('none', 'ktx2')),
                 units TEXT,
                 photogrammetry_preset TEXT NOT NULL DEFAULT 'default'
                     CHECK (photogrammetry_preset IN ('fast', 'default', 'high_quality')),
+                ellipsoid_height REAL,
+                source_options TEXT NOT NULL DEFAULT '{}',
                 starts INTEGER NOT NULL DEFAULT 0
             )",
         )
@@ -330,12 +347,14 @@ impl Database {
             "longitude REAL",
             "latitude REAL",
             "crs TEXT",
-            "mesh_compression TEXT NOT NULL DEFAULT 'none' CHECK (mesh_compression IN ('none', 'meshopt', 'draco'))",
+            "mesh_compression TEXT NOT NULL DEFAULT 'none' CHECK (mesh_compression IN ('none', 'meshopt', 'draco', 'quantization'))",
             "texture_compression TEXT NOT NULL DEFAULT 'none' \
              CHECK (texture_compression IN ('none', 'ktx2'))",
             "units TEXT",
             "photogrammetry_preset TEXT NOT NULL DEFAULT 'default' \
              CHECK (photogrammetry_preset IN ('fast', 'default', 'high_quality'))",
+            "ellipsoid_height REAL",
+            "source_options TEXT NOT NULL DEFAULT '{}'",
         ] {
             let name = column.split(' ').next().unwrap_or_default();
             let present = sqlx::query("SELECT 1 FROM pragma_table_info('jobs') WHERE name = ?")
@@ -911,7 +930,7 @@ impl Database {
 
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO jobs ({JOB_COLUMNS})
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(&id)
         .bind(&asset_id)
@@ -932,6 +951,8 @@ impl Database {
         .bind(enum_to_str(&job.texture_compression))
         .bind(&job.placement.units)
         .bind(enum_to_str(&job.photogrammetry_preset))
+        .bind(job.placement.ellipsoid_height)
+        .bind(to_json(&job.placement.source_options))
         .execute(&self.pool)
         .await?;
 
@@ -2383,8 +2404,11 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> JobRecord {
         placement: ModelPlacement {
             longitude: row.get("longitude"),
             latitude: row.get("latitude"),
+            ellipsoid_height: row.get("ellipsoid_height"),
             crs: row.get("crs"),
             units: row.get("units"),
+            source_options: serde_json::from_str(row.get("source_options"))
+                .expect("create_job writes source_options as JSON"),
         },
         mesh_compression: serde_json::from_str(&format!("\"{mesh_compression}\""))
             .expect("the jobs table CHECK allows only MeshCompression names"),

@@ -28,6 +28,7 @@ use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
 use crate::scratch_files::UploadDir;
+use crate::source_options::SourceOptions;
 use crate::source_sets;
 use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
@@ -212,6 +213,7 @@ async fn store_upload(
         streamed_path,
         longitude,
         latitude,
+        height,
         crs,
         mesh_compression,
         texture_compression,
@@ -232,6 +234,12 @@ async fn store_upload(
     if longitude.is_some() != latitude.is_some() {
         return Err(bad_request(
             "longitude and latitude place a model together, so one without the other is refused",
+        ));
+    }
+
+    if height.is_some() && longitude.is_none() {
+        return Err(bad_request(
+            "height is the height of the longitude and latitude, so without them it is refused",
         ));
     }
 
@@ -376,8 +384,10 @@ async fn store_upload(
     let placement = ModelPlacement {
         longitude,
         latitude,
+        ellipsoid_height: height,
         crs,
         units: units.map(|unit| unit.name.to_string()),
+        source_options: SourceOptions::default(),
     };
     if is_voxels {
         voxel_options
@@ -516,6 +526,7 @@ struct UploadFields {
     streamed_path: Option<PathBuf>,
     longitude: Option<f64>,
     latitude: Option<f64>,
+    height: Option<f64>,
     crs: Option<String>,
     mesh_compression: MeshCompression,
     texture_compression: TextureCompression,
@@ -538,6 +549,7 @@ async fn read_fields(
         streamed_path: None,
         longitude: None,
         latitude: None,
+        height: None,
         crs: None,
         mesh_compression: MeshCompression::Meshopt,
         texture_compression: TextureCompression::None,
@@ -569,6 +581,19 @@ async fn read_fields(
             }
             "longitude" => fields.longitude = Some(read_degrees(&mut field, "longitude").await?),
             "latitude" => fields.latitude = Some(read_degrees(&mut field, "latitude").await?),
+            "height" => {
+                let text = read_text_field(&mut field, "height", MAX_TEXT_FIELD_BYTES).await?;
+                let height = text
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|height: &f64| height.is_finite());
+                fields.height = Some(height.ok_or_else(|| {
+                    bad_request(format!(
+                        "height {text}: expected metres above the WGS84 ellipsoid"
+                    ))
+                })?);
+            }
             "crs" => {
                 fields.crs = Some(read_text_field(&mut field, "crs", MAX_TEXT_FIELD_BYTES).await?);
             }
@@ -698,7 +723,7 @@ pub(crate) async fn read_text_field(
 fn parse_mesh_compression(text: &str) -> Result<MeshCompression, UploadError> {
     serde_json::from_value(serde_json::json!(text)).map_err(|_| {
         bad_request(format!(
-            "mesh_compression {text}: accepted values are draco, meshopt and none"
+            "mesh_compression {text}: accepted values are draco, meshopt, quantization and none"
         ))
     })
 }

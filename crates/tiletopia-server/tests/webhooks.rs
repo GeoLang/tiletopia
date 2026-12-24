@@ -814,8 +814,7 @@ async fn the_advertised_event_types_are_exactly_the_ones_the_server_emits() {
             ModelPlacement {
                 longitude: Some(10.0),
                 latitude: Some(20.0),
-                crs: None,
-                units: None,
+                ..ModelPlacement::default()
             },
             MeshCompression::None,
             Default::default(),

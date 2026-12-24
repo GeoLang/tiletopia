@@ -4,19 +4,24 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
-use tiletopia_ingest::dem_wgs84::{DemSample, PlacedDem, sample_count};
+use tiletopia_ingest::dem_wgs84::{DemSample, PlacedDem, Voids, sample_count};
 use tiletopia_terrain::global_dem::TerrainTileCoord;
 use tiletopia_terrain::vertex_normals::{terrain_tile_from_ring, vertices_and_ring};
 
 use crate::asset_failure::AssetFailure;
-use crate::global_terrain::WaterMasks;
+use crate::base_terrain::{BYTES_HELD_BY_A_BASE_TERRAIN, TerrainAccess, TerrainSurface};
+use crate::global_terrain::{DEEPEST_LEVEL, GlobalGround};
 use crate::job_schedule::MEMORY_LIMIT_VAR;
+use crate::quantized_mesh_extensions::{
+    LAND, WATER, WATER_MASK_SIDE, WaterMask, water_mask_spacing,
+};
 use crate::raster_files;
+use crate::source_options::{HeightReference, SourceOptions};
 use crate::terrain_api::{AvailableRange, TERRAIN_GRID_SIZE};
 use crate::terrain_bundle::{
-    DEM_PEAK_BYTES_PER_SAMPLE, UNCOVERED_GROUND_ELEVATION_METRES, WORLD_BOUNDS,
-    bundle_write_failed, dem_upload_epsg, level_of_spacing, replace_bundle, sample_spacing_degrees,
-    write_bundle_layer, write_bundle_tile,
+    BundleLayer, DEM_PEAK_BYTES_PER_SAMPLE, MAX_BUNDLE_LEVEL, UNCOVERED_GROUND_ELEVATION_METRES,
+    WORLD_BOUNDS, bundle_write_failed, dem_upload_epsg, global_water_mask, level_of_spacing,
+    replace_bundle, sample_spacing_degrees, write_bundle_layer, write_bundle_tile,
 };
 use crate::upload::lowercase_extension;
 
@@ -94,11 +99,189 @@ impl MergedSample {
         }
     }
 
-    fn elevation_metres(&self) -> f64 {
-        if self.covers_its_ground() {
-            f64::from(self.elevation)
-        } else {
-            UNCOVERED_GROUND_ELEVATION_METRES
+    fn share_of_the_ground(&self) -> f64 {
+        match self.ground {
+            Ground::Uncovered => 0.0,
+            Ground::BetweenFiles => f64::from(self.weight.min(1.0)),
+            Ground::FilledVoid | Ground::Measured => 1.0,
+        }
+    }
+}
+
+pub(crate) enum WaterFrom<'a> {
+    Nothing,
+    GlobalTerrain(&'a GlobalGround),
+    SamplesAtSeaLevel,
+}
+
+pub(crate) struct DemMeaning<'a> {
+    metres_per_unit: f64,
+    mean_sea_level: Option<&'a GlobalGround>,
+    base: Option<TerrainSurface>,
+    water_from: WaterFrom<'a>,
+}
+
+impl<'a> DemMeaning<'a> {
+    pub(crate) fn of(
+        options: &SourceOptions,
+        terrain: &'a TerrainAccess,
+    ) -> Result<Self, AssetFailure> {
+        let global_ground = terrain.global_ground.as_ref();
+        let mean_sea_level = match options.height_reference {
+            Some(HeightReference::MeanSeaLevel) => Some(global_ground.ok_or_else(|| {
+                AssetFailure::Server(
+                    "heights above mean sea level need the geoid of global terrain, which is not configured"
+                        .to_string(),
+                )
+            })?),
+            Some(HeightReference::Wgs84) | None => None,
+        };
+        let base = options
+            .base_terrain
+            .as_ref()
+            .map(|base| TerrainSurface::open(base, terrain))
+            .transpose()?;
+        let water_from = match (options.water_at_sea_level, global_ground) {
+            (Some(true), _) => WaterFrom::SamplesAtSeaLevel,
+            (Some(false), _) | (None, None) => WaterFrom::Nothing,
+            (None, Some(ground)) => WaterFrom::GlobalTerrain(ground),
+        };
+        Ok(Self {
+            metres_per_unit: options.metres_per_height_unit.unwrap_or(1.0),
+            mean_sea_level,
+            base,
+            water_from,
+        })
+    }
+
+    fn voids(&self) -> Voids {
+        match self.base {
+            Some(_) => Voids::Kept,
+            None => Voids::Filled,
+        }
+    }
+
+    fn ellipsoid_heights(
+        &self,
+        longitudes_and_latitudes: &[[f64; 2]],
+        samples: &[MergedSample],
+        level: u32,
+    ) -> Result<Vec<f64>, AssetFailure> {
+        let elevations: Vec<f64> = samples
+            .iter()
+            .map(|sample| {
+                if self.base.is_some() || sample.covers_its_ground() {
+                    f64::from(sample.elevation) * self.metres_per_unit
+                } else {
+                    UNCOVERED_GROUND_ELEVATION_METRES
+                }
+            })
+            .collect();
+        let mut heights = match self.mean_sea_level {
+            None => elevations,
+            Some(ground) => ground
+                .mean_sea_level_heights(longitudes_and_latitudes)
+                .map_err(|(_, reason)| {
+                    AssetFailure::Server(format!("the geoid could not be read: {reason}"))
+                })?
+                .into_iter()
+                .zip(elevations)
+                .map(|(mean_sea_level, elevation)| mean_sea_level + elevation)
+                .collect(),
+        };
+        let Some(base) = &self.base else {
+            return Ok(heights);
+        };
+        let partly_base: Vec<usize> = (0..samples.len())
+            .filter(|&index| samples[index].share_of_the_ground() < 1.0)
+            .collect();
+        if partly_base.is_empty() {
+            return Ok(heights);
+        }
+        let points: Vec<[f64; 2]> = partly_base
+            .iter()
+            .map(|&index| longitudes_and_latitudes[index])
+            .collect();
+        for (&index, base_height) in partly_base
+            .iter()
+            .zip(base.heights_at_level(&points, level)?)
+        {
+            let share = samples[index].share_of_the_ground();
+            heights[index] = heights[index] * share + base_height * (1.0 - share);
+        }
+        Ok(heights)
+    }
+
+    fn water_mask(
+        &self,
+        coord: &TerrainTileCoord,
+        texels: Option<&[WaterTexel]>,
+    ) -> Result<Option<WaterMask>, AssetFailure> {
+        match self.water_from {
+            WaterFrom::Nothing => Ok(None),
+            WaterFrom::GlobalTerrain(ground) => global_water_mask(ground, coord),
+            WaterFrom::SamplesAtSeaLevel => {
+                let is_covered = |texel: &WaterTexel| *texel != WaterTexel::Uncovered;
+                let base_mask = match &self.base {
+                    Some(base) if !texels.is_some_and(|texels| texels.iter().all(is_covered)) => {
+                        Some(base.water_mask(coord)?)
+                    }
+                    _ => None,
+                };
+                let uncovered = |index: usize| match &base_mask {
+                    Some(Some(mask)) => {
+                        mask.texel(index / WATER_MASK_SIDE, index % WATER_MASK_SIDE)
+                    }
+                    Some(None) => LAND,
+                    None => WATER,
+                };
+                Ok(Some(WaterMask::from_texels(
+                    (0..WATER_TEXELS_OF_A_TILE)
+                        .map(|index| {
+                            match texels.map_or(WaterTexel::Uncovered, |texels| texels[index]) {
+                                WaterTexel::Uncovered => uncovered(index),
+                                WaterTexel::Land => LAND,
+                                WaterTexel::Water => WATER,
+                            }
+                        })
+                        .collect(),
+                )))
+            }
+        }
+    }
+
+    fn open_tile_bytes(&self) -> u64 {
+        let samples = SAMPLES_OF_A_TILE * std::mem::size_of::<MergedSample>();
+        let texels = match self.water_from {
+            WaterFrom::SamplesAtSeaLevel => WATER_TEXELS_OF_A_TILE,
+            WaterFrom::Nothing | WaterFrom::GlobalTerrain(_) => 0,
+        };
+        (samples + texels) as u64
+    }
+}
+
+const WATER_TEXELS_OF_A_TILE: usize = WATER_MASK_SIDE * WATER_MASK_SIDE;
+// float DEMs written through a reprojection have their sea a rounding step from 0
+const SEA_LEVEL_TOLERANCE_METRES: f64 = 0.005;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WaterTexel {
+    Uncovered,
+    Land,
+    Water,
+}
+
+struct OpenTile {
+    samples: Vec<MergedSample>,
+    water: Option<Vec<WaterTexel>>,
+}
+
+impl OpenTile {
+    fn new(meaning: &DemMeaning<'_>) -> Self {
+        Self {
+            samples: vec![MergedSample::UNCOVERED; SAMPLES_OF_A_TILE],
+            water: matches!(meaning.water_from, WaterFrom::SamplesAtSeaLevel)
+                .then(|| vec![WaterTexel::Uncovered; WATER_TEXELS_OF_A_TILE]),
         }
     }
 }
@@ -133,26 +316,51 @@ impl DemOutline {
     }
 
     // vertex normals take heights one vertex past the edge of a tile, over the antimeridian too
-    fn reached_tiles(&self, level: u32) -> Vec<TerrainTileCoord> {
+    fn reached_ranges(&self, level: u32) -> Vec<AvailableRange> {
         let vertex_step = 180.0 / 2f64.powi(level as i32) / f64::from(TERRAIN_GRID_SIZE - 1);
-        let [west, south, east, north] = self.reached_bounds();
-        let mut tiles: Vec<TerrainTileCoord> = [-360.0, 0.0, 360.0]
+        self.ranges_within(level, self.reached_bounds(), vertex_step)
+    }
+
+    fn tiles_within(&self, level: u32, margin: f64) -> Vec<TerrainTileCoord> {
+        self.ranges_within(level, self.bounds, margin)
             .into_iter()
-            .flat_map(|turn| {
-                TerrainTileCoord::tiles_in_bounds(
-                    level,
-                    [
-                        west - vertex_step + turn,
-                        south - vertex_step,
-                        east + vertex_step + turn,
-                        north + vertex_step,
-                    ],
-                )
+            .flat_map(|range| {
+                (range.start_y..=range.end_y)
+                    .flat_map(move |y| (range.start_x..=range.end_x).map(move |x| (x, y)))
             })
-            .collect();
-        tiles.sort_by_key(tile_key);
-        tiles.dedup_by_key(|coord| tile_key(coord));
-        tiles
+            .map(|(x, y)| TerrainTileCoord { zoom: level, x, y })
+            .collect()
+    }
+
+    fn ranges_within(&self, level: u32, bounds: [f64; 4], margin: f64) -> Vec<AvailableRange> {
+        let span = 180.0 / 2f64.powi(level as i32);
+        let (x_tiles, y_tiles) = TerrainTileCoord::grid_at_zoom(level);
+        let [west, south, east, north] = bounds;
+        let range = |low: f64, high: f64, tiles: u32| {
+            let first = (low / span).floor().max(0.0);
+            let last = ((high / span).ceil() - 1.0).min(f64::from(tiles - 1));
+            (first <= last).then_some((first as u32, last as u32))
+        };
+        let Some((start_y, end_y)) = range(south - margin + 90.0, north + margin + 90.0, y_tiles)
+        else {
+            return Vec::new();
+        };
+        [-360.0, 0.0, 360.0]
+            .into_iter()
+            .filter_map(|turn| {
+                let (start_x, end_x) = range(
+                    west - margin + turn + 180.0,
+                    east + margin + turn + 180.0,
+                    x_tiles,
+                )?;
+                Some(AvailableRange {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                })
+            })
+            .collect()
     }
 }
 
@@ -162,13 +370,31 @@ struct FilesOfTile {
     last: usize,
 }
 
+// 682 tiles, whose vertices are 20 km apart at the equator
+const DEEPEST_LEVEL_OF_THE_WHOLE_EARTH: u32 = 4;
+const TILES_OF_BASE_AROUND_A_DEM: f64 = 2.0;
+
+fn global_tiles_around(outlines: &[DemOutline]) -> Vec<TerrainTileCoord> {
+    let mut tiles: Vec<TerrainTileCoord> = (0..=DEEPEST_LEVEL_OF_THE_WHOLE_EARTH)
+        .flat_map(|level| TerrainTileCoord::tiles_in_bounds(level, WORLD_BOUNDS))
+        .collect();
+    for outline in outlines {
+        let deepest = level_of_spacing(outline.spacing).min(DEEPEST_LEVEL);
+        for level in DEEPEST_LEVEL_OF_THE_WHOLE_EARTH + 1..=deepest {
+            let margin = TILES_OF_BASE_AROUND_A_DEM * 180.0 / 2f64.powi(level as i32);
+            tiles.extend(outline.tiles_within(level, margin));
+        }
+    }
+    tiles
+}
+
 struct TilePlan {
     files_of_tile: HashMap<TileKey, Option<FilesOfTile>>,
     deepest_level: u32,
 }
 
 impl TilePlan {
-    fn of(outlines: &[DemOutline]) -> Self {
+    fn of(outlines: &[DemOutline], base: Option<&TerrainSurface>) -> Result<Self, AssetFailure> {
         let mut files_of_tile: HashMap<TileKey, Option<FilesOfTile>> = HashMap::new();
         // cesium fails on a root tile that has no data
         for root in TerrainTileCoord::tiles_in_bounds(0, WORLD_BOUNDS) {
@@ -184,28 +410,56 @@ impl TilePlan {
                 }
             }
         }
-        for (file, outline) in outlines.iter().enumerate() {
-            for level in 0..=deepest_level {
-                for coord in outline.reached_tiles(level) {
-                    if let Some(files) = files_of_tile.get_mut(&tile_key(&coord)) {
-                        *files = Some(FilesOfTile {
-                            first: files.map_or(file, |files| files.first),
-                            last: file,
-                        });
-                    }
-                }
-            }
+        let base_tiles = match base {
+            None => Vec::new(),
+            Some(TerrainSurface::Global(_)) => global_tiles_around(outlines),
+            Some(TerrainSurface::Bundle(bundle)) => bundle.tiles()?,
+        };
+        for coord in &base_tiles {
+            deepest_level = deepest_level.max(coord.zoom);
+            files_of_tile.insert(tile_key(coord), None);
         }
-        Self {
+        let mut plan = Self {
             files_of_tile,
             deepest_level,
+        };
+        for (file, outline) in outlines.iter().enumerate() {
+            for coord in plan.tiles_reached_by(outline) {
+                let files = plan
+                    .files_of_tile
+                    .get_mut(&tile_key(&coord))
+                    .expect("a reached tile is in the plan");
+                *files = Some(FilesOfTile {
+                    first: files.map_or(file, |files| files.first),
+                    last: file,
+                });
+            }
         }
+        Ok(plan)
     }
 
-    fn most_bytes_open(&self, file_count: usize) -> u64 {
+    fn tiles_reached_by(&self, outline: &DemOutline) -> Vec<TerrainTileCoord> {
+        let ranges: Vec<Vec<AvailableRange>> = (0..=self.deepest_level)
+            .map(|level| outline.reached_ranges(level))
+            .collect();
+        let mut tiles: Vec<TerrainTileCoord> = self
+            .files_of_tile
+            .keys()
+            .filter(|(level, x, y)| {
+                ranges[*level as usize].iter().any(|range| {
+                    (range.start_x..=range.end_x).contains(x)
+                        && (range.start_y..=range.end_y).contains(y)
+                })
+            })
+            .map(|&(zoom, x, y)| TerrainTileCoord { zoom, x, y })
+            .collect();
+        tiles.sort_by_key(tile_key);
+        tiles
+    }
+
+    fn most_bytes_open(&self, file_count: usize, bytes: u64) -> u64 {
         let mut opened = vec![0u64; file_count];
         let mut closed = vec![0u64; file_count];
-        let bytes = (SAMPLES_OF_A_TILE * std::mem::size_of::<MergedSample>()) as u64;
         for files in self.files_of_tile.values() {
             let Some(files) = files.filter(|files| files.first != files.last) else {
                 continue;
@@ -264,7 +518,10 @@ fn available_ranges(mut rows_and_columns: Vec<(u32, u32)>) -> Vec<AvailableRange
 // a border tile has 67 by 67 samples of 16 bytes for 64 along the border, doubled for the levels above, for tiles up to twice as dense as the DEM, and for the two borders of a row
 const OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE: f64 = 8_978.0;
 
-pub(crate) fn merged_dem_bytes(paths: &[PathBuf]) -> Result<u64, IngestError> {
+pub(crate) fn merged_dem_bytes(
+    paths: &[PathBuf],
+    options: &SourceOptions,
+) -> Result<u64, IngestError> {
     let mut most_samples = 0;
     for path in paths {
         let samples = match raster_files::is_raster_file(&lowercase_extension(path)) {
@@ -276,9 +533,19 @@ pub(crate) fn merged_dem_bytes(paths: &[PathBuf]) -> Result<u64, IngestError> {
     let open_tile_bytes = OPEN_TILE_BYTES_PER_SAMPLE_OF_A_SIDE
         * (most_samples as f64).sqrt()
         * (paths.len() as f64).sqrt();
+    // water texels of an open tile take as much as its samples
+    let open_tile_bytes = match options.water_at_sea_level {
+        Some(true) => 2.0 * open_tile_bytes,
+        _ => open_tile_bytes,
+    };
+    let base_terrain_bytes = match options.base_terrain {
+        Some(_) => BYTES_HELD_BY_A_BASE_TERRAIN,
+        None => 0,
+    };
     Ok(most_samples
         .saturating_mul(DEM_PEAK_BYTES_PER_SAMPLE)
-        .saturating_add(open_tile_bytes as u64))
+        .saturating_add(open_tile_bytes as u64)
+        .saturating_add(base_terrain_bytes))
 }
 
 fn read_outlines(
@@ -290,7 +557,7 @@ fn read_outlines(
     let read_files = progress.steps(paths.len());
     let mut outlines = Vec::with_capacity(paths.len());
     for path in paths {
-        let dem = PlacedDem::read(path, fallback_source_epsg, max_samples)?;
+        let dem = PlacedDem::read(path, fallback_source_epsg, max_samples, Voids::Kept)?;
         outlines.push(DemOutline {
             path: path.clone(),
             bounds: dem.bounds_degrees,
@@ -306,17 +573,19 @@ fn read_outlines(
     Ok(outlines)
 }
 
-pub(crate) struct MergedDems {
+pub(crate) struct MergedDems<'a> {
+    meaning: DemMeaning<'a>,
     outlines: Vec<DemOutline>,
     fallback_source_epsg: Option<u32>,
     max_samples: u64,
     finest_spacing_degrees: [f64; 2],
 }
 
-impl MergedDems {
+impl<'a> MergedDems<'a> {
     pub(crate) fn open(
         paths: &[PathBuf],
         upload_crs: Option<&str>,
+        meaning: DemMeaning<'a>,
         max_bytes_held: u64,
     ) -> Result<Self, AssetFailure> {
         let fallback_source_epsg = dem_upload_epsg(upload_crs)?;
@@ -324,7 +593,7 @@ impl MergedDems {
         let mut finest_spacing_degrees = [f64::INFINITY; 2];
         let mut outlines = Vec::with_capacity(paths.len());
         for path in paths {
-            let dem = PlacedDem::read(path, fallback_source_epsg, max_samples)?;
+            let dem = PlacedDem::read(path, fallback_source_epsg, max_samples, Voids::Kept)?;
             let [west, south, east, north] = dem.bounds_degrees;
             let spacing = [
                 (east - west) / (dem.width() - 1) as f64,
@@ -340,6 +609,7 @@ impl MergedDems {
             });
         }
         Ok(Self {
+            meaning,
             outlines,
             fallback_source_epsg,
             max_samples,
@@ -366,7 +636,12 @@ impl MergedDems {
             if !is_reached {
                 continue;
             }
-            let dem = PlacedDem::read(&outline.path, self.fallback_source_epsg, self.max_samples)?;
+            let dem = PlacedDem::read(
+                &outline.path,
+                self.fallback_source_epsg,
+                self.max_samples,
+                self.meaning.voids(),
+            )?;
             for (sample, [longitude, latitude]) in samples.iter_mut().zip(longitudes_and_latitudes)
             {
                 if let Some(found) = dem.sample(*longitude, *latitude) {
@@ -374,26 +649,46 @@ impl MergedDems {
                 }
             }
         }
+        let heights =
+            self.meaning
+                .ellipsoid_heights(longitudes_and_latitudes, &samples, MAX_BUNDLE_LEVEL)?;
         Ok(samples
             .iter()
-            .map(|sample| {
-                sample
-                    .covers_its_ground()
-                    .then_some(f64::from(sample.elevation))
+            .zip(heights)
+            .map(|(sample, height)| {
+                (self.meaning.base.is_some() || sample.covers_its_ground()).then_some(height)
             })
             .collect())
     }
 }
 
 fn add_file_to_tile(
-    samples: &mut [MergedSample],
+    tile: &mut OpenTile,
     coord: &TerrainTileCoord,
     dem: &PlacedDem,
     spacing: f32,
+    metres_per_unit: f64,
 ) {
+    if let Some(texels) = &mut tile.water {
+        let [west, _, _, north] = coord.bounds();
+        let step = water_mask_spacing(coord);
+        for (index, texel) in texels.iter_mut().enumerate() {
+            let longitude = west + ((index % WATER_MASK_SIDE) as f64 + 0.5) * step;
+            let latitude = north - ((index / WATER_MASK_SIDE) as f64 + 0.5) * step;
+            let Some(elevation) = dem.nearest_elevation(longitude, latitude) else {
+                continue;
+            };
+            let is_water = (elevation * metres_per_unit).abs() < SEA_LEVEL_TOLERANCE_METRES;
+            if !is_water {
+                *texel = WaterTexel::Land;
+            } else if *texel == WaterTexel::Uncovered {
+                *texel = WaterTexel::Water;
+            }
+        }
+    }
     for (vertex, sample) in vertices_and_ring(coord, TERRAIN_GRID_SIZE)
         .into_iter()
-        .zip(samples)
+        .zip(&mut tile.samples)
     {
         let Some([longitude, latitude]) = vertex else {
             continue;
@@ -410,16 +705,28 @@ fn add_file_to_tile(
 fn write_merged_tile(
     dir: &Path,
     coord: &TerrainTileCoord,
-    samples: &[MergedSample],
-    water_masks: Option<&WaterMasks>,
+    tile: &OpenTile,
+    meaning: &DemMeaning<'_>,
 ) -> Result<(), AssetFailure> {
-    let elevations: Vec<f64> = samples.iter().map(MergedSample::elevation_metres).collect();
+    let ring = vertices_and_ring(coord, TERRAIN_GRID_SIZE);
+    let (points, samples): (Vec<[f64; 2]>, Vec<MergedSample>) = ring
+        .iter()
+        .zip(&tile.samples)
+        .filter_map(|(vertex, sample)| Some(((*vertex)?, *sample)))
+        .unzip();
+    let mut heights = meaning
+        .ellipsoid_heights(&points, &samples, coord.zoom)?
+        .into_iter();
+    let elevations: Vec<f64> = ring
+        .iter()
+        .map(|vertex| match vertex {
+            Some(_) => heights.next().expect("a height for every vertex"),
+            None => 0.0,
+        })
+        .collect();
     let mesh = terrain_tile_from_ring(coord, TERRAIN_GRID_SIZE, &elevations);
-    write_bundle_tile(dir, &mesh, coord, water_masks)
-}
-
-fn empty_tile() -> Vec<MergedSample> {
-    vec![MergedSample::UNCOVERED; SAMPLES_OF_A_TILE]
+    let water_mask = meaning.water_mask(coord, tile.water.as_deref())?;
+    write_bundle_tile(dir, &mesh, coord, water_mask.as_ref())
 }
 
 pub(crate) fn write_merged_dem_bundle(
@@ -428,7 +735,7 @@ pub(crate) fn write_merged_dem_bundle(
     bundle_dir: &Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
-    water_masks: Option<&WaterMasks>,
+    meaning: &DemMeaning<'_>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let fallback_source_epsg = dem_upload_epsg(upload_crs)?;
@@ -439,8 +746,8 @@ pub(crate) fn write_merged_dem_bundle(
         max_samples,
         &progress.part(0.0..0.2),
     )?;
-    let plan = TilePlan::of(&outlines);
-    let most_bytes_open = plan.most_bytes_open(outlines.len());
+    let plan = TilePlan::of(&outlines, meaning.base.as_ref())?;
+    let most_bytes_open = plan.most_bytes_open(outlines.len(), meaning.open_tile_bytes());
     let mut most_samples = 0;
     for path in paths {
         most_samples = most_samples.max(sample_count(path)?);
@@ -454,47 +761,76 @@ pub(crate) fn write_merged_dem_bundle(
     }
 
     std::fs::create_dir_all(staging_dir).map_err(bundle_write_failed)?;
-    for (&(zoom, x, y), files) in &plan.files_of_tile {
-        if files.is_none() {
-            let coord = TerrainTileCoord { zoom, x, y };
-            write_merged_tile(staging_dir, &coord, &empty_tile(), water_masks)?;
-        }
-    }
+    let unreached: Vec<TerrainTileCoord> = plan
+        .files_of_tile
+        .iter()
+        .filter(|(_, files)| files.is_none())
+        .map(|(&(zoom, x, y), _)| TerrainTileCoord { zoom, x, y })
+        .collect();
+    let share_unreached = unreached.len() as f64 / plan.files_of_tile.len() as f64;
+    let merging_starts = 0.2 + 0.8 * share_unreached;
+    let written_unreached = progress
+        .part(0.2..merging_starts)
+        .steps(unreached.len().max(1));
+    unreached
+        .par_iter()
+        .try_for_each(|coord| -> Result<(), AssetFailure> {
+            match &meaning.base {
+                Some(TerrainSurface::Bundle(bundle)) => bundle.link_tile(coord, staging_dir)?,
+                Some(TerrainSurface::Global(_)) | None => {
+                    write_merged_tile(staging_dir, coord, &OpenTile::new(meaning), meaning)?;
+                }
+            }
+            Ok(written_unreached.finish(1)?)
+        })?;
 
-    let merging = progress.part(0.2..1.0);
-    let mut open_tiles: HashMap<TileKey, Vec<MergedSample>> = HashMap::new();
+    let merging = progress.part(merging_starts..1.0);
+    let mut open_tiles: HashMap<TileKey, OpenTile> = HashMap::new();
     for (file, outline) in outlines.iter().enumerate() {
         let file_progress = merging
             .part(file as f64 / outlines.len() as f64..(file + 1) as f64 / outlines.len() as f64);
-        let dem = PlacedDem::read(&outline.path, fallback_source_epsg, max_samples)?;
-        let reached: Vec<(TerrainTileCoord, FilesOfTile)> = (0..=plan.deepest_level)
-            .flat_map(|level| outline.reached_tiles(level))
-            .filter_map(|coord| {
-                let files = plan.files_of_tile.get(&tile_key(&coord)).copied()??;
-                Some((coord, files))
+        let dem = PlacedDem::read(
+            &outline.path,
+            fallback_source_epsg,
+            max_samples,
+            meaning.voids(),
+        )?;
+        let reached: Vec<(TerrainTileCoord, FilesOfTile)> = plan
+            .tiles_reached_by(outline)
+            .into_iter()
+            .map(|coord| {
+                let files = plan.files_of_tile[&tile_key(&coord)];
+                (
+                    coord,
+                    files.expect("the plan names the files of a reached tile"),
+                )
             })
             .collect();
         let sampled_tiles = file_progress.steps(reached.len().max(1));
         for tiles in reached.chunks(TILES_SAMPLED_AT_ONCE) {
-            let started: Vec<(&TerrainTileCoord, bool, Vec<MergedSample>)> = tiles
+            let started: Vec<(&TerrainTileCoord, bool, Option<OpenTile>)> = tiles
                 .iter()
                 .map(|(coord, files)| {
-                    let samples = open_tiles.remove(&tile_key(coord)).unwrap_or_default();
-                    (coord, files.last == file, samples)
+                    let open_tile = open_tiles.remove(&tile_key(coord));
+                    (coord, files.last == file, open_tile)
                 })
                 .collect();
             let still_open = started
                 .into_par_iter()
-                .map(|(coord, is_last_file, mut samples)| {
-                    if samples.is_empty() {
-                        samples = empty_tile();
-                    }
-                    add_file_to_tile(&mut samples, coord, &dem, outline.spacing as f32);
+                .map(|(coord, is_last_file, open_tile)| {
+                    let mut tile = open_tile.unwrap_or_else(|| OpenTile::new(meaning));
+                    add_file_to_tile(
+                        &mut tile,
+                        coord,
+                        &dem,
+                        outline.spacing as f32,
+                        meaning.metres_per_unit,
+                    );
                     sampled_tiles.finish(1)?;
                     if !is_last_file {
-                        return Ok(Some((tile_key(coord), samples)));
+                        return Ok(Some((tile_key(coord), tile)));
                     }
-                    write_merged_tile(staging_dir, coord, &samples, water_masks)?;
+                    write_merged_tile(staging_dir, coord, &tile, meaning)?;
                     Ok(None)
                 })
                 .collect::<Result<Vec<_>, AssetFailure>>()?;
@@ -502,7 +838,7 @@ pub(crate) fn write_merged_dem_bundle(
         }
     }
 
-    let bounds = outlines.iter().fold(
+    let covered_bounds = outlines.iter().fold(
         [
             f64::INFINITY,
             f64::INFINITY,
@@ -518,8 +854,32 @@ pub(crate) fn write_merged_dem_bundle(
             ]
         },
     );
-    write_bundle_layer(staging_dir, bounds, plan.available(), water_masks)
-        .map_err(bundle_write_failed)?;
+    let has_vertex_normals = match &meaning.base {
+        Some(TerrainSurface::Bundle(bundle)) => bundle.has_vertex_normals,
+        Some(TerrainSurface::Global(_)) | None => true,
+    };
+    let base_credit = meaning.base.as_ref().map(TerrainSurface::credit);
+    let water_credit = match meaning.water_from {
+        WaterFrom::GlobalTerrain(ground) => Some(ground.credits().join(", ")),
+        WaterFrom::Nothing | WaterFrom::SamplesAtSeaLevel => None,
+    };
+    let mut credits: Vec<String> = base_credit
+        .into_iter()
+        .chain(water_credit)
+        .filter(|credit| !credit.is_empty())
+        .collect();
+    credits.dedup();
+    let layer = BundleLayer {
+        bounds: match meaning.base {
+            Some(_) => WORLD_BOUNDS,
+            None => covered_bounds,
+        },
+        available: plan.available(),
+        has_vertex_normals,
+        has_water_masks: !matches!(meaning.water_from, WaterFrom::Nothing),
+        attribution: credits.join(", "),
+    };
+    write_bundle_layer(staging_dir, layer).map_err(bundle_write_failed)?;
     replace_bundle(staging_dir, bundle_dir)?;
     Ok(plan.files_of_tile.len() as u64)
 }
@@ -583,7 +943,7 @@ mod tests {
         write_slope(&paths[1], 10.0 + width);
         let dems = paths
             .each_ref()
-            .map(|path| PlacedDem::read(path, None, u64::MAX).unwrap());
+            .map(|path| PlacedDem::read(path, None, u64::MAX, Voids::Filled).unwrap());
 
         for step in 0..=20 {
             let longitude = 10.0 + width - 0.01 + f64::from(step) * 0.001;
@@ -595,10 +955,11 @@ mod tests {
                 }
             }
             let expected = slope_elevation(longitude, latitude);
+            assert!(merged.covers_its_ground(), "{longitude}");
             assert!(
-                (merged.elevation_metres() - expected).abs() < 0.01,
+                (f64::from(merged.elevation) - expected).abs() < 0.01,
                 "{longitude}: {} is not {expected}",
-                merged.elevation_metres()
+                merged.elevation
             );
         }
     }
@@ -620,7 +981,7 @@ mod tests {
             for sample in order {
                 merged.add(sample, 1.0);
             }
-            assert_eq!(merged.elevation_metres(), 300.0);
+            assert_eq!(merged.elevation, 300.0);
         }
     }
 

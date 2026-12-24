@@ -404,7 +404,7 @@ async fn build_state_with_account_limits(
         Arc::clone(&elevation_store),
         ids_check.clone(),
         TILING_MEMORY_BYTES,
-        global_terrain.water_masks(),
+        global_terrain.ground(),
     ));
 
     let export_engine = Arc::new(tiletopia_server::export::ExportEngine::new());

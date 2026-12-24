@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use tiletopia_core::spatial::GeodeticPosition;
 use tiletopia_core::splat_tiler::MAXIMUM_SPLATS_PER_TILE;
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tiletopia_ingest::splat_reader;
@@ -33,6 +34,12 @@ const PLY_PROPERTIES: [&str; 26] = [
     "f_rest_2", "f_rest_3", "f_rest_4", "f_rest_5", "f_rest_6", "f_rest_7", "f_rest_8", "opacity",
     "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
 ];
+
+const NICE: GeodeticPosition = GeodeticPosition {
+    longitude_degrees: 7.4,
+    latitude_degrees: 43.7,
+    ellipsoid_height: 0.0,
+};
 
 struct InputSplat {
     position: [f32; 3],
@@ -438,8 +445,7 @@ fn a_splat_ply_round_trips_through_spz_tiles() {
 fn tile(capture: &Path, output: &Path) -> Result<usize, tiletopia_ingest::IngestError> {
     splat_reader::tile(
         capture,
-        7.4,
-        43.7,
+        Some(&NICE),
         MAXIMUM_SPLATS,
         output,
         &TilingProgress::unreported(),
@@ -465,8 +471,7 @@ fn a_stopped_tiling_ends_at_its_next_report_and_leaves_no_work_files() {
 
     let error = splat_reader::tile(
         &ply,
-        7.4,
-        43.7,
+        Some(&NICE),
         MAXIMUM_SPLATS,
         &output,
         &TilingProgress::new(&report),
@@ -681,6 +686,147 @@ fn an_spz_coordinate_system_turns_the_tileset_or_is_refused_when_left_handed() {
         );
         let error = tile_error(&mirrored);
         assert!(error.contains("RUF is left handed"), "{error}");
+    }
+}
+
+struct GeoreferenceRecord {
+    crs: &'static str,
+    origin: [f64; 3],
+    rotation_xyzw: [f64; 4],
+    scale: f64,
+}
+
+impl GeoreferenceRecord {
+    fn bytes(&self) -> Vec<u8> {
+        const GEOREFERENCE_EXTENSION: u32 = 0x4e53_0001;
+        let mut payload = vec![1, 0];
+        payload.extend((self.crs.len() as u16).to_le_bytes());
+        let numbers = self.origin.iter().chain(&self.rotation_xyzw);
+        for number in numbers.chain([&self.scale, &f64::NAN]) {
+            payload.extend(number.to_le_bytes());
+        }
+        payload.extend(self.crs.as_bytes());
+        let mut record = GEOREFERENCE_EXTENSION.to_le_bytes().to_vec();
+        record.extend((payload.len() as u32).to_le_bytes());
+        record.extend(payload);
+        record
+    }
+}
+
+const QUARTER_TURN_ABOUT_Z: GeoreferenceRecord = GeoreferenceRecord {
+    crs: "EPSG:4978",
+    origin: [4_194_304.5, -555_555.25, 4_713_930.125],
+    rotation_xyzw: [
+        0.0,
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ],
+    scale: 2.5,
+};
+
+fn tile_without_position(capture: &Path) -> Result<Vec<f64>, String> {
+    let output = capture.with_extension("out");
+    splat_reader::tile(
+        capture,
+        None,
+        MAXIMUM_SPLATS,
+        &output,
+        &TilingProgress::unreported(),
+    )
+    .map_err(|error| error.to_string())?;
+    let tileset: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("tileset.json")).unwrap()).unwrap();
+    Ok(serde_json::from_value(tileset["root"]["transform"].clone()).unwrap())
+}
+
+#[test]
+fn an_spz_georeference_places_turns_and_scales_a_capture_sent_without_a_position() {
+    const Z_UP: u32 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let record = QUARTER_TURN_ABOUT_Z.bytes();
+    let [x, y, z] = QUARTER_TURN_ABOUT_Z.origin;
+    for version in [3, 4] {
+        let capture = dir.path().join(format!("placed{version}.spz"));
+        write_spz(&capture, version, 2, &record);
+        assert!(splat_reader::may_have_georeference(&capture).unwrap());
+        // the capture's x points along earth-centred y, its y along minus x and its z along z
+        let expected = [
+            0.0, 2.5, 0.0, 0.0, -2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, x, y, z, 1.0,
+        ];
+        let transform = tile_without_position(&capture).unwrap();
+        for (found, expected) in transform.iter().zip(expected) {
+            assert!((found - expected).abs() < 1e-9, "{transform:?}");
+        }
+
+        // a record about right, up and back places the same splats stored with another axis order
+        let z_up = dir.path().join(format!("z_up{version}.spz"));
+        let records = [coordinate_system_record(Z_UP), record.clone()].concat();
+        write_spz(&z_up, version, 2, &records);
+        let expected = [
+            0.0, 2.5, 0.0, 0.0, 0.0, 0.0, -2.5, 0.0, -2.5, 0.0, 0.0, 0.0, x, y, z, 1.0,
+        ];
+        let transform = tile_without_position(&z_up).unwrap();
+        for (found, expected) in transform.iter().zip(expected) {
+            assert!((found - expected).abs() < 1e-9, "{transform:?}");
+        }
+
+        // a position sent with the upload wins
+        let root = tile_one_leaf(&capture).root_transform;
+        let nice = NICE.east_north_up_to_ecef();
+        assert_eq!(root[12..15], nice[12..15]);
+    }
+}
+
+#[test]
+fn a_georeference_that_cannot_place_a_capture_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = dir.path().join("capture.spz");
+    write_spz(&capture, 4, 2, &[]);
+    assert!(!splat_reader::may_have_georeference(&capture).unwrap());
+    let error = tile_without_position(&capture).unwrap_err();
+    assert!(error.contains("no georeference"), "{error}");
+
+    let whole = QUARTER_TURN_ABOUT_Z.bytes();
+    let mut newer_version = whole.clone();
+    newer_version[8] = 2;
+    let mut own_crs = whole.clone();
+    own_crs[9] = 2;
+    let mut long_crs = whole.clone();
+    long_crs[10] = 200;
+    let mut cut_off = whole[..60].to_vec();
+    cut_off[4..8].copy_from_slice(&52u32.to_le_bytes());
+    let changed = |change: fn(&mut GeoreferenceRecord)| {
+        let mut record = QUARTER_TURN_ABOUT_Z;
+        change(&mut record);
+        record.bytes()
+    };
+    for (record, reason) in [
+        (newer_version, "version 2"),
+        (own_crs, "a CRS of its own"),
+        (long_crs, "names no CRS"),
+        (cut_off, "52 bytes"),
+        (changed(|record| record.scale = 0.0), "no similarity"),
+        (
+            changed(|record| record.origin[1] = f64::NAN),
+            "no similarity",
+        ),
+        (
+            changed(|record| record.rotation_xyzw[0] = 0.5),
+            "no similarity",
+        ),
+        (
+            changed(|record| record.crs = "EPSG:32632"),
+            "not geocentric",
+        ),
+        (
+            changed(|record| record.crs = "IAU_2015:30100"),
+            "no EPSG code",
+        ),
+    ] {
+        write_spz(&capture, 4, 2, &record);
+        let error = tile_without_position(&capture).unwrap_err();
+        assert!(error.contains(reason), "{error}");
     }
 }
 

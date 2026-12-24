@@ -22,6 +22,7 @@ pub mod mesh_snap;
 pub mod obj_reader;
 pub mod ply_reader;
 mod splat_compressed_ply_reader;
+mod splat_georeference;
 mod splat_ply_reader;
 pub mod splat_reader;
 mod splat_spz_reader;
@@ -228,6 +229,12 @@ pub fn read_point_cloud(path: &std::path::Path) -> Result<Vec<Point3D>, IngestEr
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UploadCrs {
+    pub system: crs_detect::DetectedCrs,
+    pub overrides_the_files: bool,
+}
+
 pub struct PointsForExport {
     pub points: Vec<Point3D>,
     pub is_wgs84: bool,
@@ -284,16 +291,18 @@ pub fn check_export_point_count(
 /// Read a point cloud file and reproject to WGS84 if needed.
 pub fn read_point_cloud_wgs84(
     path: &std::path::Path,
-    fallback_source_epsg: Option<u32>,
+    upload_crs: Option<&UploadCrs>,
     max_bytes_held: u64,
 ) -> Result<PointsForExport, IngestError> {
     const POINTS_REPROJECTED_AT_ONCE: usize = 65_536;
     check_export_point_count(path, max_bytes_held)?;
     let mut points = read_point_cloud(path)?;
-    let crs = source_crs(path, fallback_source_epsg);
+    let crs = source_crs(path, upload_crs);
     if !matches!(
         crs,
-        crs_detect::DetectedCrs::Wgs84 | crs_detect::DetectedCrs::Unknown
+        crs_detect::DetectedCrs::Wgs84
+            | crs_detect::DetectedCrs::EastNorthUp(_)
+            | crs_detect::DetectedCrs::Unknown
     ) {
         for points in points.chunks_mut(POINTS_REPROJECTED_AT_ONCE) {
             let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
@@ -305,7 +314,10 @@ pub fn read_point_cloud_wgs84(
     }
     Ok(PointsForExport {
         points,
-        is_wgs84: crs != crs_detect::DetectedCrs::Unknown,
+        is_wgs84: !matches!(
+            crs,
+            crs_detect::DetectedCrs::EastNorthUp(_) | crs_detect::DetectedCrs::Unknown
+        ),
     })
 }
 
@@ -345,9 +357,13 @@ pub fn read_located_point_cloud(
     fallback_source_epsg: Option<u32>,
     max_bytes_held: u64,
 ) -> Result<LocatedPointCloud, IngestError> {
+    let upload_crs = fallback_source_epsg.map(|code| UploadCrs {
+        system: CrsDef::Epsg(code).into(),
+        overrides_the_files: false,
+    });
     read_merged_point_cloud(
         &[path.to_path_buf()],
-        fallback_source_epsg,
+        upload_crs.as_ref(),
         max_bytes_held,
         &TilingProgress::unreported(),
     )
@@ -357,7 +373,7 @@ const POINTS_PER_PROGRESS_REPORT: usize = 65_536;
 
 pub fn read_merged_point_cloud(
     paths: &[std::path::PathBuf],
-    fallback_source_epsg: Option<u32>,
+    upload_crs: Option<&UploadCrs>,
     max_bytes_held: u64,
     progress: &TilingProgress<'_>,
 ) -> Result<LocatedPointCloud, IngestError> {
@@ -380,7 +396,7 @@ pub fn read_merged_point_cloud(
 
     let systems: Vec<crs_detect::DetectedCrs> = paths
         .iter()
-        .map(|path| source_crs(path, fallback_source_epsg))
+        .map(|path| source_crs(path, upload_crs))
         .collect();
     let routes = paths
         .iter()
@@ -430,23 +446,23 @@ pub fn read_merged_point_cloud(
     Ok(LocatedPointCloud { cloud, to_earth })
 }
 
-fn source_crs(
-    path: &std::path::Path,
-    fallback_source_epsg: Option<u32>,
-) -> crs_detect::DetectedCrs {
+fn source_crs(path: &std::path::Path, upload_crs: Option<&UploadCrs>) -> crs_detect::DetectedCrs {
+    let Some(upload_crs) = upload_crs else {
+        return crs_detect::detect_crs(path);
+    };
+    if upload_crs.overrides_the_files {
+        return upload_crs.system.clone();
+    }
     let in_file = crs_detect::detect_crs(path);
-    let Some(fallback) = fallback_source_epsg.map(crs_detect::DetectedCrs::Epsg) else {
-        return in_file;
+    let Some(route) = crs_detect::route_to_ecef(&in_file) else {
+        return upload_crs.system.clone();
     };
-    let Some(definition) = in_file.definition() else {
-        return fallback;
-    };
-    if let Err(error) = crs_detect::point_cloud_route_to_ecef(definition) {
+    if let Err(error) = route {
         tracing::warn!(
             "{}: the upload's CRS is used, the file's failed: {error}",
             path.display()
         );
-        return fallback;
+        return upload_crs.system.clone();
     }
     in_file
 }
@@ -455,14 +471,14 @@ fn route_to_ecef(
     path: &std::path::Path,
     system: &crs_detect::DetectedCrs,
 ) -> Result<PointCloudRoute, IngestError> {
-    let source = system.definition().ok_or_else(|| {
+    let route = crs_detect::route_to_ecef(system).ok_or_else(|| {
         IngestError::PointCloudRefused(format!(
             "{} names no coordinate reference system, so its place on the earth is unknown: \
              upload it with crs, or run tiletopia tile with --crs, such as EPSG:32632",
             path.display()
         ))
     })?;
-    Ok(crs_detect::point_cloud_route_to_ecef(source)?)
+    Ok(route?)
 }
 
 /// Read a heightmap from a GeoTIFF, DTED, or HGT file.
@@ -495,7 +511,7 @@ pub fn read_mesh(
         Some("fbx") => fbx_reader::read(path),
         Some("dae") => dae_reader::read(path, max_bytes_held),
         Some("ifc") => ifc_reader::read(path, max_bytes_held),
-        Some("gml" | "xml") => citygml_reader::read(path),
+        Some("gml" | "xml") => citygml_reader::read(path, max_bytes_held),
         Some("json") => {
             // Check if it's CityJSON by peeking at the content
             let data = std::fs::read_to_string(path)?;

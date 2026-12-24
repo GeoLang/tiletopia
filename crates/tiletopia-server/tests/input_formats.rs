@@ -209,6 +209,40 @@ async fn longitude_and_latitude_place_a_citygml_and_are_refused_on_vector_files(
 }
 
 #[tokio::test]
+async fn a_mesh_stands_at_the_height_sent_with_its_place() {
+    let state = test_state().await;
+    let triangle = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    for (fields, named) in [
+        (&[("height", "812.5")][..], "longitude and latitude"),
+        (
+            &[("longitude", "7"), ("latitude", "47"), ("height", "high")],
+            "ellipsoid",
+        ),
+    ] {
+        let (status, message) = upload(&state, "a.obj", triangle, fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.as_str().unwrap().contains(named), "{message}");
+    }
+
+    let place = [("longitude", "7"), ("latitude", "47"), ("height", "812.5")];
+    let (status, asset) = upload(&state, "a.obj", triangle, &place).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+    let tileset = state
+        .data_dir
+        .join(asset["id"].as_str().unwrap())
+        .join("tileset.json");
+    let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+    let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
+    let expected =
+        tiletopia_core::spatial::geodetic_to_ecef(47f64.to_radians(), 7f64.to_radians(), 812.5);
+    for (found, expected) in transform[12..15].iter().zip(expected) {
+        assert!((found - expected).abs() < 1e-6, "{transform:?}");
+    }
+}
+
+#[tokio::test]
 async fn geojson_is_tiled_unless_asset_type_asks_to_host_it() {
     let state = test_state().await;
 

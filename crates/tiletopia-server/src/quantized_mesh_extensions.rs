@@ -124,8 +124,8 @@ fn oct_encoded([x, y, z]: [f64; 3]) -> [u8; 2] {
 }
 
 pub(crate) const WATER_MASK_SIDE: usize = 256;
-const LAND: u8 = 0;
-const WATER: u8 = 255;
+pub(crate) const LAND: u8 = 0;
+pub(crate) const WATER: u8 = 255;
 
 pub(crate) struct WaterMask(Vec<u8>);
 
@@ -145,6 +145,11 @@ impl WaterMask {
                 texels.push((fraction * f64::from(WATER)).round() as u8);
             }
         }
+        Self::from_texels(texels)
+    }
+
+    // rows from the north west corner, WATER_MASK_SIDE texels each
+    pub(crate) fn from_texels(mut texels: Vec<u8>) -> Self {
         // quantized-mesh has a one byte mask for a tile that is all land or all water
         for uniform in [LAND, WATER] {
             if texels.iter().all(|&texel| texel == uniform) {
@@ -152,6 +157,22 @@ impl WaterMask {
             }
         }
         WaterMask(texels)
+    }
+
+    pub(crate) fn of_encoded_tile(tile: &[u8]) -> Option<Self> {
+        let (_, range) = extension_ranges(tile)?
+            .into_iter()
+            .find(|(id, _)| *id == WATER_MASK_ID)?;
+        let texels = &tile[range.start + EXTENSION_HEADER_BYTES..range.end];
+        let is_whole = [1, WATER_MASK_SIDE * WATER_MASK_SIDE].contains(&texels.len());
+        is_whole.then(|| WaterMask(texels.to_vec()))
+    }
+
+    pub(crate) fn texel(&self, row: usize, column: usize) -> u8 {
+        match self.0.as_slice() {
+            [uniform] => *uniform,
+            texels => texels[row * WATER_MASK_SIDE + column],
+        }
     }
 
     pub(crate) fn append_to(&self, tile: &mut Vec<u8>) {

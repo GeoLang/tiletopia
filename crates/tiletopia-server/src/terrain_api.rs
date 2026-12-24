@@ -33,6 +33,8 @@ pub struct TerrainLayerInfo {
     pub projection: &'static str,
     pub scheme: &'static str,
     pub tiles: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub attribution: String,
     pub minzoom: u32,
     pub maxzoom: u32,
     pub bounds: [f64; 4],
@@ -75,6 +77,7 @@ async fn terrain_layer_info() -> impl IntoResponse {
         scheme: "tms",
         // relative to the layer.json URL, so it survives any proxy prefix
         tiles: vec!["{z}/{x}/{y}.terrain?v={version}".to_string()],
+        attribution: String::new(),
         minzoom: 0,
         maxzoom: MAX_TERRAIN_ZOOM,
         bounds: [-180.0, -90.0, 180.0, 90.0],

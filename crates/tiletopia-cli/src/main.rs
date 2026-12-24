@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshTilingConfig, TextureCompression, tile_meshes};
+use tiletopia_core::spatial::GeodeticPosition;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::dxf_reader::{self, DrawingUnit};
 use tiletopia_server::db::ModelPlacement;
@@ -53,7 +54,11 @@ enum Commands {
         )]
         latitude: Option<f64>,
 
-        /// Geometry compression of a mesh or a drawing: none, meshopt or draco
+        /// Height of that origin above the WGS84 ellipsoid, in metres
+        #[arg(long, requires = "longitude", allow_negative_numbers = true)]
+        height: Option<f64>,
+
+        /// Geometry compression of a mesh or a drawing: none, meshopt, draco or quantization
         #[arg(long, default_value = "meshopt")]
         mesh_compression: String,
 
@@ -194,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
             crs,
             longitude,
             latitude,
+            height,
             mesh_compression,
             texture_compression,
             units,
@@ -236,8 +242,9 @@ async fn main() -> anyhow::Result<()> {
                         placement: &ModelPlacement {
                             longitude,
                             latitude,
+                            ellipsoid_height: height,
                             crs,
-                            units: None,
+                            ..ModelPlacement::default()
                         },
                     },
                     mesh_compression,
@@ -249,9 +256,15 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let placement = longitude.zip(latitude);
+            let position = longitude
+                .zip(latitude)
+                .map(|(longitude_degrees, latitude_degrees)| GeodeticPosition {
+                    longitude_degrees,
+                    latitude_degrees,
+                    ellipsoid_height: height.unwrap_or(0.0),
+                });
             if is_drawing {
-                let Some((longitude, latitude)) = placement else {
+                let Some(position) = position else {
                     anyhow::bail!(
                         "{} is a drawing, which names no place on the earth: pass --longitude and \
                          --latitude",
@@ -264,11 +277,7 @@ async fn main() -> anyhow::Result<()> {
                     .map(Into::into)
                     .collect();
                 let config = MeshTilingConfig {
-                    root_transform: Some(tiletopia_core::spatial::enu_to_ecef_matrix(
-                        latitude.to_radians(),
-                        longitude.to_radians(),
-                        0.0,
-                    )),
+                    root_transform: Some(position.east_north_up_to_ecef()),
                     content_y_up: true,
                     mesh_compression,
                     texture_compression,
@@ -279,17 +288,18 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             if tiletopia_ingest::splat_reader::is_splat_capture(&input)? {
-                let Some((longitude, latitude)) = placement else {
+                if position.is_none()
+                    && !tiletopia_ingest::splat_reader::may_have_georeference(&input)?
+                {
                     anyhow::bail!(
                         "{} is a Gaussian splat capture, which names no place on the earth: \
                          pass --longitude and --latitude",
                         input.display()
                     );
-                };
+                }
                 let tiles = tiletopia_ingest::splat_reader::tile(
                     &input,
-                    longitude,
-                    latitude,
+                    position.as_ref(),
                     u64::MAX,
                     &output,
                     &TilingProgress::unreported(),
@@ -297,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("Done! {tiles} tiles");
                 return Ok(());
             }
-            if placement.is_some() {
+            if position.is_some() {
                 anyhow::bail!(
                     "{} is a point cloud: --longitude and --latitude place meshes, drawings and Gaussian \
                      splats, and --crs places a point cloud",
@@ -408,7 +418,7 @@ async fn main() -> anyhow::Result<()> {
                 ids_check.clone(),
                 tiletopia_server::job_schedule::tiling_memory_from_env()
                     .map_err(anyhow::Error::msg)?,
-                global_terrain.water_masks(),
+                global_terrain.ground(),
             ));
             let interrupted_jobs = job_queue
                 .recover_interrupted_jobs()

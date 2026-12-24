@@ -12,7 +12,7 @@ use tiletopia_core::spatial::{WGS84_A, enu_to_ecef_matrix};
 use tiletopia_core::voxel_tiler::{
     NO_DATA, VoxelLayout, VoxelProperty, VoxelShape, longitude_width,
 };
-use tiletopia_ingest::crs_detect::parse_epsg_code;
+use tiletopia_ingest::crs_detect::parse_crs_definition;
 
 use crate::db::ModelPlacement;
 use crate::voxels::VoxelOptions;
@@ -349,6 +349,7 @@ enum Vertical {
     Geopotential {
         variable: GridVariable,
         metres_per_unit: f64,
+        raised_by_metres: f64,
     },
 }
 
@@ -824,11 +825,12 @@ impl NetcdfGrid {
         let first = variables[0].clone();
         let vertical_coordinate = coordinate(root, &first, first.vertical);
         let vertical_values = read_coordinate(&file, vertical_coordinate)?;
+        let (horizontal, raised_by_metres) = horizontal_axes(&file, root, &first, placement)?;
         let (levels, vertical) = match coordinate_role(vertical_coordinate) {
             Role::Height { metres_up_per_unit } => {
                 let heights = vertical_values
                     .iter()
-                    .map(|value| value * metres_up_per_unit)
+                    .map(|value| value * metres_up_per_unit + raised_by_metres)
                     .collect();
                 let axis = Axis::new(vertical_coordinate.name(), heights)?;
                 let bounds = axis
@@ -861,6 +863,7 @@ impl NetcdfGrid {
                     Vertical::Geopotential {
                         variable,
                         metres_per_unit,
+                        raised_by_metres,
                     },
                 )
             }
@@ -901,7 +904,6 @@ impl NetcdfGrid {
                 description: root.variable(&variable.name).and_then(description),
             });
         }
-        let horizontal = horizontal_axes(&file, root, &first, placement)?;
         Ok(Self {
             variables,
             time_step: options.time_step,
@@ -1140,6 +1142,7 @@ impl NetcdfGrid {
         let Vertical::Geopotential {
             variable,
             metres_per_unit,
+            raised_by_metres,
         } = &self.vertical
         else {
             let Vertical::Heights(bounds) = &self.vertical else {
@@ -1155,7 +1158,9 @@ impl NetcdfGrid {
             Ok(block
                 .iter()
                 .map(|&value| {
-                    (value != NO_DATA).then(|| geometric_height(f64::from(value) * metres_per_unit))
+                    (value != NO_DATA).then(|| {
+                        geometric_height(f64::from(value) * metres_per_unit) + raised_by_metres
+                    })
                 })
                 .collect())
         };
@@ -1330,7 +1335,7 @@ fn horizontal_axes(
     root: &NcGroup,
     variable: &GridVariable,
     placement: &ModelPlacement,
-) -> Result<Horizontal, String> {
+) -> Result<(Horizontal, f64), String> {
     let x_coordinate = coordinate(root, variable, variable.x);
     let y_coordinate = coordinate(root, variable, variable.y);
     let x_values = read_coordinate(file, x_coordinate)?;
@@ -1356,10 +1361,14 @@ fn horizontal_axes(
             for edge in &mut latitude.edges {
                 *edge = edge.clamp(-90.0, 90.0);
             }
-            return Ok(Horizontal::Geographic {
-                longitude: Axis::new(x_coordinate.name(), unwrapped_longitudes(x_values))?,
-                latitude,
-            });
+            let longitude = Axis::new(x_coordinate.name(), unwrapped_longitudes(x_values))?;
+            return Ok((
+                Horizontal::Geographic {
+                    longitude,
+                    latitude,
+                },
+                0.0,
+            ));
         }
         (
             Role::ProjectedX {
@@ -1382,23 +1391,34 @@ fn horizontal_axes(
         |values: Vec<f64>, metres: f64| values.iter().map(|value| value * metres).collect();
     let x = Axis::new(x_coordinate.name(), in_metres(x_values, x_metres))?;
     let y = Axis::new(y_coordinate.name(), in_metres(y_values, y_metres))?;
-    let crs = match file_crs(root, variable)? {
+    let overriding = placement
+        .source_options
+        .crs_overrides_the_files
+        .then_some(placement.crs.as_ref())
+        .flatten();
+    let crs_in_file = match overriding {
+        Some(_) => None,
+        None => file_crs(root, variable)?,
+    };
+    let crs = match crs_in_file {
         Some(crs) => Some(crs),
         None => placement
             .crs
             .as_deref()
-            .map(|crs| {
-                parse_epsg_code(crs)
-                    .map(CrsDef::Epsg)
-                    .ok_or_else(|| format!("crs {crs}: expected an EPSG code such as EPSG:32632"))
-            })
+            .map(|crs| parse_crs_definition(crs).map_err(|reason| format!("crs {reason}")))
             .transpose()?,
     };
-    let crs = match (crs, placement.longitude, placement.latitude) {
-        (Some(crs), _, _) => crs,
-        (None, Some(longitude), Some(latitude)) => {
-            azimuthal_crs_around(longitude, latitude, x.center(), y.center())
-        }
+    let (crs, raised_by_metres) = match (crs, placement.position()) {
+        (Some(crs), _) => (crs, 0.0),
+        (None, Some(position)) => (
+            azimuthal_crs_around(
+                position.longitude_degrees,
+                position.latitude_degrees,
+                x.center(),
+                y.center(),
+            ),
+            position.ellipsoid_height,
+        ),
         _ => {
             return Err(format!(
                 "{} and {} are metres on a grid the file gives no grid_mapping for: send crs, or \
@@ -1409,7 +1429,7 @@ fn horizontal_axes(
         }
     };
     metres_per_unit_of(&crs)?;
-    Ok(Horizontal::Projected { x, y, crs })
+    Ok((Horizontal::Projected { x, y, crs }, raised_by_metres))
 }
 
 #[cfg(test)]
@@ -1778,5 +1798,32 @@ mod tests {
         let [columns, rows, slices] = voxels.counts;
         assert_eq!(voxels.at(0, [columns - 1, rows - 1, slices - 1]), 7.0);
         assert_eq!(voxels.at(0, [0, 0, 0]), 0.0);
+    }
+
+    #[test]
+    fn a_grid_placed_by_a_position_starts_at_its_height() {
+        let heights_at = |ellipsoid_height: Option<f64>| {
+            let placement = ModelPlacement {
+                longitude: Some(-86.0),
+                latitude: Some(34.0),
+                ellipsoid_height,
+                ..ModelPlacement::default()
+            };
+            let voxels = Voxels::of(&projected(300_000.0, &placement).unwrap());
+            assert_eq!(voxels.at(0, [0, 0, 0]), 0.0);
+            let VoxelShape::Region {
+                minimum_height,
+                maximum_height,
+                ..
+            } = voxels.shape
+            else {
+                panic!("600 km across is too wide for a box");
+            };
+            [minimum_height, maximum_height]
+        };
+        assert_eq!(
+            heights_at(Some(512.5)),
+            heights_at(None).map(|height| height + 512.5)
+        );
     }
 }

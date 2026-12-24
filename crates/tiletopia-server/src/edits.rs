@@ -342,7 +342,7 @@ async fn read_preview(
         if !triangles.positions.is_empty() {
             return Ok(capped_preview(triangles));
         }
-        let local = map_conversion_placement(&previous)?.is_none();
+        let local = map_conversion_placement(&previous, None)?.is_none();
         Ok(local.then_some(fallback).flatten())
     })
     .await

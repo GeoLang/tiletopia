@@ -10,6 +10,23 @@ pub fn rad_to_deg(rad: f64) -> f64 {
     rad * 180.0 / std::f64::consts::PI
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeodeticPosition {
+    pub longitude_degrees: f64,
+    pub latitude_degrees: f64,
+    pub ellipsoid_height: f64,
+}
+
+impl GeodeticPosition {
+    pub fn east_north_up_to_ecef(&self) -> [f64; 16] {
+        enu_to_ecef_matrix(
+            self.latitude_degrees.to_radians(),
+            self.longitude_degrees.to_radians(),
+            self.ellipsoid_height,
+        )
+    }
+}
+
 /// WGS84 semi-major axis (meters).
 pub const WGS84_A: f64 = 6_378_137.0;
 

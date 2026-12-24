@@ -9,19 +9,19 @@ pub(crate) const UTM_ZONES: std::ops::RangeInclusive<u32> = 1..=60;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Georeference {
-    pub(crate) epsg: u32,
+    pub(crate) crs: CrsDef,
     pub(crate) east_offset: f64,
     pub(crate) north_offset: f64,
 }
 
 pub(super) fn parse_coords(text: &str) -> Result<Georeference, String> {
     let mut lines = text.lines();
-    let crs = lines
+    let crs_name = lines
         .next()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .ok_or("coords.txt names no CRS")?;
-    let epsg = crs_epsg(crs)?;
+    let crs = CrsDef::Epsg(crs_epsg(crs_name)?);
     let offset = lines.next().ok_or("coords.txt has no offset line")?;
     let numbers: Vec<f64> = offset
         .split_whitespace()
@@ -32,7 +32,7 @@ pub(super) fn parse_coords(text: &str) -> Result<Georeference, String> {
         return Err(format!("coords.txt offset {offset:?} is not two numbers"));
     };
     Ok(Georeference {
-        epsg,
+        crs,
         east_offset,
         north_offset,
     })
@@ -142,7 +142,7 @@ pub(crate) fn place_in_east_north_up(
 ) -> Result<[f64; 16], String> {
     let origin = local_center(meshes);
     let frame = GridFrame::around(
-        CrsDef::Epsg(georeference.epsg),
+        georeference.crs.clone(),
         [georeference.east_offset, georeference.north_offset, 0.0],
         origin,
     )?;
@@ -196,13 +196,19 @@ mod tests {
         assert_eq!(
             parse_coords("WGS84 UTM 32N\n500123.5 5316456\n").unwrap(),
             Georeference {
-                epsg: 32632,
+                crs: CrsDef::Epsg(32632),
                 east_offset: 500_123.5,
                 north_offset: 5_316_456.0,
             }
         );
-        assert_eq!(parse_coords("WGS84 UTM 18S\n0 0").unwrap().epsg, 32718);
-        assert_eq!(parse_coords("EPSG:32633\n1 2").unwrap().epsg, 32633);
+        assert_eq!(
+            parse_coords("WGS84 UTM 18S\n0 0").unwrap().crs,
+            CrsDef::Epsg(32718)
+        );
+        assert_eq!(
+            parse_coords("EPSG:32633\n1 2").unwrap().crs,
+            CrsDef::Epsg(32633)
+        );
     }
 
     #[test]
@@ -249,7 +255,7 @@ mod tests {
     #[test]
     fn a_model_on_the_central_meridian_is_placed_by_its_offset_and_the_grid_scale() {
         let georeference = Georeference {
-            epsg: 32632,
+            crs: CrsDef::Epsg(32632),
             east_offset: 500_000.0,
             north_offset: 5.0,
         };

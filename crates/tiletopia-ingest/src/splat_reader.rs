@@ -1,3 +1,4 @@
+use crate::splat_georeference::Georeference;
 use crate::{
     IngestError, lowercase_extension, splat_compressed_ply_reader, splat_ply_reader,
     splat_spz_reader,
@@ -5,7 +6,7 @@ use crate::{
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_core::spatial::GeodeticPosition;
 use tiletopia_core::splat_store::SplatCollector;
 use tiletopia_core::splat_tiler::tile_splats;
 use tiletopia_core::tiling_progress::TilingProgress;
@@ -63,6 +64,7 @@ pub fn bytes_held_by_tiling(path: &Path) -> u64 {
 struct CollectedCapture {
     collector: SplatCollector,
     axes: AxisDirections,
+    georeference: Option<Result<Georeference, String>>,
 }
 
 fn collect(
@@ -76,6 +78,7 @@ fn collect(
         return Ok(CollectedCapture {
             collector: capture.collector,
             axes: capture.axes,
+            georeference: capture.georeference,
         });
     }
     let mut reader = BufReader::new(File::open(path)?);
@@ -91,21 +94,41 @@ fn collect(
     Ok(CollectedCapture {
         collector,
         axes: SPLAT_PLY_AXES,
+        georeference: None,
+    })
+}
+
+fn root_transform(
+    path: &Path,
+    position: Option<&GeodeticPosition>,
+    capture: &CollectedCapture,
+) -> Result<[f64; 16], IngestError> {
+    if let Some(position) = position {
+        return Ok(on_axes(&position.east_north_up_to_ecef(), capture.axes));
+    }
+    let from_the_file = match &capture.georeference {
+        Some(Ok(georeference)) => georeference.to_ecef(capture.axes),
+        Some(Err(reason)) => Err(reason.clone()),
+        None => Err("it has no georeference".to_string()),
+    };
+    from_the_file.map_err(|reason| {
+        IngestError::SplatRefused(format!(
+            "{}: {reason}, so upload it with a longitude and latitude",
+            path.display()
+        ))
     })
 }
 
 pub fn tile(
     path: &Path,
-    longitude: f64,
-    latitude: f64,
+    position: Option<&GeodeticPosition>,
     maximum_splats: u64,
     output_dir: &Path,
     progress: &TilingProgress<'_>,
 ) -> Result<usize, IngestError> {
-    let CollectedCapture { collector, axes } =
-        collect(path, maximum_splats, output_dir, &progress.part(0.0..0.3))?;
-    let capture = collector.sort(&progress.part(0.3..0.5))?;
-    let root_transform = root_transform(longitude, latitude, axes);
+    let collected = collect(path, maximum_splats, output_dir, &progress.part(0.0..0.3))?;
+    let root_transform = root_transform(path, position, &collected)?;
+    let capture = collected.collector.sort(&progress.part(0.3..0.5))?;
     Ok(tile_splats(
         &capture,
         output_dir,
@@ -116,17 +139,15 @@ pub fn tile(
 
 pub fn tile_splats_inside(
     path: &Path,
-    longitude: f64,
-    latitude: f64,
+    position: Option<&GeodeticPosition>,
     maximum_splats: u64,
     output_dir: &Path,
     contains_ecef: impl Fn([f64; 3]) -> bool,
 ) -> Result<usize, IngestError> {
     let progress = TilingProgress::unreported();
-    let CollectedCapture { collector, axes } =
-        collect(path, maximum_splats, output_dir, &progress)?;
-    let to_ecef = root_transform(longitude, latitude, axes);
-    let kept = collector.retain(|[x, y, z]| {
+    let collected = collect(path, maximum_splats, output_dir, &progress)?;
+    let to_ecef = root_transform(path, position, &collected)?;
+    let kept = collected.collector.retain(|[x, y, z]| {
         contains_ecef([0, 1, 2].map(|row| {
             to_ecef[row] * x + to_ecef[row + 4] * y + to_ecef[row + 8] * z + to_ecef[row + 12]
         }))
@@ -142,15 +163,21 @@ pub fn tile_splats_inside(
     )?)
 }
 
-fn root_transform(longitude: f64, latitude: f64, axes: AxisDirections) -> [f64; 16] {
-    let to_ecef = enu_to_ecef_matrix(latitude.to_radians(), longitude.to_radians(), 0.0);
-    let mut transform = to_ecef;
+pub(crate) fn on_axes(frame: &[f64; 16], axes: AxisDirections) -> [f64; 16] {
+    let mut transform = *frame;
     for (axis, direction) in axes.into_iter().enumerate() {
         for row in 0..3 {
             transform[axis * 4 + row] = (0..3)
-                .map(|column| to_ecef[column * 4 + row] * direction[column])
+                .map(|column| frame[column * 4 + row] * direction[column])
                 .sum();
         }
     }
     transform
+}
+
+pub fn may_have_georeference(path: &Path) -> Result<bool, IngestError> {
+    if lowercase_extension(path).as_deref() != Some("spz") {
+        return Ok(false);
+    }
+    splat_spz_reader::may_have_georeference(path)
 }

@@ -21,9 +21,11 @@ use topoi_core::geojson::{Feature, FeatureCollection, FeatureGeometry, read_geoj
 use topoi_core::{Coord, LineString, Polygon};
 
 use crate::asset_failure::AssetFailure;
+use crate::base_terrain::{TerrainAccess, TerrainSurface};
 use crate::db::ModelPlacement;
 use crate::external_tiler::tile_vector_files;
 use crate::job_queue::TiledAsset;
+use crate::kml_ground::kml_on_terrain;
 use crate::upload::lowercase_extension;
 use crate::zip_unpack::unpack_zip;
 
@@ -564,11 +566,25 @@ pub(crate) fn bytes_held(files: &[PathBuf]) -> Result<u64, AssetFailure> {
 }
 
 // an unpacked kmz has its models and overlays beside its kml
-fn readable_file(path: &Path, scratch_dir: &Path) -> Result<PathBuf, AssetFailure> {
+fn readable_file(
+    path: &Path,
+    scratch_dir: &Path,
+    base: Option<&TerrainSurface>,
+) -> Result<PathBuf, AssetFailure> {
     std::fs::create_dir_all(scratch_dir)
         .map_err(|error| format!("could not create {}: {error}", scratch_dir.display()))?;
     match lowercase_extension(path).as_str() {
-        "kmz" => unpacked_kml(path, scratch_dir),
+        extension @ ("kml" | "kmz") => {
+            let kml = if extension == "kmz" {
+                unpacked_kml(path, &scratch_dir.join("unpacked"))?
+            } else {
+                path.to_path_buf()
+            };
+            match base {
+                Some(base) => kml_on_terrain(&kml, base, &scratch_dir.join("on-terrain")),
+                None => Ok(kml),
+            }
+        }
         "topojson" => {
             let decoded = scratch_dir.join(format!("{}.geojson", layer_name(path)));
             crate::topojson::write_geojson(path, &decoded)?;
@@ -582,15 +598,26 @@ pub(crate) fn tile(
     files: &[PathBuf],
     output_dir: &Path,
     placement: &ModelPlacement,
+    terrain: &TerrainAccess,
     external_tiler_jar: Option<&Path>,
     memory_bytes: u64,
     progress: &TilingProgress<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
     let upload_crs = upload_crs(placement.crs.as_deref())?;
     let scratch_dir = output_dir.join(READABLE_FILES_DIR);
+    let base = placement
+        .source_options
+        .base_terrain
+        .as_ref()
+        .map(|base| TerrainSurface::open(base, terrain))
+        .transpose()?;
     let mut readable_files = Vec::with_capacity(files.len());
     for (index, file) in files.iter().enumerate() {
-        readable_files.push(readable_file(file, &scratch_dir.join(index.to_string()))?);
+        readable_files.push(readable_file(
+            file,
+            &scratch_dir.join(index.to_string()),
+            base.as_ref(),
+        )?);
     }
     let what = match files.len() {
         1 => "the vector file".to_string(),
@@ -719,10 +746,22 @@ mod tests {
 
         let placement = ModelPlacement::default();
         let progress = TilingProgress::unreported();
-        let error = tile(&[shp], dir.path(), &placement, None, 1 << 28, &progress)
-            .err()
-            .unwrap()
-            .to_string();
+        let terrain = TerrainAccess {
+            data_dir: dir.path().to_path_buf(),
+            global_ground: None,
+        };
+        let error = tile(
+            &[shp],
+            dir.path(),
+            &placement,
+            &terrain,
+            None,
+            1 << 28,
+            &progress,
+        )
+        .err()
+        .unwrap()
+        .to_string();
 
         assert!(error.contains("past the 268435456"), "{error}");
     }

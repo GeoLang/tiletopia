@@ -1,4 +1,5 @@
 use crate::IngestError;
+use crate::splat_georeference::{GEOREFERENCE_EXTENSION, Georeference};
 use crate::splat_reader::{AxisDirections, SPLAT_PLY_AXES, parse_error, splat_count_within};
 use flate2::read::GzDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -75,6 +76,12 @@ const COORDINATE_SYSTEMS: [NamedAxes; 16] = [
 pub(crate) struct SpzCapture {
     pub(crate) collector: SplatCollector,
     pub(crate) axes: AxisDirections,
+    pub(crate) georeference: Option<Result<Georeference, String>>,
+}
+
+struct SpzExtensions {
+    axes: AxisDirections,
+    georeference: Option<Result<Georeference, String>>,
 }
 
 struct SpzHeader {
@@ -213,8 +220,8 @@ fn read_gzip(
             .read_to_end(&mut extensions)
             .map_err(|error| parse_error(path, error))?;
     }
-    let axes = axes_from_extensions(path, &extensions)?;
-    collect(&header, collector, axes, &progress.part(COLLECTING))
+    let extensions = read_extensions(path, &extensions)?;
+    collect(&header, collector, extensions, &progress.part(COLLECTING))
 }
 
 fn read_zstd(
@@ -246,7 +253,7 @@ fn read_zstd(
             .take(extension_bytes.min(MOST_EXTENSION_BYTES))
             .read_to_end(&mut extensions)?;
     }
-    let axes = axes_from_extensions(path, &extensions)?;
+    let extensions = read_extensions(path, &extensions)?;
 
     let column_lengths = header.columns().lengths();
     let expected: Vec<u64> = column_lengths
@@ -294,7 +301,7 @@ fn read_zstd(
             .ok_or_else(|| parse_error(path, "the SPZ stream table names too many bytes"))?;
     }
     columns.flush()?;
-    collect(&header, collector, axes, &progress.part(COLLECTING))
+    collect(&header, collector, extensions, &progress.part(COLLECTING))
 }
 
 fn read_header_bytes(
@@ -343,7 +350,9 @@ fn copy_exactly(
     Ok(())
 }
 
-fn axes_from_extensions(path: &Path, mut records: &[u8]) -> Result<AxisDirections, IngestError> {
+fn read_extensions(path: &Path, mut records: &[u8]) -> Result<SpzExtensions, IngestError> {
+    let mut axes = None;
+    let mut georeference = None;
     while let Some((head, rest)) = records.split_first_chunk::<8>() {
         let [kind, length] = [0, 4]
             .map(|start| u32::from_le_bytes(head[start..start + 4].try_into().expect("four")));
@@ -351,35 +360,60 @@ fn axes_from_extensions(path: &Path, mut records: &[u8]) -> Result<AxisDirection
             break;
         };
         records = following;
-        if kind != COORDINATE_SYSTEM_EXTENSION {
-            continue;
+        match kind {
+            COORDINATE_SYSTEM_EXTENSION if axes.is_none() => {
+                axes = Some(stored_axes(path, payload)?);
+            }
+            GEOREFERENCE_EXTENSION if georeference.is_none() => {
+                georeference = Some(Georeference::parse(payload));
+            }
+            _ => {}
         }
-        let number = payload
-            .first_chunk::<4>()
-            .map(|bytes| u32::from_le_bytes(*bytes) as usize);
-        let axes = number
-            .and_then(|number| number.checked_sub(1))
-            .and_then(|index| COORDINATE_SYSTEMS.get(index))
-            .ok_or_else(|| {
-                parse_error(path, format!("SPZ coordinate system {number:?} is unknown"))
-            })?;
-        return axes.directions.ok_or_else(|| {
-            parse_error(
-                path,
-                format!(
-                    "the SPZ coordinate system {} is left handed: save the file as RUB",
-                    axes.name
-                ),
-            )
-        });
     }
-    Ok(DEFAULT_AXES)
+    Ok(SpzExtensions {
+        axes: axes.unwrap_or(DEFAULT_AXES),
+        georeference,
+    })
+}
+
+fn stored_axes(path: &Path, payload: &[u8]) -> Result<AxisDirections, IngestError> {
+    let number = payload
+        .first_chunk::<4>()
+        .map(|bytes| u32::from_le_bytes(*bytes) as usize);
+    let axes = number
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| COORDINATE_SYSTEMS.get(index))
+        .ok_or_else(|| parse_error(path, format!("SPZ coordinate system {number:?} is unknown")))?;
+    axes.directions.ok_or_else(|| {
+        parse_error(
+            path,
+            format!(
+                "the SPZ coordinate system {} is left handed: save the file as RUB",
+                axes.name
+            ),
+        )
+    })
+}
+
+pub(crate) fn may_have_georeference(path: &Path) -> Result<bool, IngestError> {
+    let mut file = BufReader::new(File::open(path)?);
+    let mut magic = [0; 2];
+    read_header_bytes(path, &mut file, &mut magic)?;
+    file.rewind()?;
+    let mut header = [0; SPZ_HEADER_BYTES];
+    if magic == GZIP_MAGIC {
+        // versions 2 and 3 have their extensions after the last splat, inside the gzip
+        read_header_bytes(path, &mut GzDecoder::new(file), &mut header)?;
+    } else {
+        read_header_bytes(path, &mut file, &mut header)?;
+    }
+    Ok(SpzHeader::parse(path, &header, u64::MAX)?.has_extensions)
 }
 
 fn collect(
     header: &SpzHeader,
     mut collector: SplatCollector,
-    axes: AxisDirections,
+    extensions: SpzExtensions,
     progress: &TilingProgress<'_>,
 ) -> Result<SpzCapture, IngestError> {
     let columns_path = collector.work_directory().join(COLUMNS_FILE);
@@ -437,7 +471,11 @@ fn collect(
         ))?;
     }
     std::fs::remove_file(&columns_path)?;
-    Ok(SpzCapture { collector, axes })
+    Ok(SpzCapture {
+        collector,
+        axes: extensions.axes,
+        georeference: extensions.georeference,
+    })
 }
 
 fn first_three_rotation(bytes: [u8; 4]) -> [u8; 4] {

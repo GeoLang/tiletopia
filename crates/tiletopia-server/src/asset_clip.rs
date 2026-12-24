@@ -7,8 +7,9 @@ use serde_json::json;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, MeshTilingConfig};
 use tiletopia_core::model_glb::{write_model_glb, write_points_glb};
 use tiletopia_core::point_cloud_tiler::{CloudPoint, tile_point_cloud};
-use tiletopia_core::spatial::{enu_to_ecef_matrix, geodetic_to_ecef};
+use tiletopia_core::spatial::{GeodeticPosition, enu_to_ecef_matrix, geodetic_to_ecef};
 use tiletopia_core::tiling_progress::TilingProgress;
+use tiletopia_ingest::crs_detect::parse_crs_definition;
 use tiletopia_ingest::ifc_reader::bytes_held_by_mesh;
 use tiletopia_ingest::splat_reader;
 use tiletopia_ingest::{IngestError, Material, MeshData, Texture};
@@ -17,21 +18,23 @@ use uuid::Uuid;
 use crate::analysis_tiles::{mercator_x, mercator_y};
 use crate::asset_failure::AssetFailure;
 use crate::asset_files::zip_files;
+use crate::base_terrain::TerrainAccess;
+use crate::citygml_tiling::{self, placed_city_model};
 use crate::clip_area::{ClipArea, MeshClipper, transformed};
-use crate::db::JobRecord;
+use crate::db::{JobRecord, ModelPlacement};
 use crate::dxf_export::{MeshSource, TilesetMeshes, mesh_source};
 use crate::elements::element_error;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::imagery::{self, WindowPicture};
 use crate::ion_compat::IonError;
 use crate::job_queue::{
-    MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_epsg,
+    MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_crs,
     read_model, turn_z_up,
 };
 use crate::offline_export::tileset_files;
 use crate::photogrammetry::placement::{Georeference, place_in_east_north_up, to_east_north_up};
 use crate::raster_files;
-use crate::terrain_mosaic::MergedDems;
+use crate::terrain_mosaic::{DemMeaning, MergedDems};
 use crate::{AppState, Asset, AssetStatus, AssetType};
 
 const MOST_TERRAIN_SIDE: f64 = 1024.0;
@@ -46,7 +49,10 @@ pub(crate) enum ClipFormat {
 }
 
 pub(crate) enum TerrainHeights {
-    Upload { path: PathBuf, crs: Option<String> },
+    Upload {
+        path: PathBuf,
+        placement: Box<ModelPlacement>,
+    },
     Global,
 }
 
@@ -60,8 +66,7 @@ pub(crate) enum ClipSource {
     },
     Splats {
         path: PathBuf,
-        longitude: f64,
-        latitude: f64,
+        position: Option<GeodeticPosition>,
     },
     DrapedTerrain {
         heights: TerrainHeights,
@@ -129,14 +134,10 @@ pub(crate) async fn clip_source_of_tileset(
                     "a Gaussian splat asset is clipped to TILESET, and GLTF is not written for one",
                 ));
             }
-            match (job.placement.longitude, job.placement.latitude) {
-                (Some(longitude), Some(latitude)) => Ok(ClipSource::Splats {
-                    path,
-                    longitude,
-                    latitude,
-                }),
-                _ => Err(not_clippable("the splat asset has no placement")),
-            }
+            Ok(ClipSource::Splats {
+                path,
+                position: job.placement.position(),
+            })
         }
         _ => Err(not_clippable(format!(
             "asset {} is {:?}: one 3DTILES model or point cloud, or a TERRAIN and IMAGERY pair, is clipped",
@@ -152,7 +153,7 @@ pub(crate) async fn uploaded_terrain(
     let job = input_job(state, asset).await?;
     Ok(TerrainHeights::Upload {
         path: PathBuf::from(job.input_path),
-        crs: job.placement.crs,
+        placement: Box::new(job.placement),
     })
 }
 
@@ -214,6 +215,7 @@ fn root_transform_of(asset_dir: &Path) -> Result<[f64; 16], AssetFailure> {
 pub(crate) fn for_each_placed_batch(
     source: &MeshSource,
     asset_dir: &Path,
+    terrain: &TerrainAccess,
     mut on_batch: impl FnMut(&[MeshData], &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
     if source.extension == "ifc" {
@@ -223,16 +225,19 @@ pub(crate) fn for_each_placed_batch(
         return Ok(());
     }
 
+    if citygml_tiling::takes(Path::new(&source.job.input_path))? {
+        let model = placed_city_model(&source.job, terrain, JOB_BUDGET_BYTES)?;
+        return Ok(on_batch(&model.meshes, &model.east_north_up_to_ecef)?);
+    }
     let mut meshes = read_model(&source.job, JOB_BUDGET_BYTES)?.meshes;
     turn_z_up(&mut meshes, source.source_is_z_up);
     let to_ecef = match source.job.placement.crs.as_deref() {
         None => root_transform_of(asset_dir)?,
         Some(crs) => {
-            let epsg = tiletopia_ingest::crs_detect::parse_epsg_code(crs).ok_or_else(|| {
-                AssetFailure::UploadedData(format!("crs {crs} is not an EPSG code"))
-            })?;
+            let crs = parse_crs_definition(crs)
+                .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?;
             let georeference = Georeference {
-                epsg,
+                crs,
                 east_offset: 0.0,
                 north_offset: 0.0,
             };
@@ -246,10 +251,11 @@ pub(crate) fn for_each_placed_batch(
 fn for_each_clipped_batch(
     source: &MeshSource,
     asset_dir: &Path,
+    terrain: &TerrainAccess,
     area: &ClipArea,
     mut on_batch: impl FnMut(Vec<MeshData>, &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
-    for_each_placed_batch(source, asset_dir, |batch, to_ecef| {
+    for_each_placed_batch(source, asset_dir, terrain, |batch, to_ecef| {
         let clipper = MeshClipper {
             area,
             to_ecef: *to_ecef,
@@ -288,13 +294,14 @@ impl ClipOutput<'_> {
 fn clip_meshes(
     source: &MeshSource,
     asset_dir: &Path,
+    terrain: &TerrainAccess,
     area: &ClipArea,
     output: &ClipOutput,
 ) -> Result<(), AssetFailure> {
     match output.format {
         ClipFormat::Tileset => {
             let mut tiles = None;
-            for_each_clipped_batch(source, asset_dir, area, |meshes, to_ecef| {
+            for_each_clipped_batch(source, asset_dir, terrain, area, |meshes, to_ecef| {
                 if meshes.is_empty() {
                     return Ok(());
                 }
@@ -321,7 +328,7 @@ fn clip_meshes(
             let frame = ClipFrame::of(area);
             let mut kept: Vec<TiledMesh> = Vec::new();
             let mut bytes_held = 0;
-            for_each_clipped_batch(source, asset_dir, area, |meshes, to_ecef| {
+            for_each_clipped_batch(source, asset_dir, terrain, area, |meshes, to_ecef| {
                 bytes_held += meshes.iter().map(bytes_held_by_mesh).sum::<u64>();
                 if bytes_held > JOB_BUDGET_BYTES {
                     return Err(IngestError::TooLarge(format!(
@@ -347,11 +354,10 @@ fn clip_point_cloud(
     area: &ClipArea,
     output: &ClipOutput,
 ) -> Result<(), AssetFailure> {
-    let upload_epsg = point_cloud_upload_epsg(job.placement.crs.as_deref())
-        .map_err(AssetFailure::UploadedData)?;
+    let upload_crs = point_cloud_upload_crs(&job.placement).map_err(AssetFailure::UploadedData)?;
     let mut located = tiletopia_ingest::read_merged_point_cloud(
         &main_files(Path::new(&job.input_path))?,
-        upload_epsg,
+        upload_crs.as_ref(),
         JOB_BUDGET_BYTES,
         &TilingProgress::unreported(),
     )?;
@@ -434,13 +440,16 @@ fn sampled_heights(
             .collect()
     };
     match heights {
-        TerrainHeights::Upload { path, crs } => {
+        TerrainHeights::Upload { path, placement } => {
             let files = raster_files::readable_dems(
                 main_files(path)?,
                 &staging.join("converted-dems"),
                 JOB_BUDGET_BYTES,
             )?;
-            let dems = MergedDems::open(&files, crs.as_deref(), JOB_BUDGET_BYTES)?;
+            let terrain = state.terrain_access();
+            let meaning = DemMeaning::of(&placement.source_options, &terrain)?;
+            let dems =
+                MergedDems::open(&files, placement.crs.as_deref(), meaning, JOB_BUDGET_BYTES)?;
             let grid = terrain_grid(area, dems.finest_spacing_degrees());
             let sampled = dems.elevations(&places_of(&grid))?;
             Ok((grid, sampled))
@@ -553,15 +562,13 @@ fn clip_terrain(
 
 fn clip_splats(
     path: &Path,
-    longitude: f64,
-    latitude: f64,
+    position: Option<&GeodeticPosition>,
     area: &ClipArea,
     output: &ClipOutput,
 ) -> Result<(), AssetFailure> {
     let tiles = splat_reader::tile_splats_inside(
         path,
-        longitude,
-        latitude,
+        position,
         MAXIMUM_SPLATS_PER_JOB,
         output.staging,
         |position| area.contains_ecef(position),
@@ -610,14 +617,12 @@ pub(crate) async fn write_clip(
         };
         match &source {
             ClipSource::Meshes { source, asset_dir } => {
-                clip_meshes(source, asset_dir, &area, &output)
+                clip_meshes(source, asset_dir, &state.terrain_access(), &area, &output)
             }
             ClipSource::PointCloud { job } => clip_point_cloud(job, &area, &output),
-            ClipSource::Splats {
-                path,
-                longitude,
-                latitude,
-            } => clip_splats(path, *longitude, *latitude, &area, &output),
+            ClipSource::Splats { path, position } => {
+                clip_splats(path, position.as_ref(), &area, &output)
+            }
             ClipSource::DrapedTerrain { heights, .. } => {
                 let picture = picture.expect("the imagery of a draped terrain was rendered above");
                 clip_terrain(&state, heights, picture, &area, &output)

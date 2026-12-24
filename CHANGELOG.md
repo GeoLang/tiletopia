@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: Ion's `clampToTerrain`, `baseTerrainId`, `disableColors` and `disableTextures` on CityGML, and `baseTerrainId` on KML models.
+- 2026-12-23: Ion's `heightReference`, `toMeters`, `baseTerrainId` and `waterMask` on `RASTER_TERRAIN`. A DEM on a base terrain covers the whole Earth, voids included.
+- 2026-12-23: `position` takes a height above the ellipsoid, `POST /api/v1/assets` a `height` field and `tiletopia tile` a `--height`.
+- 2026-12-23: `inputCrs` takes WKT and PROJ strings, and applies to `BIM_CAD`, IFC included.
+- 2026-12-23: mesh compression `quantization`, 16-bit positions under `KHR_mesh_quantization`.
+- 2026-12-23: an SPZ with an `SPZ_NIANTIC_georeference` record needs no position.
+- 2026-12-23: CityGML is placed by its `srsName` and has its colours, textures and implicit geometry.
+- 2026-12-23: a point cloud with no CRS can be placed by a position.
 - 2026-12-23: 3DSOLID, BODY, REGION and surface entities of DXF and DWG drawings tile from their ACIS data, with the colours of their faces. A finished job names the solids and faces it could not draw in `error`.
 - 2026-12-23: the distinct values of an element property, in Ion's and CesiumJS's form.
 - 2026-12-23: Ion's snap route, which CesiumJS's `IonSnapService` calls, on an IFC element's edges, arcs and faces.
@@ -66,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: `inputCrs` on a point cloud overrides the CRS in the file, as Ion does.
 - 2026-12-23: an OBJ uploaded as `3D_CAPTURE` is read as z up, as Ion does.
 - 2026-12-23: sections, DXF exports, clips and clipping polygons of a `3D_CAPTURE` are refused with a reason.
 - 2026-12-23: the texture pages of photo sets keep their full size.

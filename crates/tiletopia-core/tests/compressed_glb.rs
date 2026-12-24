@@ -465,6 +465,28 @@ fn meshopt_tile_decodes_within_normal_quantization_and_follows_the_fallback_rule
 }
 
 #[test]
+fn a_quantized_tile_has_integer_positions_and_needs_no_decoder() {
+    let mesh = grid_mesh_with_unreferenced_vertices();
+    let glb = compressed(&mesh, MeshCompression::Quantization);
+    let mut plain = Vec::new();
+    write_glb(&mesh, &mut plain).unwrap();
+    assert!(glb.len() < plain.len(), "{} >= {}", glb.len(), plain.len());
+
+    assert_same_triangles(&written_triangles(&mesh), &decoded_triangles(&glb), MESHOPT);
+
+    let (document, bin) = glb_document(&glb);
+    assert_eq!(
+        document["extensionsRequired"],
+        serde_json::json!(["KHR_mesh_quantization"])
+    );
+    assert_texture_and_property_table_survive(&document, &bin);
+    let positions = document["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(document["accessors"][positions]["componentType"], 5123);
+}
+
+#[test]
 fn meshopt_compresses_instance_attributes_and_they_decode_exactly() {
     let translations = vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 2.5, -1.0]];
     let rotations = vec![[0.0, 0.0, 0.0, 1.0]; 3];
@@ -743,7 +765,7 @@ fn a_mesh_with_no_triangles_is_written_uncompressed() {
 }
 
 #[test]
-fn degenerate_triangles_do_not_stop_either_encoder() {
+fn degenerate_triangles_do_not_stop_any_encoder() {
     let mesh = GlbMesh {
         positions: vec![
             [0.0, 0.0, 0.0],
@@ -786,7 +808,7 @@ fn degenerate_triangles_do_not_stop_either_encoder() {
             .flatten()
             .any(|decoded| close(*decoded, corner, 1e-3))
     };
-    for compression in [MeshCompression::Meshopt, MeshCompression::Draco] {
+    for compression in ALL_MESH_COMPRESSIONS {
         let triangles = decoded(compression);
         assert!(triangles.len() >= 2, "{compression:?}: {triangles:?}");
         for corner in &mesh.positions {
@@ -874,10 +896,11 @@ fn split_tiles_of_either_compression_cover_the_mesh_with_only_their_own_vertices
     }
 }
 
-const ALL_MESH_COMPRESSIONS: [MeshCompression; 3] = [
+const ALL_MESH_COMPRESSIONS: [MeshCompression; 4] = [
     MeshCompression::None,
     MeshCompression::Meshopt,
     MeshCompression::Draco,
+    MeshCompression::Quantization,
 ];
 const ELEMENT_GRID_QUADS_DEEP: u32 = 8;
 const ELEMENT_A_LAST_X: u32 = 21;

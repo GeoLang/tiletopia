@@ -255,7 +255,7 @@ mod tests {
             longitude: Some(10.0),
             latitude: Some(20.0),
             crs: Some("3857".to_string()),
-            units: None,
+            ..Default::default()
         };
         let command = mago_command(
             Path::new("/opt/mago/mago-3d-tiler.jar"),

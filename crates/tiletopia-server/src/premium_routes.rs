@@ -398,14 +398,17 @@ async fn create_export(
     crate::viewable_asset(&state, req.asset_id, &claims)
         .await
         .map_err(refused)?;
-    let upload_crs = state
+    let placement = state
         .db
         .list_jobs_for_asset(req.asset_id)
         .await
         .map_err(|_| refused(StatusCode::INTERNAL_SERVER_ERROR))?
         .into_iter()
         .next()
-        .and_then(|tiling| tiling.placement.crs);
+        .map(|tiling| tiling.placement)
+        .unwrap_or_default();
+    let upload_crs = crate::job_queue::point_cloud_upload_crs(&placement)
+        .map_err(|reason| refuse_as_json(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
     let data_dir = state.data_dir.clone();
     let size_check = tokio::task::spawn_blocking({
         let format = format.clone();

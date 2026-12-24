@@ -228,7 +228,7 @@ mod tests {
             batch_bytes,
         )
         .unwrap();
-        let expected = map_conversion_placement(source.as_bytes())
+        let expected = map_conversion_placement(source.as_bytes(), None)
             .unwrap()
             .expect("a map conversion")
             .east_north_up_of([1.0, 2.0, 3.0])

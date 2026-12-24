@@ -449,12 +449,12 @@ async fn unknown_types_and_source_types_are_refused_naming_the_accepted_values()
 
     let (status, body) = create(
         &state,
-        json!({ "name": "city", "type": "3DTILES", "options": { "sourceType": "CITYGML", "clampToTerrain": true } }),
+        json!({ "name": "city", "type": "3DTILES", "options": { "sourceType": "VECTOR_DATA", "lodProperty": "volume" } }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let message = body["message"].as_str().unwrap();
-    assert!(message.contains("clampToTerrain"), "{message}");
+    assert!(message.contains("lodProperty"), "{message}");
 
     let (status, _) = create(&state, json!({ "name": "untyped" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2073,18 +2073,50 @@ async fn a_splat_ply_without_a_position_is_refused_at_upload_complete() {
 }
 
 #[tokio::test]
-async fn a_position_on_a_point_cloud_that_is_no_splat_capture_is_refused() {
+async fn a_point_cloud_with_no_crs_stands_at_its_position() {
+    use tiletopia_core::spatial::geodetic_to_ecef;
+
     let state = test_state().await;
-    let created = created_placed_point_cloud(&state).await;
-    let (status, _) = put_file(&state, &created, "cloud.ply", PLY_FIXTURE.as_bytes()).await;
+    let created = placed_upload(
+        &state,
+        json!({ "sourceType": "POINT_CLOUD", "position": [7.4, 43.7, 812.5] }),
+        ("cloud.ply", PLY_FIXTURE.as_bytes()),
+    )
+    .await;
+
+    let bounds = root_box(&state, &created).await;
+    let expected = geodetic_to_ecef(43.7f64.to_radians(), 7.4f64.to_radians(), 812.5);
+    for (found, expected) in bounds[..3].iter().zip(expected) {
+        // the four points span one metre from the position
+        assert!((found - expected).abs() < 1.5, "{bounds:?} {expected:?}");
+    }
+}
+
+fn root_transform(state: &AppState, created: &Value) -> Vec<f64> {
+    let tileset = asset_dir(state, created).join("tileset.json");
+    let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+    serde_json::from_value(tileset["root"]["transform"].clone()).unwrap()
+}
+
+async fn placed_upload(state: &Arc<AppState>, options: Value, file: (&str, &[u8])) -> Value {
+    let ion_type = match options["sourceType"].as_str().unwrap() {
+        "RASTER_TERRAIN" => "TERRAIN",
+        _ => "3DTILES",
+    };
+    let (status, created) = create(
+        state,
+        json!({ "name": "placed", "type": ion_type, "options": options }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, _) = put_file(state, &created, file.0, file.1).await;
     assert_eq!(status, StatusCode::OK);
-
-    let (status, body) = upload_complete(&state, &created).await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("options.position"), "{message}");
-    assert_eq!(ion_asset(&state, &created).await["status"], "DATA_ERROR");
+    let (status, body) = upload_complete(state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(state, &created).await;
+    let error = only_job(state, &created).await.error;
+    assert_eq!(settled["status"], "COMPLETE", "{error:?}");
+    created
 }
 
 #[tokio::test]
@@ -2841,4 +2873,442 @@ async fn merged_imagery_tiled_again_is_drawn_from_its_new_files() {
     worker.abort();
 
     assert_eq!(west_pixel().await, [0, 0, 200, 255]);
+}
+
+#[tokio::test]
+async fn models_and_splats_stand_at_the_height_of_their_position() {
+    let state = test_state().await;
+    let expected =
+        tiletopia_core::spatial::geodetic_to_ecef(43.7f64.to_radians(), 7.4f64.to_radians(), 812.5);
+    for (source_type, file, contents) in [
+        ("3D_MODEL", "statue.obj", TRIANGLE_OBJ.as_bytes().to_vec()),
+        ("3D_CAPTURE", "statue.obj", TRIANGLE_OBJ.as_bytes().to_vec()),
+        ("BIM_CAD", "statue.obj", TRIANGLE_OBJ.as_bytes().to_vec()),
+        (
+            "CITYGML",
+            "house.gml",
+            city_gml("", "0 0 0", "").into_bytes(),
+        ),
+        ("POINT_CLOUD", "capture.ply", splat_ply()),
+    ] {
+        let created = placed_upload(
+            &state,
+            json!({ "sourceType": source_type, "position": [7.4, 43.7, 812.5] }),
+            (file, &contents),
+        )
+        .await;
+        let transform = root_transform(&state, &created);
+        for (found, expected) in transform[12..15].iter().zip(expected) {
+            assert!(
+                (found - expected).abs() < 1e-6,
+                "{source_type}: {transform:?}"
+            );
+        }
+    }
+}
+
+const TRIANGLE_OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+
+// a building 10 metres high with its floor, whose corner is at the given place
+fn city_gml(srs_name: &str, corner: &str, ring_attributes: &str) -> String {
+    let corner: Vec<f64> = corner
+        .split(' ')
+        .map(|number| number.parse().unwrap())
+        .collect();
+    let surface = |height: f64| {
+        let ring: Vec<String> = [
+            (0.0, 0.0),
+            (0.0, 20.0),
+            (20.0, 20.0),
+            (20.0, 0.0),
+            (0.0, 0.0),
+        ]
+        .iter()
+        .map(|(east, north)| {
+            format!(
+                "{} {} {}",
+                corner[0] + east,
+                corner[1] + north,
+                corner[2] + height
+            )
+        })
+        .collect();
+        format!(
+            "<gml:Polygon><gml:exterior><gml:LinearRing {ring_attributes}><gml:posList>{}</gml:posList></gml:LinearRing></gml:exterior></gml:Polygon>",
+            ring.join(" ")
+        )
+    };
+    format!(
+        "<CityModel xmlns:gml=\"http://www.opengis.net/gml\"><gml:boundedBy><gml:Envelope {srs_name}></gml:Envelope></gml:boundedBy><cityObjectMember><Building><boundedBy><GroundSurface><lod2MultiSurface>{}</lod2MultiSurface></GroundSurface></boundedBy><boundedBy><RoofSurface><lod2MultiSurface>{}</lod2MultiSurface></RoofSurface></boundedBy></Building></cityObjectMember></CityModel>",
+        surface(0.0),
+        surface(10.0)
+    )
+}
+
+fn terrain_bundle(state: &AppState, created: &Value) -> std::path::PathBuf {
+    state
+        .data_dir
+        .join("terrain_bundles")
+        .join(created_asset_id(created).to_string())
+}
+
+fn layer_of(bundle: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(bundle.join("layer.json")).unwrap()).unwrap()
+}
+
+// the heights of the vertices of the deepest tile around a place in EPSG:32632, half a sample to each side
+fn terrain_heights_near(bundle: &std::path::Path, x: f64, y: f64) -> Vec<f64> {
+    use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
+    use tiletopia_terrain::global_dem::TerrainTileCoord;
+
+    let to_utm = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(32632));
+    let place = Transformer::new(CrsDef::Epsg(32632), CrsDef::Epsg(4326))
+        .transform(Coord3D { x, y, z: 0.0 })
+        .unwrap();
+    let (coord, tile) = (0..=layer_of(bundle)["maxzoom"].as_u64().unwrap() as u32)
+        .rev()
+        .find_map(|level| {
+            let coord = TerrainTileCoord::tiles_in_bounds(
+                level,
+                [place.x, place.y, place.x + 1e-9, place.y + 1e-9],
+            )
+            .remove(0);
+            let path = bundle.join(format!("{level}/{}/{}.terrain", coord.x, coord.y));
+            Some((coord, std::fs::read(path).ok()?))
+        })
+        .unwrap();
+    let near: Vec<f64> = common::decode_tile(&tile)
+        .vertices(&coord)
+        .into_iter()
+        .filter(|&[longitude, latitude, _]| {
+            let vertex = to_utm
+                .transform(Coord3D {
+                    x: longitude,
+                    y: latitude,
+                    z: 0.0,
+                })
+                .unwrap();
+            (vertex.x - x).abs() < 6.0 && (vertex.y - y).abs() < 6.0
+        })
+        .map(|[_, _, height]| height)
+        .collect();
+    assert!(!near.is_empty(), "{x}, {y}");
+    near
+}
+
+const BASE_HEIGHT_METRES: f32 = 750.0;
+
+async fn flat_base_terrain(state: &Arc<AppState>) -> Value {
+    let flat = vec![BASE_HEIGHT_METRES; (RASTER_SIDE * RASTER_SIDE) as usize];
+    placed_upload(
+        state,
+        json!({ "sourceType": "RASTER_TERRAIN" }),
+        (
+            "base.tif",
+            &utm_raster::<tiff::encoder::colortype::Gray32Float>(RASTER_WEST, &flat),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_dem_in_feet_on_a_base_terrain_covers_it_and_shows_it_in_voids_and_outside() {
+    const FEET: f32 = 1000.0;
+    const METRES_PER_FOOT: f64 = 0.3048;
+    let state = test_state().await;
+    let base = flat_base_terrain(&state).await;
+    let base_id = base["assetMetadata"]["id"].as_i64().unwrap();
+    // the void is 20 samples wide in the half that lies on the base
+    let samples: Vec<f32> = (0..RASTER_SIDE * RASTER_SIDE)
+        .map(|index| {
+            let (row, column) = (index / RASTER_SIDE, index % RASTER_SIDE);
+            let is_void = (22..42).contains(&row) && (4..24).contains(&column);
+            if is_void { f32::NAN } else { FEET }
+        })
+        .collect();
+    let west = RASTER_WEST + 320.0;
+    let dem = utm_raster::<tiff::encoder::colortype::Gray32Float>(west, &samples);
+
+    let created = placed_upload(
+        &state,
+        json!({
+            "sourceType": "RASTER_TERRAIN",
+            "baseTerrainId": base_id,
+            "toMeters": METRES_PER_FOOT,
+            "waterMask": false,
+        }),
+        ("feet.tif", &dem),
+    )
+    .await;
+
+    let bundle = terrain_bundle(&state, &created);
+    let covered = f64::from(FEET) * METRES_PER_FOOT;
+    let below = f64::from(BASE_HEIGHT_METRES);
+    for (x, y, expected) in [
+        (west + 500.0, RASTER_NORTH - 100.0, covered),
+        (west + 145.0, RASTER_NORTH - 325.0, below),
+        (RASTER_WEST + 150.0, RASTER_NORTH - 325.0, below),
+        (west + 900.0, RASTER_NORTH - 325.0, 0.0),
+    ] {
+        for height in terrain_heights_near(&bundle, x, y) {
+            assert!(
+                (height - expected).abs() < 0.1,
+                "{height} is not {expected}"
+            );
+        }
+    }
+    let layer = layer_of(&bundle);
+    assert_eq!(layer["bounds"], json!([-180.0, -90.0, 180.0, 90.0]));
+    assert_eq!(layer["extensions"], json!(["octvertexnormals"]));
+}
+
+#[tokio::test]
+async fn a_water_mask_from_the_dem_marks_its_samples_at_sea_level() {
+    let state = test_state().await;
+    let samples: Vec<f32> = (0..RASTER_SIDE * RASTER_SIDE)
+        .map(|index| if index % RASTER_SIDE < 32 { 0.0 } else { 5.0 })
+        .collect();
+    let dem = utm_raster::<tiff::encoder::colortype::Gray32Float>(RASTER_WEST, &samples);
+    let created = placed_upload(
+        &state,
+        json!({ "sourceType": "RASTER_TERRAIN", "waterMask": true }),
+        ("coast.tif", &dem),
+    )
+    .await;
+
+    let bundle = terrain_bundle(&state, &created);
+    let layer = layer_of(&bundle);
+    assert_eq!(
+        layer["extensions"],
+        json!(["octvertexnormals", "watermask"])
+    );
+    let level = layer["maxzoom"].as_u64().unwrap();
+    let mut masks = Vec::new();
+    for range in layer["available"][level as usize].as_array().unwrap() {
+        for x in range["startX"].as_u64().unwrap()..=range["endX"].as_u64().unwrap() {
+            for y in range["startY"].as_u64().unwrap()..=range["endY"].as_u64().unwrap() {
+                let tile = std::fs::read(bundle.join(format!("{level}/{x}/{y}.terrain"))).unwrap();
+                masks.push(common::decode_tile(&tile).water_mask.unwrap());
+            }
+        }
+    }
+    let land: usize = masks.iter().flatten().filter(|&&texel| texel == 0).count();
+    let span_metres = 180.0 / 2f64.powi(level as i32) * 111_132.0;
+    let texel_metres = span_metres / 256.0;
+    let texel_area = texel_metres * texel_metres * 45.15f64.to_radians().cos();
+    // half of 640 by 640 metres is above sea level
+    let land_area = land as f64 * texel_area;
+    assert!((land_area - 204_800.0).abs() < 6_000.0, "{land_area}");
+    assert!(masks.iter().flatten().any(|&texel| texel == 255));
+}
+
+#[tokio::test]
+async fn a_base_terrain_the_caller_cannot_use_is_refused() {
+    let state = test_state().await;
+    let with_base = |ion_id: i64| {
+        json!({
+            "name": "dem",
+            "type": "TERRAIN",
+            "options": { "sourceType": "RASTER_TERRAIN", "baseTerrainId": ion_id },
+        })
+    };
+    let base = flat_base_terrain(&state).await;
+    let ion_id = base["assetMetadata"]["id"].as_i64().unwrap();
+    let mut asset = state
+        .db
+        .get_asset(created_asset_id(&base))
+        .await
+        .unwrap()
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/assets")
+        .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!("Bearer {}", token("another-editor", "editor")),
+        )
+        .body(Body::from(with_base(ion_id).to_string()))
+        .unwrap();
+    assert_eq!(send(&state, request).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        create(&state, with_base(987_654)).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    asset.asset_type = AssetType::Model;
+    state.db.update_asset(&asset).await.unwrap();
+    let (status, body) = create(&state, with_base(ion_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["message"].as_str().unwrap().contains("no terrain"));
+
+    for (source_type, ion_type, option, value, named) in [
+        (
+            "CITYGML",
+            "3DTILES",
+            "baseTerrainId",
+            json!(ion_id),
+            "clampToTerrain",
+        ),
+        (
+            "RASTER_TERRAIN",
+            "TERRAIN",
+            "toMeters",
+            json!(0.0),
+            "toMeters",
+        ),
+        (
+            "RASTER_TERRAIN",
+            "TERRAIN",
+            "heightReference",
+            json!("MEAN_SEA_LEVEL"),
+            "TILETOPIA_GLOBAL_TERRAIN_GEOID_URL",
+        ),
+        (
+            "RASTER_TERRAIN",
+            "TERRAIN",
+            "heightReference",
+            json!("NAVD88"),
+            "NAVD88",
+        ),
+    ] {
+        let mut options = json!({ "sourceType": source_type });
+        options[option] = value;
+        let (status, body) = create(
+            &state,
+            json!({ "name": "refused", "type": ion_type, "options": options }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_clamped_city_model_stands_on_its_base_terrain() {
+    use tiletopia_ingest::ifc_elements::ecef_to_geodetic;
+
+    let state = test_state().await;
+    let base = flat_base_terrain(&state).await;
+    let base_id = base["assetMetadata"]["id"].as_i64().unwrap();
+    let corner = format!("{} {} 91", RASTER_WEST + 300.0, RASTER_NORTH - 300.0);
+    let gml = city_gml("srsName=\"urn:ogc:def:crs:EPSG::32632\"", &corner, "");
+    for (options, expected) in [
+        (json!({}), 91.0),
+        (json!({ "clampToTerrain": true }), 0.0),
+        (
+            json!({ "clampToTerrain": true, "baseTerrainId": base_id }),
+            f64::from(BASE_HEIGHT_METRES),
+        ),
+    ] {
+        let mut options = options;
+        options["sourceType"] = json!("CITYGML");
+        options["geometryCompression"] = json!("NONE");
+        let created = placed_upload(&state, options, ("house.gml", gml.as_bytes())).await;
+
+        let transform = root_transform(&state, &created);
+        let tile = std::fs::read(asset_dir(&state, &created).join("tiles/root.glb")).unwrap();
+        let heights: Vec<f64> = local_positions(&tile)
+            .into_iter()
+            .map(|[x, y, z]| {
+                ecef_to_geodetic([0, 1, 2].map(|row| {
+                    transform[row] * x
+                        + transform[row + 4] * y
+                        + transform[row + 8] * z
+                        + transform[row + 12]
+                }))
+                .2
+            })
+            .collect();
+        let lowest = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let highest = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (lowest - expected).abs() < 0.05,
+            "{lowest} is not {expected}"
+        );
+        assert!((highest - lowest - 10.0).abs() < 0.01, "{highest} {lowest}");
+    }
+}
+
+// z up positions of an uncompressed tile in the frame of its tileset
+fn local_positions(glb: &[u8]) -> Vec<[f64; 3]> {
+    let glb = gltf::Glb::from_slice(glb).unwrap();
+    let document: Value = serde_json::from_slice(&glb.json).unwrap();
+    let bin = glb.bin.unwrap();
+    let accessor = document["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    let view = document["accessors"][accessor]["bufferView"]
+        .as_u64()
+        .unwrap() as usize;
+    let view = &document["bufferViews"][view];
+    let start = view["byteOffset"].as_u64().unwrap() as usize;
+    let end = start + view["byteLength"].as_u64().unwrap() as usize;
+    let translation = &document["nodes"][0]["translation"];
+    let moved = |axis: usize| translation[axis].as_f64().unwrap_or(0.0);
+    bin[start..end]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|bytes| {
+            let [x, y, z] = [0, 4, 8]
+                .map(|at| f64::from(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())));
+            let [x, y, z] = [x + moved(0), y + moved(1), z + moved(2)];
+            [x, -z, y]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_input_crs_places_a_model_by_code_wkt_or_proj_string() {
+    let state = test_state().await;
+    let wkt = r#"PROJCS["UTM 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+    // an OBJ is y up, so its northing is minus z
+    let obj = "v 500000 20 -5000000\nv 500001 20 -5000000\nv 500000 20 -5000001\nf 1 2 3\n";
+    let mut transforms = Vec::new();
+    for crs in [
+        "EPSG:32632",
+        wkt,
+        "+proj=utm +zone=32 +datum=WGS84 +units=m",
+    ] {
+        let created = placed_upload(
+            &state,
+            json!({ "sourceType": "BIM_CAD", "inputCrs": crs }),
+            ("site.obj", obj.as_bytes()),
+        )
+        .await;
+        transforms.push(root_transform(&state, &created));
+    }
+    let expected = tiletopia_core::crs::Transformer::new(
+        tiletopia_core::crs::CrsDef::Epsg(32632),
+        tiletopia_core::crs::CrsDef::Epsg(4978),
+    )
+    .transform(tiletopia_core::crs::Coord3D {
+        x: 500_000.5,
+        y: 5_000_000.5,
+        z: 20.0,
+    })
+    .unwrap();
+    for transform in &transforms {
+        for (found, expected) in transform[12..15]
+            .iter()
+            .zip([expected.x, expected.y, expected.z])
+        {
+            assert!((found - expected).abs() < 1e-3, "{transform:?}");
+        }
+    }
+
+    let (status, body) = create(
+        &state,
+        json!({
+            "name": "refused",
+            "type": "3DTILES",
+            "options": { "sourceType": "BIM_CAD", "inputCrs": "the site grid" },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("the site grid"), "{message}");
 }
