@@ -95,7 +95,7 @@ impl Aabb {
     }
 }
 
-pub(crate) fn geometric_error_for(bounds: &Aabb) -> f64 {
+pub fn geometric_error_for(bounds: &Aabb) -> f64 {
     let h = bounds.half_extents();
     (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt()
 }

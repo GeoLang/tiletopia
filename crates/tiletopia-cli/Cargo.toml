@@ -17,6 +17,7 @@ martin = ["tiletopia-server/martin"]
 tiletopia-core = { path = "../tiletopia-core", default-features = false, features = ["ktx2"] }
 tiletopia-server = { path = "../tiletopia-server" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
+tiletopia-capture = { path = "../tiletopia-capture" }
 tiletopia-terrain = { path = "../tiletopia-terrain" }
 tiletopia-store = { path = "../tiletopia-store" }
 axum = { workspace = true }

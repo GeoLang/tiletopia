@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: OBJ, glTF and GLB captures tile from disk, with many files and textures in one asset, in about 340 MB of memory. Files too large for one job's memory go the same way.
+- 2026-12-23: `3D_CAPTURE` is placed by `inputCrs`, or by the `metadata.xml` the photogrammetry software wrote.
+- 2026-12-23: `tiletopia tile` takes an OBJ, glTF or GLB, or a folder of them.
 - 2026-12-23: a story editor in the dashboard, and `story.html`, which presents a story from a share link or in an iframe on another site.
 - 2026-12-23: the share token of a story opens the tiles of the assets on its slides while the story is shared.
 - 2026-12-23: `POST /api/v1/stories/{id}/images`, `GET /api/v1/stories/{id}/presentation` and `GET /api/v1/admin/storage`.
@@ -57,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: an OBJ uploaded as `3D_CAPTURE` is read as z up, as Ion does.
+- 2026-12-23: sections, DXF exports, clips and clipping polygons of a `3D_CAPTURE` are refused with a reason.
+- 2026-12-23: the texture pages of photo sets keep their full size.
 - 2026-12-23: breaking: a slide has `text`, `assets`, `terrain`, `buildings`, `time` and `transition_seconds` in place of `description`, `asset_ids` and `style`.
 - 2026-12-23: turning sharing off ends a story's link, and sharing again makes a new one.
 - 2026-12-23: breaking: `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` takes the file `build-coarse-dem` writes and no other DEM. It can be a `file://` path.

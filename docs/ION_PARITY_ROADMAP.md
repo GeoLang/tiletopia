@@ -64,10 +64,8 @@ Each item below says whether it is done or still open.
 - **Impact**: Aerial/satellite imagery serving (like Ion's imagery assets)
 
 ### 2.5 Photogrammetry mesh support
-- **Current**: The mesh tiler carries diffuse textures and crops them per tile. A zip of geotagged JPEGs goes through a NodeODM server to a textured mesh and 3D Tiles
-- **Need**: Handle large textured meshes from reality capture
-- **Work**: Texture atlas packing in the mesh tiler
-- **Impact**: Pix4D/RealityCapture/Metashape output → 3D Tiles
+- **Done**: a zip of geotagged JPEGs goes through a NodeODM server to a textured mesh and 3D Tiles. `tiletopia-capture` tiles OBJ, glTF and GLB captures out of core with one atlas per tile
+- **Left**: sections and clips of a capture, WebP textures, FBX and DAE out of core
 
 ### 2.6 Gaussian splats
 - **Done**: PLY, compressed PLY and SPZ versions 2 to 4, tiled out of core to SPZ-compressed glTF. Coarser tiles hold splats merged as in Kerbl et al. 2024

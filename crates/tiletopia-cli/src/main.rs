@@ -2,6 +2,8 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiletopia_core::tiling_progress::TilingProgress;
+use tiletopia_server::db::ModelPlacement;
+use tiletopia_server::reality_capture::CaptureUpload;
 
 #[derive(Parser)]
 #[command(
@@ -16,9 +18,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Tile a point cloud or a Gaussian splat capture into 3D Tiles
+    /// Tile a point cloud, a photogrammetry mesh or a Gaussian splat capture into 3D Tiles
     Tile {
-        /// Input: .las, .laz, .e57, .ply or .spz
+        /// Input: .las, .laz, .e57, .ply, .spz, .obj, .gltf, .glb, or a folder of .obj, .gltf and .glb
         #[arg(short, long)]
         input: PathBuf,
 
@@ -30,7 +32,7 @@ enum Commands {
         #[arg(long)]
         crs: Option<String>,
 
-        /// Longitude of a Gaussian splat capture's origin, in degrees
+        /// Longitude of a mesh's or a Gaussian splat capture's origin, in degrees
         #[arg(
             long,
             requires = "latitude",
@@ -39,7 +41,7 @@ enum Commands {
         )]
         longitude: Option<f64>,
 
-        /// Latitude of a Gaussian splat capture's origin, in degrees
+        /// Latitude of a mesh's or a Gaussian splat capture's origin, in degrees
         #[arg(
             long,
             requires = "longitude",
@@ -47,6 +49,14 @@ enum Commands {
             allow_negative_numbers = true
         )]
         latitude: Option<f64>,
+
+        /// Geometry compression of a mesh: none, meshopt or draco
+        #[arg(long, default_value = "meshopt")]
+        mesh_compression: String,
+
+        /// Texture compression of a mesh: none or ktx2
+        #[arg(long, default_value = "none")]
+        texture_compression: String,
     },
 
     /// Start the tile server
@@ -129,6 +139,23 @@ enum Commands {
     },
 }
 
+fn model_files_under(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut entries = std::fs::read_dir(path)?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    let mut model_files = Vec::new();
+    for entry in entries {
+        if entry.is_dir() || tiletopia_capture::takes(&entry) {
+            model_files.extend(model_files_under(&entry)?);
+        }
+    }
+    Ok(model_files)
+}
+
 fn edge_build_commands(target: &str, strip: bool, output: &Path) -> Vec<String> {
     let built_binary = format!("target/{target}/release/tiletopia");
     let mut commands = vec![
@@ -160,8 +187,42 @@ async fn main() -> anyhow::Result<()> {
             crs,
             longitude,
             latitude,
+            mesh_compression,
+            texture_compression,
         } => {
             tracing::info!("Tiling {} → {}", input.display(), output.display());
+
+            if input.is_dir() || tiletopia_capture::takes(&input) {
+                let model_files = model_files_under(&input)?;
+                if model_files.is_empty() {
+                    anyhow::bail!("{} has no .obj, .gltf or .glb", input.display());
+                }
+                let upload_dir = if input.is_dir() {
+                    input.as_path()
+                } else {
+                    input.parent().unwrap_or(Path::new("."))
+                };
+                std::fs::create_dir_all(&output)?;
+                let stats = tiletopia_server::reality_capture::tile_folder(
+                    &CaptureUpload {
+                        upload_dir,
+                        model_files: &model_files,
+                        obj_up_axis: tiletopia_capture::UpAxis::Z,
+                        placement: &ModelPlacement {
+                            longitude,
+                            latitude,
+                            crs,
+                            units: None,
+                        },
+                    },
+                    serde_json::from_value(serde_json::json!(mesh_compression))?,
+                    serde_json::from_value(serde_json::json!(texture_compression))?,
+                    &output,
+                )
+                .map_err(anyhow::Error::msg)?;
+                tracing::info!("Done! {} tiles", stats.tile_count);
+                return Ok(());
+            }
 
             let placement = longitude.zip(latitude);
             if tiletopia_ingest::splat_reader::is_splat_capture(&input)? {
@@ -185,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
             }
             if placement.is_some() {
                 anyhow::bail!(
-                    "{} is no Gaussian splat capture: --longitude and --latitude place only those, \
+                    "{} is a point cloud: --longitude and --latitude place meshes and Gaussian splats, \
                      and --crs places a point cloud",
                     input.display()
                 );

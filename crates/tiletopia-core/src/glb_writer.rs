@@ -3,6 +3,7 @@
 //! Produces spec-compliant GLB files suitable for 3D Tiles mesh content.
 //! See: <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#glb-file-format-specification>
 
+use crate::draco_grid::{self, GridMesh};
 use draco_gltf::{
     ComponentType, CompressionOptions, DracoPrimitiveEncoding, EXT_MESH_GPU_INSTANCING,
     EXT_MESHOPT_COMPRESSION, KHR_DRACO_MESH_COMPRESSION, PackedAttribute, PackedGeometry,
@@ -38,6 +39,13 @@ const KTX2_TEXTURE_EXTENSION: &str = "KHR_texture_basisu";
 const EXT_INSTANCE_FEATURES: &str = "EXT_instance_features";
 const EXT_MESH_PRIMITIVE_EDGE_VISIBILITY: &str = "EXT_mesh_primitive_edge_visibility";
 const KHR_MESH_QUANTIZATION: &str = "KHR_mesh_quantization";
+const KHR_MATERIALS_UNLIT: &str = "KHR_materials_unlit";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlbStyle {
+    pub unlit: bool,
+    pub position_step: Option<f64>,
+}
 
 pub struct EdgeVisibility {
     pub visibility: Vec<u8>,
@@ -1305,7 +1313,10 @@ struct QuantizedPositions {
     highest: [u16; 3],
 }
 
-fn quantized_positions(float_positions: &[u8]) -> QuantizedPositions {
+fn quantized_positions(
+    float_positions: &[u8],
+    position_step: Option<f64>,
+) -> Option<QuantizedPositions> {
     let positions: Vec<[f32; 3]> = bytemuck::pod_collect_to_vec(float_positions);
     let (min, max) = compute_aabb(&positions);
     let offset = min.map(f64::from);
@@ -1313,10 +1324,11 @@ fn quantized_positions(float_positions: &[u8]) -> QuantizedPositions {
         .map(|axis| f64::from(max[axis]) - offset[axis])
         .fold(0.0, f64::max);
     // one step for all three axes keeps the node scale uniform, so normals keep their directions
-    let step = if extent > 0.0 {
-        extent / f64::from(u16::MAX)
-    } else {
-        1.0
+    let step = match position_step {
+        Some(step) if extent > step * f64::from(u16::MAX) => return None,
+        Some(step) => step,
+        None if extent > 0.0 => extent / f64::from(u16::MAX),
+        None => 1.0,
     };
     let mut highest = [0; 3];
     let mut bytes = Vec::with_capacity(positions.len() * QUANTIZED_POSITION_STRIDE);
@@ -1328,17 +1340,18 @@ fn quantized_positions(float_positions: &[u8]) -> QuantizedPositions {
         }
         bytes.extend_from_slice(bytemuck::bytes_of(&quantized));
     }
-    QuantizedPositions {
+    Some(QuantizedPositions {
         bytes,
         offset,
         step,
         highest,
-    }
+    })
 }
 
 fn quantize_direct_positions(
     document: &mut serde_json::Value,
     bin: &[u8],
+    position_step: Option<f64>,
 ) -> HashMap<u64, Vec<u8>> {
     let mut quantized_views = HashMap::new();
     let node_count = document["nodes"].as_array().map_or(0, Vec::len);
@@ -1356,8 +1369,10 @@ fn quantize_direct_positions(
         let view = document["accessors"][accessor]["bufferView"]
             .as_u64()
             .expect("positions have a buffer view");
-        let quantized =
-            quantized_positions(view_bytes(&document["bufferViews"][view as usize], bin));
+        let float_positions = view_bytes(&document["bufferViews"][view as usize], bin);
+        let Some(quantized) = quantized_positions(float_positions, position_step) else {
+            continue;
+        };
 
         let accessor = &mut document["accessors"][accessor];
         accessor["componentType"] = serde_json::json!(COMPONENT_UNSIGNED_SHORT);
@@ -1392,6 +1407,7 @@ fn apply_meshopt(
     document: &mut serde_json::Value,
     bin: &[u8],
     geometries: &[PrimitiveGeometry<'_>],
+    position_step: Option<f64>,
 ) -> io::Result<Vec<u8>> {
     let mut packed = Vec::new();
     let mut fallback_len = 0;
@@ -1424,7 +1440,7 @@ fn apply_meshopt(
             .union(&silhouette_normal_views)
             .copied()
             .collect();
-    let quantized_position_views = quantize_direct_positions(document, bin);
+    let quantized_position_views = quantize_direct_positions(document, bin, position_step);
     let mut short_index_views = HashSet::new();
     let views = document["bufferViews"]
         .as_array_mut()
@@ -1656,10 +1672,91 @@ fn detach_from_buffer_view(accessor: &mut serde_json::Value, count: usize) {
 
 const DRACO_SEQUENTIAL_ENCODING: i32 = 1;
 
+struct EncodedDracoAccessor {
+    semantic: String,
+    count: usize,
+    component_type: u32,
+    bounds: Option<[Vec<f64>; 2]>,
+}
+
+struct EncodedDraco {
+    bytes: Vec<u8>,
+    index_count: usize,
+    accessors: Vec<EncodedDracoAccessor>,
+    attribute_ids: Vec<(String, u32)>,
+}
+
+impl From<DracoPrimitiveEncoding> for EncodedDraco {
+    fn from(encoding: DracoPrimitiveEncoding) -> Self {
+        Self {
+            bytes: encoding.bytes().to_vec(),
+            index_count: encoding.index_count(),
+            accessors: encoding
+                .accessors()
+                .iter()
+                .map(|declared| EncodedDracoAccessor {
+                    semantic: declared.semantic().to_string(),
+                    count: declared.count(),
+                    component_type: declared.component_type().to_gltf(),
+                    bounds: declared
+                        .bounds()
+                        .map(|(min, max)| [min.to_vec(), max.to_vec()]),
+                })
+                .collect(),
+            // the attribute ids are the same whichever buffer view holds the bytes
+            attribute_ids: encoding
+                .extension(0)
+                .attributes()
+                .map(|(semantic, id)| (semantic.to_string(), id))
+                .collect(),
+        }
+    }
+}
+
+fn encoded_on_grid(
+    geometry: &PrimitiveGeometry<'_>,
+    position_step: f64,
+) -> io::Result<EncodedDraco> {
+    if geometry.colors.is_some() || geometry.feature_ids.is_some() || geometry.has_edge_visibility {
+        return Err(io::Error::other(
+            "a mesh on a position grid has only positions, normals and texture coordinates",
+        ));
+    }
+    let encoded = draco_grid::encode(&GridMesh {
+        positions: geometry.positions,
+        normals: geometry.normals,
+        texcoords: geometry.texcoords,
+        indices: geometry.indices,
+        position_step,
+    })?;
+    let (min, max) = compute_aabb(geometry.positions);
+    Ok(EncodedDraco {
+        bytes: encoded.bytes,
+        index_count: encoded.index_count,
+        accessors: encoded
+            .attribute_ids
+            .iter()
+            .map(|&(semantic, _)| EncodedDracoAccessor {
+                semantic: semantic.to_string(),
+                count: encoded.vertex_count,
+                component_type: COMPONENT_FLOAT,
+                bounds: (semantic == "POSITION")
+                    .then(|| [min, max].map(|corner| corner.map(f64::from).to_vec())),
+            })
+            .collect(),
+        attribute_ids: encoded
+            .attribute_ids
+            .into_iter()
+            .map(|(semantic, id)| (semantic.to_string(), id))
+            .collect(),
+    })
+}
+
 fn apply_draco(
     document: &mut serde_json::Value,
     bin: &[u8],
     geometries: &[PrimitiveGeometry<'_>],
+    position_step: Option<f64>,
 ) -> io::Result<Vec<u8>> {
     // draco-gltf's generic attribute bits quantize feature ids, which must stay exact
     let options = CompressionOptions {
@@ -1681,28 +1778,34 @@ fn apply_draco(
         } else {
             &options
         };
-        let encoded =
-            DracoPrimitiveEncoding::encode(&packed_draco_geometry(geometry)?, geometry_options)
-                .map_err(io::Error::other)?;
+        let encoded = match position_step {
+            Some(position_step) => encoded_on_grid(geometry, position_step)?,
+            None => {
+                let packed = packed_draco_geometry(geometry)?;
+                DracoPrimitiveEncoding::encode(&packed, geometry_options)
+                    .map_err(io::Error::other)?
+                    .into()
+            }
+        };
 
         let primitive = &document["meshes"][mesh_index]["primitives"][0];
         let attribute_accessors = primitive["attributes"].clone();
         let indices_accessor = primitive["indices"].as_u64().expect("an indices accessor");
-        for declared in encoded.accessors() {
-            let accessor_index = attribute_accessors[declared.semantic()]
+        for declared in &encoded.accessors {
+            let accessor_index = attribute_accessors[&declared.semantic]
                 .as_u64()
                 .expect("an accessor for every encoded attribute");
             let accessor = &mut document["accessors"][accessor_index as usize];
-            detach_from_buffer_view(accessor, declared.count());
-            accessor["componentType"] = serde_json::json!(declared.component_type().to_gltf());
-            if let Some((min, max)) = declared.bounds() {
+            detach_from_buffer_view(accessor, declared.count);
+            accessor["componentType"] = serde_json::json!(declared.component_type);
+            if let Some([min, max]) = &declared.bounds {
                 accessor["min"] = serde_json::json!(min);
                 accessor["max"] = serde_json::json!(max);
             }
         }
         detach_from_buffer_view(
             &mut document["accessors"][indices_accessor as usize],
-            encoded.index_count(),
+            encoded.index_count,
         );
         encodings.push(encoded);
     }
@@ -1761,17 +1864,17 @@ fn apply_draco(
 
     for (mesh_index, encoded) in encodings.iter().enumerate() {
         let draco_view = kept_views.len();
-        let draco_offset = append_aligned(&mut packed, encoded.bytes());
+        let draco_offset = append_aligned(&mut packed, &encoded.bytes);
         kept_views.push(serde_json::json!({
             "buffer": 0,
             "byteOffset": draco_offset,
-            "byteLength": encoded.bytes().len()
+            "byteLength": encoded.bytes.len()
         }));
 
         let attribute_ids: serde_json::Map<String, serde_json::Value> = encoded
-            .extension(draco_view)
-            .attributes()
-            .map(|(semantic, id)| (semantic.to_string(), serde_json::json!(id)))
+            .attribute_ids
+            .iter()
+            .map(|(semantic, id)| (semantic.clone(), serde_json::json!(id)))
             .collect();
         document["meshes"][mesh_index]["primitives"][0]["extensions"][KHR_DRACO_MESH_COMPRESSION] = serde_json::json!({
             "bufferView": draco_view,
@@ -1805,19 +1908,32 @@ pub fn write_compressed_glb<W: Write>(
     compression: MeshCompression,
     writer: &mut W,
 ) -> io::Result<()> {
+    write_styled_glb(mesh, compression, GlbStyle::default(), writer)
+}
+
+pub fn write_styled_glb<W: Write>(
+    mesh: &GlbMesh,
+    compression: MeshCompression,
+    style: GlbStyle,
+    writer: &mut W,
+) -> io::Result<()> {
+    let (mut document, bin) = uncompressed_parts(mesh)?;
+    if style.unlit {
+        document["materials"][0]["extensions"][KHR_MATERIALS_UNLIT] = serde_json::json!({});
+        declare_extension(&mut document, "extensionsUsed", KHR_MATERIALS_UNLIT);
+    }
     let has_indices = mesh
         .indices
         .as_ref()
         .is_some_and(|indices| !indices.is_empty());
     if compression == MeshCompression::None || (!has_indices && mesh.instanced_meshes.is_empty()) {
-        return write_glb(mesh, writer);
+        return write_container(&document, &bin, writer);
     }
-    let (mut document, bin) = uncompressed_parts(mesh)?;
     let geometries = primitive_geometries(mesh);
     let packed = if compression == MeshCompression::Draco {
-        apply_draco(&mut document, &bin, &geometries)?
+        apply_draco(&mut document, &bin, &geometries, style.position_step)?
     } else {
-        apply_meshopt(&mut document, &bin, &geometries)?
+        apply_meshopt(&mut document, &bin, &geometries, style.position_step)?
     };
     write_container(&document, &packed, writer)
 }

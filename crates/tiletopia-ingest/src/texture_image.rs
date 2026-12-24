@@ -115,7 +115,7 @@ fn encode_png(image: &image::DynamicImage, source: &str) -> Option<Texture> {
     })
 }
 
-pub(crate) fn stays_inside_the_mesh_directory(name: &str) -> bool {
+pub fn stays_inside_the_mesh_directory(name: &str) -> bool {
     Path::new(name)
         .components()
         .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))

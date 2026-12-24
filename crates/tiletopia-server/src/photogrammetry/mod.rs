@@ -3,17 +3,19 @@ mod photo_set;
 pub(crate) mod placement;
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
+use tiletopia_capture::{Placement, UpAxis};
+use tiletopia_core::crs::CrsDef;
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::JobRecord;
-use crate::elevation::JOB_BUDGET_BYTES;
+use crate::reality_capture::{self, CaptureModels};
 use crate::upload::MAX_UPLOAD_BYTES;
 
 pub(crate) use node_odm::RECONSTRUCTED_FRACTION;
@@ -29,11 +31,6 @@ pub(crate) const DELETED_ASSET_ERROR: &str = "the asset was deleted during this 
 const TEXTURING_DIR: &str = "odm_texturing";
 const TEXTURED_MODEL: &str = "odm_textured_model_geo.obj";
 const COORDS_FILE: &str = "odm_georeferencing/coords.txt";
-// texture_image drops a texture past 4096 by 4096 pixels of area
-const TEXTURE_PAGE_SIDE: u32 = 4096;
-const TEXTURE_PAGE_JPEG_QUALITY: u8 = 90;
-// image decodes at most four bytes a pixel
-const DECODED_BYTES_PER_PIXEL: u64 = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,49 +170,36 @@ fn tile_downloaded_result(
 
     stop_if_cancelled(cancellation)?;
     let texturing_dir = work_dir.join(TEXTURING_DIR);
-    shrink_texture_pages(&texturing_dir)?;
-
-    stop_if_cancelled(cancellation)?;
     let coords_path = work_dir.join(COORDS_FILE);
     let coords = std::fs::read_to_string(coords_path)
         .map_err(|e| format!("ODM wrote no {COORDS_FILE}, so the model has no placement: {e}"))?;
     let georeference = placement::parse_coords(&coords)?;
 
-    let mut meshes =
-        tiletopia_ingest::read_mesh(&texturing_dir.join(TEXTURED_MODEL), JOB_BUDGET_BYTES)
-            .map_err(|e| format!("ODM's textured model: {e}"))?;
-    if meshes.is_empty() {
-        return Err("ODM's textured model holds no geometry".to_string());
-    }
-    // tiletopia_ingest leaves a mesh untextured when its texture cannot be read
-    let has_texture = meshes.iter().any(|mesh| {
-        mesh.material
-            .as_ref()
-            .is_some_and(|material| material.texture.is_some())
-    });
-    if !has_texture {
-        return Err(format!(
-            "ODM's {TEXTURED_MODEL} has no readable texture, so the job writes no untextured tiles"
-        ));
-    }
-    let root_transform = placement::place_in_east_north_up(&mut meshes, &georeference)?;
-
-    let meshes: Vec<tiletopia_core::mesh_tiler::MeshData> =
-        meshes.into_iter().map(Into::into).collect();
-    // gltf is y up and the east-north-up frame is z up
-    let config = tiletopia_core::mesh_tiler::MeshTilingConfig {
-        root_transform: Some(root_transform),
-        content_y_up: true,
-        mesh_compression: job.mesh_compression,
-        texture_compression: job.texture_compression,
-        ..Default::default()
+    let place = |center| {
+        let frame = placement::GridFrame::around(
+            CrsDef::Epsg(georeference.epsg),
+            [georeference.east_offset, georeference.north_offset, 0.0],
+            center,
+        )?;
+        Ok(Placement {
+            root_transform: frame.east_north_up_to_ecef,
+            place_vertices: Some(Box::new(move |positions| frame.place(positions))),
+        })
     };
-    stop_if_cancelled(cancellation)?;
-    let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
-        &meshes, output_dir, &config, progress,
+    let stats = reality_capture::tile_models(
+        &CaptureModels {
+            files: &[texturing_dir.join(TEXTURED_MODEL)],
+            obj_up_axis: UpAxis::Z,
+            refuses_untextured: true,
+            place: &place,
+        },
+        job.mesh_compression,
+        job.texture_compression,
+        output_dir,
+        progress,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(stats.tile_count as u64)
+    .map_err(|e| format!("ODM's textured model: {e}"))?;
+    Ok(stats.tile_count)
 }
 
 fn is_kept_result(path: &Path) -> bool {
@@ -270,59 +254,10 @@ fn extract_reconstruction(
     Ok(())
 }
 
-fn shrink_texture_pages(texturing_dir: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(texturing_dir)
-        .map_err(|e| format!("ODM wrote no {TEXTURING_DIR}: {e}"))?;
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let is_image = path.extension().is_some_and(|extension| {
-            ["png", "jpg", "jpeg"]
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
-        });
-        if is_image {
-            shrink_texture_page(&path)?;
-        }
-    }
-    Ok(())
-}
-
-fn shrink_texture_page(path: &Path) -> Result<(), String> {
-    let name = path.display();
-    let (width, height) =
-        image::image_dimensions(path).map_err(|e| format!("texture page {name}: {e}"))?;
-    if width <= TEXTURE_PAGE_SIDE && height <= TEXTURE_PAGE_SIDE {
-        return Ok(());
-    }
-    let decoded_bytes = u64::from(width) * u64::from(height) * DECODED_BYTES_PER_PIXEL;
-    if decoded_bytes > JOB_BUDGET_BYTES {
-        return Err(format!(
-            "texture page {name} is {width}x{height} pixels, which decodes past the \
-             {JOB_BUDGET_BYTES} byte job budget"
-        ));
-    }
-    let page = image::open(path).map_err(|e| format!("texture page {name}: {e}"))?;
-    let shrunk = page
-        .resize(
-            TEXTURE_PAGE_SIDE,
-            TEXTURE_PAGE_SIDE,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_rgb8();
-    drop(page);
-    // texture_image reads the format from the bytes, so the page keeps the name the .mtl gives it
-    let mut out = std::io::BufWriter::new(
-        File::create(path).map_err(|e| format!("texture page {name}: {e}"))?,
-    );
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, TEXTURE_PAGE_JPEG_QUALITY)
-        .encode_image(&shrunk)
-        .map_err(|e| format!("texture page {name}: {e}"))?;
-    out.flush().map_err(|e| format!("texture page {name}: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn extracting_a_result_after_the_delete_leaves_the_removed_directory_removed() {
@@ -403,31 +338,6 @@ mod tests {
             .map(|preset| serde_json::json!(preset))
             .collect();
         assert_eq!(names, ["fast", "default", "high_quality"]);
-    }
-
-    #[test]
-    fn a_texture_page_wider_than_the_page_side_is_shrunk() {
-        let dir = tempfile::tempdir().unwrap();
-        let page = dir.path().join("page_map_Kd.png");
-        image::RgbImage::from_pixel(TEXTURE_PAGE_SIDE + 4, 8, image::Rgb([200, 100, 50]))
-            .save(&page)
-            .unwrap();
-        let small = dir.path().join("small_map_Kd.png");
-        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
-            .save(&small)
-            .unwrap();
-        let small_bytes = std::fs::read(&small).unwrap();
-
-        shrink_texture_pages(dir.path()).unwrap();
-
-        let bytes = std::fs::read(&page).unwrap();
-        assert_eq!(
-            image::guess_format(&bytes).unwrap(),
-            image::ImageFormat::Jpeg
-        );
-        let shrunk = image::load_from_memory(&bytes).unwrap();
-        assert_eq!(shrunk.width(), TEXTURE_PAGE_SIDE);
-        assert_eq!(std::fs::read(&small).unwrap(), small_bytes);
     }
 
     #[test]

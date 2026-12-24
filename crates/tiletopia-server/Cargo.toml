@@ -11,6 +11,7 @@ tiletopia-terrain = { path = "../tiletopia-terrain" }
 tiletopia-store = { path = "../tiletopia-store" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
 rayon = { workspace = true }
+tiletopia-capture = { path = "../tiletopia-capture" }
 ifc-lite-geometry = { workspace = true }
 ifc-lite-processing = { workspace = true }
 geo = { workspace = true }

@@ -1,8 +1,8 @@
 use draco_gltf::{ComponentType, MeshIndex, PrimitiveIndex, ValidationProfile};
 use serde_json::Value;
 use tiletopia_core::glb_writer::{
-    GlbMesh, InstancedMesh, MeshCompression, MetadataProperty, MetadataValues, TextureData,
-    TileMetadata, write_compressed_glb, write_glb,
+    GlbMesh, GlbStyle, InstancedMesh, MeshCompression, MetadataProperty, MetadataValues,
+    TextureData, TileMetadata, write_compressed_glb, write_glb, write_styled_glb,
 };
 use tiletopia_core::mesh_tiler::{MeshData, MeshTilingConfig, tile_meshes};
 
@@ -613,6 +613,59 @@ fn triangle_with_feature_id(feature_id: u32) -> GlbMesh {
         node_translation: None,
         instanced_meshes: Vec::new(),
         edge_visibility: None,
+    }
+}
+
+#[test]
+fn positions_on_a_step_decode_exactly_under_every_compression() {
+    const STEP: f64 = 1.0 / 1024.0;
+    let exact = |positions: &[[f64; 3]]| -> std::collections::HashSet<[u64; 3]> {
+        positions
+            .iter()
+            .map(|position| position.map(|value| (value + 0.0).to_bits()))
+            .collect()
+    };
+    // a 16 bit position counts 65535 steps, 63.999 metres, and a wider tile has float positions
+    for steps_apart in [3000.0, 90_000.0] {
+        let mut mesh = grid_mesh_with_unreferenced_vertices();
+        mesh.positions
+            .truncate(mesh.positions.len() - UNREFERENCED_VERTEX_COUNT as usize);
+        let vertex_count = mesh.positions.len();
+        mesh.normals.as_mut().unwrap().truncate(vertex_count);
+        mesh.texcoords.as_mut().unwrap().truncate(vertex_count);
+        mesh.colors = None;
+        mesh.feature_ids = None;
+        mesh.metadata = None;
+        for (index, position) in mesh.positions.iter_mut().enumerate() {
+            let steps = position.map(|value| (f64::from(value) * steps_apart / 7.0).round());
+            let uneven = [steps[0], steps[1] + (index % 5) as f64, steps[2]];
+            *position = uneven.map(|value| (value * STEP) as f32);
+        }
+        mesh.node_translation = Some([12.0 * STEP, -7.0, 3.5]);
+        let expected: Vec<[f64; 3]> = mesh
+            .positions
+            .iter()
+            .map(|position| {
+                let [x, y, z] = position.map(f64::from);
+                [x + 12.0 * STEP, y - 7.0, z + 3.5]
+            })
+            .collect();
+
+        for compression in ALL_MESH_COMPRESSIONS {
+            let mut glb = Vec::new();
+            let style = GlbStyle {
+                unlit: true,
+                position_step: Some(STEP),
+            };
+            write_styled_glb(&mesh, compression, style, &mut glb).unwrap();
+            let decoded = decoded_geometry(&glb).positions;
+            assert_eq!(exact(&decoded), exact(&expected), "{compression:?}");
+            let (document, _) = glb_document(&glb);
+            assert!(
+                document["materials"][0]["extensions"]["KHR_materials_unlit"].is_object(),
+                "{compression:?}"
+            );
+        }
     }
 }
 

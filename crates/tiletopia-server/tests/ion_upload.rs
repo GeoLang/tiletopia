@@ -1355,6 +1355,106 @@ async fn a_zip_with_an_ifc_beside_another_model_or_no_main_file_is_refused_namin
 }
 
 #[tokio::test]
+async fn a_folder_of_capture_blocks_is_placed_by_its_metadata_xml() {
+    const METADATA: &str = "<ModelMetadata version=\"1\"><SRS>EPSG:28355</SRS>\
+        <SRSOrigin>319000,5813000,40</SRSOrigin></ModelMetadata>";
+    let block = |east: f64| {
+        format!(
+            "mtllib statue.mtl\nusemtl wall\nv {east} 0 0\nv {0} 0 0\nv {0} 0 5\nv {east} 0 5\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n",
+            east + 10.0
+        )
+    };
+    let state = test_state().await;
+    let (status, created) = create(
+        &state,
+        json!({
+            "name": "photomesh",
+            "type": "3DTILES",
+            "options": { "sourceType": "3D_CAPTURE", "geometryCompression": "NONE" },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let texture = texture_png();
+    let (west, east) = (block(0.0), block(10.0));
+    let zip = zip_of(&[
+        ("Data/west/west.obj", west.as_bytes()),
+        ("Data/west/statue.mtl", MATERIALS.as_bytes()),
+        ("Data/west/wall.png", texture.as_slice()),
+        ("Data/east/east.obj", east.as_bytes()),
+        ("Data/east/statue.mtl", MATERIALS.as_bytes()),
+        ("Data/east/wall.png", texture.as_slice()),
+        ("metadata.xml", METADATA.as_bytes()),
+    ]);
+    let (status, _) = put_file(&state, &created, "photomesh.zip", &zip).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+
+    let root_box = root_box(&state, &created).await;
+    assert!((root_box[3] - 10.0).abs() < 0.02, "{root_box:?}");
+    assert!((root_box[11] - 2.5).abs() < 0.02, "{root_box:?}");
+    let directory = asset_dir(&state, &created);
+    assert!(!directory.join("capture-scratch").exists());
+    let tileset: Value =
+        serde_json::from_slice(&std::fs::read(directory.join("tileset.json")).unwrap()).unwrap();
+    let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
+    // GDAL's gdaltransform puts 319010, 5813000 of EPSG:28355 at 144.943884 E, 37.812470 S in EPSG:4326
+    let longitude = transform[13].atan2(transform[12]).to_degrees();
+    assert!((longitude - 144.943884).abs() < 1e-4, "{longitude}");
+    let up_z = transform[10];
+    assert!(
+        (up_z - (-37.812470f64).to_radians().sin()).abs() < 1e-5,
+        "{up_z}"
+    );
+
+    let request = Request::builder()
+        .uri(format!(
+            "/v1/assets/{}/section?axis=z&position=1",
+            created_asset_id(&created)
+        ))
+        .header("authorization", format!("Bearer {}", editor()))
+        .body(Body::empty())
+        .unwrap();
+    let (status, answer) = send(&state, request).await;
+    let answer = String::from_utf8(answer).unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert!(answer.contains("3D_CAPTURE"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_capture_placed_twice_or_not_at_all_is_refused() {
+    let state = test_state().await;
+    let (status, refused) = create(
+        &state,
+        json!({
+            "name": "photomesh",
+            "type": "3DTILES",
+            "options": {
+                "sourceType": "3D_CAPTURE",
+                "position": [7.4, 43.7, 0.0],
+                "inputCrs": "EPSG:32632",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    let created = created(&state, "3DTILES", "3D_CAPTURE").await;
+    let (status, _) = put_file(&state, &created, "statue.obj", TEXTURED_OBJ.as_bytes()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
+    let error = only_job(&state, &created).await.error.unwrap();
+    assert!(error.contains("metadata.xml"), "{error}");
+}
+
+#[tokio::test]
 async fn a_zip_of_photos_is_no_3d_capture_source() {
     let state = test_state().await;
     let (status, created) = create(

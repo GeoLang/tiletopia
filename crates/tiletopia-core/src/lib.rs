@@ -8,6 +8,7 @@ pub mod colorize;
 pub mod compression;
 pub mod crs;
 pub mod diff_viz;
+mod draco_grid;
 pub mod glb_writer;
 pub mod implicit_tiling;
 pub mod mesh_tiler;

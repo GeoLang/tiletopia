@@ -25,9 +25,10 @@ use crate::db::{Database, ModelPlacement};
 use crate::imagery::{ImageryForm, MOST_MERGED_RASTERS, PreparedUpload};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, ion_error, resolve_asset, to_ion_asset};
 use crate::ion_s3_endpoint::{StoredFile, has_unfinished_join, stored_files};
-use crate::job_queue::{MERGED_FILES_LIST, list_merged_files, stored_input_path};
+use crate::job_queue::{MERGED_FILES_LIST, list_main_files, stored_input_path};
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::PhotogrammetryPreset;
+use crate::reality_capture::CAPTURE_FILE;
 use crate::s3_import::{
     AssetFrom, MOST_WAITING_IMPORTS_PER_OWNER, S3Import, opened_import, run_import,
     waiting_imports_of,
@@ -57,6 +58,13 @@ const PARTS_DIR: &str = "ion_upload_parts";
 const UNPACK_DIR: &str = "ion_upload_unpacked";
 
 const MESH_OPTIONS: &[&str] = &["position", "geometryCompression", "textureFormat"];
+const CAPTURE_SOURCE_TYPE: &str = "3D_CAPTURE";
+const CAPTURE_OPTIONS: &[&str] = &[
+    "position",
+    "inputCrs",
+    "geometryCompression",
+    "textureFormat",
+];
 const BIM_CAD_OPTIONS: &[&str] = &[
     "position",
     "geometryCompression",
@@ -91,11 +99,11 @@ static ION_SOURCES: [IonSource; 14] = [
         options: MESH_OPTIONS,
     },
     IonSource {
-        source_type: "3D_CAPTURE",
+        source_type: CAPTURE_SOURCE_TYPE,
         ion_type: "3DTILES",
         asset_type: AssetType::Model,
         extensions: &["gltf", "glb", "obj", "dae"],
-        options: MESH_OPTIONS,
+        options: CAPTURE_OPTIONS,
     },
     IonSource {
         source_type: "BIM_CAD",
@@ -384,6 +392,14 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
         return Err(bad_request(format!(
             "inputCrs {crs}: expected an EPSG code such as EPSG:32632"
         )));
+    }
+    if source.source_type == CAPTURE_SOURCE_TYPE
+        && options.input_crs.is_some()
+        && options.position.is_some()
+    {
+        return Err(bad_request(
+            "inputCrs already places the capture, so position does not apply",
+        ));
     }
 
     // ion compresses with DRACO when geometryCompression is left out
@@ -1003,13 +1019,22 @@ pub(crate) async fn tile_staged_files(
         return Err(refuse_upload(state, asset, failure).await);
     }
 
-    let main_path = if let [main_file] = main_files[..] {
+    let is_capture = source.source_type == CAPTURE_SOURCE_TYPE
+        && main_files.iter().all(|path| tiletopia_capture::takes(path));
+    let main_path = if let [main_file] = main_files[..]
+        && !is_capture
+    {
         sources.directory.join(main_file)
     } else {
-        if let Err(failure) = list_merged_files(&sources.directory, &main_files) {
+        let list_file = if is_capture {
+            CAPTURE_FILE
+        } else {
+            MERGED_FILES_LIST
+        };
+        if let Err(failure) = list_main_files(&sources.directory, list_file, &main_files) {
             return Err(refuse_upload(state, asset, failure).await);
         }
-        sources.directory.join(MERGED_FILES_LIST)
+        sources.directory.join(list_file)
     };
     // the mesh readers refuse a sidecar path that climbs out of the main file's directory
     let main_dir = main_path

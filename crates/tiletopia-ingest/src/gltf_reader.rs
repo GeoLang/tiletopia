@@ -8,7 +8,9 @@ use std::path::Path;
 /// The glTF default base colour, which says nothing a material has to carry.
 const WHITE: [f32; 4] = [1.0; 4];
 
-fn refuse_files_outside_the_mesh_directory(document: &gltf::Document) -> Result<(), IngestError> {
+pub fn refuse_files_outside_the_mesh_directory(
+    document: &gltf::Document,
+) -> Result<(), IngestError> {
     let buffer_uris = document
         .buffers()
         .filter_map(|buffer| match buffer.source() {
@@ -37,7 +39,7 @@ fn refuse_files_outside_the_mesh_directory(document: &gltf::Document) -> Result<
     Ok(())
 }
 
-fn mesh_instances_in_default_scene(
+pub fn mesh_instances_in_default_scene(
     document: &gltf::Document,
 ) -> Result<Vec<(gltf::Mesh<'_>, Affine)>, IngestError> {
     // glTF leaves the scene to load up to the client when `scene` is unset

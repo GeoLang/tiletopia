@@ -78,6 +78,7 @@ pub mod photogrammetry;
 pub mod premium_routes;
 mod quantized_mesh_extensions;
 mod raster_files;
+pub mod reality_capture;
 pub mod realtime;
 pub(crate) mod request_limits;
 pub mod rfc3339;

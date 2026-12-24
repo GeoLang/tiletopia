@@ -100,12 +100,24 @@ pub(crate) async fn mesh_source(
         })?;
     let job = job_with_input_in_asset_dir(&job, &state.data_dir.join(asset.id.to_string()));
     let extension = lowercase_extension(Path::new(&job.input_path));
-    let Ok(Tiler::Native { source_is_z_up }) = tiler_of_input(Path::new(&job.input_path)) else {
-        return Err(element_error(
-            StatusCode::NOT_FOUND,
-            "ASSET_HAS_NO_MESH_SOURCE",
-            format!("asset {id}'s source is a .{extension}, which no mesh reader takes"),
-        ));
+    let source_is_z_up = match tiler_of_input(Path::new(&job.input_path)) {
+        Ok(Tiler::Native { source_is_z_up }) => source_is_z_up,
+        Ok(Tiler::RealityCapture) => {
+            return Err(element_error(
+                StatusCode::NOT_FOUND,
+                "ASSET_HAS_NO_MESH_SOURCE",
+                format!(
+                    "asset {id} is a 3D_CAPTURE, whose source is tiled from disk and is not read back as one mesh"
+                ),
+            ));
+        }
+        _ => {
+            return Err(element_error(
+                StatusCode::NOT_FOUND,
+                "ASSET_HAS_NO_MESH_SOURCE",
+                format!("asset {id}'s source is a .{extension}, which no mesh reader takes"),
+            ));
+        }
     };
     if !Path::new(&job.input_path).is_file() {
         return Err(element_error(

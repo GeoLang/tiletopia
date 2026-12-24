@@ -163,6 +163,35 @@ One upload is at most 1,073,741,824 values, counted as voxels of the finest leve
 
 In Ion's upload flow the `sourceType` is `NETCDF` with type `3DTILES`. Ion's REST description does not name one for its voxel tiler, so the name is this server's. `position` and `inputCrs` do what `longitude`, `latitude` and `crs` do above. The first time step is tiled.
 
+### Reality capture meshes
+
+An OBJ, glTF or GLB from photogrammetry goes to an out-of-core tiler, `crates/tiletopia-capture`, when:
+
+- its Ion `sourceType` is `3D_CAPTURE`
+- it is the model of a [photo set](#photo-sets)
+- it is any other OBJ, glTF or GLB that takes more than 341 MiB to read into memory, by the estimate of `tiletopia_capture::bytes_read_into_memory`
+- `tiletopia tile` reads it
+
+One asset may have any number of model files, each with any number of textures. Vertices, faces and textures are written to scratch files in the asset's directory, the triangles are split in space until a part fits one tile, and coarser tiles are built from finished finer ones. The memory used does not follow the model's size. 25 blocks of Melbourne's 2018 photomesh, 11.7 million triangles and 42 textures of 8192x8192, 1.6 GB in all, tiled in 6 minutes on 4 cores to 1,318 tiles, with a peak of 304 to 338 MB over six runs in a container limited to 512 MiB, and 2.5 GB of scratch files. KTX2 takes about 0.7 seconds a tile more, and its job takes 448 MiB, or all the memory for tiling jobs if that is less.
+
+A tile has at most 50,000 triangles and one texture atlas. The finest tiles copy their texels from the source textures at the source's resolution, in an atlas of up to 4096 pixels a side. Each coarser tile replaces 2 to 4 finer ones. It keeps the share of one of them in triangles, simplified by meshopt, and gets new texture charts whose texels are read from the finer tiles, in an atlas of up to 2048 pixels a side. With KTX2 every atlas has at most 1024 pixels a side, because the Basis encoder takes about 500 MB for one of 2048, so there are more tiles. Every vertex and edge a tile shares with triangles outside it is kept, so tiles of any two levels meet without a crack. An edge that is open in the source, such as where two blocks of an export end, is moved by at most about 1/1024 of a coarser tile's size. Vertices are rounded to one grid for the whole model, at most 1/1024 m apart unless the model is over 16 km across. `meshopt` and `draco` tiles store grid positions exactly, as 16-bit integers for a tile up to 65,535 steps wide and as floats for a wider one.
+
+A coarser tile's geometric error is the larger of two measured values. One is the distance within which 99.9% of the 8,192 to 32,768 points sampled on the source surface have the tile's surface. The other is 16 times the tile's texel size when that is coarser than the source's, so at CesiumJS's default `maximumScreenSpaceError` of 16 a tile is replaced when its texels get wider than a pixel. The last 0.1% is left out because one lamp post in a city block would make the block load at four times the distance. A thin mast can so be missing from the coarser tiles, and a loose piece up to 1/128 of the tile's size is removed from them. The finest tiles have error 0.
+
+Tiles are drawn unlit through `KHR_materials_unlit`, because the photos already hold the light, and have no normals. A model with no readable texture gets normals instead. Source normals, vertex colours and transparency are not read, and an OBJ's `Kd` is ignored on a material that has a `map_Kd`. A texture that repeats is copied as often as it repeats, so a CAD model with brick textures is better sent as `3D_MODEL`.
+
+An OBJ capture is z up, as Ion takes it, and a glTF is y up. A capture is placed by the first of these it has:
+
+- `position`, for a model in metres around that point
+- `inputCrs`, an EPSG code
+- a `metadata.xml` beside the first model or in a folder above it, as ContextCapture and DJI Terra write. `SRS` is `EPSG:<code>`, `EPSG:<horizontal>+<vertical>` or `ENU:<latitude>,<longitude>`
+
+`SRSOrigin` is added to the vertices with the last two. No geoid grid is registered with projicio, so heights of a vertical CRS are taken as ellipsoidal.
+
+The original of a `3D_CAPTURE` is not read back into memory, so its sections, DXF exports, clips and clipping polygons are refused, saying so. The same routes refuse any other OBJ, glTF or GLB past 341 MiB, naming its size.
+
+These fail the job naming the reason: over 120,000,000 triangles, a texture over 32,768 pixels a side, a progressive JPEG over 8192x8192 pixels, a face that names a missing vertex, glTF JSON over 64 MiB, and a glTF with a required extension the reader has not. Baseline JPEG and non-interlaced PNG textures are read in bands of rows. Any other image is decoded whole in at most 256 MiB, and one past that leaves its faces untextured.
+
 ### Photo sets
 
 `POST /api/v1/assets` with a `.zip` of geotagged JPEG photos runs [OpenDroneMap](https://github.com/OpenDroneMap/ODM) on them through a [NodeODM](https://github.com/OpenDroneMap/NodeODM) server and tiles the textured mesh it writes. This server does no reconstruction of its own, so `TILETOPIA_NODEODM_URL` has to name a node:
@@ -180,7 +209,7 @@ The upload takes `photogrammetry_preset`, `default` when absent, and `mesh_compr
 
 The upload answers 201 with the asset's `id` and a `job_id`. `GET /api/v1/jobs/{id}` reports `progress`, 0 to 0.1 while the photos go to the node and 0.1 to 0.9 while ODM runs. A task that fails puts ODM's error and the last 20 lines of its console in the job's `error`. Deleting the asset, or passing `TILETOPIA_PHOTOGRAMMETRY_TIMEOUT_SECS`, cancels and removes the task on the node, and stops a running download of its result. A tiler already running when the asset is deleted runs to its end, then the job removes what it wrote and fails naming the delete. Other jobs keep running while the node works, and NodeODM queues tasks past its own `parallel_queue_processing` limit, so this server has no limit of its own on reconstructions. Sending the photos takes one of the two build slots that imagery and DEM builds use. Tiling the result takes its turn with every other tiling job, one at a time, so `progress` can stay at 0.9 while the job waits. A re-tile of an asset stays `queued` until the asset's running reconstruction ends. A job running when the server stops fails at the next `serve` naming the restart, and `POST /api/v1/assets/{id}/tile` runs it again. Its task stays on the node until NodeODM's `cleanup_tasks_after` removes it once finished.
 
-The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the UTM zone and offset in ODM's `odm_georeferencing/coords.txt`, with ODM's heights unchanged. Texture pages over 4096 pixels on a side are scaled down to JPEG first, and a model with no readable texture fails its job.
+The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the UTM zone and offset in ODM's `odm_georeferencing/coords.txt`, with ODM's heights unchanged. It is tiled as a [reality capture mesh](#reality-capture-meshes), and a model with no readable texture fails its job.
 
 ### Tile server
 
@@ -195,7 +224,7 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 ### Tiling jobs
 
 - A queued job starts as soon as its memory is free. Set `TILETOPIA_MEMORY_LIMIT_MIB` to the container's memory limit. Two thirds of 1 GiB are kept for requests that build something in memory, and tiling jobs share the rest, which is 341 MiB by default
-- Each job takes its share before it starts, from the point or sample counts in the file headers. A mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A job that needs more than all of the memory for jobs takes all of it, runs alone, and fails naming its own limit if the file is past it
+- Each job takes its share before it starts, from the point or sample counts in the file headers. An OBJ, glTF or GLB takes 341 MiB. Any other mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A job that needs more than all of the memory for jobs takes all of it, runs alone, and fails naming its own limit if the file is past it
 - The user with the fewest running jobs goes next, then the one who has waited longest. One user's second job starts only while 341 MiB, or half the memory for jobs if that is less, stays free for someone else
 - `progress` runs from 0 to 1 by points read, triangles, splats, terrain tiles or files done, and is written twice a second. A vector job that goes to mago takes it from the files and tiles mago logs. A photo set reaches 0.9 while NodeODM works
 - `POST /api/v1/jobs/{id}/cancel` cancels a job. It takes the asset's owner or an admin. A queued job answers 200 and is `cancelled`. A running one answers 202 and is `cancelled` once its tiler has stopped and its files are gone. A job that has ended answers 409. Deleting the asset cancels its jobs
@@ -287,9 +316,9 @@ Storage is the local filesystem.
 Ion's upload flow runs against this server:
 
 - `POST /v1/assets` (editor) takes `name`, `description`, `type` and `options.sourceType`, and answers 200 with `assetMetadata`, `uploadLocation` and `onComplete`. `3DTILES` takes `POINT_CLOUD`, `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD`, `CITYGML`, `KML`, `VECTOR_DATA`, `GEOJSON` and `NETCDF`. `IMAGERY` takes `RASTER_IMAGERY` and `TERRAIN` takes `RASTER_TERRAIN`. `KML`, `CZML` and `GEOJSON` take the source type of the same name and host the document unchanged
-- Options this server does not apply answer 400 instead of being dropped. `attribution` is stored. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs`, `position` and `gaussianSplats` on point clouds
+- Options this server does not apply answer 400 instead of being dropped. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, `inputCrs` and `position` on `3D_CAPTURE`, and `inputCrs`, `position` and `gaussianSplats` on point clouds. `attribution` is stored
 - `from` imports the source from S3, see [Archives, exports, imports and clips](#archives-exports-imports-and-clips)
-- A mesh other than an IFC needs `position`. Without it the tiling job fails and the asset goes to `ERROR`
+- A mesh other than an IFC needs `position`. Without it the tiling job fails and the asset goes to `ERROR`. A `3D_CAPTURE` can have `inputCrs` or a `metadata.xml` instead, see [Reality capture meshes](#reality-capture-meshes), and `inputCrs` together with `position` answers 400
 - `POINT_CLOUD` applies `position` to a Gaussian splat capture only, a PLY or an `.spz`. A capture without it, and any other point cloud with it, answers 400 at `uploadComplete`. `gaussianSplats` is optional, since the file shows whether it is a capture, and a value that does not match the file answers 400. Ion takes a PLY only
 - `RASTER_IMAGERY` takes `.tif`, `.tiff`, `.asc`, `.flt`, `.img` and `.jp2`, which needs a GeoJP2 or GMLJP2 box. `RASTER_TERRAIN` takes every DEM format of `POST /api/v1/assets`. An `.asc` or `.flt` needs its `.prj` beside it, since Ion's options cannot name a CRS. `.j2k`, JPEG and PNG answer 400, since Ion's options cannot send a placement
 - `BIM_CAD` takes `.ifc`, `.gltf`, `.glb`, `.obj` and `.dxf`, and `.ifczip` unpacks like a zip to its `.ifc`. Ion's spec has no `units` option, so a DXF whose `$INSUNITS` names no unit answers 400 at `uploadComplete`. `VECTOR_DATA` takes `.geojson`, `.json`, `.topojson`, `.gpkg`, `.kml`, `.kmz`, `.shp` with its other files, and a `.gdb` directory, zipped or as keys below `<name>.gdb/`. `KML` with type `3DTILES` takes `.kml` and `.kmz`
@@ -300,7 +329,7 @@ Ion's upload flow runs against this server:
 - One editor has 16 assets awaiting files at most. `POST /v1/assets` past that answers 429 until an upload completes or expires
 - An asset's source is one zip, or any number of files uploaded under the prefix. A key's subdirectories are kept, so `textures/wall.png` is found by an OBJ or glTF above it. A key with an empty, `.` or `..` step or a backslash answers 403. A key that is a directory of another key, such as `a` beside `a/b`, answers 400 `ObjectKeyConflict`
 - The main file is the one file whose extension the source type takes. `.mtl`, `.bin`, textures and anything else are kept beside it, and `__MACOSX` is skipped. No such file answers 400. The main file's directory becomes the asset's input, so sidecars must sit in or below that directory
-- Several main files of `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD` or `CITYGML` are merged into one asset, as Ion does. They share the asset's `position` and keep the offsets their coordinates have. Their vertices and textures together stay under the memory limit of one tiling job. A model with no geometry fails the job. An IFC must be the only model of its asset, and a second one answers 400 naming the first 20 files and counting the rest
+- Several main files of `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD` or `CITYGML` are merged into one asset, as Ion does. They share the asset's `position` and keep the offsets their coordinates have. OBJ, glTF and GLB files past the memory of one tiling job are tiled as a [reality capture mesh](#reality-capture-meshes), and other formats past it fail. A model with no geometry fails the job. An IFC must be the only model of its asset, and a second one answers 400 naming the first 20 files and counting the rest
 - Several main files of `POINT_CLOUD`, `RASTER_IMAGERY`, `RASTER_TERRAIN`, `VECTOR_DATA`, `KML` or `GEOJSON` are merged into one asset too, see [Tiling jobs](#tiling-jobs)
 - A zip may unpack to `MAX_UPLOAD_BYTES` (4 GiB), counted as the bytes are written, and may hold 10,000 entries. Unpacking stops with 400 when the data directory's disk has under 1 GiB free. A symbolic link, an absolute path, a `..` step, a zip uploaded beside other files, or a compression method other than stored and deflate answers 400. Every one of these refusals puts the asset in `DATA_ERROR`, except the full disk, which puts it in `ERROR`
 - A zip of photos is not reconstructed on this route. `3D_CAPTURE` takes a mesh already built by photogrammetry, and Ion's own reconstruction options sit under `RASTER_IMAGERY` with type `3DTILES`, which this server refuses. Send photos to `POST /api/v1/assets`
@@ -469,9 +498,10 @@ cargo build --release --bin tiletopia --features martin    # adds vector tileset
 ```bash
 tiletopia tile --input scan.las --output ./tileset
 tiletopia tile --input capture.ply --output ./splats --longitude 7.4 --latitude 43.7
+tiletopia tile --input ./photomesh --output ./mesh --mesh-compression draco --texture-compression ktx2
 ```
 
-`tile` reads point clouds and Gaussian splat captures only. Meshes, IFC and vector files tile through the server's job queue.
+`tile` reads point clouds, Gaussian splat captures and [reality capture meshes](#reality-capture-meshes): one `.obj`, `.gltf` or `.glb`, or a folder of them. A mesh takes `--longitude` and `--latitude`, `--crs`, or a `metadata.xml`. Other meshes, IFC and vector files tile through the server's job queue.
 
 ### Start the server
 
@@ -884,6 +914,7 @@ tiletopia/
 │   ├── tiletopia-core/       # Octree tiling engine, LOD, .pnts and .glb writers
 │   ├── tiletopia-server/     # Axum REST API, WebSocket, JWT auth
 │   ├── tiletopia-ingest/     # Point cloud, DEM and mesh readers
+│   ├── tiletopia-capture/    # Out-of-core photogrammetry mesh tiler
 │   ├── tiletopia-terrain/    # Quantized mesh terrain generation
 │   ├── tiletopia-store/      # Local filesystem storage
 │   └── tiletopia-cli/        # tiletopia binary: tile, serve, info, validate, set-role, build-coarse-dem, edge
@@ -1176,6 +1207,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Vector inputs | GeoJSON, TopoJSON, GeoPackage, KML, KMZ, Shapefile, file geodatabase, as vector 3D Tiles with attributes. KML, CZML and GeoJSON hosted as uploaded | GeoJSON, TopoJSON, KML, KMZ, Shapefile, geodatabase. KML, CZML and GeoJSON can be hosted as uploaded |
 | Raster and terrain inputs | GeoTIFF, COG, JPEG, PNG and JPEG 2000 as imagery. GeoTIFF, DTED, HGT and USGS DEM as terrain. Erdas Imagine, Arc/Info ASCII grid and FLT as either | GeoTIFF, JPEG, PNG, Erdas Imagine, Arc/Info ASCII grid, FLT, DTED, USGS DEM, terraindb |
 | Several files in one asset | Point clouds, meshes, rasters, DEMs, and vector files of any formats. Not IFC | Merged into one asset |
+| Large photogrammetry meshes | OBJ, glTF and GLB tiled out of core, many files and textures in one asset, up to a 4 GiB upload | Reality Tiler, out of core |
 | NetCDF voxels | A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables | Tiled to 3D Tiles |
 | Gaussian splats | PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
 | Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |

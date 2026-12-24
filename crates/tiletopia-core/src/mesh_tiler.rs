@@ -2056,14 +2056,14 @@ fn lossless_texture(texture: &TextureData) -> TextureData {
 }
 
 #[cfg(not(feature = "ktx2"))]
-fn ktx2_texture(_texture: &TextureData) -> io::Result<TextureData> {
+pub fn ktx2_texture(_texture: &TextureData) -> io::Result<TextureData> {
     Err(io::Error::other(
         "this build has no KTX2 encoder, the ktx2 feature adds it",
     ))
 }
 
 #[cfg(feature = "ktx2")]
-fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
+pub fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
     use basisu_c_sys::BasisTextureFormat;
     use basisu_c_sys::common::BU_COMP_FLAGS_GEN_MIPS_CLAMP;
     use basisu_c_sys::extra::{

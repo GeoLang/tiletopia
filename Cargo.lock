@@ -7345,6 +7345,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiletopia-capture"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "fs4",
+ "gltf",
+ "image",
+ "memmap2 0.9.12",
+ "meshopt",
+ "percent-encoding",
+ "png",
+ "rayon",
+ "rustc-hash",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tiletopia-core",
+ "tiletopia-ingest",
+ "tobj",
+ "tracing",
+ "turbojpeg",
+ "turbojpeg-sys",
+]
+
+[[package]]
 name = "tiletopia-cli"
 version = "0.1.0"
 dependencies = [
@@ -7352,6 +7377,7 @@ dependencies = [
  "axum",
  "clap",
  "serde_json",
+ "tiletopia-capture",
  "tiletopia-core",
  "tiletopia-ingest",
  "tiletopia-server",
@@ -7371,6 +7397,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "criterion",
+ "draco-core",
  "draco-gltf",
  "earcutr",
  "flate2",
@@ -7503,6 +7530,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff 0.9.1",
  "tilejson",
+ "tiletopia-capture",
  "tiletopia-core",
  "tiletopia-ingest",
  "tiletopia-store",

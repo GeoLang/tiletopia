@@ -18,11 +18,13 @@ use crate::job_schedule::{Admission, JobPlace, JobSchedule};
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
+use crate::reality_capture;
 use crate::tiling_output::{self, JobProgress, has_finished_tiles, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic};
+use tiletopia_capture::{CaptureError, UpAxis};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
 use tiletopia_core::tiling_progress::TilingProgress;
@@ -784,6 +786,7 @@ const LEAST_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
 // a geometry read peaks near ten times the IFC size
 const MODEL_PEAK_PER_SOURCE_BYTE: u64 = 10;
 const VECTOR_PEAK_PER_SOURCE_BYTE: u64 = 20;
+const CAPTURE_PEAK_WITH_KTX2_BYTES: u64 = 448 * 1024 * 1024;
 
 fn stored_bytes(files: &[PathBuf]) -> u64 {
     files
@@ -813,6 +816,13 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
         AssetType::Vector => JOB_BUDGET_BYTES
             .max(stored_bytes(&files).saturating_mul(VECTOR_PEAK_PER_SOURCE_BYTE))
             .max(vector_files::bytes_held(&files).unwrap_or(0)),
+        AssetType::Model if files.iter().all(|path| tiletopia_capture::takes(path)) => {
+            // a file read into memory fits the budget, and a larger one goes to the out-of-core tiler
+            match job.texture_compression {
+                TextureCompression::None => JOB_BUDGET_BYTES,
+                TextureCompression::Ktx2 => JOB_BUDGET_BYTES.max(CAPTURE_PEAK_WITH_KTX2_BYTES),
+            }
+        }
         AssetType::Model => {
             JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE))
         }
@@ -855,6 +865,18 @@ fn tile(
                         run.memory_bytes,
                         &run.progress,
                     );
+                }
+                Tiler::RealityCapture => {
+                    let model_files = main_files(input_path)?;
+                    // ion takes an OBJ capture as z up
+                    let up_axis = UpAxis::Z;
+                    reality_capture::tile_job(
+                        job,
+                        &model_files,
+                        up_axis,
+                        run.output_dir,
+                        &run.progress,
+                    )?
                 }
             }
         }
@@ -981,6 +1003,7 @@ pub(crate) enum Tiler {
         source_is_z_up: bool,
     },
     Vector,
+    RealityCapture,
 }
 
 /// Which tiler takes this file extension. Mesh formats are all native, and so
@@ -1008,6 +1031,9 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
 }
 
 pub(crate) fn tiler_of_input(input_path: &Path) -> Result<Tiler, String> {
+    if lowercase_extension(input_path) == reality_capture::CAPTURE_EXTENSION {
+        return Ok(Tiler::RealityCapture);
+    }
     let files = main_files(input_path).map_err(|error| error.to_string())?;
     let first = files.first().ok_or("no file to tile")?;
     match tiler_for(&lowercase_extension(first))? {
@@ -1049,8 +1075,9 @@ pub(crate) fn east_north_up_placement(
 pub(crate) const MERGED_FILES_LIST: &str = "files.merged";
 const MERGED_FILES_EXTENSION: &str = "merged";
 
-pub(crate) fn list_merged_files(
+pub(crate) fn list_main_files(
     directory: &Path,
+    list_file: &str,
     main_files: &[&Path],
 ) -> Result<(), AssetFailure> {
     let names: Vec<String> = main_files
@@ -1058,18 +1085,21 @@ pub(crate) fn list_merged_files(
         .map(|path| slash_separated(path))
         .collect();
     // create_new refuses an uploaded file of the same name
-    std::fs::File::create_new(directory.join(MERGED_FILES_LIST))
+    std::fs::File::create_new(directory.join(list_file))
         .and_then(|file| Ok(serde_json::to_writer(file, &names)?))
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => {
-                AssetFailure::UploadedData(format!("{MERGED_FILES_LIST}: {error}"))
+                AssetFailure::UploadedData(format!("{list_file}: {error}"))
             }
-            _ => AssetFailure::Server(format!("{MERGED_FILES_LIST}: {error}")),
+            _ => AssetFailure::Server(format!("{list_file}: {error}")),
         })
 }
 
 pub(crate) fn main_files(input_path: &Path) -> Result<Vec<PathBuf>, IngestError> {
-    if lowercase_extension(input_path) != MERGED_FILES_EXTENSION {
+    let extension = lowercase_extension(input_path);
+    let is_list =
+        extension == MERGED_FILES_EXTENSION || extension == reality_capture::CAPTURE_EXTENSION;
+    if !is_list {
         return Ok(vec![input_path.to_path_buf()]);
     }
     let names: Vec<String> = serde_json::from_slice(&std::fs::read(input_path)?)
@@ -1096,6 +1126,18 @@ fn read_model_file(
     upload_unit: Option<&str>,
     max_bytes_held: u64,
 ) -> Result<Vec<tiletopia_ingest::MeshData>, IngestError> {
+    if tiletopia_capture::takes(path) {
+        let bytes =
+            tiletopia_capture::bytes_read_into_memory(path).map_err(|error| match error {
+                CaptureError::Io(error) => IngestError::Io(error),
+                CaptureError::Input(reason) => IngestError::ParseError(reason),
+            })?;
+        if bytes > max_bytes_held {
+            return Err(IngestError::TooLarge(format!(
+                "reading it takes about {bytes} bytes, past the {max_bytes_held} byte limit"
+            )));
+        }
+    }
     if lowercase_extension(path) != "dxf" {
         return tiletopia_ingest::read_mesh(path, max_bytes_held);
     }
@@ -1103,6 +1145,20 @@ fn read_model_file(
         .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
         .transpose()?;
     tiletopia_ingest::dxf_reader::read(path, max_bytes_held, upload_unit)
+}
+
+fn passes_the_job_budget(model_files: &[PathBuf]) -> Result<bool, AssetFailure> {
+    if !model_files
+        .iter()
+        .all(|path| tiletopia_capture::takes(path))
+    {
+        return Ok(false);
+    }
+    let mut bytes = 0;
+    for path in model_files {
+        bytes += tiletopia_capture::bytes_read_into_memory(path)?;
+    }
+    Ok(bytes > JOB_BUDGET_BYTES)
 }
 
 pub(crate) fn read_model(
@@ -1181,6 +1237,20 @@ fn tile_native(
             return tile_ifc_in_pieces(job, source, group_count, source_is_z_up, run);
         }
         return tile_ifc(job, &source, source_is_z_up, JOB_BUDGET_BYTES, run);
+    }
+
+    let model_files = main_files(input_path)?;
+    if passes_the_job_budget(&model_files)? {
+        return Ok(TiledAsset {
+            tiles_written: reality_capture::tile_job(
+                job,
+                &model_files,
+                UpAxis::Y,
+                run.output_dir,
+                &run.progress,
+            )?,
+            dropped_elements: None,
+        });
     }
 
     let mut read = read_model(job, run.memory_bytes)?;

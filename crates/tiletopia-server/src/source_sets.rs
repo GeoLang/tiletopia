@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::ion_upload::named_files;
-use crate::job_queue::{MERGED_FILES_LIST, list_merged_files};
+use crate::job_queue::{MERGED_FILES_LIST, list_main_files};
 use crate::upload::lowercase_extension;
 use crate::zip_unpack::{open_zip, unpack_zip};
 
@@ -85,7 +85,8 @@ pub(crate) fn unpack_sources(zip_path: &Path, scratch_dir: &Path) -> Result<Path
                 ));
             }
             let names: Vec<&Path> = several.iter().map(PathBuf::as_path).collect();
-            list_merged_files(scratch_dir, &names).map_err(|failure| failure.to_string())?;
+            list_main_files(scratch_dir, MERGED_FILES_LIST, &names)
+                .map_err(|failure| failure.to_string())?;
             scratch_dir.join(MERGED_FILES_LIST)
         }
     };

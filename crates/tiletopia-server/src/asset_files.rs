@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use tiletopia_capture::LEAST_FREE_DISK_BYTES;
+
 use crate::hosted_documents::DOCUMENT_DIRECTORY;
 use crate::offline_export::tileset_files;
 use crate::terrain_bundle::asset_bundle_dir;
 use crate::tiling_output::linked_files;
 use crate::upload::slash_separated;
-use crate::zip_unpack::LEAST_FREE_DISK_BYTES;
 use crate::{AppState, Asset, AssetStatus, AssetType, imagery};
 
 #[derive(Debug)]

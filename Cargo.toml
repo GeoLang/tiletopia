@@ -4,6 +4,7 @@ members = [
     "crates/tiletopia-core",
     "crates/tiletopia-server",
     "crates/tiletopia-ingest",
+    "crates/tiletopia-capture",
     "crates/tiletopia-terrain",
     "crates/tiletopia-store",
     "crates/tiletopia-cli",
@@ -67,6 +68,8 @@ projicio-core = "0.10.0"
 meshopt = "0.7"
 bytemuck = { version = "1", features = ["derive"] }
 draco-gltf = { version = "0.8", default-features = false, features = ["draco-encode"] }
+# draco-gltf cannot set the position grid, and it depends on this crate
+draco-core = { version = "2.6", default-features = false, features = ["encoder", "edgebreaker_valence_encode"] }
 
 # OBJ loading
 tobj = { version = "4", features = ["use_f64"] }

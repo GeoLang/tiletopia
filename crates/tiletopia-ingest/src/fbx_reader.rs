@@ -67,13 +67,13 @@ const ROTATION_ORDER_XYZ: [usize; 3] = [0, 1, 2];
 
 /// Column-vector affine map, v' = linear * v + translation.
 #[derive(Clone, Copy)]
-pub(crate) struct Affine {
-    pub(crate) linear: [[f64; 3]; 3],
-    pub(crate) translation: [f64; 3],
+pub struct Affine {
+    pub linear: [[f64; 3]; 3],
+    pub translation: [f64; 3],
 }
 
 impl Affine {
-    pub(crate) const IDENTITY: Self = Self {
+    pub const IDENTITY: Self = Self {
         linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         translation: ZERO3,
     };
@@ -144,7 +144,7 @@ impl Affine {
         }
     }
 
-    pub(crate) fn is_mirroring(&self) -> bool {
+    pub fn is_mirroring(&self) -> bool {
         let [first, second, third] = self.linear;
         let determinant = first[0] * (second[1] * third[2] - second[2] * third[1])
             - first[1] * (second[0] * third[2] - second[2] * third[0])
@@ -152,7 +152,7 @@ impl Affine {
         determinant < 0.0
     }
 
-    pub(crate) fn apply(&self, v: [f64; 3]) -> [f64; 3] {
+    pub fn apply(&self, v: [f64; 3]) -> [f64; 3] {
         let mut out = self.translation;
         for (row, line) in self.linear.iter().enumerate() {
             for (k, cell) in line.iter().enumerate() {

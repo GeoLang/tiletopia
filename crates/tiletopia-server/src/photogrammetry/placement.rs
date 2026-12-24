@@ -96,51 +96,70 @@ fn difference(to: [f64; 3], from: [f64; 3]) -> [f64; 3] {
     [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
 }
 
+pub(crate) struct GridFrame {
+    crs: CrsDef,
+    offset: [f64; 3],
+    pub(crate) east_north_up_to_ecef: [f64; 16],
+}
+
+impl GridFrame {
+    pub(crate) fn around(
+        crs: CrsDef,
+        offset: [f64; 3],
+        local_center: [f64; 3],
+    ) -> Result<Self, String> {
+        let [x, y, z] = std::array::from_fn(|axis| local_center[axis] + offset[axis]);
+        let origin = Transformer::new(crs.clone(), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
+            .transform(Coord3D { x, y, z })
+            .map_err(|e| format!("{crs:?} to WGS84: {e}"))?;
+        Ok(Self {
+            crs,
+            offset,
+            east_north_up_to_ecef: enu_to_ecef_matrix(
+                origin.y.to_radians(),
+                origin.x.to_radians(),
+                origin.z,
+            ),
+        })
+    }
+
+    pub(crate) fn place(&self, positions: &mut [[f64; 3]]) -> Result<(), String> {
+        for position in positions.iter_mut() {
+            *position = std::array::from_fn(|axis| position[axis] + self.offset[axis]);
+        }
+        reproject_to_ecef(positions, self.crs.clone())
+            .map_err(|e| format!("{:?} to ECEF: {e}", self.crs))?;
+        for position in positions {
+            *position = to_east_north_up(&self.east_north_up_to_ecef, *position);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn place_in_east_north_up(
     meshes: &mut [MeshData],
     georeference: &Georeference,
 ) -> Result<[f64; 16], String> {
-    let epsg = georeference.epsg;
-    let absolute = |local: [f64; 3]| {
-        [
-            local[0] + georeference.east_offset,
-            local[1] + georeference.north_offset,
-            local[2],
-        ]
-    };
-    let origin = absolute(local_center(meshes));
-    let origin_geodetic =
-        Transformer::new(CrsDef::Epsg(epsg), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
-            .transform(Coord3D {
-                x: origin[0],
-                y: origin[1],
-                z: origin[2],
-            })
-            .map_err(|e| format!("EPSG:{epsg} to WGS84: {e}"))?;
-    let frame = enu_to_ecef_matrix(
-        origin_geodetic.y.to_radians(),
-        origin_geodetic.x.to_radians(),
-        origin_geodetic.z,
-    );
+    let origin = local_center(meshes);
+    let frame = GridFrame::around(
+        CrsDef::Epsg(georeference.epsg),
+        [georeference.east_offset, georeference.north_offset, 0.0],
+        origin,
+    )?;
 
-    let mut points: Vec<[f64; 3]> = meshes
+    let mut placed: Vec<[f64; 3]> = meshes
         .iter()
         .flat_map(|mesh| &mesh.positions)
-        .map(|position| absolute(*position))
+        .copied()
         .collect();
-    let vertex_count = points.len();
+    let vertex_count = placed.len();
     // normals turn by the same rotation as one metre east and one metre north on the grid
-    points.extend([
+    placed.extend([
         origin,
         [origin[0] + 1.0, origin[1], origin[2]],
         [origin[0], origin[1] + 1.0, origin[2]],
     ]);
-    reproject_to_ecef(&mut points, CrsDef::Epsg(epsg))
-        .map_err(|e| format!("EPSG:{epsg} to ECEF: {e}"))?;
-    let placed: Vec<[f64; 3]> = points
-        .into_iter()
-        .map(|ecef| to_east_north_up(&frame, ecef))
-        .collect();
+    frame.place(&mut placed)?;
     let grid_east = difference(placed[vertex_count + 1], placed[vertex_count]);
     let grid_north = difference(placed[vertex_count + 2], placed[vertex_count]);
 
@@ -164,7 +183,7 @@ pub(crate) fn place_in_east_north_up(
             }
         }
     }
-    Ok(frame)
+    Ok(frame.east_north_up_to_ecef)
 }
 
 #[cfg(test)]
