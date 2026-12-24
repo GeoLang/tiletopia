@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: the offline viewer export and the Docker image use CesiumJS 1.148.1. Vector tilesets need 1.142 or later.
 - 2026-12-23: points, lines and polygons are tiled natively as vector 3D Tiles with their attributes, which need CesiumJS 1.142 or later. Points, KML placemarks and features with differing attributes failed in mago-3d-tiler. It still extrudes polygons with a `height` and draws KML models.
 - 2026-12-23: vector files of several formats merge into one asset, one layer each.
 - 2026-12-23: a vector upload with `longitude` and `latitude` answers 400.

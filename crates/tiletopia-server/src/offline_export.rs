@@ -16,7 +16,7 @@ use crate::job_queue::IFC_PIECE_DIRECTORY;
 
 /// The CesiumJS build the viewer page falls back to when the bundle carries no
 /// copy of the library.
-const CESIUM_CDN_BASE: &str = "https://cesium.com/downloads/cesiumjs/releases/1.119/Build/Cesium";
+const CESIUM_CDN_BASE: &str = "https://cesium.com/downloads/cesiumjs/releases/1.148.1/Build/Cesium";
 
 /// Where a copied CesiumJS build sits inside the bundle, and where the page
 /// looks for one.
