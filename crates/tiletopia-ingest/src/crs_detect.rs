@@ -3,8 +3,10 @@
 //! Detects coordinate reference systems from LAS VLRs, GeoTIFF tags,
 //! and .prj sidecar files, then reprojects to WGS84 when needed.
 
+use crate::IngestError;
 use std::path::Path;
 use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer};
+use tiletopia_core::height_axis::HeightAxis;
 use tiletopia_core::spatial::GeodeticPosition;
 
 pub(crate) const WGS84_GEODETIC_EPSG: u32 = 4326;
@@ -296,6 +298,48 @@ pub fn detect_crs_from_prj(path: &Path) -> DetectedCrs {
         .ok()
         .and_then(|text| well_known_text_crs(&text))
         .unwrap_or(DetectedCrs::Unknown)
+}
+
+fn height_axis_of_geotiff_keys(path: &Path) -> Result<Option<HeightAxis>, IngestError> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut decoder = tiff::decoder::Decoder::new(file)
+        .map_err(|error| IngestError::ParseError(format!("TIFF decode error: {error}")))?;
+    let Ok(keys) = decoder.get_tag_u16_vec(tiff::tags::Tag::GeoKeyDirectoryTag) else {
+        return Ok(None);
+    };
+    let ascii_parameters = decoder
+        .get_tag_ascii_string(tiff::tags::Tag::GeoAsciiParamsTag)
+        .unwrap_or_default();
+    Ok(HeightAxis::from_geo_keys(&keys, &ascii_parameters)?)
+}
+
+fn height_axis_of_prj(path: &Path) -> Result<Option<HeightAxis>, IngestError> {
+    let Some(prj) = ["prj", "PRJ"]
+        .map(|extension| path.with_extension(extension))
+        .into_iter()
+        .find(|prj| prj.is_file())
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&std::fs::read(prj)?).into_owned();
+    // VERT_CS, VERTCS and VERTCRS are how the dialects of WKT write a vertical CRS
+    if !text.to_ascii_uppercase().contains("VERT") {
+        return Ok(None);
+    }
+    Ok(HeightAxis::of(&CrsDef::Wkt(text.trim().to_string()))?)
+}
+
+pub fn height_axis_of_geotiff(
+    path: &Path,
+    source_epsg: u32,
+) -> Result<Option<HeightAxis>, IngestError> {
+    if let Some(axis) = height_axis_of_geotiff_keys(path)? {
+        return Ok(Some(axis));
+    }
+    if let Some(axis) = HeightAxis::of(&CrsDef::Epsg(source_epsg))? {
+        return Ok(Some(axis));
+    }
+    height_axis_of_prj(path)
 }
 
 /// Attempt to detect CRS for any file (tries all methods).

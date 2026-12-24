@@ -1,8 +1,10 @@
-use crate::crs_detect::{WGS84_GEODETIC_EPSG, detect_crs_from_geotiff};
+use crate::crs_detect::{WGS84_GEODETIC_EPSG, detect_crs_from_geotiff, height_axis_of_geotiff};
 use crate::tiff_reader::{self, GridLayout};
 use crate::{Heightmap, IngestError, dted_reader, read_heightmap};
+use rayon::prelude::*;
 use std::path::Path;
 use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Route, Transformer};
+use tiletopia_core::height_axis::{EllipsoidHeights, HeightAxis};
 
 fn lowercase_extension(path: &Path) -> String {
     path.extension()
@@ -36,16 +38,140 @@ pub fn sample_count(path: &Path) -> Result<u64, IngestError> {
     }
 }
 
+pub trait Egm96Geoid: Sync {
+    fn undulations(&self, longitudes_and_latitudes: &[[f64; 2]]) -> Result<Vec<f64>, String>;
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct DemHeights<'a> {
+    pub metres_per_unit: Option<f64>,
+    pub ignores_the_files_datum: bool,
+    pub egm96_geoid: Option<&'a dyn Egm96Geoid>,
+}
+
 struct SourceDem {
-    // voids are NaN and the bounds run through the outer samples
+    // voids are NaN, the bounds run through the outer samples, and the heights are metres above the file's datum
     grid: Heightmap,
     epsg: u32,
+    height_axis: Option<HeightAxis>,
+}
+
+enum ToEllipsoid<'a> {
+    Egm96 {
+        geoid: &'a dyn Egm96Geoid,
+        to_wgs84: Route,
+    },
+    Projicio(Box<EllipsoidHeights>),
+}
+
+impl ToEllipsoid<'_> {
+    fn convert(&self, points: &[Coord3D]) -> Result<Vec<f64>, IngestError> {
+        match self {
+            Self::Egm96 { geoid, to_wgs84 } => {
+                let places = points
+                    .iter()
+                    .map(|&point| to_wgs84.apply(point).map(|placed| [placed.x, placed.y]))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let undulations = geoid
+                    .undulations(&places)
+                    .map_err(|reason| IngestError::Io(std::io::Error::other(reason)))?;
+                Ok(points
+                    .iter()
+                    .zip(undulations)
+                    .map(|(point, undulation)| point.z + undulation)
+                    .collect())
+            }
+            Self::Projicio(heights) => points
+                .iter()
+                .map(|&point| heights.of(point).map_err(IngestError::from))
+                .collect(),
+        }
+    }
+}
+
+fn cannot_convert_heights(path: &Path, error: ReprojError) -> IngestError {
+    IngestError::DemRefused(format!(
+        "dem_vertical_crs_unsupported: {}: {error}: heightReference on an Ion upload overrides the vertical CRS of the file",
+        file_name(path)
+    ))
+}
+
+impl DemHeights<'_> {
+    fn axis_of_geotiff(
+        &self,
+        path: &Path,
+        source_epsg: u32,
+    ) -> Result<Option<HeightAxis>, IngestError> {
+        if self.ignores_the_files_datum && self.metres_per_unit.is_some() {
+            return Ok(None);
+        }
+        height_axis_of_geotiff(path, source_epsg).map_err(|error| match error {
+            IngestError::Reprojection(error) => cannot_convert_heights(path, error),
+            other => other,
+        })
+    }
+}
+
+impl SourceDem {
+    fn convert_to_ellipsoid_heights(
+        &mut self,
+        path: &Path,
+        heights: DemHeights<'_>,
+    ) -> Result<(), IngestError> {
+        let Some(axis) = &self.height_axis else {
+            return Ok(());
+        };
+        if heights.ignores_the_files_datum || axis.is_above_ellipsoid() {
+            return Ok(());
+        }
+        let refuse = |error: ReprojError| cannot_convert_heights(path, error);
+        let source_crs = CrsDef::Epsg(self.epsg);
+        let to_ellipsoid = match heights.egm96_geoid {
+            Some(geoid) if axis.is_above_egm96() => ToEllipsoid::Egm96 {
+                geoid,
+                to_wgs84: Transformer::new(source_crs, CrsDef::Epsg(WGS84_GEODETIC_EPSG))
+                    .route()
+                    .map_err(refuse)?,
+            },
+            _ => ToEllipsoid::Projicio(Box::new(
+                EllipsoidHeights::new(&source_crs, axis).map_err(refuse)?,
+            )),
+        };
+        let [west, south, east, north] = self.grid.bounds;
+        let (width, height) = (self.grid.width, self.grid.height);
+        let columns: Vec<f64> = axis_positions(west, east, width).collect();
+        let rows: Vec<f64> = axis_positions(north, south, height).collect();
+        self.grid
+            .elevations
+            .par_chunks_mut(width)
+            .zip(&rows)
+            .try_for_each(|(elevations, &y)| {
+                let (measured, points): (Vec<&mut f64>, Vec<Coord3D>) = elevations
+                    .iter_mut()
+                    .zip(&columns)
+                    .filter(|(elevation, _)| !elevation.is_nan())
+                    .map(|(elevation, &x)| {
+                        let z = *elevation;
+                        (elevation, Coord3D { x, y, z })
+                    })
+                    .unzip();
+                let converted = to_ellipsoid.convert(&points).map_err(|error| match error {
+                    IngestError::Reprojection(error) => refuse(error),
+                    other => other,
+                })?;
+                for (elevation, converted) in measured.into_iter().zip(converted) {
+                    *elevation = converted;
+                }
+                Ok(())
+            })
+    }
 }
 
 fn read_source_dem(
     path: &Path,
     fallback_source_epsg: Option<u32>,
     max_samples: u64,
+    heights: DemHeights<'_>,
 ) -> Result<SourceDem, IngestError> {
     let samples = sample_count(path)?;
     if samples > max_samples {
@@ -78,20 +204,31 @@ fn read_source_dem(
         )));
     }
 
-    let epsg = match geotiff {
+    let (epsg, height_axis) = match geotiff {
         Some((layout, source_epsg)) => {
             dem.bounds = outer_sample_bounds(dem.bounds, &layout);
-            source_epsg
+            (source_epsg, heights.axis_of_geotiff(path, source_epsg)?)
         }
         // HGT and DTED are geographic by format, with their outer samples on the bounds
-        None => WGS84_GEODETIC_EPSG,
+        None => (WGS84_GEODETIC_EPSG, None),
     };
+    let metres_per_unit = heights
+        .metres_per_unit
+        .or(height_axis.as_ref().map(|axis| axis.metres_per_unit))
+        .unwrap_or(1.0);
+    for elevation in &mut dem.elevations {
+        *elevation *= metres_per_unit;
+    }
 
     let [west, south, east, north] = dem.bounds;
     if !(west < east && south < north) {
         return Err(bad_bounds(path, dem.bounds));
     }
-    Ok(SourceDem { grid: dem, epsg })
+    Ok(SourceDem {
+        grid: dem,
+        epsg,
+        height_axis,
+    })
 }
 
 fn fill_voids(path: &Path, dem: &mut Heightmap) {
@@ -118,12 +255,16 @@ pub fn read_dem_wgs84(
     path: &Path,
     fallback_source_epsg: Option<u32>,
     max_samples: u64,
+    heights: DemHeights<'_>,
 ) -> Result<Heightmap, IngestError> {
+    let mut source = read_source_dem(path, fallback_source_epsg, max_samples, heights)?;
+    fill_voids(path, &mut source.grid);
+    source.convert_to_ellipsoid_heights(path, heights)?;
     let SourceDem {
         grid: mut dem,
         epsg,
-    } = read_source_dem(path, fallback_source_epsg, max_samples)?;
-    fill_voids(path, &mut dem);
+        ..
+    } = source;
     if epsg != WGS84_GEODETIC_EPSG {
         dem = reproject(dem, epsg)?;
     }
@@ -147,10 +288,14 @@ pub enum Voids {
 pub struct PlacedDem {
     grid: Heightmap,
     is_void: Vec<bool>,
+    is_at_sea_level: Vec<bool>,
     voids: Voids,
     to_source: Option<Route>,
     pub bounds_degrees: [f64; 4],
 }
+
+// float DEMs written through a reprojection have their sea a rounding step from 0
+const SEA_LEVEL_TOLERANCE_METRES: f64 = 0.005;
 
 impl PlacedDem {
     pub fn read(
@@ -158,13 +303,24 @@ impl PlacedDem {
         fallback_source_epsg: Option<u32>,
         max_samples: u64,
         voids: Voids,
+        heights: DemHeights<'_>,
     ) -> Result<Self, IngestError> {
-        let SourceDem { mut grid, epsg } =
-            read_source_dem(path, fallback_source_epsg, max_samples)?;
-        let is_void: Vec<bool> = grid.elevations.iter().map(|value| value.is_nan()).collect();
+        let mut source = read_source_dem(path, fallback_source_epsg, max_samples, heights)?;
+        let where_elevation = |grid: &Heightmap, matches: fn(f64) -> bool| -> Vec<bool> {
+            grid.elevations
+                .iter()
+                .map(|&value| matches(value))
+                .collect()
+        };
+        let is_void = where_elevation(&source.grid, f64::is_nan);
         if voids == Voids::Filled {
-            fill_voids(path, &mut grid);
+            fill_voids(path, &mut source.grid);
         }
+        let is_at_sea_level = where_elevation(&source.grid, |elevation| {
+            elevation.abs() < SEA_LEVEL_TOLERANCE_METRES
+        });
+        source.convert_to_ellipsoid_heights(path, heights)?;
+        let SourceDem { grid, epsg, .. } = source;
         let (bounds_degrees, to_source) = if epsg == WGS84_GEODETIC_EPSG {
             (grid.bounds, None)
         } else {
@@ -177,6 +333,7 @@ impl PlacedDem {
         Ok(Self {
             grid,
             is_void,
+            is_at_sea_level,
             voids,
             to_source,
             bounds_degrees,
@@ -212,7 +369,7 @@ impl PlacedDem {
         ))
     }
 
-    pub fn nearest_elevation(&self, longitude: f64, latitude: f64) -> Option<f64> {
+    pub fn nearest_is_at_sea_level(&self, longitude: f64, latitude: f64) -> Option<bool> {
         let (column, row) = self.column_and_row(longitude, latitude)?;
         let (column, row) = (column.round(), row.round());
         let is_on_the_grid = (0.0..self.grid.width as f64).contains(&column)
@@ -220,8 +377,10 @@ impl PlacedDem {
         if !is_on_the_grid {
             return None;
         }
-        let elevation = self.grid.elevations[row as usize * self.grid.width + column as usize];
-        elevation.is_finite().then_some(elevation)
+        let index = row as usize * self.grid.width + column as usize;
+        self.grid.elevations[index]
+            .is_finite()
+            .then_some(self.is_at_sea_level[index])
     }
 
     pub fn sample(&self, longitude: f64, latitude: f64) -> Option<DemSample> {
@@ -526,7 +685,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, 2.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
 
-        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT).unwrap();
+        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.bounds, [10.25, 49.25, 10.75, 49.75]);
         assert_eq!(dem.elevation_at(10.25, 49.75), Some(1.0));
         assert_eq!(dem.elevation_at(10.75, 49.25), Some(4.0));
@@ -538,7 +697,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, -9999.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
 
-        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT).unwrap();
+        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.elevation_at(10.25, 49.75), Some(1.0));
         assert_eq!(dem.elevation_at(10.75, 49.75), Some(2.5));
         assert_eq!(dem.elevation_at(10.5, 49.75), Some(1.75));
@@ -550,8 +709,63 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, -9999.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
 
-        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT).unwrap();
+        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.elevation_at(11.0, 49.75), None);
+    }
+
+    struct GeoidAt48Metres;
+
+    impl Egm96Geoid for GeoidAt48Metres {
+        fn undulations(&self, places: &[[f64; 2]]) -> Result<Vec<f64>, String> {
+            Ok(vec![48.0; places.len()])
+        }
+    }
+
+    const EGM96_IN_FEET_PRJ: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],VERTCS["EGM96_height",VDATUM["EGM96_Geoid"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Foot",0.3048]]"#;
+
+    #[test]
+    fn a_prj_beside_a_geotiff_gives_its_heights_a_datum_and_a_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        write_wgs84_geotiff(
+            &path,
+            &[0.0, 1000.0, 1000.0, -9999.0],
+            2,
+            PIXEL_IS_AREA,
+            10.0,
+        );
+        std::fs::write(path.with_extension("prj"), EGM96_IN_FEET_PRJ).unwrap();
+        let from_the_file = DemHeights {
+            egm96_geoid: Some(&GeoidAt48Metres),
+            ..DemHeights::default()
+        };
+        let in_half_metres = DemHeights {
+            metres_per_unit: Some(0.5),
+            ..from_the_file
+        };
+        let on_the_ellipsoid = DemHeights {
+            ignores_the_files_datum: true,
+            ..from_the_file
+        };
+        for (heights, expected) in [
+            (from_the_file, 304.8 + 48.0),
+            (in_half_metres, 500.0 + 48.0),
+            (on_the_ellipsoid, 304.8),
+        ] {
+            let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, heights).unwrap();
+            let height = dem.elevation_at(10.75, 49.75).unwrap();
+            assert!(
+                (height - expected).abs() < 1e-9,
+                "{height} is not {expected}"
+            );
+        }
+
+        let dem =
+            PlacedDem::read(&path, None, NO_SAMPLE_LIMIT, Voids::Kept, from_the_file).unwrap();
+        assert_eq!(dem.sample(10.25, 49.75).unwrap().elevation, 48.0);
+        assert_eq!(dem.nearest_is_at_sea_level(10.25, 49.75), Some(true));
+        assert_eq!(dem.nearest_is_at_sea_level(10.75, 49.75), Some(false));
+        assert!(dem.sample(10.75, 49.25).is_none());
     }
 
     fn void_grid(width: usize, height: usize, elevations: Vec<f64>) -> Heightmap {
@@ -603,7 +817,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, 2.0, 3.0, 4.0], 2, PIXEL_IS_POINT, 10.0);
 
-        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT).unwrap();
+        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.bounds, [10.0, 49.5, 10.5, 50.0]);
         assert_eq!(dem.elevation_at(10.0, 50.0), Some(1.0));
     }
@@ -614,7 +828,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[-9999.0, 2.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
 
-        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT).unwrap();
+        let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.elevations[0], 2.5);
         assert_eq!(dem.elevation_at(10.25, 49.75), Some(2.5));
         assert_eq!(dem.elevation_at(10.75, 49.25), Some(4.0));
@@ -625,17 +839,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, -9999.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 10.0);
-        let dem = PlacedDem::read(&path, None, NO_SAMPLE_LIMIT, Voids::Kept).unwrap();
+        let dem = PlacedDem::read(
+            &path,
+            None,
+            NO_SAMPLE_LIMIT,
+            Voids::Kept,
+            DemHeights::default(),
+        )
+        .unwrap();
 
         let between = dem.sample(10.375, 49.75).unwrap();
         assert_eq!((between.elevation, between.weight), (1.0, 0.75));
         assert!(between.is_measured);
         assert!(dem.sample(10.75, 49.75).is_none());
-        assert_eq!(dem.nearest_elevation(10.76, 49.74), None);
-        assert_eq!(dem.nearest_elevation(10.3, 49.7), Some(1.0));
-        assert_eq!(dem.nearest_elevation(9.9, 49.7), None);
+        assert_eq!(dem.nearest_is_at_sea_level(10.76, 49.74), None);
+        assert_eq!(dem.nearest_is_at_sea_level(10.3, 49.7), Some(false));
+        assert_eq!(dem.nearest_is_at_sea_level(9.9, 49.7), None);
 
-        let filled = PlacedDem::read(&path, None, NO_SAMPLE_LIMIT, Voids::Filled).unwrap();
+        let filled = PlacedDem::read(
+            &path,
+            None,
+            NO_SAMPLE_LIMIT,
+            Voids::Filled,
+            DemHeights::default(),
+        )
+        .unwrap();
         let sample = filled.sample(10.75, 49.75).unwrap();
         assert_eq!((sample.elevation, sample.weight), (2.5, 1.0));
         assert!(!sample.is_measured);
@@ -647,7 +875,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[-9999.0; 4], 2, PIXEL_IS_AREA, 10.0);
 
-        let error = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT)
+        let error = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default())
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("dem_no_elevations"), "{error}");
@@ -662,7 +890,7 @@ mod tests {
             .write_image::<colortype::Gray8>(2, 2, &[1, 2, 3, 4])
             .unwrap();
 
-        let error = read_dem_wgs84(&path, Some(4326), NO_SAMPLE_LIMIT)
+        let error = read_dem_wgs84(&path, Some(4326), NO_SAMPLE_LIMIT, DemHeights::default())
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("dem_not_georeferenced"), "{error}");
@@ -674,7 +902,7 @@ mod tests {
         let path = dir.path().join("dem.tif");
         write_wgs84_geotiff(&path, &[1.0, 2.0, 3.0, 4.0], 2, PIXEL_IS_AREA, 190.0);
 
-        let error = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT)
+        let error = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default())
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("dem_bounds_invalid"), "{error}");
@@ -718,7 +946,7 @@ mod tests {
             .set_len(2 * 5000 * 5000)
             .unwrap();
 
-        let error = read_dem_wgs84(&path, None, 24_999_999)
+        let error = read_dem_wgs84(&path, None, 24_999_999, DemHeights::default())
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("dem_too_large"), "{error}");

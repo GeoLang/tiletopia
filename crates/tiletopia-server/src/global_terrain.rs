@@ -15,6 +15,7 @@ use axum::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use terrano_core::{CogReader, Error as TerranoError, RangeRead};
+use tiletopia_ingest::dem_wgs84::Egm96Geoid;
 use tiletopia_terrain::global_dem::{DemSource, TerrainTileCoord};
 use tiletopia_terrain::vertex_normals::terrain_tile_with_normals;
 use tower_http::compression::CompressionLayer;
@@ -126,17 +127,6 @@ impl GlobalGround {
         self.0.water_mask(coord)
     }
 
-    pub(crate) fn mean_sea_level_heights(
-        &self,
-        longitude_latitude_points: &[[f64; 2]],
-    ) -> Result<Vec<f64>, TileFailure> {
-        let geoid = self.0.geoid()?;
-        Ok(longitude_latitude_points
-            .iter()
-            .map(|&[longitude, latitude]| geoid.undulation(latitude, longitude))
-            .collect())
-    }
-
     pub(crate) fn heights_at_level(
         &self,
         longitude_latitude_points: &[[f64; 2]],
@@ -155,6 +145,25 @@ impl GlobalGround {
         } else {
             &[COPERNICUS_NOTICE]
         }
+    }
+}
+
+impl Egm96Geoid for GlobalGround {
+    fn undulations(&self, longitudes_and_latitudes: &[[f64; 2]]) -> Result<Vec<f64>, String> {
+        let geoid = self
+            .0
+            .geoid()
+            .map_err(|(_, reason)| format!("the geoid could not be read: {reason}"))?;
+        Ok(longitudes_and_latitudes
+            .iter()
+            .map(|&[longitude, latitude]| geoid.undulation(latitude, longitude))
+            .collect())
+    }
+}
+
+pub fn search_proj_data_for_grids() {
+    if setting_text("PROJ_DATA").is_some() {
+        projicio_core::horizontal_shift_grid::search_proj_directories();
     }
 }
 

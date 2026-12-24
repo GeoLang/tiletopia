@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 2026-12-24: point clouds are compressed with meshopt, by default and with Ion's `geometryCompression` on `POINT_CLOUD`. Positions are rounded to a quarter of a millimetre. `draco` and `quantization` on a point cloud answer 400, where they were ignored.
 
+### Changed
+
+- 2026-12-24: a DEM's heights are converted from the vertical CRS and unit its file names to metres above the ellipsoid, as on Ion, where they passed through. A DEM whose geoid grid is missing fails its job: EGM96 takes the geoid of global terrain, and other grids are read from `PROJ_DATA`. `heightReference` replaces the datum of the file and `toMeters` its unit.
+
 ## [0.8.0] - 2026-12-24
 
 ### Changed

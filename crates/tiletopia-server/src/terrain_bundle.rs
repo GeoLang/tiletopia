@@ -8,6 +8,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tiletopia_core::tiling_progress::TilingProgress;
+use tiletopia_ingest::dem_wgs84::{DemHeights, Egm96Geoid};
 use tiletopia_terrain::global_dem::{TerrainMesh, TerrainTileCoord};
 use tiletopia_terrain::vertex_normals::terrain_tile_with_normals;
 use tower_http::compression::CompressionLayer;
@@ -364,16 +365,20 @@ pub(crate) fn write_dem_bundle(
     output_dir: &std::path::Path,
     upload_crs: Option<&str>,
     max_bytes_held: u64,
-    water_from: Option<&GlobalGround>,
+    global_ground: Option<&GlobalGround>,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let dem = tiletopia_ingest::dem_wgs84::read_dem_wgs84(
         input_path,
         dem_upload_epsg(upload_crs)?,
         max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE,
+        DemHeights {
+            egm96_geoid: global_ground.map(|ground| ground as &dyn Egm96Geoid),
+            ..DemHeights::default()
+        },
     )?;
     progress.reach(0.2)?;
-    write_tile_tree(&dem, output_dir, water_from, &progress.part(0.2..1.0))
+    write_tile_tree(&dem, output_dir, global_ground, &progress.part(0.2..1.0))
 }
 
 pub(crate) fn dem_upload_epsg(upload_crs: Option<&str>) -> Result<Option<u32>, AssetFailure> {

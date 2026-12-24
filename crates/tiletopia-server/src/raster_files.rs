@@ -399,6 +399,31 @@ fn write_dem_geotiff(raster: &DecodedRasterFile, path: &Path) -> Result<(), Stri
     image.write_data(&elevations).map_err(write_failed)
 }
 
+fn imagine_well_known_text(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    const TAG: &[u8] = b"PE_COORDSYS,.";
+    // gdal's HFAGetPEString takes the ESRI WKT 30 bytes past the tag
+    const TEXT_AFTER_TAG: usize = 30;
+    let bytes = std::fs::read(path)?;
+    Ok(bytes
+        .windows(TAG.len())
+        .position(|window| window.eq_ignore_ascii_case(TAG))
+        .and_then(|tag| bytes.get(tag + TEXT_AFTER_TAG..))
+        .and_then(|text| text.split(|byte| *byte == 0).next())
+        .map(<[u8]>::to_vec))
+}
+
+fn write_prj_beside(converted: &Path, input_path: &Path) -> std::io::Result<()> {
+    // geoplumb's Crs has no vertical part
+    let text = match lowercase_extension(input_path).as_str() {
+        "img" => imagine_well_known_text(input_path)?,
+        _ => sidecar(input_path, "prj").map(std::fs::read).transpose()?,
+    };
+    match text {
+        Some(text) => std::fs::write(converted.with_extension("prj"), text),
+        None => Ok(()),
+    }
+}
+
 fn dem_as_geotiff(
     input_path: &Path,
     directory: &Path,
@@ -409,6 +434,7 @@ fn dem_as_geotiff(
     read(input_path, most_bytes_held)
         .and_then(|raster| write_dem_geotiff(&raster, &converted))
         .map_err(|reason| AssetFailure::UploadedData(format!("{input_name}: {reason}")))?;
+    write_prj_beside(&converted, input_path)?;
     Ok(converted)
 }
 
@@ -461,6 +487,41 @@ mod tests {
             tiletopia_ingest::crs_detect::detect_crs_from_geotiff(&converted).to_epsg(),
             Some(32632)
         );
+    }
+
+    struct GeoidAt48Metres;
+
+    impl tiletopia_ingest::dem_wgs84::Egm96Geoid for GeoidAt48Metres {
+        fn undulations(&self, places: &[[f64; 2]]) -> Result<Vec<f64>, String> {
+            Ok(vec![48.0; places.len()])
+        }
+    }
+
+    #[test]
+    fn an_ascii_grid_and_an_imagine_file_keep_their_vertical_crs() {
+        use tiletopia_ingest::dem_wgs84::{DemHeights, read_dem_wgs84};
+
+        // gdal 3.13.3 wrote both from one 4 by 4 raster of 100 in EPSG:4326+5773
+        const IMAGINE: &[u8] = include_bytes!("../tests/fixtures/dem_egm96_gdal.img");
+        const GRID_PRJ: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],VERTCS["EGM96_height",VDATUM["EGM96_Geoid"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let imagine = dir.path().join("dem.img");
+        std::fs::write(&imagine, IMAGINE).unwrap();
+        let grid = dir.path().join("dem.asc");
+        let row = "100 100 100 100\n";
+        let header = "ncols 4\nnrows 4\nxllcorner 7\nyllcorner 46.96\ncellsize 0.01\n";
+        std::fs::write(&grid, format!("{header}{}", row.repeat(4))).unwrap();
+        std::fs::write(grid.with_extension("prj"), GRID_PRJ).unwrap();
+        let heights = DemHeights {
+            egm96_geoid: Some(&GeoidAt48Metres),
+            ..DemHeights::default()
+        };
+
+        for input in [imagine, grid] {
+            let converted = dem_as_geotiff(&input, dir.path(), 1 << 20).unwrap();
+            let dem = read_dem_wgs84(&converted, None, u64::MAX, heights).unwrap();
+            assert_eq!(dem.elevations, [148.0; 16], "{}", input.display());
+        }
     }
 
     #[test]

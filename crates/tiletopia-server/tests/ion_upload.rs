@@ -2322,6 +2322,28 @@ fn utm_raster<Color: tiff::encoder::colortype::ColorType>(
 where
     [Color::Inner]: tiff::encoder::TiffValue,
 {
+    let (_, _, geo_keys) = utm_tags(west);
+    utm_raster_with_keys::<Color>(west, samples, &geo_keys)
+}
+
+fn flat_dem_above(vertical_epsg: u16, west: f64, height: f32) -> Vec<u8> {
+    const VERTICAL_CRS_KEY: u16 = 4096;
+    let (_, _, utm_keys) = utm_tags(west);
+    let mut geo_keys = utm_keys.to_vec();
+    geo_keys[3] += 1;
+    geo_keys.extend([VERTICAL_CRS_KEY, 0, 1, vertical_epsg]);
+    let samples = vec![height; (RASTER_SIDE * RASTER_SIDE) as usize];
+    utm_raster_with_keys::<tiff::encoder::colortype::Gray32Float>(west, &samples, &geo_keys)
+}
+
+fn utm_raster_with_keys<Color: tiff::encoder::colortype::ColorType>(
+    west: f64,
+    samples: &[Color::Inner],
+    geo_keys: &[u16],
+) -> Vec<u8>
+where
+    [Color::Inner]: tiff::encoder::TiffValue,
+{
     use tiff::tags::Tag;
 
     let mut bytes = std::io::Cursor::new(Vec::new());
@@ -2329,13 +2351,12 @@ where
     let mut image = encoder
         .new_image::<Color>(RASTER_SIDE, RASTER_SIDE)
         .unwrap();
-    let (scale, tiepoint, geo_keys) = utm_tags(west);
+    let (scale, tiepoint, _) = utm_tags(west);
     let tags = image.encoder();
     tags.write_tag(Tag::ModelPixelScaleTag, &scale[..]).unwrap();
     tags.write_tag(Tag::ModelTiepointTag, &tiepoint[..])
         .unwrap();
-    tags.write_tag(Tag::GeoKeyDirectoryTag, &geo_keys[..])
-        .unwrap();
+    tags.write_tag(Tag::GeoKeyDirectoryTag, geo_keys).unwrap();
     image.write_data(samples).unwrap();
     bytes.into_inner()
 }
@@ -3087,6 +3108,104 @@ async fn a_dem_in_feet_on_a_base_terrain_covers_it_and_shows_it_in_voids_and_out
     let layer = layer_of(&bundle);
     assert_eq!(layer["bounds"], json!([-180.0, -90.0, 180.0, 90.0]));
     assert_eq!(layer["extensions"], json!(["octvertexnormals"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_dem_of_a_merge_on_a_base_terrain_keeps_to_its_own_vertical_crs() {
+    const EGM96_HEIGHT: u16 = 5773;
+    let state = common::test_state_with_a_flat_geoid().await;
+    let base = flat_base_terrain(&state).await;
+    let base_id = base["assetMetadata"]["id"].as_i64().unwrap();
+    let width = f64::from(RASTER_SIDE) * RASTER_PIXEL_METRES;
+    // the first quarter of the base stays uncovered
+    let middle = RASTER_WEST + width / 4.0;
+    let ellipsoidal = vec![200f32; (RASTER_SIDE * RASTER_SIDE) as usize];
+    let files = [
+        ("egm96.tif", flat_dem_above(EGM96_HEIGHT, middle, 100.0)),
+        (
+            "ellipsoidal.tif",
+            utm_raster::<tiff::encoder::colortype::Gray32Float>(middle + width, &ellipsoidal),
+        ),
+    ];
+    let geoid = common::GEOID_METRES;
+    for (height_reference, expected_middle, expected_east) in [
+        (None, 100.0 + geoid, 200.0),
+        (Some("WGS84"), 100.0, 200.0),
+        (Some("MEAN_SEA_LEVEL"), 100.0 + geoid, 200.0 + geoid),
+    ] {
+        let mut options = json!({ "sourceType": "RASTER_TERRAIN", "baseTerrainId": base_id });
+        if let Some(height_reference) = height_reference {
+            options["heightReference"] = json!(height_reference);
+        }
+        let request = json!({ "name": "merge", "type": "TERRAIN", "options": options });
+        let (status, created) = create(&state, request).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        for (name, contents) in &files {
+            let (status, _) = put_file(&state, &created, name, contents).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, body) = upload_complete(&state, &created).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let settled = poll_until_settled(&state, &created).await;
+        assert_eq!(settled["status"], "COMPLETE", "{settled}");
+
+        let bundle = tileset_dir(&state, &created).await;
+        for (x, expected) in [
+            (RASTER_WEST + 80.0, f64::from(BASE_HEIGHT_METRES)),
+            (middle + width / 2.0, expected_middle),
+            (middle + width * 1.5, expected_east),
+        ] {
+            for height in terrain_heights_near(&bundle, x, RASTER_NORTH - 325.0) {
+                assert!(
+                    (height - expected).abs() < 0.1,
+                    "{height} is not {expected} with {height_reference:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dem_in_navd88_feet_fails_without_a_grid_and_tiles_with_a_height_reference() {
+    const NAVD88_HEIGHT_US_SURVEY_FEET: u16 = 6360;
+    let state = common::test_state_with_a_flat_geoid().await;
+    let dem = flat_dem_above(NAVD88_HEIGHT_US_SURVEY_FEET, RASTER_WEST, 1000.0);
+
+    let refused = created(&state, "TERRAIN", "RASTER_TERRAIN").await;
+    assert_eq!(
+        put_file(&state, &refused, "navd88.tif", &dem).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = upload_complete(&state, &refused).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &refused).await;
+    assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
+    let error = only_job(&state, &refused).await.error.unwrap();
+    assert!(error.contains("NAVD88 height (ftUS)"), "{error}");
+
+    let geoid = common::GEOID_METRES;
+    for (options, expected) in [
+        (json!({ "heightReference": "WGS84" }), 304.8006),
+        (
+            json!({ "heightReference": "MEAN_SEA_LEVEL" }),
+            304.8006 + geoid,
+        ),
+        (
+            json!({ "heightReference": "MEAN_SEA_LEVEL", "toMeters": 0.5 }),
+            500.0 + geoid,
+        ),
+    ] {
+        let mut options = options;
+        options["sourceType"] = json!("RASTER_TERRAIN");
+        let created = placed_upload(&state, options, ("navd88.tif", &dem)).await;
+        let bundle = tileset_dir(&state, &created).await;
+        for height in terrain_heights_near(&bundle, RASTER_WEST + 325.0, RASTER_NORTH - 325.0) {
+            assert!(
+                (height - expected).abs() < 0.1,
+                "{height} is not {expected}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

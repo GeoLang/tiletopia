@@ -392,7 +392,7 @@ fn geotiff(
     side: u32,
     tiepoint: [f64; 2],
     pixel_scale: f64,
-    geo_key: Option<(u16, u16)>,
+    geo_keys: &[(u16, u16)],
     elevation: impl Fn(u32, u32) -> f32,
 ) -> Vec<u8> {
     let mut samples = Vec::with_capacity((side * side) as usize);
@@ -419,12 +419,13 @@ fn geotiff(
             &[0.0, 0.0, 0.0, tiepoint[0], tiepoint[1], 0.0][..],
         )
         .unwrap();
-        if let Some((key, code)) = geo_key {
-            tags.write_tag(
-                Tag::GeoKeyDirectoryTag,
-                &[1u16, 1, 0, 1, key, 0, 1, code][..],
-            )
-            .unwrap();
+        if !geo_keys.is_empty() {
+            let mut directory = vec![1u16, 1, 0, geo_keys.len() as u16];
+            for (key, code) in geo_keys {
+                directory.extend([*key, 0, 1, *code]);
+            }
+            tags.write_tag(Tag::GeoKeyDirectoryTag, &directory[..])
+                .unwrap();
         }
         image.write_data(&samples).unwrap();
     }
@@ -440,12 +441,12 @@ fn geographic_ramp_elevation(longitude: f64, latitude: f64) -> f64 {
     50.0 + 800.0 * (longitude - GEOGRAPHIC_WEST) + 1600.0 * (GEOGRAPHIC_NORTH - latitude)
 }
 
-fn geographic_tiff(geo_key: Option<(u16, u16)>) -> Vec<u8> {
+fn geographic_tiff(geo_keys: &[(u16, u16)]) -> Vec<u8> {
     geotiff(
         GEOGRAPHIC_SIDE,
         [GEOGRAPHIC_WEST, GEOGRAPHIC_NORTH],
         GEOGRAPHIC_SCALE,
-        geo_key,
+        geo_keys,
         |row, column| {
             // pixel-is-area sample centres sit half a pixel in from the tiepoint
             geographic_ramp_elevation(
@@ -459,7 +460,7 @@ fn geographic_tiff(geo_key: Option<(u16, u16)>) -> Vec<u8> {
 #[tokio::test]
 async fn a_wgs84_geotiff_lands_where_its_tags_say() {
     let state = started_state().await;
-    let tiff = geographic_tiff(Some((GEOGRAPHIC_TYPE_GEO_KEY, 4326)));
+    let tiff = geographic_tiff(&[(GEOGRAPHIC_TYPE_GEO_KEY, 4326)]);
     let asset_id = uploaded_and_tiled(&state, "alps.tif", &tiff, None).await;
 
     let root = terrain_root(&state, asset_id).await;
@@ -483,6 +484,85 @@ async fn a_wgs84_geotiff_lands_where_its_tags_say() {
     assert!(inside > 0);
 }
 
+const VERTICAL_GEO_KEY: u16 = 4096;
+
+fn egm2008_undulation(longitude: f64, latitude: f64) -> f64 {
+    40.0 + 4.0 * (longitude - 7.0) + 8.0 * (latitude - 43.0)
+}
+
+fn register_egm2008_around_the_dem() {
+    const NODES: i32 = 5;
+    const SOUTH: f64 = 42.5;
+    const WEST: f64 = 6.5;
+    const STEP_DEGREES: f64 = 0.5;
+    // gtx files start with the south west node, the steps in degrees, and the rows and columns
+    let mut gtx: Vec<u8> = [SOUTH, WEST, STEP_DEGREES, STEP_DEGREES]
+        .map(f64::to_be_bytes)
+        .concat();
+    gtx.extend([NODES, NODES].map(i32::to_be_bytes).concat());
+    for row in 0..NODES {
+        for column in 0..NODES {
+            let undulation = egm2008_undulation(
+                WEST + f64::from(column) * STEP_DEGREES,
+                SOUTH + f64::from(row) * STEP_DEGREES,
+            );
+            gtx.extend((undulation as f32).to_be_bytes());
+        }
+    }
+    projicio_core::horizontal_shift_grid::register_bytes("egm08_25.gtx", &gtx).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_geotiff_that_names_a_geoid_is_tiled_at_heights_above_the_ellipsoid() {
+    register_egm2008_around_the_dem();
+    let state = common::test_state_with_a_flat_geoid().await;
+    Arc::clone(&state.job_queue).start().await;
+    let half = GEOGRAPHIC_SCALE / 2.0;
+    let span = f64::from(GEOGRAPHIC_SIDE) * GEOGRAPHIC_SCALE;
+    let bounds = [
+        GEOGRAPHIC_WEST + half,
+        GEOGRAPHIC_NORTH - span + half,
+        GEOGRAPHIC_WEST + span - half,
+        GEOGRAPHIC_NORTH - half,
+    ];
+    type Undulation = fn(f64, f64) -> f64;
+    let undulations: [(u16, Undulation); 2] = [
+        (5773, |_, _| common::GEOID_METRES),
+        // echo 43.5 7.5 1000 | PROJ_DATA=<proj.db, proj.ini and the grid above> cs2cs -d 6 EPSG:4326+3855 EPSG:4979 answers 1046
+        (3855, egm2008_undulation),
+    ];
+    for (vertical_epsg, undulation) in undulations {
+        let tiff = geographic_tiff(&[
+            (GEOGRAPHIC_TYPE_GEO_KEY, 4326),
+            (VERTICAL_GEO_KEY, vertical_epsg),
+        ]);
+        let asset_id = uploaded_and_tiled(&state, "geoid.tif", &tiff, None).await;
+        let root = terrain_root(&state, asset_id).await;
+        let layer = layer_json(&state, &root).await;
+        let coord = deepest_tile_at(&layer, 7.5, 43.5);
+        let tile = fetch_tile(&state, &root, &coord).await;
+        let inside = assert_tile_matches(&tile, &coord, bounds, |longitude, latitude| {
+            geographic_ramp_elevation(longitude, latitude) + undulation(longitude, latitude)
+        });
+        assert!(inside > 100, "{inside}");
+    }
+}
+
+#[tokio::test]
+async fn a_geotiff_whose_geoid_grid_is_missing_fails_naming_it() {
+    let state = started_state().await;
+    let tiff = geographic_tiff(&[(GEOGRAPHIC_TYPE_GEO_KEY, 4326), (VERTICAL_GEO_KEY, 5773)]);
+
+    let uploaded = upload_dem(&state, "egm96.tif", &tiff, None).await;
+    let job = settled_job(&state, job_id_of(&uploaded)).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.unwrap();
+    assert!(error.starts_with("dem_vertical_crs_unsupported"), "{error}");
+    assert!(error.contains("EGM96 height"), "{error}");
+    assert!(error.contains("us_nga_egm96_15.tif"), "{error}");
+}
+
 const UTM_SIDE: u32 = 51;
 const UTM_METRES_PER_SAMPLE: f64 = 100.0;
 const UTM_WEST_EASTING: f64 = 500_000.0;
@@ -498,7 +578,7 @@ fn utm_tiff() -> Vec<u8> {
         UTM_SIDE,
         [UTM_WEST_EASTING, UTM_NORTH_NORTHING],
         UTM_METRES_PER_SAMPLE,
-        Some((PROJECTED_TYPE_GEO_KEY, UTM_32_NORTH)),
+        &[(PROJECTED_TYPE_GEO_KEY, UTM_32_NORTH)],
         |_, column| {
             utm_ramp_elevation(UTM_WEST_EASTING + (column as f64 + 0.5) * UTM_METRES_PER_SAMPLE)
                 as f32
@@ -681,7 +761,7 @@ async fn a_terrain_export_of_a_projected_dem_is_in_degrees() {
 #[tokio::test]
 async fn a_terrain_export_fails_when_the_dem_could_not_be_tiled() {
     let state = started_state().await;
-    let uploaded = upload_dem(&state, "bare.tif", &geographic_tiff(None), None).await;
+    let uploaded = upload_dem(&state, "bare.tif", &geographic_tiff(&[]), None).await;
     let tiling = settled_job(&state, job_id_of(&uploaded)).await;
     assert_eq!(tiling.status, JobStatus::Failed);
 
@@ -697,7 +777,7 @@ async fn a_terrain_export_fails_when_the_dem_could_not_be_tiled() {
 #[tokio::test]
 async fn a_geotiff_with_no_crs_is_refused_until_the_upload_names_one() {
     let state = started_state().await;
-    let tiff = geographic_tiff(None);
+    let tiff = geographic_tiff(&[]);
 
     let uploaded = upload_dem(&state, "bare.tif", &tiff, None).await;
     let job = settled_job(&state, job_id_of(&uploaded)).await;
@@ -825,7 +905,7 @@ async fn a_retile_rebuilds_the_bundle_and_leaves_no_staging_behind() {
 #[tokio::test]
 async fn a_rebuild_reads_the_crs_the_upload_named() {
     let state = started_state().await;
-    let tiff = geographic_tiff(None);
+    let tiff = geographic_tiff(&[]);
     let asset_id = uploaded_and_tiled(&state, "bare.tif", &tiff, Some("EPSG:4326")).await;
 
     let response = editor_request(&state, "POST", &format!("/api/v1/assets/{asset_id}/tile")).await;
@@ -913,7 +993,7 @@ async fn an_uploaded_dem_takes_its_water_mask_from_global_terrain() {
         SIDE,
         [11.0, 48.0],
         pixel,
-        Some((GEOGRAPHIC_TYPE_GEO_KEY, 4326)),
+        &[(GEOGRAPHIC_TYPE_GEO_KEY, 4326)],
         |row, column| (row + column) as f32,
     );
     let asset_id = uploaded_and_tiled(&state, "alps.tif", &dem, None).await;

@@ -10,6 +10,7 @@ pub mod crs;
 pub mod diff_viz;
 mod draco_grid;
 pub mod glb_writer;
+pub mod height_axis;
 pub mod implicit_tiling;
 pub mod mesh_tiler;
 pub mod metadata;

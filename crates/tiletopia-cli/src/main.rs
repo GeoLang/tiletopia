@@ -382,6 +382,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
 
+            tiletopia_server::global_terrain::search_proj_data_for_grids();
             let external_tiler_jar = std::env::var("TILETOPIA_MAGO_JAR")
                 .ok()
                 .map(std::path::PathBuf::from);

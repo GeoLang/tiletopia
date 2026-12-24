@@ -34,6 +34,16 @@ fn metres_per_projected_axis_unit(crs: &Crs) -> Option<f64> {
     }
 }
 
+pub(crate) fn height_axis_unit(crs: &Crs) -> Option<f64> {
+    let height_axis = match (crs, crs.extract_vertical_crs()) {
+        (_, Some(vertical)) => vertical.coordinate_system().axes.first(),
+        (Crs::Geographic(geographic), None) => geographic.coordinate_system.axes.get(2),
+        (Crs::Projected(projected), None) => projected.coordinate_system.axes.get(2),
+        _ => None,
+    };
+    height_axis.map(|axis| axis.unit.conversion_to_si)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AxisUnits {
     pub metres_per_projected_unit: Option<f64>,
@@ -50,7 +60,7 @@ impl CrsDef {
             .map_err(|error| ReprojError::Projicio(error.to_string()))
     }
 
-    fn parsed(&self) -> Result<Crs, ReprojError> {
+    pub(crate) fn parsed(&self) -> Result<Crs, ReprojError> {
         match self {
             Self::Epsg(code) => create_coordinate_reference_system(*code),
             Self::Proj(definition) => Crs::from_proj_string(definition),
@@ -65,15 +75,9 @@ impl CrsDef {
 
     pub fn axis_units(&self) -> Result<AxisUnits, ReprojError> {
         let crs = self.parsed()?;
-        let height_axis = match (&crs, crs.extract_vertical_crs()) {
-            (_, Some(vertical)) => vertical.coordinate_system().axes.first(),
-            (Crs::Geographic(geographic), None) => geographic.coordinate_system.axes.get(2),
-            (Crs::Projected(projected), None) => projected.coordinate_system.axes.get(2),
-            _ => None,
-        };
         Ok(AxisUnits {
             metres_per_projected_unit: metres_per_projected_axis_unit(&crs),
-            metres_per_height_unit: height_axis.map(|axis| axis.unit.conversion_to_si),
+            metres_per_height_unit: height_axis_unit(&crs),
         })
     }
 
@@ -255,6 +259,8 @@ pub fn projected_systems_near(
 pub enum ReprojError {
     #[error("projicio error: {0}")]
     Projicio(String),
+    #[error("{0}")]
+    Heights(String),
 }
 
 #[cfg(test)]

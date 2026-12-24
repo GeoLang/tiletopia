@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
-use tiletopia_ingest::dem_wgs84::{DemSample, PlacedDem, Voids, sample_count};
+use tiletopia_ingest::dem_wgs84::{
+    DemHeights, DemSample, Egm96Geoid, PlacedDem, Voids, sample_count,
+};
 use tiletopia_terrain::global_dem::TerrainTileCoord;
 use tiletopia_terrain::vertex_normals::{terrain_tile_from_ring, vertices_and_ring};
 
@@ -115,7 +117,7 @@ pub(crate) enum WaterFrom<'a> {
 }
 
 pub(crate) struct DemMeaning<'a> {
-    metres_per_unit: f64,
+    heights: DemHeights<'a>,
     mean_sea_level: Option<&'a GlobalGround>,
     base: Option<TerrainSurface>,
     water_from: WaterFrom<'a>,
@@ -147,7 +149,11 @@ impl<'a> DemMeaning<'a> {
             (None, Some(ground)) => WaterFrom::GlobalTerrain(ground),
         };
         Ok(Self {
-            metres_per_unit: options.metres_per_height_unit.unwrap_or(1.0),
+            heights: DemHeights {
+                metres_per_unit: options.metres_per_height_unit,
+                ignores_the_files_datum: options.height_reference.is_some(),
+                egm96_geoid: global_ground.map(|ground| ground as &dyn Egm96Geoid),
+            },
             mean_sea_level,
             base,
             water_from,
@@ -171,7 +177,7 @@ impl<'a> DemMeaning<'a> {
             .iter()
             .map(|sample| {
                 if self.base.is_some() || sample.covers_its_ground() {
-                    f64::from(sample.elevation) * self.metres_per_unit
+                    f64::from(sample.elevation)
                 } else {
                     UNCOVERED_GROUND_ELEVATION_METRES
                 }
@@ -180,10 +186,8 @@ impl<'a> DemMeaning<'a> {
         let mut heights = match self.mean_sea_level {
             None => elevations,
             Some(ground) => ground
-                .mean_sea_level_heights(longitudes_and_latitudes)
-                .map_err(|(_, reason)| {
-                    AssetFailure::Server(format!("the geoid could not be read: {reason}"))
-                })?
+                .undulations(longitudes_and_latitudes)
+                .map_err(AssetFailure::Server)?
                 .into_iter()
                 .zip(elevations)
                 .map(|(mean_sea_level, elevation)| mean_sea_level + elevation)
@@ -261,8 +265,6 @@ impl<'a> DemMeaning<'a> {
 }
 
 const WATER_TEXELS_OF_A_TILE: usize = WATER_MASK_SIDE * WATER_MASK_SIDE;
-// float DEMs written through a reprojection have their sea a rounding step from 0
-const SEA_LEVEL_TOLERANCE_METRES: f64 = 0.005;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WaterTexel {
@@ -548,6 +550,25 @@ pub(crate) fn merged_dem_bytes(
         .saturating_add(base_terrain_bytes))
 }
 
+fn read_placement(
+    path: &Path,
+    fallback_source_epsg: Option<u32>,
+    max_samples: u64,
+) -> Result<PlacedDem, IngestError> {
+    let heights = DemHeights {
+        metres_per_unit: Some(1.0),
+        ignores_the_files_datum: true,
+        egm96_geoid: None,
+    };
+    PlacedDem::read(
+        path,
+        fallback_source_epsg,
+        max_samples,
+        Voids::Kept,
+        heights,
+    )
+}
+
 fn read_outlines(
     paths: &[PathBuf],
     fallback_source_epsg: Option<u32>,
@@ -557,7 +578,7 @@ fn read_outlines(
     let read_files = progress.steps(paths.len());
     let mut outlines = Vec::with_capacity(paths.len());
     for path in paths {
-        let dem = PlacedDem::read(path, fallback_source_epsg, max_samples, Voids::Kept)?;
+        let dem = read_placement(path, fallback_source_epsg, max_samples)?;
         outlines.push(DemOutline {
             path: path.clone(),
             bounds: dem.bounds_degrees,
@@ -593,7 +614,7 @@ impl<'a> MergedDems<'a> {
         let mut finest_spacing_degrees = [f64::INFINITY; 2];
         let mut outlines = Vec::with_capacity(paths.len());
         for path in paths {
-            let dem = PlacedDem::read(path, fallback_source_epsg, max_samples, Voids::Kept)?;
+            let dem = read_placement(path, fallback_source_epsg, max_samples)?;
             let [west, south, east, north] = dem.bounds_degrees;
             let spacing = [
                 (east - west) / (dem.width() - 1) as f64,
@@ -641,6 +662,7 @@ impl<'a> MergedDems<'a> {
                 self.fallback_source_epsg,
                 self.max_samples,
                 self.meaning.voids(),
+                self.meaning.heights,
             )?;
             for (sample, [longitude, latitude]) in samples.iter_mut().zip(longitudes_and_latitudes)
             {
@@ -662,23 +684,16 @@ impl<'a> MergedDems<'a> {
     }
 }
 
-fn add_file_to_tile(
-    tile: &mut OpenTile,
-    coord: &TerrainTileCoord,
-    dem: &PlacedDem,
-    spacing: f32,
-    metres_per_unit: f64,
-) {
+fn add_file_to_tile(tile: &mut OpenTile, coord: &TerrainTileCoord, dem: &PlacedDem, spacing: f32) {
     if let Some(texels) = &mut tile.water {
         let [west, _, _, north] = coord.bounds();
         let step = water_mask_spacing(coord);
         for (index, texel) in texels.iter_mut().enumerate() {
             let longitude = west + ((index % WATER_MASK_SIDE) as f64 + 0.5) * step;
             let latitude = north - ((index / WATER_MASK_SIDE) as f64 + 0.5) * step;
-            let Some(elevation) = dem.nearest_elevation(longitude, latitude) else {
+            let Some(is_water) = dem.nearest_is_at_sea_level(longitude, latitude) else {
                 continue;
             };
-            let is_water = (elevation * metres_per_unit).abs() < SEA_LEVEL_TOLERANCE_METRES;
             if !is_water {
                 *texel = WaterTexel::Land;
             } else if *texel == WaterTexel::Uncovered {
@@ -793,6 +808,7 @@ pub(crate) fn write_merged_dem_bundle(
             fallback_source_epsg,
             max_samples,
             meaning.voids(),
+            meaning.heights,
         )?;
         let reached: Vec<(TerrainTileCoord, FilesOfTile)> = plan
             .tiles_reached_by(outline)
@@ -818,13 +834,7 @@ pub(crate) fn write_merged_dem_bundle(
                 .into_par_iter()
                 .map(|(coord, is_last_file, open_tile)| {
                     let mut tile = open_tile.unwrap_or_else(|| OpenTile::new(meaning));
-                    add_file_to_tile(
-                        &mut tile,
-                        coord,
-                        &dem,
-                        outline.spacing as f32,
-                        meaning.metres_per_unit,
-                    );
+                    add_file_to_tile(&mut tile, coord, &dem, outline.spacing as f32);
                     sampled_tiles.finish(1)?;
                     if !is_last_file {
                         return Ok(Some((tile_key(coord), tile)));
@@ -939,9 +949,9 @@ mod tests {
         let paths = [dir.path().join("west.tif"), dir.path().join("east.tif")];
         write_slope(&paths[0], 10.0);
         write_slope(&paths[1], 10.0 + width);
-        let dems = paths
-            .each_ref()
-            .map(|path| PlacedDem::read(path, None, u64::MAX, Voids::Filled).unwrap());
+        let dems = paths.each_ref().map(|path| {
+            PlacedDem::read(path, None, u64::MAX, Voids::Filled, DemHeights::default()).unwrap()
+        });
 
         for step in 0..=20 {
             let longitude = 10.0 + width - 0.01 + f64::from(step) * 0.001;

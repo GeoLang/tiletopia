@@ -358,6 +358,57 @@ pub fn unconfigured_osm_buildings() -> tiletopia_server::osm_buildings::OsmBuild
     .unwrap()
 }
 
+pub const GEOID_METRES: f64 = 48.0;
+
+pub async fn test_state_with_a_flat_geoid() -> Arc<AppState> {
+    use terrano_core::{CogParams, Compression, GeoKeyDirectory, Predictor, Raster, SampleFormat};
+
+    const WIDTH: usize = 36;
+    const HEIGHT: usize = 18;
+    let undulations = vec![GEOID_METRES; WIDTH * HEIGHT];
+    let raster = Raster::from_vec(WIDTH, HEIGHT, undulations, 10.0, f64::NAN).unwrap();
+    let params = CogParams {
+        tile_width: 128,
+        tile_height: 128,
+        overview_levels: 0,
+        geo_keys: GeoKeyDirectory::geographic(4326),
+        origin_x: -180.0,
+        origin_y: 90.0,
+        pixel_width: 10.0,
+        pixel_height: 10.0,
+        compression: Compression::Deflate,
+        predictor: Predictor::None,
+        striped: false,
+        nodata: None,
+        format: SampleFormat::F32,
+        palette: None,
+        mask: false,
+    };
+    let mut geoid = Vec::new();
+    let raster = terrano_core::BandedRaster::new(vec![raster]).unwrap();
+    terrano_core::write_cog_bands(&raster, &params, &mut geoid).unwrap();
+    let directory = tempfile::tempdir().unwrap().keep();
+    let geoid_path = directory.join("geoid.tif");
+    std::fs::write(&geoid_path, geoid).unwrap();
+
+    // no copernicus cell answers here, which copernicus documents as ocean
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dem_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+    test_state_with_global_terrain(tiletopia_server::global_terrain::GlobalTerrain::new(
+        tiletopia_server::global_terrain::GlobalTerrainSettings {
+            dem_url: Some(dem_url),
+            geoid_url: Some(format!("file://{}", geoid_path.display())),
+            coarse_url: None,
+            cache_dir: Some(directory.join("cache")),
+            cache_bytes: 1 << 20,
+            ion_asset_id: None,
+            bathymetry_ion_asset_id: None,
+        },
+    ))
+    .await
+}
+
 pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::GlobalTerrain {
     tiletopia_server::global_terrain::GlobalTerrain::new(
         tiletopia_server::global_terrain::GlobalTerrainSettings {
