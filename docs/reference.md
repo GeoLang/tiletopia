@@ -488,6 +488,8 @@ The `gui/` globe extrudes OpenStreetMap building footprints in the browser from 
 
 ### Build
 
+The build needs a C++ compiler and `cmake`, and on x86-64 also `nasm`.
+
 ```bash
 git clone https://github.com/GeoLang/tiletopia.git
 cd tiletopia
