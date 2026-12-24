@@ -172,7 +172,7 @@ fn dbf_attribute_count(dbf: &Path) -> Result<u64, AssetFailure> {
     Ok(u64::from(records) * u64::from(header_bytes / 32))
 }
 
-fn sidecar(path: &Path, extension: &str) -> Option<PathBuf> {
+pub(crate) fn sidecar(path: &Path, extension: &str) -> Option<PathBuf> {
     [extension.to_string(), extension.to_uppercase()]
         .iter()
         .map(|extension| path.with_extension(extension))

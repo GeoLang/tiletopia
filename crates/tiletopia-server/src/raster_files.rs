@@ -10,6 +10,7 @@ use tiff::tags::Tag;
 
 use crate::asset_failure::AssetFailure;
 use crate::upload::lowercase_extension;
+use crate::vector_files::sidecar;
 
 // ascii and .hdr headers are a dozen short lines
 const MOST_HEADER_BYTES: u64 = 64 * 1024;
@@ -257,18 +258,14 @@ pub(crate) fn cell_count(path: &Path) -> Result<u64, String> {
     raster_size(path).map(|size| size.columns.saturating_mul(size.rows))
 }
 
-fn sidecars(path: &Path) -> impl Iterator<Item = PathBuf> {
-    ["hdr", "HDR", "prj", "PRJ"]
-        .into_iter()
-        .map(|extension| path.with_extension(extension))
-        .filter(|sidecar| sidecar.is_file())
-}
-
 pub(crate) fn link_sidecars(input: &Path, linked: &Path) -> Result<(), String> {
     if !is_raster_file(&lowercase_extension(input)) {
         return Ok(());
     }
-    for sidecar in sidecars(input) {
+    let sidecars = ["hdr", "prj"]
+        .into_iter()
+        .filter_map(|extension| sidecar(input, extension));
+    for sidecar in sidecars {
         let target = linked.with_extension(sidecar.extension().unwrap_or_default());
         std::fs::hard_link(&sidecar, &target)
             .map_err(|error| format!("{}: {error}", target.display()))?;
