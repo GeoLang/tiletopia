@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Removed
 
 - 2026-12-23: breaking: `/api/v1/api-keys`, replaced by `/v2/tokens`.
