@@ -499,8 +499,8 @@ impl SubtypeScopes {
         // acis writes the splines a surface was built from before the surface's own
         let mut depth = 0_usize;
         let mut starts = Vec::new();
-        for position in fields.position..fields.tokens.len() {
-            match fields.tokens[position] {
+        for (position, &token) in fields.tokens.iter().enumerate().skip(fields.position) {
+            match token {
                 Token::Open => depth += 1,
                 Token::Close if depth == 0 => break,
                 Token::Close => depth -= 1,
