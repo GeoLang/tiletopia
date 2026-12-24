@@ -6,6 +6,7 @@ use crate::hosted_documents::DOCUMENT_DIRECTORY;
 use crate::offline_export::tileset_files;
 use crate::terrain_bundle::asset_bundle_dir;
 use crate::tiling_output::linked_files;
+use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 use crate::upload::slash_separated;
 use crate::{AppState, Asset, AssetStatus, AssetType, imagery};
 
@@ -55,11 +56,41 @@ pub(crate) fn files_below(directory: &Path) -> std::io::Result<Vec<AssetFile>> {
     Ok(files)
 }
 
+pub(crate) struct HostedFiles {
+    pub(crate) files: Vec<AssetFile>,
+    pub(crate) tiling: Option<LiveTiling>,
+}
+
+async fn live_tileset_files(state: &AppState, asset: &Asset) -> Result<HostedFiles, String> {
+    let read_failed =
+        |error: String| format!("reading the files of asset {} failed: {error}", asset.id);
+    let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
+        .await
+        .map_err(|error| read_failed(error.to_string()))?
+        .ok_or_else(|| format!("asset {} has no files to copy", asset.id))?;
+    let directory = tiling.directory.clone();
+    let listed = tokio::task::spawn_blocking(move || tileset_files(&directory))
+        .await
+        .map_err(|error| format!("listing the files stopped: {error}"))?;
+    refuse_replaced_tiling(&state.db, Some(&tiling)).await?;
+    Ok(HostedFiles {
+        files: listed.map_err(|error| read_failed(error.to_string()))?,
+        tiling: Some(tiling),
+    })
+}
+
 pub(crate) async fn hosted_files(
     state: &AppState,
     asset: &Asset,
     staging: &Path,
-) -> Result<Vec<AssetFile>, String> {
+) -> Result<HostedFiles, String> {
+    let has_tileset = matches!(
+        asset.asset_type,
+        AssetType::PointCloud | AssetType::Model | AssetType::Vector | AssetType::Voxels
+    );
+    if has_tileset {
+        return live_tileset_files(state, asset).await;
+    }
     if asset.asset_type == AssetType::Imagery {
         imagery::write_tms_tiles(state, asset, staging).await?;
     } else {
@@ -72,10 +103,7 @@ pub(crate) async fn hosted_files(
                 || match asset_type {
                     AssetType::Terrain => files_below(&bundle_dir),
                     AssetType::Czml => files_below(&asset_dir.join("input")),
-                    AssetType::Kml | AssetType::Geojson => {
-                        files_below(&asset_dir.join(DOCUMENT_DIRECTORY))
-                    }
-                    _ => tileset_files(&asset_dir),
+                    _ => files_below(&asset_dir.join(DOCUMENT_DIRECTORY)),
                 },
                 &links,
             )
@@ -89,7 +117,10 @@ pub(crate) async fn hosted_files(
     if files.is_empty() {
         return Err(format!("asset {} has no files to copy", asset.id));
     }
-    Ok(files)
+    Ok(HostedFiles {
+        files,
+        tiling: None,
+    })
 }
 
 const ZIP_COPY_BYTES: usize = 1024 * 1024;

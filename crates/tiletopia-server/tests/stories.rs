@@ -186,8 +186,7 @@ async fn seed_tileset(state: &Arc<AppState>, owner: &str) -> Uuid {
         })
         .await
         .unwrap();
-    let directory = state.data_dir.join(id.to_string());
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = common::seed_live_tiling(state, id).await;
     std::fs::write(
         directory.join("tileset.json"),
         r#"{"asset":{"version":"1.1"},"geometricError":1,"root":{"content":{"uri":"tiles/root.glb"}}}"#,

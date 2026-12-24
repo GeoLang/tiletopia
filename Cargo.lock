@@ -7392,7 +7392,6 @@ dependencies = [
  "tiletopia-core",
  "tiletopia-ingest",
  "tiletopia-server",
- "tiletopia-store",
  "tiletopia-terrain",
  "tokio",
  "tracing",
@@ -7547,7 +7546,6 @@ dependencies = [
  "tiletopia-capture",
  "tiletopia-core",
  "tiletopia-ingest",
- "tiletopia-store",
  "tiletopia-terrain",
  "tokio",
  "tokio-tungstenite",
@@ -7560,20 +7558,6 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zip",
-]
-
-[[package]]
-name = "tiletopia-store"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]

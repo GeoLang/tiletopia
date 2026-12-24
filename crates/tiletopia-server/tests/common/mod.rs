@@ -36,6 +36,34 @@ pub fn token(subject: &str, role: &str) -> String {
     .unwrap()
 }
 
+pub async fn live_tileset_dir(state: &AppState, asset_id: uuid::Uuid) -> std::path::PathBuf {
+    tiletopia_server::tilings::live_tiling(&state.db, &state.data_dir, asset_id)
+        .await
+        .unwrap()
+        .expect("the asset has a live tiling")
+        .directory
+}
+
+pub async fn seed_live_tiling(state: &AppState, asset_id: uuid::Uuid) -> std::path::PathBuf {
+    let tiling_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO tilings (id, asset_id, bytes, is_settled) VALUES (?, ?, 0, 1)")
+        .bind(&tiling_id)
+        .bind(asset_id.to_string())
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+    let named = sqlx::query("UPDATE assets SET tiling_id = ? WHERE id = ?")
+        .bind(&tiling_id)
+        .bind(asset_id.to_string())
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(named.rows_affected(), 1);
+    let directory = live_tileset_dir(state, asset_id).await;
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
 pub type ReceivedJobEvents = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
 pub async fn subscribe_to_job_events(state: &Arc<AppState>) -> ReceivedJobEvents {
@@ -374,9 +402,6 @@ async fn build_state_with_account_limits(
     .await
     .unwrap();
 
-    let store: Arc<dyn tiletopia_store::TileStore> =
-        Arc::new(tiletopia_store::LocalStore::new(dir.clone()));
-
     // per-test, so a case that builds an archive cannot see another's, and so
     // TILETOPIA_TILESET_DIR is left out of it
     #[cfg(feature = "martin")]
@@ -397,7 +422,6 @@ async fn build_state_with_account_limits(
     let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
         Arc::clone(&db),
         dir.clone(),
-        Arc::clone(&store),
         external_tiler_jar,
         node_odm,
         Arc::clone(&webhooks),
@@ -422,7 +446,6 @@ async fn build_state_with_account_limits(
 
     Arc::new(AppState {
         db,
-        store,
         data_dir: dir,
         // empty turns the SRTM download fallback off: a case reads the staged
         // fixture or gets an explicit gap, never the network

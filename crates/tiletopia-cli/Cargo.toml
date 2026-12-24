@@ -19,7 +19,6 @@ tiletopia-server = { path = "../tiletopia-server" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
 tiletopia-capture = { path = "../tiletopia-capture" }
 tiletopia-terrain = { path = "../tiletopia-terrain" }
-tiletopia-store = { path = "../tiletopia-store" }
 axum = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }

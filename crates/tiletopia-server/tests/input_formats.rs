@@ -94,11 +94,13 @@ async fn settled_job(state: &Arc<AppState>, asset: &Value) -> JobRecord {
     }
 }
 
-fn tile_document(state: &AppState, asset: &Value) -> Value {
-    let tile = state
-        .data_dir
-        .join(asset["id"].as_str().unwrap())
-        .join("tiles/0.glb");
+async fn tileset_dir(state: &AppState, asset: &Value) -> std::path::PathBuf {
+    let asset_id = asset["id"].as_str().unwrap().parse().unwrap();
+    common::live_tileset_dir(state, asset_id).await
+}
+
+async fn tile_document(state: &AppState, asset: &Value) -> Value {
+    let tile = tileset_dir(state, asset).await.join("tiles/0.glb");
     let glb = std::fs::read(tile).unwrap();
     let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     serde_json::from_slice(&glb[20..20 + length]).unwrap()
@@ -151,15 +153,12 @@ async fn a_zipped_shapefile_tiles_every_point_at_its_projected_place() {
     let job = settled_job(&state, &asset).await;
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
 
-    assert_eq!(property_table_counts(&tile_document(&state, &asset)), [3]);
+    assert_eq!(
+        property_table_counts(&tile_document(&state, &asset).await),
+        [3]
+    );
     let tileset: Value = serde_json::from_slice(
-        &std::fs::read(
-            state
-                .data_dir
-                .join(asset["id"].as_str().unwrap())
-                .join("tileset.json"),
-        )
-        .unwrap(),
+        &std::fs::read(tileset_dir(&state, &asset).await.join("tileset.json")).unwrap(),
     )
     .unwrap();
     // easting 500000 of zone 32 is 9 degrees east
@@ -178,7 +177,7 @@ async fn a_zipped_geodatabase_tiles_each_feature_class_as_a_layer() {
     let job = settled_job(&state, &asset).await;
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
 
-    let document = tile_document(&state, &asset);
+    let document = tile_document(&state, &asset).await;
     let names: Vec<&str> = document["nodes"]
         .as_array()
         .unwrap()
@@ -229,10 +228,7 @@ async fn a_mesh_stands_at_the_height_sent_with_its_place() {
     assert_eq!(status, StatusCode::CREATED, "{asset}");
     let job = settled_job(&state, &asset).await;
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
-    let tileset = state
-        .data_dir
-        .join(asset["id"].as_str().unwrap())
-        .join("tileset.json");
+    let tileset = tileset_dir(&state, &asset).await.join("tileset.json");
     let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
     let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
     let expected =
@@ -250,7 +246,10 @@ async fn geojson_is_tiled_unless_asset_type_asks_to_host_it() {
     assert_eq!(tiled["asset_type"], "vector");
     let job = settled_job(&state, &tiled).await;
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
-    assert_eq!(property_table_counts(&tile_document(&state, &tiled)), [2]);
+    assert_eq!(
+        property_table_counts(&tile_document(&state, &tiled).await),
+        [2]
+    );
 
     let hosting = [("asset_type", "geojson")];
     let (_, hosted) = upload(&state, "stops.geojson", TWO_POINTS.as_bytes(), &hosting).await;

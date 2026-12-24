@@ -20,7 +20,7 @@ use crate::ion_compat::{IonError, resolve_asset};
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{
     AppState, Asset, AssetStatus, AssetType, bcf, change_reports, element_store, may_modify_asset,
-    may_view_asset, scratch_files, users,
+    may_view_asset, scratch_files, tilings, users,
 };
 
 const MOST_VERSIONS_KEPT: usize = 5;
@@ -273,6 +273,7 @@ pub async fn delete_asset(
 ) -> Result<(), sqlx::Error> {
     crate::archives::delete_archives_of_asset(db, data_dir, asset_id).await?;
     let deleted = db.delete_asset(asset_id).await?;
+    tilings::sweep(db, data_dir).await;
     for report_id in deleted.change_report_ids {
         if let Err(reason) = change_reports::remove_report_file(data_dir, report_id).await {
             tracing::error!("{reason}");
@@ -343,7 +344,10 @@ pub async fn apply_retention(
                 let bytes = tokio::task::spawn_blocking(move || directory_bytes(&asset_dir))
                     .await
                     .map_err(|error| format!("version retention failed: {error}"))?
-                    .map_err(|error| format!("version retention failed: {error}"))?;
+                    .map_err(|error| format!("version retention failed: {error}"))?
+                    + tilings::live_tiling_bytes(db, member.id)
+                        .await
+                        .map_err(describe)?;
                 let fits = kept_versions == 0
                     || (kept_versions < MOST_VERSIONS_KEPT
                         && kept_bytes + bytes <= MOST_BYTES_KEPT_PER_MODEL);

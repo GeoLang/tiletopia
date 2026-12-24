@@ -239,7 +239,8 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 - `progress` runs from 0 to 1 by points read, triangles, splats, terrain tiles or files done, and is written twice a second. A vector job that goes to mago takes it from the files and tiles mago logs. A photo set reaches 0.9 while NodeODM works
 - `POST /api/v1/jobs/{id}/cancel` cancels a job. It takes the asset's owner or an admin. A queued job answers 200 and is `cancelled`. A running one answers 202 and is `cancelled` once its tiler has stopped and its files are gone. A job that has ended answers 409. Deleting the asset cancels its jobs
 - A tiler stops at its next progress report. Reading one DEM, raster or mesh file is not interrupted
-- A job writes to a directory of its own and replaces the asset's tiles when it is done, so tiles of an earlier job are served until then, and a cancelled or failed re-tile leaves them. An asset whose first job is cancelled reads `ERROR` on the Ion routes
+- A 3D Tiles job writes to `<data-dir>/{asset_id}/tiling-in-progress`. When it is done, that directory becomes `<data-dir>/tilings/{asset_id}/{job_id}/`, and the asset's `tiling_id` is set to the job. Tiles of the job before are served until then, and a cancelled or failed re-tile leaves them. The replaced directory is removed after the job. A directory that could not be removed is tried again after the next job, asset delete or start of the server
+- An asset whose first job is cancelled reads `ERROR` on the Ion routes
 - A job that was running when the server stopped is queued again at startup and runs alone. After its third stop, or with its input gone, it fails. A photo set starts over on NodeODM, and its task from before the stop stays on the node
 
 Several main files in one Ion upload:
@@ -278,7 +279,7 @@ Storage is the local filesystem.
 
 - `POST /api/v1/exports` takes an `asset_id` and a `format`, answers 202 with a queued job, and encodes in the background. One export runs at a time, and the rest read `Queued`. Editor or admin. `GET /api/v1/exports/{id}` polls it, and `GET /api/v1/exports/download/{id}` returns the file while the job reads `Ready`. Another caller's job id answers 404
 - `GET /api/v1/exports/formats` lists the formats: `3dtiles_zip`, `las`, `laz`, `terrain_bundle`, `obj`, `offline_viewer`. Any other `format` answers 400 with this list. A field other than `asset_id` and `format` answers 422
-- `3dtiles_zip` is the asset's `tileset.json` and the tiles it references. An asset with no tileset, such as terrain or imagery, fails the job
+- `3dtiles_zip` is the asset's `tileset.json` and the tiles it references. An asset with no tileset, such as terrain or imagery, fails the job. So does an asset that is tiled again during the export, for `offline_viewer` too
 - `terrain_bundle` is the quantized-mesh bundle tiled from the asset's DEM, in EPSG:4326. An asset with no DEM, or whose DEM could not be tiled, fails the job
 - `las`, `laz` and `obj` are written from an uploaded point cloud, in EPSG:4326 longitude and latitude with heights in metres. The source CRS is the one the tiling job used, the file's or the upload's `crs`. A point cloud with neither keeps its own coordinates, and its `las` or `laz` has no CRS record. `las` and `laz` are LAS 1.2 with RGB when the upload has any. Any other asset, or a point cloud with no points, fails the job
 - `las`, `laz` and `obj` take at most 11,184,810 points, 32 bytes each in a third of the 1 GiB task. A larger cloud answers 422 with its count, and no job is created
@@ -393,7 +394,7 @@ Every route takes a login, or an [access token](#access-tokens) with `archives:r
 Deleting an asset deletes its archives and export records. Deleting an account deletes its archives, rows and files, because each is a copy that its assets' next owner can make again. An account that leaves an organization loses the archives that have one of the organization's assets in them. In both cases its unfinished exports end in `ERROR`. Files already in the bucket stay.
 
 - `type: FULL` with `format: ZIP` is the asset as it is served: the tileset, the quantized-mesh bundle, the CZML, KML or GeoJSON document with the files beside it, or imagery as TMS PNG tiles with a `tilemapresource.xml`. The upload is left out. A voxel asset is its tileset with subtrees and voxel tiles. Imagery is rendered for the copy and is refused past 1,000,000 tiles
-- Files are hard-linked before they are copied, and publishing a new tiling waits for that, so an archive or export has one tiling however long the copy takes. Imagery whose manifest changed during the copy ends in `ERROR`, and so does a data directory on a file system without hard links
+- An archive or export of a 3D Tiles or imagery asset ends in `ERROR` when the asset is tiled again before the copy is done, and `error` says to send the request again. The same goes for a clip or a clipping polygon of a model. Terrain bundles and hosted documents are hard-linked before they are copied, so they fail on a file system without hard links
 - `type: CLIP_LATITUDE_LONGITUDE_RECTANGLE` with `clipRegion` in radians takes `format` `TILESET`, a zip of a 3D Tiles 1.1 tileset, or `GLTF`, one GLB. It clips one mesh or point cloud asset, or a `TERRAIN` and `IMAGERY` pair, where the id of [global terrain](#global-terrain) counts as terrain. A clip covers 200 square kilometres at most, as on Ion
 - `type: CLIP_POLYGON` with `clipPolygon`, a GeoJSON `Polygon` in degrees with holes allowed, is an addition of this server
 - A clip is cut from the uploaded source at full detail. Triangles are cut on the boundary, with their normals and texture coordinates, and points are kept or dropped. An IFC clip has the elements' GlobalIds and no class or storey. A clip of a DXF or DWG drawing has no layer, handle or block properties in a GLB, and has them in a tileset. A Gaussian splat asset, PLY or SPZ, takes `TILESET` only, and its splats are filtered on disk. A photo set, a voxel, KML, GeoJSON or GeoPackage asset and the global buildings answer 400 `ASSET_NOT_CLIPPABLE`. Several merged models, point clouds or DEMs of one asset are clipped as one
@@ -1007,7 +1008,6 @@ tiletopia/
 │   ├── tiletopia-ingest/     # Point cloud, DEM and mesh readers
 │   ├── tiletopia-capture/    # Out-of-core photogrammetry mesh tiler
 │   ├── tiletopia-terrain/    # Quantized mesh terrain generation
-│   ├── tiletopia-store/      # Local filesystem storage
 │   └── tiletopia-cli/        # tiletopia binary: tile, serve, info, validate, set-role, build-coarse-dem, edge
 ├── gui/                      # Web dashboard (Vite + CesiumJS)
 └── docs/                     # GitHub Pages site

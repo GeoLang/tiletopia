@@ -455,14 +455,11 @@ mod tests {
         let token = bootstrap_admin(&state, "brotli-reader@example.com").await;
         let asset_id = seed_asset(&state, tiletopia_server::AssetType::Model).await;
         let tile: Vec<u8> = b"glTF".iter().copied().cycle().take(4096).collect();
-        state
-            .store
-            .put(
-                &format!("{asset_id}/tiles/root.glb"),
-                axum::body::Bytes::from(tile.clone()),
-            )
+        let tiles = crate::common::seed_live_tiling(&state, asset_id)
             .await
-            .unwrap();
+            .join("tiles");
+        std::fs::create_dir_all(&tiles).unwrap();
+        std::fs::write(tiles.join("root.glb"), &tile).unwrap();
 
         let fetch = |accept_encoding: Option<&'static str>| {
             let mut request = Request::builder()
@@ -6233,8 +6230,10 @@ f 1 2 4\nf 1 3 2\n";
     #[tokio::test]
     async fn export_download_after_expiry_is_gone() {
         let state = test_state().await;
-        let (token, uid) = bootstrap_editor_with_id(&state, "export-expired@example.com").await;
-        seed_tiled_asset(&state.data_dir, EXPORT_ASSET);
+        let token = bootstrap_export_owner(&state, "export-expired@example.com").await;
+        let asset = state.db.get_asset(EXPORT_ASSET.parse().unwrap()).await;
+        let uid = asset.unwrap().unwrap().owner_id.unwrap();
+        seed_tiled_asset(&state, EXPORT_ASSET).await;
 
         let job = state
             .export_engine
@@ -6247,7 +6246,7 @@ f 1 2 4\nf 1 3 2\n";
             .await;
         state
             .export_engine
-            .execute_export(job.id, &state.data_dir)
+            .execute_export(job.id, &state.db, &state.data_dir)
             .await
             .unwrap();
         state
@@ -6277,16 +6276,17 @@ f 1 2 4\nf 1 3 2\n";
 
     /// Stage the tiles a finished tiling job leaves, beside the upload they were
     /// built from.
-    fn seed_tiled_asset(data_dir: &std::path::Path, asset_id: &str) {
-        let asset_dir = data_dir.join(asset_id);
-        std::fs::create_dir_all(asset_dir.join("tiles")).unwrap();
+    async fn seed_tiled_asset(state: &AppState, asset_id: &str) {
+        let asset_dir = state.data_dir.join(asset_id);
+        let tileset_dir = crate::common::seed_live_tiling(state, asset_id.parse().unwrap()).await;
+        std::fs::create_dir_all(tileset_dir.join("tiles")).unwrap();
         std::fs::create_dir_all(asset_dir.join("input")).unwrap();
         std::fs::write(
-            asset_dir.join("tileset.json"),
+            tileset_dir.join("tileset.json"),
             r#"{"asset":{"version":"1.1"}}"#,
         )
         .unwrap();
-        std::fs::write(asset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
+        std::fs::write(tileset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
         std::fs::write(asset_dir.join("input/cloud.las"), b"the original upload").unwrap();
     }
 
@@ -6338,7 +6338,7 @@ f 1 2 4\nf 1 3 2\n";
     async fn an_export_waits_for_the_one_before_it() {
         let state = test_state().await;
         let token = bootstrap_export_owner(&state, "queued-export-editor@example.com").await;
-        seed_tiled_asset(&state.data_dir, EXPORT_ASSET);
+        seed_tiled_asset(&state, EXPORT_ASSET).await;
         let running_export = state.export_engine.export_slots.acquire().await.unwrap();
 
         let (status, job) = post_export(&state, Some(&token), tileset_export_body()).await;
@@ -6359,7 +6359,7 @@ f 1 2 4\nf 1 3 2\n";
     async fn offline_viewer_export_bundles_the_page_and_the_tiles() {
         let state = test_state().await;
         let token = bootstrap_export_owner(&state, "offline-editor@example.com").await;
-        seed_tiled_asset(&state.data_dir, EXPORT_ASSET);
+        seed_tiled_asset(&state, EXPORT_ASSET).await;
 
         let (status, job) = post_export(
             &state,

@@ -513,10 +513,10 @@ impl TileAssets {
 
 async fn seed_tile_assets(state: &Arc<AppState>) -> TileAssets {
     let (tiled, _) = seed_asset(state, Some(OWNER), AssetType::Model).await;
-    let asset_dir = state.data_dir.join(tiled.to_string());
-    write_file(asset_dir.join("tileset.json"), TILESET.as_bytes());
+    let tileset_dir = common::seed_live_tiling(state, tiled).await;
+    write_file(tileset_dir.join("tileset.json"), TILESET.as_bytes());
     write_file(
-        asset_dir.join("ifc-pieces/0/tileset.json"),
+        tileset_dir.join("ifc-pieces/0/tileset.json"),
         CHILD_TILESET.as_bytes(),
     );
     for path in [
@@ -526,7 +526,7 @@ async fn seed_tile_assets(state: &Arc<AppState>) -> TileAssets {
         "ifc-pieces/1/mesh-batches/0/tiles/0.glb",
         "mesh-batches/2/tiles/01.glb",
     ] {
-        write_file(asset_dir.join(path), b"tile bytes");
+        write_file(tileset_dir.join(path), b"tile bytes");
     }
     let imagery = upload(state, "ortho.tif", GDAL_COG).await;
     let czml = upload(state, "scene.czml", CZML_DOCUMENT).await;
@@ -697,7 +697,7 @@ async fn an_api_key_reads_the_tiles_of_the_assets_it_covers() {
     let (covered, covered_ion_id) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
     let (uncovered, _) = seed_asset(&state, Some(OWNER), AssetType::Model).await;
     for id in [covered, uncovered] {
-        let dir = state.data_dir.join(id.to_string());
+        let dir = common::seed_live_tiling(&state, id).await;
         write_file(dir.join("tileset.json"), TILESET.as_bytes());
     }
     let api_key = assets_key(&state, stored_admin(&state).await, Some(&[covered_ion_id])).await;

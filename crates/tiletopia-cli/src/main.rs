@@ -380,9 +380,6 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
 
-            let store: Arc<dyn tiletopia_store::TileStore> =
-                Arc::new(tiletopia_store::LocalStore::new(data_dir.clone()));
-
             let external_tiler_jar = std::env::var("TILETOPIA_MAGO_JAR")
                 .ok()
                 .map(std::path::PathBuf::from);
@@ -410,7 +407,6 @@ async fn main() -> anyhow::Result<()> {
             let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
                 Arc::clone(&db),
                 data_dir.clone(),
-                Arc::clone(&store),
                 external_tiler_jar,
                 node_odm,
                 Arc::clone(&webhooks),
@@ -532,7 +528,6 @@ async fn main() -> anyhow::Result<()> {
 
             let state = Arc::new(tiletopia_server::AppState {
                 db,
-                store,
                 data_dir,
                 srtm_base_url: tiletopia_terrain::dem_cache::srtm_base_url_from_env(),
                 ion_base_url,

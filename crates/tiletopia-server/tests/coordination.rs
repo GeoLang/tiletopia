@@ -875,7 +875,8 @@ async fn a_re_upload_is_a_new_version_and_a_comparison_reports_what_changed() {
     );
 
     let first_dir = state.data_dir.join(first.id.to_string());
-    assert!(first_dir.join("tileset.json").is_file());
+    let first_tileset = common::live_tileset_dir(&state, first.id).await;
+    assert!(first_tileset.join("tileset.json").is_file());
     assert!(store_path(&first_dir).is_file());
     let old_tileset = get_as(
         &state,
@@ -1203,7 +1204,8 @@ async fn model_row(state: &Arc<AppState>, status: AssetStatus) -> Uuid {
         .unwrap();
     let asset_dir = state.data_dir.join(id.to_string());
     std::fs::create_dir_all(&asset_dir).unwrap();
-    std::fs::write(asset_dir.join("tileset.json"), b"{}").unwrap();
+    let tileset_dir = common::seed_live_tiling(state, id).await;
+    std::fs::write(tileset_dir.join("tileset.json"), b"{}").unwrap();
     id
 }
 
@@ -1231,13 +1233,14 @@ async fn retention_keeps_the_newest_five_ready_versions_and_any_unfinished_one()
     for removed in &ready[..2] {
         assert!(state.db.get_asset(*removed).await.unwrap().is_none());
         assert!(!state.data_dir.join(removed.to_string()).exists());
+        let tilings = state.data_dir.join("tilings").join(removed.to_string());
+        assert!(!tilings.exists());
     }
     for kept in ready[2..].iter().chain([&still_uploading]) {
         assert!(state.db.get_asset(*kept).await.unwrap().is_some());
         assert!(
-            state
-                .data_dir
-                .join(kept.to_string())
+            common::live_tileset_dir(&state, *kept)
+                .await
                 .join("tileset.json")
                 .is_file()
         );

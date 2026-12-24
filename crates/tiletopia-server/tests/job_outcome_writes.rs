@@ -98,8 +98,8 @@ async fn a_refused_done_write_leaves_the_job_failed_and_naming_the_write() {
     // the tiles were written before the job row write failed
     let asset = stored_asset(&state, job.asset_id).await;
     assert!(matches!(asset.status, AssetStatus::Ready), "{asset:?}");
-    let asset_dir = state.data_dir.join(job.asset_id.to_string());
-    assert!(asset_dir.join("tileset.json").exists());
+    let tileset_dir = common::live_tileset_dir(&state, job.asset_id).await;
+    assert!(tileset_dir.join("tileset.json").exists());
 }
 
 #[tokio::test]
@@ -130,8 +130,7 @@ async fn a_refused_tiling_write_fails_the_job_before_a_tiler_runs() {
     assert!(error.contains(INJECTED_FAILURE), "{error}");
     let asset = stored_asset(&state, job.asset_id).await;
     assert!(matches!(asset.status, AssetStatus::Error), "{asset:?}");
-    let asset_dir = state.data_dir.join(job.asset_id.to_string());
-    assert!(!asset_dir.join("tileset.json").exists());
+    assert!(!state.data_dir.join("tilings").exists());
 }
 
 fn element_edit_previews(state: &Arc<AppState>, asset_id: Uuid) -> std::path::PathBuf {

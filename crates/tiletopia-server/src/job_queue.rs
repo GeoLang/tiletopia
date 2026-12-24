@@ -23,11 +23,11 @@ use crate::photogrammetry::{
 use crate::reality_capture;
 use crate::source_options::SourceOptions;
 use crate::terrain_mosaic::DemMeaning;
-use crate::tiling_output::{self, JobProgress, has_finished_tiles, tiling_dir};
+use crate::tiling_output::{self, JobProgress, TILESET_FILE, has_finished_layer, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
-use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic};
+use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic, tilings};
 use tiletopia_capture::{CaptureError, UpAxis};
 use tiletopia_core::crs::CrsDef;
 use tiletopia_core::glb_writer::MeshCompression;
@@ -39,7 +39,6 @@ use tiletopia_ingest::splat_reader;
 use tiletopia_ingest::{UploadCrs, crs_detect::DetectedCrs, crs_detect::parse_crs_definition};
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
-use tiletopia_store::TileStore;
 
 /// What a native mesh job says when nothing tells it where the model sits.
 const NO_PLACEMENT_ERROR: &str = "the native mesh tiler has no coordinates for this model: \
@@ -65,8 +64,6 @@ pub(crate) struct TiledAsset {
 pub struct JobQueue {
     db: Arc<Database>,
     data_dir: PathBuf,
-    #[allow(dead_code)]
-    store: Arc<dyn TileStore>,
     external_tiler_jar: Option<PathBuf>,
     node_odm: Option<NodeOdm>,
     schedule: Arc<JobSchedule>,
@@ -166,7 +163,6 @@ impl JobQueue {
     pub fn new(
         db: Arc<Database>,
         data_dir: PathBuf,
-        store: Arc<dyn TileStore>,
         external_tiler_jar: Option<PathBuf>,
         node_odm: Option<NodeOdm>,
         webhooks: Arc<WebhookQueue>,
@@ -178,7 +174,6 @@ impl JobQueue {
         Self {
             db,
             data_dir,
-            store,
             external_tiler_jar,
             node_odm,
             schedule: JobSchedule::new(tiling_memory_bytes),
@@ -326,6 +321,8 @@ impl JobQueue {
             requeued: 0,
             failed: 0,
         };
+        tilings::settle_all(&self.db).await?;
+        tilings::sweep(&self.db, &self.data_dir).await;
         for QueuedJob { job, starts, .. } in self.db.running_jobs().await? {
             let asset_dir = self.data_dir.join(job.asset_id.to_string());
             if let Err(error) = tiling_output::remove_unfinished_tiles(&asset_dir) {
@@ -494,8 +491,66 @@ impl JobQueue {
             let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
             self.write_progress_during(job.id, &progress, work).await
         };
-        let outcome = settled_tiles(asset_dir, outcome, place.cancellation.is_cancelled()).await;
+        let job_id = job.id;
+        let outcome = self
+            .settled_tiles(&job, asset_dir, outcome, place.cancellation.is_cancelled())
+            .await;
         self.record_outcome(job, status_follows_job, outcome).await;
+        if let Err(error) = tilings::settle(&self.db, job_id).await {
+            tracing::error!("Job {job_id}: settling its tiling failed: {error}");
+        }
+        tilings::sweep(&self.db, &self.data_dir).await;
+    }
+
+    async fn settled_tiles(
+        &self,
+        job: &JobRecord,
+        asset_dir: PathBuf,
+        outcome: Result<TiledAsset, AssetFailure>,
+        is_cancelled: bool,
+    ) -> Result<TiledAsset, AssetFailure> {
+        let published = match outcome {
+            Ok(tiled) => self
+                .publish(job, &asset_dir)
+                .await
+                .map(|()| tiled)
+                .map_err(AssetFailure::Server),
+            Err(failure) => Err(failure),
+        };
+        let Err(failure) = published else {
+            return published;
+        };
+        tokio::task::spawn_blocking(move || {
+            tiling_output::remove_unfinished_tiles(&asset_dir)?;
+            if is_cancelled {
+                return Err(AssetFailure::Cancelled);
+            }
+            element_store::remove_store(&asset_dir)?;
+            Err(failure)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn publish(&self, job: &JobRecord, asset_dir: &Path) -> Result<(), String> {
+        let staged = tiling_dir(asset_dir);
+        let built = staged.clone();
+        tokio::task::spawn_blocking(move || element_store::finish_build(&built, true))
+            .await
+            .map_err(|error| error.to_string())??;
+        if staged.join(TILESET_FILE).exists() {
+            return tilings::put_in_place(&self.db, &self.data_dir, staged, job.asset_id, job.id)
+                .await;
+        }
+        let asset_dir = asset_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || tiling_output::publish_layer(&asset_dir))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    async fn has_finished_tiles(&self, asset_id: Uuid) -> Result<bool, sqlx::Error> {
+        let tiling = tilings::live_tiling(&self.db, &self.data_dir, asset_id).await?;
+        Ok(tiling.is_some() || has_finished_layer(&self.data_dir, asset_id))
     }
 
     async fn tile_asset(
@@ -576,11 +631,17 @@ impl JobQueue {
             return;
         };
 
-        let outcome = match outcome {
-            Err(AssetFailure::Cancelled)
-                if status_follows_job && has_finished_tiles(&self.data_dir, asset_id) =>
-            {
-                let mut asset = asset.clone();
+        if status_follows_job && matches!(outcome, Err(AssetFailure::Cancelled)) {
+            let keeps_tiles = match self.has_finished_tiles(asset_id).await {
+                Ok(keeps_tiles) => keeps_tiles,
+                Err(error) => {
+                    let reason = format!("reading the tiling of asset {asset_id} failed: {error}");
+                    self.finish(job, Err(AssetFailure::Server(reason))).await;
+                    return;
+                }
+            };
+            if keeps_tiles {
+                let mut asset = asset;
                 asset.status = crate::AssetStatus::Ready;
                 if let Err(error) = self.db.update_asset(&asset).await {
                     tracing::error!("Asset {asset_id}: status write failed: {error}");
@@ -588,14 +649,13 @@ impl JobQueue {
                 self.finish(job, Err(AssetFailure::Cancelled)).await;
                 return;
             }
-            outcome => outcome,
-        };
+        }
 
         // the asset write goes first: a client polling the job
         // stops at Done and reads the asset straight after, so
         // an asset still saying Tiling there never corrects
         let outcome = if status_follows_job {
-            self.write_asset_outcome(asset, outcome).await
+            self.write_asset_outcome(asset, job.id, outcome).await
         } else {
             outcome
         };
@@ -636,16 +696,21 @@ impl JobQueue {
     async fn write_asset_outcome(
         &self,
         mut asset: crate::Asset,
+        job_id: Uuid,
         outcome: Result<TiledAsset, AssetFailure>,
     ) -> Result<TiledAsset, AssetFailure> {
-        match &outcome {
+        let written = match &outcome {
             Ok(tiled) => {
-                asset.status = crate::AssetStatus::Ready;
-                asset.tile_count = tiled.tiles_written;
+                self.db
+                    .record_tiled_asset(asset.id, job_id, tiled.tiles_written)
+                    .await
             }
-            Err(failure) => asset.status = failure.asset_status(),
-        }
-        let Err(write_error) = self.db.update_asset(&asset).await else {
+            Err(failure) => {
+                asset.status = failure.asset_status();
+                self.db.update_asset(&asset).await
+            }
+        };
+        let Err(write_error) = written else {
             return outcome;
         };
         tracing::error!("Asset {}: status write failed: {write_error}", asset.id);
@@ -762,30 +827,6 @@ impl JobQueue {
     pub async fn get_status(&self, job_id: Uuid) -> Result<Option<JobRecord>, sqlx::Error> {
         self.db.get_job(job_id).await
     }
-}
-
-async fn settled_tiles(
-    asset_dir: PathBuf,
-    outcome: Result<TiledAsset, AssetFailure>,
-    is_cancelled: bool,
-) -> Result<TiledAsset, AssetFailure> {
-    let settling = tokio::task::spawn_blocking(move || {
-        let published = outcome.and_then(|tiled| {
-            element_store::finish_build(&tiling_dir(&asset_dir), true)?;
-            tiling_output::publish_tiles(&asset_dir)?;
-            Ok(tiled)
-        });
-        let Err(failure) = published else {
-            return published;
-        };
-        tiling_output::remove_unfinished_tiles(&asset_dir)?;
-        if is_cancelled {
-            return Err(AssetFailure::Cancelled);
-        }
-        element_store::remove_store(&asset_dir)?;
-        Err(failure)
-    });
-    settling.await.map_err(|error| error.to_string())?
 }
 
 const LEAST_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
@@ -2165,7 +2206,6 @@ pub(crate) mod tests {
         let queue = Arc::new(JobQueue::new(
             Arc::clone(&db),
             dir.path().to_path_buf(),
-            Arc::new(tiletopia_store::LocalStore::new(dir.path().to_path_buf())),
             None,
             None,
             Arc::new(WebhookQueue::new(

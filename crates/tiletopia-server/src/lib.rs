@@ -110,6 +110,7 @@ mod tile_cache;
 #[cfg(feature = "martin")]
 pub mod tilesets;
 mod tiling_output;
+pub mod tilings;
 pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
@@ -140,7 +141,6 @@ use uuid::Uuid;
 /// Server application state.
 pub struct AppState {
     pub db: Arc<db::Database>,
-    pub store: Arc<dyn tiletopia_store::TileStore>,
     pub data_dir: std::path::PathBuf,
     /// Where the terrain routes fetch SRTM tiles from, see
     /// [`tiletopia_terrain::dem_cache::srtm_base_url_from_env`].
@@ -705,15 +705,40 @@ async fn asset_file(
     id: Uuid,
     path: &str,
 ) -> Result<Vec<u8>, StatusCode> {
-    if path.contains("..") {
+    if path.contains("..") || path.contains('\0') {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let data = state
-        .store
-        .get(&format!("{id}/{path}"))
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?
-        .to_vec();
+    let mut missing_from = None;
+    let data = loop {
+        let tiling = tilings::live_tiling(&state.db, &state.data_dir, id)
+            .await
+            .map_err(|error| {
+                tracing::error!("reading the tiling of asset {id} failed: {error}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if missing_from == Some(tiling.id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        match tokio::fs::read(tiling.directory.join(path)).await {
+            Ok(data) => break data,
+            // a new tiling can replace this one and remove its folder before the read
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::IsADirectory
+                        | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_from = Some(tiling.id);
+            }
+            Err(error) => {
+                tracing::error!("reading {path} of asset {id} failed: {error}");
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    };
     if !path.ends_with(".json") {
         return Ok(data);
     }

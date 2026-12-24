@@ -237,7 +237,8 @@ impl Database {
                 owner_id TEXT,
                 public INTEGER NOT NULL CHECK (public IN (0, 1)),
                 tile_key TEXT NOT NULL CHECK (length(tile_key) = 32),
-                org_id TEXT
+                org_id TEXT,
+                tiling_id TEXT
             )",
         )
         .execute(&self.pool)
@@ -657,6 +658,7 @@ impl Database {
         self.create_request_limit_tables().await?;
         crate::archives::create_table(self).await?;
         crate::asset_exports::create_table(self).await?;
+        crate::tilings::create_table(self).await?;
 
         Ok(())
     }
@@ -855,6 +857,26 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        Ok(())
+    }
+
+    pub async fn record_tiled_asset(
+        &self,
+        id: Uuid,
+        job_id: Uuid,
+        tiles_written: u64,
+    ) -> Result<(), sqlx::Error> {
+        // terrain and imagery jobs have no tilings row
+        sqlx::query(
+            "UPDATE assets SET status = ?, tile_count = ?, \
+             tiling_id = COALESCE((SELECT id FROM tilings WHERE id = ?), tiling_id) WHERE id = ?",
+        )
+        .bind(enum_to_str(&AssetStatus::Ready))
+        .bind(tiles_written as i64)
+        .bind(job_id.to_string())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

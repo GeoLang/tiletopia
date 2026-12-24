@@ -36,8 +36,8 @@ Each item below says whether it is done or still open.
 ### 1.4 Async job queue
 - **Done**: progress for every kind of tiling, cancelling, parallel jobs within `TILETOPIA_MEMORY_LIMIT_MIB`, fair between users, and jobs queued again after a restart
 
-### 1.5 Wire TileStore into server
-- **Done**: `AppState` holds an `Arc<dyn TileStore>`, the tile and tileset routes read through it, and the job queue writes through it
+### 1.5 Tile storage
+- **Done**: each 3D Tiles job has a folder of its own under `<data-dir>/tilings/{asset_id}/{job_id}/`, and the asset names the one that is served
 
 ---
 

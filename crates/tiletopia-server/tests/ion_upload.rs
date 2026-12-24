@@ -94,6 +94,10 @@ fn asset_dir(state: &AppState, created: &Value) -> std::path::PathBuf {
     state.data_dir.join(created_asset_id(created).to_string())
 }
 
+async fn tileset_dir(state: &AppState, created: &Value) -> std::path::PathBuf {
+    common::live_tileset_dir(state, created_asset_id(created)).await
+}
+
 fn s3_request(
     created: &Value,
     secret_access_key: &str,
@@ -606,7 +610,7 @@ async fn a_model_tiles_at_the_position_and_compressions_of_the_create_call() {
     let settled = poll_until_settled(&state, &created).await;
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
 
-    let tileset_dir = asset_dir(&state, &created);
+    let tileset_dir = tileset_dir(&state, &created).await;
     let tileset: Value =
         serde_json::from_slice(&std::fs::read(tileset_dir.join("tileset.json")).unwrap()).unwrap();
     let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
@@ -1399,8 +1403,10 @@ async fn a_folder_of_capture_blocks_is_placed_by_its_metadata_xml() {
     assert!((root_box[11] - 2.5).abs() < 0.02, "{root_box:?}");
     let directory = asset_dir(&state, &created);
     assert!(!directory.join("capture-scratch").exists());
-    let tileset: Value =
-        serde_json::from_slice(&std::fs::read(directory.join("tileset.json")).unwrap()).unwrap();
+    let tileset: Value = serde_json::from_slice(
+        &std::fs::read(tileset_dir(&state, &created).await.join("tileset.json")).unwrap(),
+    )
+    .unwrap();
     let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
     // GDAL's gdaltransform puts 319010, 5813000 of EPSG:28355 at 144.943884 E, 37.812470 S in EPSG:4326
     let longitude = transform[13].atan2(transform[12]).to_degrees();
@@ -1886,20 +1892,14 @@ async fn a_splat_ply_sent_with_a_position_tiles_at_that_position() {
 
     let settled = poll_until_settled(&state, &created).await;
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
-    let tileset_path = asset_dir(&state, &created).join("tileset.json");
-    let read_transform = || {
-        let tileset: Value =
-            serde_json::from_slice(&std::fs::read(&tileset_path).unwrap()).unwrap();
-        tileset["root"]["transform"].clone()
-    };
+    let first_tileset = tileset_dir(&state, &created).await;
     let expected = json!(tiletopia_core::spatial::enu_to_ecef_matrix(
         43.7f64.to_radians(),
         7.4f64.to_radians(),
         0.0,
     ));
-    assert_eq!(read_transform(), expected);
+    assert_eq!(json!(root_transform(&state, &created).await), expected);
 
-    std::fs::remove_file(&tileset_path).unwrap();
     let re_tile = Request::builder()
         .method("POST")
         .uri(format!(
@@ -1912,11 +1912,12 @@ async fn a_splat_ply_sent_with_a_position_tiles_at_that_position() {
     assert_eq!(send(&state, re_tile).await.0, StatusCode::ACCEPTED);
     let job_queue = Arc::clone(&state.job_queue).start().await;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !tileset_path.exists() && Instant::now() < deadline {
+    while tileset_dir(&state, &created).await == first_tileset {
+        assert!(Instant::now() < deadline, "the asset was not tiled again");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     job_queue.abort();
-    assert_eq!(read_transform(), expected);
+    assert_eq!(json!(root_transform(&state, &created).await), expected);
 }
 
 fn splat_spz() -> Vec<u8> {
@@ -1962,7 +1963,12 @@ async fn an_spz_sent_as_a_gaussian_splat_point_cloud_tiles() {
 
     let settled = poll_until_settled(&state, &created).await;
     assert_eq!(settled["status"], "COMPLETE", "{settled}");
-    assert!(asset_dir(&state, &created).join("tiles/root.glb").exists());
+    assert!(
+        tileset_dir(&state, &created)
+            .await
+            .join("tiles/root.glb")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -2092,8 +2098,8 @@ async fn a_point_cloud_with_no_crs_stands_at_its_position() {
     }
 }
 
-fn root_transform(state: &AppState, created: &Value) -> Vec<f64> {
-    let tileset = asset_dir(state, created).join("tileset.json");
+async fn root_transform(state: &AppState, created: &Value) -> Vec<f64> {
+    let tileset = tileset_dir(state, created).await.join("tileset.json");
     let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
     serde_json::from_value(tileset["root"]["transform"].clone()).unwrap()
 }
@@ -2238,7 +2244,7 @@ async fn point_clouds_of_two_utm_zones_tile_into_one_cloud_at_one_place() {
     )
     .await;
 
-    let tile = std::fs::read(asset_dir(&state, &created).join("tiles/root.pnts")).unwrap();
+    let tile = std::fs::read(tileset_dir(&state, &created).await.join("tiles/root.pnts")).unwrap();
     let json_length = u32::from_le_bytes(tile[12..16].try_into().unwrap()) as usize;
     let table: Value = serde_json::from_slice(&tile[28..28 + json_length]).unwrap();
     assert_eq!(table["POINTS_LENGTH"], 2 * SCAN_POINTS);
@@ -2618,7 +2624,7 @@ async fn several_vector_files_of_any_format_are_layers_of_one_asset() {
     let asset = poll_until_settled(&state, &created).await;
     assert_eq!(asset["status"], "COMPLETE", "{asset}");
 
-    let glb = std::fs::read(asset_dir(&state, &created).join("tiles/0.glb")).unwrap();
+    let glb = std::fs::read(tileset_dir(&state, &created).await.join("tiles/0.glb")).unwrap();
     let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let document: Value = serde_json::from_slice(&glb[20..20 + length]).unwrap();
     let mut layers: Vec<&str> = document["nodes"]
@@ -2897,7 +2903,7 @@ async fn models_and_splats_stand_at_the_height_of_their_position() {
             (file, &contents),
         )
         .await;
-        let transform = root_transform(&state, &created);
+        let transform = root_transform(&state, &created).await;
         for (found, expected) in transform[12..15].iter().zip(expected) {
             assert!(
                 (found - expected).abs() < 1e-6,
@@ -3207,8 +3213,9 @@ async fn a_clamped_city_model_stands_on_its_base_terrain() {
         options["geometryCompression"] = json!("NONE");
         let created = placed_upload(&state, options, ("house.gml", gml.as_bytes())).await;
 
-        let transform = root_transform(&state, &created);
-        let tile = std::fs::read(asset_dir(&state, &created).join("tiles/root.glb")).unwrap();
+        let transform = root_transform(&state, &created).await;
+        let tile =
+            std::fs::read(tileset_dir(&state, &created).await.join("tiles/root.glb")).unwrap();
         let heights: Vec<f64> = local_positions(&tile)
             .into_iter()
             .map(|[x, y, z]| {
@@ -3278,7 +3285,7 @@ async fn an_input_crs_places_a_model_by_code_wkt_or_proj_string() {
             ("site.obj", obj.as_bytes()),
         )
         .await;
-        transforms.push(root_transform(&state, &created));
+        transforms.push(root_transform(&state, &created).await);
     }
     let expected = tiletopia_core::crs::Transformer::new(
         tiletopia_core::crs::CrsDef::Epsg(32632),

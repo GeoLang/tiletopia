@@ -184,10 +184,10 @@ if (typeof Cesium === 'undefined') {{
     )
 }
 
-pub(crate) fn tileset_files(asset_dir: &Path) -> std::io::Result<Vec<AssetFile>> {
+pub(crate) fn tileset_files(tileset_dir: &Path) -> std::io::Result<Vec<AssetFile>> {
     let mut files = Vec::new();
     for entry in TILESET_ENTRIES {
-        let path = asset_dir.join(entry);
+        let path = tileset_dir.join(entry);
         if path.is_dir() {
             files.extend(files_below(&path)?.into_iter().map(|file| AssetFile {
                 name: format!("{entry}/{}", file.name),

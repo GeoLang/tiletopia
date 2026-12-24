@@ -35,6 +35,7 @@ use crate::offline_export::tileset_files;
 use crate::photogrammetry::placement::{Georeference, place_in_east_north_up, to_east_north_up};
 use crate::raster_files;
 use crate::terrain_mosaic::{DemMeaning, MergedDems};
+use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 use crate::{AppState, Asset, AssetStatus, AssetType};
 
 const MOST_TERRAIN_SIDE: f64 = 1024.0;
@@ -59,7 +60,7 @@ pub(crate) enum TerrainHeights {
 pub(crate) enum ClipSource {
     Meshes {
         source: Box<MeshSource>,
-        asset_dir: PathBuf,
+        tiling: LiveTiling,
     },
     PointCloud {
         job: Box<JobRecord>,
@@ -72,6 +73,15 @@ pub(crate) enum ClipSource {
         heights: TerrainHeights,
         imagery_asset_id: Uuid,
     },
+}
+
+impl ClipSource {
+    pub(crate) fn tiling(&self) -> Option<LiveTiling> {
+        match self {
+            Self::Meshes { tiling, .. } => Some(tiling.clone()),
+            _ => None,
+        }
+    }
 }
 
 fn not_clippable(message: impl Into<String>) -> IonError {
@@ -116,9 +126,15 @@ pub(crate) async fn clip_source_of_tileset(
                 .map_err(|(_, answer)| {
                     not_clippable(answer["message"].as_str().unwrap_or_default())
                 })?;
+            let tiling = live_tiling(&state.db, &state.data_dir, asset.id)
+                .await
+                .map_err(|error| {
+                    crate::elements::server_failure("the asset's tiling could not be read", error)
+                })?
+                .ok_or_else(|| not_clippable(format!("asset {} has no tiles", asset.id)))?;
             Ok(ClipSource::Meshes {
                 source: Box::new(source),
-                asset_dir: state.data_dir.join(asset.id.to_string()),
+                tiling,
             })
         }
         AssetType::PointCloud => {
@@ -197,8 +213,8 @@ fn nothing_inside() -> AssetFailure {
     AssetFailure::UploadedData("the asset has no geometry inside the clip area".to_string())
 }
 
-pub(crate) fn root_tile_of(asset_dir: &Path) -> Result<tiletopia_core::Tile, AssetFailure> {
-    let path = asset_dir.join("tileset.json");
+pub(crate) fn root_tile_of(tileset_dir: &Path) -> Result<tiletopia_core::Tile, AssetFailure> {
+    let path = tileset_dir.join("tileset.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("reading {} failed: {error}", path.display()))?;
     let tileset: tiletopia_core::Tileset = serde_json::from_str(&text)
@@ -206,20 +222,20 @@ pub(crate) fn root_tile_of(asset_dir: &Path) -> Result<tiletopia_core::Tile, Ass
     Ok(tileset.root)
 }
 
-fn root_transform_of(asset_dir: &Path) -> Result<[f64; 16], AssetFailure> {
-    root_tile_of(asset_dir)?.transform.ok_or_else(|| {
+fn root_transform_of(tileset_dir: &Path) -> Result<[f64; 16], AssetFailure> {
+    root_tile_of(tileset_dir)?.transform.ok_or_else(|| {
         AssetFailure::UploadedData("the asset's tileset has no place on the globe".to_string())
     })
 }
 
 pub(crate) fn for_each_placed_batch(
     source: &MeshSource,
-    asset_dir: &Path,
+    tileset_dir: &Path,
     terrain: &TerrainAccess,
     mut on_batch: impl FnMut(&[MeshData], &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
     if source.extension == "ifc" {
-        let to_ecef = root_transform_of(asset_dir)?;
+        let to_ecef = root_transform_of(tileset_dir)?;
         TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?
             .for_each_batch(|batch| on_batch(batch, &to_ecef))?;
         return Ok(());
@@ -232,7 +248,7 @@ pub(crate) fn for_each_placed_batch(
     let mut meshes = read_model(&source.job, JOB_BUDGET_BYTES)?.meshes;
     turn_z_up(&mut meshes, source.source_is_z_up);
     let to_ecef = match source.job.placement.crs.as_deref() {
-        None => root_transform_of(asset_dir)?,
+        None => root_transform_of(tileset_dir)?,
         Some(crs) => {
             let crs = parse_crs_definition(crs)
                 .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?;
@@ -250,12 +266,12 @@ pub(crate) fn for_each_placed_batch(
 
 fn for_each_clipped_batch(
     source: &MeshSource,
-    asset_dir: &Path,
+    tileset_dir: &Path,
     terrain: &TerrainAccess,
     area: &ClipArea,
     mut on_batch: impl FnMut(Vec<MeshData>, &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
-    for_each_placed_batch(source, asset_dir, terrain, |batch, to_ecef| {
+    for_each_placed_batch(source, tileset_dir, terrain, |batch, to_ecef| {
         let clipper = MeshClipper {
             area,
             to_ecef: *to_ecef,
@@ -293,7 +309,7 @@ impl ClipOutput<'_> {
 
 fn clip_meshes(
     source: &MeshSource,
-    asset_dir: &Path,
+    tileset_dir: &Path,
     terrain: &TerrainAccess,
     area: &ClipArea,
     output: &ClipOutput,
@@ -301,7 +317,7 @@ fn clip_meshes(
     match output.format {
         ClipFormat::Tileset => {
             let mut tiles = None;
-            for_each_clipped_batch(source, asset_dir, terrain, area, |meshes, to_ecef| {
+            for_each_clipped_batch(source, tileset_dir, terrain, area, |meshes, to_ecef| {
                 if meshes.is_empty() {
                     return Ok(());
                 }
@@ -328,7 +344,7 @@ fn clip_meshes(
             let frame = ClipFrame::of(area);
             let mut kept: Vec<TiledMesh> = Vec::new();
             let mut bytes_held = 0;
-            for_each_clipped_batch(source, asset_dir, terrain, area, |meshes, to_ecef| {
+            for_each_clipped_batch(source, tileset_dir, terrain, area, |meshes, to_ecef| {
                 bytes_held += meshes.iter().map(bytes_held_by_mesh).sum::<u64>();
                 if bytes_held > JOB_BUDGET_BYTES {
                     return Err(IngestError::TooLarge(format!(
@@ -608,7 +624,9 @@ pub(crate) async fn write_clip(
         _ => None,
     };
     let build_slot = state.elevation_store.build_slot().await;
-    tokio::task::spawn_blocking(move || {
+    let db = std::sync::Arc::clone(&state.db);
+    let tiling = source.tiling();
+    let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         let output = ClipOutput {
             format,
@@ -616,9 +634,13 @@ pub(crate) async fn write_clip(
             path: &path,
         };
         match &source {
-            ClipSource::Meshes { source, asset_dir } => {
-                clip_meshes(source, asset_dir, &state.terrain_access(), &area, &output)
-            }
+            ClipSource::Meshes { source, tiling } => clip_meshes(
+                source,
+                &tiling.directory,
+                &state.terrain_access(),
+                &area,
+                &output,
+            ),
             ClipSource::PointCloud { job } => clip_point_cloud(job, &area, &output),
             ClipSource::Splats { path, position } => {
                 clip_splats(path, position.as_ref(), &area, &output)
@@ -630,5 +652,7 @@ pub(crate) async fn write_clip(
         }
     })
     .await
-    .map_err(|error| AssetFailure::Server(format!("the clip stopped: {error}")))?
+    .map_err(|error| AssetFailure::Server(format!("the clip stopped: {error}")))?;
+    refuse_replaced_tiling(&db, tiling.as_ref()).await?;
+    written
 }

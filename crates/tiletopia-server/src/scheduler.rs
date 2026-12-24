@@ -1022,10 +1022,9 @@ mod tests {
     async fn pruning_export_files_removes_an_aged_offline_viewer_bundle() {
         let dir = std::env::temp_dir().join(format!("tiletopia_prune_{}", Uuid::new_v4()));
         let asset_id = Uuid::new_v4();
-        let asset_dir = dir.join(asset_id.to_string());
-        std::fs::create_dir_all(asset_dir.join("tiles")).unwrap();
-        std::fs::write(asset_dir.join("tileset.json"), r#"{"asset":{}}"#).unwrap();
-        std::fs::write(asset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::tilings::seeded::database(&dir).await;
+        let tileset_dir = crate::tilings::seeded::live_tileset_dir(&db, &dir, asset_id).await;
 
         let engine = crate::export::ExportEngine::new();
         let job = engine
@@ -1036,7 +1035,7 @@ mod tests {
                 None,
             )
             .await;
-        let bundle = engine.execute_export(job.id, &dir).await.unwrap();
+        let bundle = engine.execute_export(job.id, &db, &dir).await.unwrap();
 
         let three_days_ago = SystemTime::now() - Duration::from_secs(3 * SECONDS_PER_DAY);
         std::fs::OpenOptions::new()
@@ -1050,7 +1049,7 @@ mod tests {
         assert_eq!(detail, "removed 0 expired and 1 aged export directories");
         assert!(!bundle.exists());
         // the asset's own tiles are not an export, so they stay
-        assert!(asset_dir.join("tileset.json").exists());
+        assert!(tileset_dir.join("tileset.json").exists());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1074,9 +1073,9 @@ mod tests {
     async fn pruning_export_files_removes_an_expired_job_with_fresh_files() {
         let dir = std::env::temp_dir().join(format!("tiletopia_prune_{}", Uuid::new_v4()));
         let asset_id = Uuid::new_v4();
-        let asset_dir = dir.join(asset_id.to_string());
-        std::fs::create_dir_all(&asset_dir).unwrap();
-        std::fs::write(asset_dir.join("tileset.json"), r#"{"asset":{}}"#).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::tilings::seeded::database(&dir).await;
+        crate::tilings::seeded::live_tileset_dir(&db, &dir, asset_id).await;
 
         let engine = crate::export::ExportEngine::new();
         let job = engine
@@ -1087,7 +1086,7 @@ mod tests {
                 None,
             )
             .await;
-        let export = engine.execute_export(job.id, &dir).await.unwrap();
+        let export = engine.execute_export(job.id, &db, &dir).await.unwrap();
         engine
             .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_mins(1))
             .await;

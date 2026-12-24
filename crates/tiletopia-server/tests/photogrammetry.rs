@@ -442,8 +442,9 @@ async fn a_photo_set_is_reconstructed_by_node_odm_and_tiled_at_its_utm_placement
     }
 
     let asset_dir = state.data_dir.join(asset_id.to_string());
+    let tileset_dir = common::live_tileset_dir(&state, asset_id).await;
     let tileset: Value =
-        serde_json::from_slice(&std::fs::read(asset_dir.join("tileset.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(tileset_dir.join("tileset.json")).unwrap()).unwrap();
     let transform: Vec<f64> = serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
     let longitude = CENTRAL_MERIDIAN_DEGREES.to_radians();
     let expected = [
@@ -460,7 +461,7 @@ async fn a_photo_set_is_reconstructed_by_node_odm_and_tiled_at_its_utm_placement
     }
     assert!(!asset_dir.join("reconstruction").exists());
 
-    let root_tile = std::fs::read(asset_dir.join("tiles/root.glb")).unwrap();
+    let root_tile = std::fs::read(tileset_dir.join("tiles/root.glb")).unwrap();
     let glb = gltf::Glb::from_slice(&root_tile).unwrap();
     let gltf_json: Value = serde_json::from_slice(&glb.json).unwrap();
     assert!(
@@ -505,8 +506,8 @@ async fn a_textured_model_whose_texture_is_missing_fails_the_job() {
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.unwrap();
     assert!(error.contains("no readable texture"), "{error}");
-    let asset_dir = state.data_dir.join(asset_id.to_string());
-    assert!(!asset_dir.join("tileset.json").exists());
+    let tilings = state.data_dir.join("tilings").join(asset_id.to_string());
+    assert!(!tilings.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

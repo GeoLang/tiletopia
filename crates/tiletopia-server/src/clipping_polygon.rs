@@ -31,6 +31,7 @@ use crate::ion_compat::{AssetReader, IonAsset, IonError, to_ion_asset};
 use crate::ion_upload::refuse_limited_token;
 use crate::job_queue::{main_files, point_cloud_upload_crs};
 use crate::photogrammetry::placement::to_east_north_up;
+use crate::tilings::refuse_replaced_tiling;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 
 const DEFAULT_GRID_SIZE: f64 = 4096.0;
@@ -150,11 +151,11 @@ impl Footprint {
 
 fn mesh_footprint(
     source: &crate::dxf_export::MeshSource,
-    asset_dir: &Path,
+    tileset_dir: &Path,
     terrain: &TerrainAccess,
     options: ClippingPolygonOptions,
 ) -> Result<Footprint, AssetFailure> {
-    let root = root_tile_of(asset_dir)?;
+    let root = root_tile_of(tileset_dir)?;
     let BoundingVolume::Box { r#box: bounds } = root.bounding_volume else {
         return Err(AssetFailure::Server(
             "the asset's root tile has no box".to_string(),
@@ -168,7 +169,7 @@ fn mesh_footprint(
     let mut grid =
         FootprintGrid::new(low, high, cell, MOST_GRID_CELLS).map_err(AssetFailure::UploadedData)?;
     let mut placement = None;
-    for_each_placed_batch(source, asset_dir, terrain, |batch, to_ecef| {
+    for_each_placed_batch(source, tileset_dir, terrain, |batch, to_ecef| {
         placement = Some(*to_ecef);
         for mesh in batch {
             for triangle in mesh.indices.as_chunks::<3>().0 {
@@ -253,8 +254,8 @@ fn write_document(
     directory: &Path,
 ) -> Result<u64, AssetFailure> {
     let footprint = match source {
-        ClipSource::Meshes { source, asset_dir } => {
-            mesh_footprint(source, asset_dir, terrain, options)?
+        ClipSource::Meshes { source, tiling } => {
+            mesh_footprint(source, &tiling.directory, terrain, options)?
         }
         ClipSource::PointCloud { job } => point_footprint(job, options)?,
         ClipSource::Splats { .. } | ClipSource::DrapedTerrain { .. } => {
@@ -350,6 +351,7 @@ async fn run_clipping_polygon(
     let directory = asset_dir.join(DOCUMENT_DIRECTORY);
     let name = asset.name.clone();
     let terrain = state.terrain_access();
+    let tiling = source.tiling();
     let build_slot = state.elevation_store.build_slot().await;
     let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
@@ -361,6 +363,10 @@ async fn run_clipping_polygon(
             "the clipping polygon stopped: {error}"
         )))
     });
+    let written = match refuse_replaced_tiling(&state.db, tiling.as_ref()).await {
+        Ok(()) => written,
+        Err(reason) => Err(AssetFailure::Server(reason)),
+    };
 
     job.completed_at = Some(Timestamp::now());
     match written {

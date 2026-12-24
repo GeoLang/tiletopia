@@ -121,8 +121,7 @@ async fn asset_of(state: &Arc<AppState>, owner: Uuid, name: &str) -> (Uuid, i64)
         tile_access: TileAccess::private(),
     };
     let ion_id = state.db.create_asset(&asset).await.unwrap();
-    let directory = state.data_dir.join(id.to_string());
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = common::seed_live_tiling(state, id).await;
     std::fs::write(directory.join("tileset.json"), TILESET).unwrap();
     (id, ion_id)
 }

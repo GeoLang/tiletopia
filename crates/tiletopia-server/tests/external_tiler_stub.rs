@@ -153,19 +153,20 @@ async fn a_topojson_job_with_heights_hands_the_external_tiler_decoded_geojson() 
     let asset = state.db.get_asset(asset_id).await.unwrap().unwrap();
     assert!(matches!(asset.status, AssetStatus::Ready), "{asset:?}");
 
-    let asset_dir = state.data_dir.join(asset_id.to_string());
+    let tileset_dir = common::live_tileset_dir(&state, asset_id).await;
     assert_eq!(
-        std::fs::read_to_string(asset_dir.join("received_input_type")).unwrap(),
+        std::fs::read_to_string(tileset_dir.join("received_input_type")).unwrap(),
         "geojson"
     );
-    let received: Vec<std::ffi::OsString> = std::fs::read_dir(asset_dir.join("received"))
+    let received: Vec<std::ffi::OsString> = std::fs::read_dir(tileset_dir.join("received"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(received, ["fields.geojson"]);
-    let geojson: Value =
-        serde_json::from_slice(&std::fs::read(asset_dir.join("received/fields.geojson")).unwrap())
-            .unwrap();
+    let geojson: Value = serde_json::from_slice(
+        &std::fs::read(tileset_dir.join("received/fields.geojson")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         geojson,
         json!({
@@ -331,7 +332,23 @@ async fn cancelling_a_re_tile_stops_the_tiler_and_keeps_the_tiles_before_it() {
         cancelled.error
     );
     let asset_dir = state.data_dir.join(asset_id.to_string());
-    assert!(asset_dir.join("tileset.json").exists());
+    let tileset_dir = common::live_tileset_dir(&state, asset_id).await;
+    assert!(tileset_dir.ends_with(first.id.to_string()));
+    assert!(tileset_dir.join("tileset.json").exists());
+    let tile = router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/assets/{asset_id}/data/RC0000.glb"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", common::token(EDITOR, "editor")),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tile.status(), StatusCode::OK);
     assert!(!asset_dir.join("tiling-in-progress").exists());
     let asset = state.db.get_asset(asset_id).await.unwrap().unwrap();
     assert!(matches!(asset.status, AssetStatus::Ready), "{asset:?}");

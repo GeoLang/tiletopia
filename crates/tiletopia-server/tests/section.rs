@@ -233,9 +233,8 @@ async fn a_cut_below_the_opening_is_one_rectangle_of_the_walls_length_and_thickn
     // 3d tiles boxes are a centre then three half axes, in the frame root.transform places
     let tileset: Value = serde_json::from_slice(
         &std::fs::read(
-            state
-                .data_dir
-                .join(model.id.to_string())
+            common::live_tileset_dir(&state, model.id)
+                .await
                 .join("tileset.json"),
         )
         .unwrap(),

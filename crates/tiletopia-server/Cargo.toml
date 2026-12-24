@@ -8,7 +8,6 @@ description = "REST API server — tile streaming, asset management, WebSocket r
 [dependencies]
 tiletopia-core = { path = "../tiletopia-core", default-features = false, features = ["ktx2"] }
 tiletopia-terrain = { path = "../tiletopia-terrain" }
-tiletopia-store = { path = "../tiletopia-store" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
 rayon = { workspace = true }
 tiletopia-capture = { path = "../tiletopia-capture" }
@@ -101,7 +100,6 @@ opendwg = "0.1.0"
 # martin-core builds pmtiles without its write feature, so the writer that
 # builds the test fixtures is not reachable without this
 pmtiles = { version = "0.28", default-features = false, features = ["write"] }
-tiletopia-store = { path = "../tiletopia-store" }
 uuid = { workspace = true }
 jiff = { workspace = true }
 sqlx = { workspace = true }

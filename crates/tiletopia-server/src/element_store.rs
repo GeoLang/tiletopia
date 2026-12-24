@@ -104,6 +104,15 @@ pub fn remove_store(asset_dir: &Path) -> Result<(), String> {
     remove_file_if_present(&asset_dir.join(BUILDING_FILE_NAME))
 }
 
+pub(crate) fn move_store(from_dir: &Path, asset_dir: &Path) -> Result<(), String> {
+    let built = store_path(from_dir);
+    if !built.exists() {
+        return remove_store(asset_dir);
+    }
+    std::fs::rename(&built, store_path(asset_dir))
+        .map_err(|error| format!("could not publish {}: {error}", built.display()))
+}
+
 fn word_parts(word: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();

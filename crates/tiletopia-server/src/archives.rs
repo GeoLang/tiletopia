@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::asset_clip::{
     ClipFormat, ClipSource, TerrainHeights, clip_source_of_tileset, uploaded_terrain, write_clip,
 };
-use crate::asset_files::{has_hosted_files, hosted_files, zip_files};
+use crate::asset_files::{HostedFiles, has_hosted_files, hosted_files, zip_files};
 use crate::audit::AuditedResource;
 use crate::clip_area::ClipArea;
 use crate::db::Database;
@@ -29,6 +29,7 @@ use crate::elements::{element_error, invalid_parameter, readable_asset, server_f
 use crate::ion_account::{ItemList, Page, QueryParameters};
 use crate::ion_compat::{AssetReader, IonError};
 use crate::ion_upload::remove_dir_if_present;
+use crate::tilings::refuse_replaced_tiling;
 use crate::{AppState, Asset, AssetType, users};
 
 const ARCHIVES_DIR: &str = "ion_archives";
@@ -699,7 +700,7 @@ async fn write_archive(
     };
     match content {
         ArchiveContent::Full(asset) => {
-            let files = hosted_files(state, &asset, &staging).await?;
+            let HostedFiles { files, tiling } = hosted_files(state, &asset, &staging).await?;
             if files.iter().map(|file| file.bytes).sum::<u64>() > most_bytes {
                 return Err(over_quota());
             }
@@ -707,7 +708,7 @@ async fn write_archive(
             let db = Arc::clone(&state.db);
             let archive_id = archive.id;
             let zip_path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            let zipped = tokio::task::spawn_blocking(move || {
                 let mut copied = 0;
                 let mut reported = 0;
                 let directory = zip_path.parent().unwrap_or(&zip_path);
@@ -728,7 +729,9 @@ async fn write_archive(
                 })
             })
             .await
-            .map_err(|error| format!("the archive stopped: {error}"))??;
+            .map_err(|error| format!("the archive stopped: {error}"))?;
+            refuse_replaced_tiling(&state.db, tiling.as_ref()).await?;
+            zipped?;
         }
         ArchiveContent::Clip {
             source,

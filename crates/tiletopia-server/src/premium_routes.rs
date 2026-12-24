@@ -441,7 +441,7 @@ async fn create_export(
         let _build_slot = worker_state.elevation_store.build_slot().await;
         if let Err(reason) = worker_state
             .export_engine
-            .execute_export(job_id, &worker_state.data_dir)
+            .execute_export(job_id, &worker_state.db, &worker_state.data_dir)
             .await
         {
             tracing::warn!("export {job_id} failed: {reason}");

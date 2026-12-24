@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-24: breaking: the 3D tiles of a job go to `<data-dir>/tilings/{asset_id}/{job_id}/`, and a re-tile switches to them at once. A data directory from before has to be created again. An archive, export or clip of an asset that is tiled again meanwhile fails and says to send the request again. A tile file that cannot be read answers 500, and only a missing one 404. The `tiletopia-store` crate is gone.
 - 2026-12-23: `inputCrs` on a point cloud overrides the CRS in the file, as Ion does.
 - 2026-12-23: an OBJ uploaded as `3D_CAPTURE` is read as z up, as Ion does.
 - 2026-12-23: sections, DXF exports, clips and clipping polygons of a `3D_CAPTURE` are refused with a reason.

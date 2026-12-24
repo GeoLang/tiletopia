@@ -38,16 +38,17 @@ fn write_fake_cesium_build(build_dir: &std::path::Path) {
 
 /// Stage the tiles a finished tiling job leaves, beside the upload they were
 /// built from.
-fn seed_tiled_asset(data_dir: &std::path::Path, asset_id: Uuid) {
-    let asset_dir = data_dir.join(asset_id.to_string());
-    std::fs::create_dir_all(asset_dir.join("tiles")).unwrap();
+async fn seed_tiled_asset(state: &AppState, asset_id: Uuid) {
+    let asset_dir = state.data_dir.join(asset_id.to_string());
+    let tileset_dir = common::seed_live_tiling(state, asset_id).await;
+    std::fs::create_dir_all(tileset_dir.join("tiles")).unwrap();
     std::fs::create_dir_all(asset_dir.join("input")).unwrap();
     std::fs::write(
-        asset_dir.join("tileset.json"),
+        tileset_dir.join("tileset.json"),
         r#"{"asset":{"version":"1.1"}}"#,
     )
     .unwrap();
-    std::fs::write(asset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
+    std::fs::write(tileset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
     std::fs::write(asset_dir.join("input/cloud.las"), b"the original upload").unwrap();
 }
 
@@ -100,7 +101,6 @@ async fn a_bundle_built_with_a_cesium_dir_set_carries_the_library() {
     let editor_id = Uuid::new_v4().to_string();
     let editor = common::token(&editor_id, "editor");
     let asset_id = Uuid::new_v4();
-    seed_tiled_asset(&state.data_dir, asset_id);
     state
         .db
         .create_asset(&Asset {
@@ -118,6 +118,7 @@ async fn a_bundle_built_with_a_cesium_dir_set_carries_the_library() {
         })
         .await
         .unwrap();
+    seed_tiled_asset(&state, asset_id).await;
 
     let (status, bytes) = send(
         &state,

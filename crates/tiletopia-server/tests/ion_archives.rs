@@ -12,8 +12,10 @@ use axum::response::{IntoResponse, Response};
 use common::{test_state, token};
 use serde_json::{Value, json};
 use tiletopia_core::spatial::geodetic_to_ecef;
+use tiletopia_server::db::JobStatus;
 use tiletopia_server::{AppState, router};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const OWNER: &str = "archive-owner";
 const LONGITUDE: f64 = 7.5;
@@ -709,5 +711,165 @@ async fn a_clipping_polygon_is_a_geojson_asset_around_the_model() {
                 (0..2).all(|axis| (corner[axis] - expected[axis]).abs() < 1e-6)
             });
         assert!(is_near_a_plate_corner, "{corner:?}");
+    }
+}
+
+async fn tile_again(state: &Arc<AppState>, ion_id: i64) {
+    let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
+    let asset_id = found.unwrap().0.id;
+    // the worker before this one can have been aborted before it settled its tiling
+    state.job_queue.recover_interrupted_jobs().await.unwrap();
+    let replaced = common::live_tileset_dir(state, asset_id).await;
+    let uri = format!("/api/v1/assets/{asset_id}/tile");
+    let started = call(state, OWNER, "POST", &uri, None).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED);
+    let worker = Arc::clone(&state.job_queue).start().await;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let jobs = state.db.list_jobs_for_asset(asset_id).await.unwrap();
+        let are_done = jobs.iter().all(|job| job.status == JobStatus::Done);
+        if are_done && !replaced.exists() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{jobs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_of_a_model_that_is_tiled_again_meanwhile_fails() {
+    let state = test_state().await;
+    let ion_id = tiled_plate(&state).await;
+    let build_slots = [
+        state.elevation_store.build_slot().await,
+        state.elevation_store.build_slot().await,
+    ];
+    let [west, south] = degrees_at(-10.0, -10.0).map(f64::to_radians);
+    let [east, north] = degrees_at(10.0, 10.0).map(f64::to_radians);
+    let clip = json!({
+        "name": "clip",
+        "assetIds": [ion_id],
+        "type": "CLIP_LATITUDE_LONGITUDE_RECTANGLE",
+        "format": "TILESET",
+        "clipRegion": [west, south, east, north],
+    });
+    let archive = call(&state, OWNER, "POST", "/v1/archives", Some(clip)).await;
+    assert_eq!(archive.status, StatusCode::OK, "{}", archive.json());
+    let outline = json!({ "assetId": ion_id });
+    let polygon = call(
+        &state,
+        OWNER,
+        "POST",
+        "/v1/assets/clipping-polygon",
+        Some(outline),
+    )
+    .await;
+    assert_eq!(polygon.status, StatusCode::OK, "{}", polygon.json());
+
+    tile_again(&state, ion_id).await;
+    drop(build_slots);
+
+    let archive = settled(&state, &format!("/v1/archives/{}", archive.json()["id"])).await;
+    assert_eq!(archive["status"], "ERROR", "{archive}");
+    let error = archive["error"].as_str().unwrap();
+    assert!(error.contains("tiled again"), "{error}");
+
+    let polygon_ion_id = polygon.json()["id"].as_i64().unwrap();
+    let polygon = settled(&state, &format!("/v1/assets/{polygon_ion_id}")).await;
+    assert_eq!(polygon["status"], "ERROR", "{polygon}");
+    let found = state.db.get_asset_by_ion_id(polygon_ion_id).await.unwrap();
+    let jobs = state.db.list_jobs_for_asset(found.unwrap().0.id).await;
+    let error = jobs.unwrap().remove(0).error.unwrap();
+    assert!(error.contains("tiled again"), "{error}");
+}
+
+// a reader of a fifo waits until every writer has closed it
+#[cfg(unix)]
+async fn hold_the_next_read(fifo: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // a non-blocking open for writing fails until a reader has the fifo open
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+        if let Ok(writer) = opened {
+            return writer;
+        }
+        assert!(Instant::now() < deadline, "{opened:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn fifo_among_the_tiles(state: &AppState, asset_id: Uuid) -> std::path::PathBuf {
+    let tileset_dir = common::live_tileset_dir(state, asset_id).await;
+    let fifo = tileset_dir.join("tiles/a.glb");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    fifo
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_an_asset_that_is_tiled_again_meanwhile_fails() {
+    let state = test_state().await;
+    let ion_id = tiled_plate(&state).await;
+    let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
+    let asset_id = found.unwrap().0.id;
+    let (endpoint, _) = started_bucket().await;
+    let archive = json!({ "assetIds": [ion_id], "type": "FULL", "format": "ZIP" });
+    let bucket = json!({
+        "type": "S3",
+        "bucket": "bucket",
+        "endpoint": endpoint,
+        "accessKey": "key",
+        "secretAccessKey": SECRET,
+    });
+    for (uri, body) in [
+        ("/v1/archives".to_string(), archive),
+        (format!("/v1/assets/{ion_id}/exports"), bucket),
+    ] {
+        let fifo = fifo_among_the_tiles(&state, asset_id).await;
+        let created = call(&state, OWNER, "POST", &uri, Some(body.clone())).await;
+        assert!(created.status.is_success(), "{uri}: {}", created.json());
+        let held_read = hold_the_next_read(&fifo).await;
+        tile_again(&state, ion_id).await;
+        drop(held_read);
+
+        let copy = settled(&state, &format!("{uri}/{}", created.json()["id"])).await;
+        assert_eq!(copy["status"], "ERROR", "{body} {copy}");
+        let error = copy["error"].as_str().unwrap();
+        assert!(error.contains("tiled again"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_of_an_asset_that_is_tiled_again_meanwhile_fails() {
+    use tiletopia_server::export::ExportFormat;
+
+    let state = test_state().await;
+    let ion_id = tiled_plate(&state).await;
+    let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
+    let asset_id = found.unwrap().0.id;
+    for format in [ExportFormat::Tiles3DZip, ExportFormat::OfflineViewer] {
+        let fifo = fifo_among_the_tiles(&state, asset_id).await;
+        let engine = Arc::clone(&state.export_engine);
+        let job = engine
+            .create_export(Uuid::new_v4(), asset_id, format.clone(), None)
+            .await;
+        let (db, data_dir) = (Arc::clone(&state.db), state.data_dir.clone());
+        let export =
+            tokio::spawn(async move { engine.execute_export(job.id, &db, &data_dir).await });
+        let held_read = hold_the_next_read(&fifo).await;
+        tile_again(&state, ion_id).await;
+        drop(held_read);
+
+        let error = export.await.unwrap().unwrap_err();
+        assert!(error.contains("tiled again"), "{format:?}: {error}");
     }
 }

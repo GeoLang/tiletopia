@@ -14,12 +14,14 @@ use uuid::Uuid;
 
 use tiletopia_ingest::{IngestError, PointsForExport, UploadCrs};
 
-use crate::asset_files::{AssetFile, files_below, zip_files};
+use crate::asset_files::{files_below, zip_files};
+use crate::db::Database;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::job_queue::{MERGED_FILES_LIST, main_files};
 use crate::offline_export::tileset_files;
 use crate::terrain_bundle::{LAYER_JSON, asset_bundle_dir};
 use crate::tiling_output::linked_files;
+use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
 
 /// Export format options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -230,6 +232,7 @@ impl ExportEngine {
     pub async fn execute_export(
         &self,
         job_id: Uuid,
+        db: &Database,
         data_dir: &std::path::Path,
     ) -> Result<std::path::PathBuf, String> {
         // Mark as processing
@@ -247,7 +250,7 @@ impl ExportEngine {
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| format!("Failed to create output dir: {e}"))?;
 
-        let output_path = match Self::encode(&job, &output_dir, data_dir) {
+        let output_path = match Self::encode_live_tiles(&job, &output_dir, db, data_dir).await {
             Ok(path) => path,
             Err(reason) => {
                 let mut jobs = self.jobs.write().await;
@@ -278,6 +281,30 @@ impl ExportEngine {
         Ok(output_path)
     }
 
+    async fn encode_live_tiles(
+        job: &ExportJob,
+        output_dir: &std::path::Path,
+        db: &Database,
+        data_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
+        let tiling = match job.format {
+            ExportFormat::Tiles3DZip | ExportFormat::OfflineViewer => {
+                live_tiling(db, data_dir, job.asset_id)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "reading the tiling of asset {} failed: {error}",
+                            job.asset_id
+                        )
+                    })?
+            }
+            _ => None,
+        };
+        let encoded = Self::encode(job, output_dir, data_dir, tiling.as_ref());
+        refuse_replaced_tiling(db, tiling.as_ref()).await?;
+        encoded
+    }
+
     /// Encode the asset into the requested format, returning the output file path.
     ///
     /// points are read from the original upload at
@@ -287,6 +314,7 @@ impl ExportEngine {
         job: &ExportJob,
         output_dir: &std::path::Path,
         data_dir: &std::path::Path,
+        tiling: Option<&LiveTiling>,
     ) -> Result<std::path::PathBuf, String> {
         let path = match &job.format {
             ExportFormat::Obj => {
@@ -297,7 +325,7 @@ impl ExportEngine {
             }
             ExportFormat::Tiles3DZip => {
                 let path = output_dir.join("tileset.zip");
-                write_tileset_zip(&path, output_dir, data_dir, job.asset_id)?;
+                write_tileset_zip(&path, tileset_dir(tiling, job.asset_id)?)?;
                 path
             }
             ExportFormat::Las | ExportFormat::Laz => {
@@ -314,7 +342,7 @@ impl ExportEngine {
             }
             ExportFormat::OfflineViewer => {
                 let path = output_dir.join("offline_viewer.zip");
-                write_offline_viewer(&path, output_dir, data_dir, job)?;
+                write_offline_viewer(&path, output_dir, tileset_dir(tiling, job.asset_id)?, job)?;
                 path
             }
         };
@@ -519,31 +547,27 @@ fn write_terrain_bundle(
              tiled. GET /api/v1/assets/{asset_id}/jobs reports the tiling job"
         ));
     }
-    zip_linked_files(|| files_below(&bundle_dir), output_dir, path)
+    let links = output_dir.join("tiles");
+    let files = linked_files(|| files_below(&bundle_dir), &links)
+        .map_err(|e| format!("Read error: {e}"))?;
+    zip_files(&files, path, |_| Ok(()))?;
+    std::fs::remove_dir_all(&links).map_err(|e| format!("Write error: {e}"))
 }
 
-fn tiled_asset_dir(
-    data_dir: &std::path::Path,
-    asset_id: Uuid,
-) -> Result<std::path::PathBuf, String> {
-    let asset_dir = data_dir.join(asset_id.to_string());
-    if !asset_dir.join("tileset.json").is_file() {
-        return Err(format!(
-            "asset {asset_id} has no tiles to view or export: only a tiled point cloud, model or \
-             vector file has a 3D tileset"
-        ));
-    }
-    Ok(asset_dir)
+fn tileset_dir(tiling: Option<&LiveTiling>, asset_id: Uuid) -> Result<&std::path::Path, String> {
+    tiling
+        .map(|tiling| tiling.directory.as_path())
+        .ok_or_else(|| {
+            format!(
+                "asset {asset_id} has no tiles to view or export: only a tiled point cloud, model \
+                 or vector file has a 3D tileset"
+            )
+        })
 }
 
-fn write_tileset_zip(
-    path: &std::path::Path,
-    output_dir: &std::path::Path,
-    data_dir: &std::path::Path,
-    asset_id: Uuid,
-) -> Result<(), String> {
-    let asset_dir = tiled_asset_dir(data_dir, asset_id)?;
-    zip_linked_files(|| tileset_files(&asset_dir), output_dir, path)
+fn write_tileset_zip(path: &std::path::Path, tileset_dir: &std::path::Path) -> Result<(), String> {
+    let files = tileset_files(tileset_dir).map_err(|e| format!("Read error: {e}"))?;
+    zip_files(&files, path, |_| Ok(()))
 }
 
 /// Zip an offline viewer bundle: the asset's tiles, a CesiumJS page over them,
@@ -555,11 +579,9 @@ fn write_tileset_zip(
 fn write_offline_viewer(
     path: &std::path::Path,
     output_dir: &std::path::Path,
-    data_dir: &std::path::Path,
+    tileset_dir: &std::path::Path,
     job: &ExportJob,
 ) -> Result<(), String> {
-    let tileset_dir = tiled_asset_dir(data_dir, job.asset_id)?;
-
     let config = crate::offline_export::OfflineExportConfig {
         title: format!("TileTopia asset {}", job.asset_id),
         cesium_build_dir: std::env::var_os(CESIUM_BUILD_DIR_VAR).map(std::path::PathBuf::from),
@@ -567,22 +589,11 @@ fn write_offline_viewer(
     };
 
     let staging = output_dir.join("viewer");
-    crate::offline_export::export_offline_viewer(&tileset_dir, &staging, &config)
+    crate::offline_export::export_offline_viewer(tileset_dir, &staging, &config)
         .map_err(|e| format!("Write error: {e}"))?;
     zip_tree(&staging, path)?;
     std::fs::remove_dir_all(&staging).map_err(|e| format!("Write error: {e}"))?;
     Ok(())
-}
-
-fn zip_linked_files(
-    list: impl FnOnce() -> std::io::Result<Vec<AssetFile>>,
-    output_dir: &std::path::Path,
-    path: &std::path::Path,
-) -> Result<(), String> {
-    let links = output_dir.join("tiles");
-    let files = linked_files(list, &links).map_err(|e| format!("Read error: {e}"))?;
-    zip_files(&files, path, |_| Ok(()))?;
-    std::fs::remove_dir_all(&links).map_err(|e| format!("Write error: {e}"))
 }
 
 fn zip_tree(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
@@ -593,6 +604,7 @@ fn zip_tree(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tilings::seeded;
 
     #[tokio::test]
     async fn test_create_export() {
@@ -658,11 +670,12 @@ mod tests {
         format: ExportFormat,
         upload_crs: Option<UploadCrs>,
     ) -> std::path::PathBuf {
+        let db = seeded::database(data_dir).await;
         let engine = ExportEngine::new();
         let job = engine
             .create_export(Uuid::new_v4(), asset_id, format, upload_crs)
             .await;
-        engine.execute_export(job.id, data_dir).await.unwrap()
+        engine.execute_export(job.id, &db, data_dir).await.unwrap()
     }
 
     #[tokio::test]
@@ -777,11 +790,15 @@ mod tests {
         asset_id: Uuid,
         format: ExportFormat,
     ) -> String {
+        let db = seeded::database(data_dir).await;
         let engine = ExportEngine::new();
         let job = engine
             .create_export(Uuid::new_v4(), asset_id, format, None)
             .await;
-        let reason = engine.execute_export(job.id, data_dir).await.unwrap_err();
+        let reason = engine
+            .execute_export(job.id, &db, data_dir)
+            .await
+            .unwrap_err();
         assert_eq!(
             engine.get_export(job.id).await.unwrap().status,
             ExportStatus::Failed(reason.clone())
@@ -830,8 +847,7 @@ mod tests {
     async fn a_tileset_export_has_child_tilesets_and_none_of_the_other_asset_files() {
         let tmp = tempfile::TempDir::new().unwrap();
         let asset_id = Uuid::new_v4();
-        write_tiled_asset(tmp.path(), asset_id);
-        let asset_dir = tmp.path().join(asset_id.to_string());
+        let tileset_dir = write_tiled_asset(tmp.path(), asset_id).await;
         for (name, contents) in [
             ("data/RC0000.glb", "mago tile"),
             ("ifc-pieces/0/tileset.json", "piece tileset"),
@@ -839,7 +855,7 @@ mod tests {
             ("elements.sqlite", "element store"),
             ("ids/report.json", "IDS report"),
         ] {
-            let path = asset_dir.join(name);
+            let path = tileset_dir.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         }
@@ -865,17 +881,12 @@ mod tests {
     }
 
     /// Stage an asset directory the way a finished tiling job leaves one.
-    fn write_tiled_asset(data_dir: &std::path::Path, asset_id: Uuid) {
-        let asset_dir = data_dir.join(asset_id.to_string());
-        std::fs::create_dir_all(asset_dir.join("tiles")).unwrap();
-        std::fs::create_dir_all(asset_dir.join("input")).unwrap();
-        std::fs::write(
-            asset_dir.join("tileset.json"),
-            r#"{"asset":{"version":"1.1"}}"#,
-        )
-        .unwrap();
-        std::fs::write(asset_dir.join("tiles/0.pnts"), b"tile bytes").unwrap();
-        std::fs::write(asset_dir.join("input/cloud.las"), b"the original upload").unwrap();
+    async fn write_tiled_asset(data_dir: &std::path::Path, asset_id: Uuid) -> std::path::PathBuf {
+        let db = seeded::database(data_dir).await;
+        let input_dir = data_dir.join(asset_id.to_string()).join("input");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        std::fs::write(input_dir.join("cloud.las"), b"the original upload").unwrap();
+        seeded::live_tileset_dir(&db, data_dir, asset_id).await
     }
 
     fn zip_entries(path: &std::path::Path) -> Vec<String> {
@@ -889,7 +900,7 @@ mod tests {
     async fn test_export_offline_viewer_bundles_the_page_and_the_tiles() {
         let tmp = tempfile::TempDir::new().unwrap();
         let asset_id = Uuid::new_v4();
-        write_tiled_asset(tmp.path(), asset_id);
+        write_tiled_asset(tmp.path(), asset_id).await;
 
         let out = export_to_file(tmp.path(), asset_id, ExportFormat::OfflineViewer, None).await;
         assert_eq!(out.file_name().unwrap(), "offline_viewer.zip");
@@ -931,6 +942,7 @@ mod tests {
     #[tokio::test]
     async fn test_export_offline_viewer_of_an_untiled_asset_fails() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let db = seeded::database(tmp.path()).await;
         let engine = ExportEngine::new();
         let job = engine
             .create_export(
@@ -941,20 +953,24 @@ mod tests {
             )
             .await;
 
-        let reason = engine.execute_export(job.id, tmp.path()).await.unwrap_err();
+        let reason = engine
+            .execute_export(job.id, &db, tmp.path())
+            .await
+            .unwrap_err();
         assert!(reason.contains("no tiles to view"), "{reason}");
     }
 
     #[tokio::test]
     async fn test_export_missing_input_fails_structured() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let db = seeded::database(tmp.path()).await;
         let asset_id = Uuid::new_v4();
         let engine = ExportEngine::new();
         let job = engine
             .create_export(Uuid::new_v4(), asset_id, ExportFormat::Las, None)
             .await;
 
-        let result = engine.execute_export(job.id, tmp.path()).await;
+        let result = engine.execute_export(job.id, &db, tmp.path()).await;
         assert!(result.is_err());
 
         let updated = engine.get_export(job.id).await.unwrap();
@@ -966,6 +982,7 @@ mod tests {
     #[tokio::test]
     async fn a_ready_export_past_its_expiry_reads_back_expired() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let db = seeded::database(tmp.path()).await;
         let tenant = Uuid::new_v4();
         let asset_id = Uuid::new_v4();
         write_input_cloud(tmp.path(), asset_id, &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]);
@@ -973,7 +990,10 @@ mod tests {
         let job = engine
             .create_export(tenant, asset_id, ExportFormat::Obj, None)
             .await;
-        engine.execute_export(job.id, tmp.path()).await.unwrap();
+        engine
+            .execute_export(job.id, &db, tmp.path())
+            .await
+            .unwrap();
         assert_eq!(
             engine.get_export(job.id).await.unwrap().status,
             ExportStatus::Ready

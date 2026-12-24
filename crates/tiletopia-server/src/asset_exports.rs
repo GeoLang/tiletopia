@@ -19,7 +19,7 @@ use sqlx::sqlite::SqliteRow;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
-use crate::asset_files::{AssetFile, has_hosted_files, hosted_files};
+use crate::asset_files::{AssetFile, HostedFiles, has_hosted_files, hosted_files};
 use crate::audit::AuditedResource;
 use crate::db::Database;
 use crate::elements::{element_error, invalid_parameter, readable_asset, server_failure};
@@ -27,6 +27,7 @@ use crate::ion_account::{ItemList, Page, QueryParameters};
 use crate::ion_compat::{AssetReader, IonError};
 use crate::s3_client::{AwsCredentials, BucketAddress, S3Bucket, has_relative_step};
 use crate::scratch_files::UploadDir;
+use crate::tilings::refuse_replaced_tiling;
 use crate::{AppState, Asset, users};
 
 static EXPORT_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -327,16 +328,12 @@ async fn upload_file(task: &ExportTask, file: AssetFile) -> Result<u64, String> 
     Ok(file.bytes)
 }
 
-async fn copy_asset(
+async fn upload_files(
     state: &AppState,
     task: &ExportTask,
+    files: Vec<AssetFile>,
     bytes_exported: &AtomicU64,
 ) -> Result<(), String> {
-    write_status(&state.db, task.export_id, "IN_PROGRESS", 0, None).await?;
-    let staging = UploadDir::new(&state.data_dir)
-        .await
-        .map_err(|error| format!("creating the staging directory failed: {error}"))?;
-    let files = hosted_files(state, &task.asset, staging.path()).await?;
     // a viewer reads the root document first, so it is stored after every file it names
     let (roots, others): (Vec<AssetFile>, Vec<AssetFile>) =
         files.into_iter().partition(|file| !file.name.contains('/'));
@@ -355,6 +352,21 @@ async fn copy_asset(
         }
     }
     Ok(())
+}
+
+async fn copy_asset(
+    state: &AppState,
+    task: &ExportTask,
+    bytes_exported: &AtomicU64,
+) -> Result<(), String> {
+    write_status(&state.db, task.export_id, "IN_PROGRESS", 0, None).await?;
+    let staging = UploadDir::new(&state.data_dir)
+        .await
+        .map_err(|error| format!("creating the staging directory failed: {error}"))?;
+    let HostedFiles { files, tiling } = hosted_files(state, &task.asset, staging.path()).await?;
+    let uploaded = upload_files(state, task, files, bytes_exported).await;
+    refuse_replaced_tiling(&state.db, tiling.as_ref()).await?;
+    uploaded
 }
 
 async fn run_export(state: Arc<AppState>, task: ExportTask) {
