@@ -17,6 +17,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::api_keys::KeyCaller;
+use crate::asset_details::attribution_html;
 use crate::asset_files::has_hosted_files;
 use crate::asset_listing;
 use crate::asset_tiles::LinkKey;
@@ -40,6 +41,7 @@ pub(crate) struct IonAsset {
     asset_type: String,
     name: String,
     description: String,
+    attribution: String,
     status: String,
     #[serde(rename = "percentComplete")]
     percent_complete: u8,
@@ -129,6 +131,7 @@ fn percent_complete(status: &crate::AssetStatus, running_job_progress: Option<f6
 pub(crate) fn to_ion_asset(
     asset: &crate::Asset,
     ion_id: i64,
+    attribution: String,
     awaiting_files: bool,
     running_job_progress: Option<f64>,
     labels: Vec<Label>,
@@ -138,6 +141,7 @@ pub(crate) fn to_ion_asset(
         asset_type: map_asset_type(&asset.asset_type),
         name: asset.name.clone(),
         description: asset.description.clone(),
+        attribution,
         status: ion_status(&asset.status, awaiting_files),
         percent_complete: percent_complete(&asset.status, running_job_progress),
         date_added: crate::rfc3339::format(asset.created_at),
@@ -274,9 +278,15 @@ async fn get_asset(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .remove(&asset.id)
         .unwrap_or_default();
+    let attribution = state
+        .db
+        .asset_attribution(asset.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(to_ion_asset(
         &asset,
         ion_id,
+        attribution,
         awaiting_files.contains(&asset.id),
         running_job_progress.get(&asset.id).copied(),
         labels,
@@ -328,6 +338,16 @@ async fn get_endpoint(
         AssetReader::User(_) => (asset.tile_access.link_key(), String::new()),
         AssetReader::Key(caller) => (LinkKey::none(), caller.presented.clone()),
     };
+    let attribution = state
+        .db
+        .asset_attribution(asset.id)
+        .await
+        .map_err(|_| ion_error(StatusCode::INTERNAL_SERVER_ERROR, "asset lookup failed"))?;
+    let attributions = if attribution.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({ "html": attribution_html(&attribution), "collapsible": false })]
+    };
     let url = match asset.asset_type {
         // CesiumTerrainProvider appends layer.json to whatever url arrives
         // here, so it has to be the directory of a quantized-mesh bundle. A
@@ -377,7 +397,7 @@ async fn get_endpoint(
                 endpoint_type: map_asset_type(&asset.asset_type),
                 url,
                 access_token,
-                attributions: Vec::new(),
+                attributions,
                 external_type: Some("URL_TEMPLATE"),
                 options: Some(options),
             }));
@@ -405,7 +425,7 @@ async fn get_endpoint(
         endpoint_type: map_asset_type(&asset.asset_type),
         url: link_key.append_to(&url),
         access_token,
-        attributions: Vec::new(),
+        attributions,
         external_type: None,
         options: None,
     }))

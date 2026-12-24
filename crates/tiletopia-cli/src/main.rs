@@ -444,7 +444,15 @@ async fn main() -> anyhow::Result<()> {
                 current_tileset_build,
             });
 
-            let app = tiletopia_server::router(state);
+            let api = tiletopia_server::router(state);
+            let app = match std::env::var_os(tiletopia_server::dashboard_files::GUI_DIR_ENV) {
+                Some(gui_dir) => tiletopia_server::dashboard_files::with_dashboard(
+                    api,
+                    std::path::Path::new(&gui_dir),
+                )
+                .map_err(anyhow::Error::msg)?,
+                None => api,
+            };
             let addr = format!("{}:{}", host, port);
             tracing::info!("tiletopia server listening on http://{}", addr);
 

@@ -543,6 +543,12 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "story",
     },
     AuditedRoute {
+        method: "POST",
+        template: "/api/v1/stories/{id}/images",
+        action: AuditAction::Create,
+        resource_type: "story_image",
+    },
+    AuditedRoute {
         method: "PUT",
         template: CALLER_IS_THE_RESOURCE,
         action: AuditAction::Update,

@@ -5,11 +5,21 @@ import { setCesiumViewer, initRendererSelector, getRendererInfo } from './render
 import { MeasurementTool } from './measurement.js';
 import { AnnotationTool } from './annotations.js';
 import { FeaturePicker, StyleEditor } from './feature-picker.js';
-import { StoryPlayer, fetchStories } from './stories.js';
 import { CollaborationPanel } from './collaboration.js';
 import { applyOpenData, loadOsmBuildings } from './open-data.js';
 import { applyClassificationStyle, clearClassificationStyle, createClassLegend, highlightClass } from './classification-viz.js';
-import { apiFetch, storedToken, logIn, forgetToken, LOGGED_OUT_EVENT } from './api.js';
+import { showAdmin } from './admin-page.js';
+import { showAssets } from './assets-page.js';
+import { element, formatBytes } from './dom.js';
+import { showJobs } from './jobs-page.js';
+import { showStories } from './stories-page.js';
+import { accountLink, openAccountLink, openWaitingInvitation } from './account/account-links.js';
+import { logOut, showAccount } from './account/account-page.js';
+import { showOrganization } from './account/organization-page.js';
+import { openSignInDialog } from './account/sign-in-dialog.js';
+import { showTokens } from './tokens-page.js';
+import { wireUploadForm } from './upload-form.js';
+import { apiFetch, storedToken, LOGGED_IN_EVENT, LOGGED_OUT_EVENT } from './api.js';
 
 // API base URL (proxied in dev, same-origin in production)
 const API = '/api/v1';
@@ -50,7 +60,6 @@ const measureTool = new MeasurementTool(viewer);
 const annotationTool = new AnnotationTool(viewer);
 const featurePicker = new FeaturePicker(viewer);
 const styleEditor = new StyleEditor(viewer, null);
-const storyPlayer = new StoryPlayer(viewer);
 const collabPanel = new CollaborationPanel(viewer);
 
 // Toolbar button wiring
@@ -119,24 +128,38 @@ async function checkHealth() {
 }
 
 // Fetch and display assets
+let listedAssets = '';
+const TILESET_TYPES = new Set(['pointcloud', 'model', 'vector']);
+
 async function loadAssets() {
   const list = document.getElementById('asset-list');
   try {
-    const res = await apiFetch(`${API}/assets`);
-    const assets = await res.json();
-    list.innerHTML = assets.map(a => `
-      <div class="asset-item" data-id="${a.id}">
-        <div class="name">${a.name}</div>
-        <div class="status ${a.status}">${a.status} · ${formatBytes(a.size_bytes)}</div>
-      </div>
-    `).join('');
-
-    list.querySelectorAll('.asset-item').forEach(el => {
-      const asset = assets.find(a => a.id === el.dataset.id);
-      el.addEventListener('click', () => loadTileset(asset));
-    });
+    const res = storedToken() ? await apiFetch(`${API}/assets`) : null;
+    const assets = res?.ok ? await res.json() : [];
+    // drawing the same list again takes the keyboard focus out of it
+    const listed = JSON.stringify(assets);
+    if (listed === listedAssets) return;
+    listedAssets = listed;
+    list.replaceChildren(...assets.map((asset) => element('button', {
+      type: 'button',
+      className: 'asset-item',
+      on: {
+        click: () => {
+          if (!TILESET_TYPES.has(asset.asset_type)) {
+            window.location.hash = `#/assets/${asset.id}`;
+            return;
+          }
+          window.location.hash = '#/viewer';
+          loadTileset(asset);
+        },
+      },
+    }, [
+      element('span', { className: 'name' }, [asset.name]),
+      element('span', { className: `status ${asset.status}` }, [`${asset.status}, ${formatBytes(asset.size_bytes)}`]),
+    ])));
   } catch {
-    list.innerHTML = '<p style="color:var(--muted);font-size:0.8rem">No assets</p>';
+    listedAssets = '';
+    list.replaceChildren(element('p', { className: 'hint' }, ['The asset list did not load.']));
   }
 }
 
@@ -166,145 +189,95 @@ async function loadTileset({ id: assetId, tile_key: tileKey }) {
   }
 }
 
-// Upload file
-document.getElementById('upload-btn').addEventListener('click', async () => {
-  const input = document.getElementById('file-input');
-  const file = input.files[0];
-  if (!file) return;
-
-  const form = new FormData();
-  form.append('file', file);
-  const res = await apiFetch(`${API}/assets`, { method: 'POST', body: form });
-
-  if (res.ok) {
-    await loadAssets();
-  }
-});
+wireUploadForm(document.getElementById('upload-section'), { onUploaded: loadAssets });
 
 function showLoginState() {
   const loggedIn = Boolean(storedToken());
-  document.getElementById('login-form').hidden = loggedIn;
+  document.getElementById('login-btn').hidden = loggedIn;
   document.getElementById('logged-in').hidden = !loggedIn;
 }
 
-document.getElementById('login-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const error = document.getElementById('login-error');
-  error.textContent = '';
-  try {
-    await logIn(
-      document.getElementById('login-email').value,
-      document.getElementById('login-password').value,
-    );
-  } catch (err) {
-    error.textContent = err.message;
-    return;
-  }
+document.getElementById('login-btn').addEventListener('click', () => openSignInDialog());
+document.getElementById('logout-btn').addEventListener('click', () => logOut());
+
+function sessionChanged() {
   showLoginState();
   loadAssets();
-});
+  // drawing the view again loses what the story editor has not saved
+  if (!document.querySelector('.story-editor')) showView();
+}
 
-document.getElementById('logout-btn').addEventListener('click', () => {
-  forgetToken();
-  showLoginState();
-  loadAssets();
-});
-
-window.addEventListener(LOGGED_OUT_EVENT, showLoginState);
+window.addEventListener(LOGGED_IN_EVENT, sessionChanged);
+window.addEventListener(LOGGED_IN_EVENT, openWaitingInvitation);
+window.addEventListener(LOGGED_OUT_EVENT, sessionChanged);
 
 // ─── Panel Navigation ────────────────────────────────────────────────────────
 
-const panelMap = {
-  viewer: 'cesium-container',
-  catalog: 'panel-catalog',
-  assets: 'cesium-container',
-  jobs: 'cesium-container',
-  admin: 'panel-admin',
-  stories: 'panel-stories',
-  terrain: 'panel-terrain',
+const views = {
+  viewer: { panel: 'cesium-container' },
+  catalog: { panel: 'panel-catalog', show: loadCatalog },
+  assets: { panel: 'panel-assets', show: showAssets },
+  jobs: { panel: 'panel-jobs', show: showJobs },
+  admin: { panel: 'panel-admin', show: showAdmin },
+  stories: { panel: 'panel-stories', show: showStories },
+  terrain: { panel: 'panel-terrain', show: loadTerrain },
+  account: { panel: 'panel-account', show: showAccount, needsLogin: true },
+  organization: { panel: 'panel-account', show: showOrganization, needsLogin: true },
+  tokens: { panel: 'panel-tokens', show: showTokens, needsLogin: true },
 };
+let leaveView = null;
+let shownViews = 0;
 
-document.querySelectorAll('.nav-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    const view = btn.dataset.view;
-    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-    const targetId = panelMap[view];
-    if (targetId) document.getElementById(targetId).classList.add('active');
-    // Load data for panels
-    if (view === 'catalog') loadCatalog();
-    if (view === 'admin') loadAdmin();
-    if (view === 'stories') loadStories();
-    if (view === 'terrain') loadTerrain();
+async function showView() {
+  shownViews += 1;
+  const current = shownViews;
+  leaveView?.();
+  leaveView = null;
+  const [, name, id] = window.location.hash.split('/');
+  const viewName = name in views ? name : 'viewer';
+  const { panel: panelId, show, needsLogin } = views[viewName];
+  document.querySelectorAll('.nav-btn').forEach((navButton) => {
+    const isCurrent = navButton.dataset.view === viewName;
+    navButton.classList.toggle('active', isCurrent);
+    navButton.toggleAttribute('aria-current', isCurrent);
+  });
+  document.querySelectorAll('.panel').forEach((panel) => panel.classList.toggle('active', panel.id === panelId));
+  document.getElementById('app').classList.toggle('shows-viewer', viewName === 'viewer');
+  setMenuOpen(false);
+  viewer.useDefaultRenderLoop = viewName === 'viewer';
+  if (!show) return;
+  const panel = document.getElementById(panelId);
+  if (needsLogin && !storedToken()) {
+    panel.replaceChildren(element('p', { className: 'feature-panel' }, ['Log in to see this page.']));
+    return;
+  }
+  panel.replaceChildren(element('p', { className: 'feature-panel hint' }, ['Loading']));
+  try {
+    const leave = await show(panel, id);
+    if (current === shownViews) leaveView = leave;
+    else leave?.();
+  } catch (error) {
+    if (current === shownViews) panel.replaceChildren(element('p', { className: 'feature-panel problem', role: 'alert' }, [error.message]));
+  }
+}
+
+document.querySelectorAll('.nav-btn').forEach((navButton) => {
+  navButton.addEventListener('click', () => {
+    const hash = `#/${navButton.dataset.view}`;
+    if (window.location.hash === hash) showView();
+    else window.location.hash = hash;
   });
 });
+window.addEventListener('hashchange', showView);
 
-// ─── Enterprise Admin Panel ──────────────────────────────────────────────────
+const menuButton = document.getElementById('menu-btn');
 
-async function loadAdmin() {
-  const panel = document.getElementById('panel-admin');
-  panel.innerHTML = '<div class="feature-panel"><p style="color:var(--muted)">Loading...</p></div>';
-  try {
-    const auditRes = await apiFetch(`${API}/audit`);
-    // the real trail is admin-only, so a viewer or an unauthenticated page gets
-    // an empty table rather than a broken panel
-    const audit = auditRes.ok ? await auditRes.json() : [];
-    panel.innerHTML = `<div class="feature-panel">
-      <h2>🔒 Enterprise Admin</h2>
-      <p class="subtitle">RBAC, OIDC SSO, and full audit trail</p>
-      <h3 class="section-title">Audit Trail (last ${audit.length} events)</h3>
-      <table class="data-table">
-        <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Resource</th><th>Status</th></tr></thead>
-        <tbody>${audit.map(e => `<tr>
-          <td style="white-space:nowrap">${new Date(e.timestamp).toLocaleString()}</td>
-          <td>${e.user_id}</td>
-          <td>${e.action}</td>
-          <td>${e.resource_type}/${e.resource_id}</td>
-          <td><span class="badge ${e.success ? 'badge-success' : 'badge-critical'}">${e.success ? 'OK' : 'DENIED'}</span></td>
-        </tr>`).join('')}</tbody>
-      </table>
-    </div>`;
-  } catch(e) {
-    panel.innerHTML = `<div class="feature-panel"><p style="color:#f85149">Error: ${e.message}</p></div>`;
-  }
+function setMenuOpen(isOpen) {
+  document.getElementById('sidebar').classList.toggle('is-open', isOpen);
+  menuButton.setAttribute('aria-expanded', String(isOpen));
 }
 
-// ─── Stories Panel ───────────────────────────────────────────────────────────
-
-async function loadStories() {
-  const panel = document.getElementById('panel-stories');
-  panel.innerHTML = '<div class="feature-panel"><p style="color:var(--muted)">Loading...</p></div>';
-  try {
-    const stories = await fetchStories();
-    panel.innerHTML = `<div class="feature-panel">
-      <h2>🎬 Narrated Presentations (Stories)</h2>
-      <p class="subtitle">Cinematic 3D walkthroughs with camera paths and narration</p>
-      ${stories.map((s, idx) => `<div class="story-card" data-story-idx="${idx}">
-        <h3>${s.title}</h3>
-        <div class="meta">${s.description} · ${(s.slides || []).length} slides</div>
-        <div class="slide-list">
-          ${(s.slides || []).map((sl,i) => `<span class="slide-chip">${i+1}. ${sl.title || 'Untitled'}</span>`).join('')}
-        </div>
-        <button class="play-story-btn" data-story-idx="${idx}">▶ Play</button>
-      </div>`).join('')}
-    </div>`;
-
-    panel.querySelectorAll('.play-story-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const i = parseInt(btn.dataset.storyIdx);
-        storyPlayer.load(stories[i]);
-        storyPlayer.play();
-        // Switch back to viewer
-        document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-        document.getElementById('cesium-container').classList.add('active');
-      });
-    });
-  } catch(e) {
-    panel.innerHTML = `<div class="feature-panel"><p style="color:#f85149">Error: ${e.message}</p></div>`;
-  }
-}
+menuButton.addEventListener('click', () => setMenuOpen(menuButton.getAttribute('aria-expanded') !== 'true'));
 
 // ─── Data Catalog Panel ──────────────────────────────────────────────────────
 
@@ -494,18 +467,14 @@ document.getElementById('time-slider')?.addEventListener('input', (e) => {
   viewer.clock.currentTime = julianDate;
 });
 
-// Utilities
-function formatBytes(bytes) {
-  if (!bytes) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
-}
-
 // Init
+const openedLink = accountLink(window.location.hash);
+if (openedLink) window.history.replaceState(null, '', window.location.pathname + window.location.search);
 showLoginState();
 checkHealth();
 loadAssets();
+showView();
+if (openedLink) openAccountLink(openedLink);
+else if (storedToken()) openWaitingInvitation();
 setInterval(checkHealth, 10000);
 setInterval(loadAssets, 5000);

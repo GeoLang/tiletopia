@@ -217,6 +217,7 @@ impl Database {
                 tile_count INTEGER DEFAULT 0,
                 size_bytes INTEGER DEFAULT 0,
                 description TEXT DEFAULT '',
+                attribution TEXT NOT NULL DEFAULT '',
                 tags TEXT DEFAULT '[]',
                 owner_id TEXT,
                 public INTEGER NOT NULL CHECK (public IN (0, 1)),
@@ -523,7 +524,7 @@ impl Database {
                 author_id TEXT,
                 slides TEXT NOT NULL DEFAULT '[]',
                 is_public INTEGER DEFAULT 0,
-                share_token TEXT,
+                share_token TEXT UNIQUE,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )",
@@ -821,16 +822,15 @@ impl Database {
         let tags = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
 
         // owner_id is set once at create and deliberately left out here, so an
-        // update carrying a stale Asset can never reassign or clear ownership
+        // update carrying a stale Asset can never reassign or clear ownership.
+        // name and description are left out for a rename during a tiling job
         sqlx::query(
-            "UPDATE assets SET name = ?, asset_type = ?, status = ?, tile_count = ?, size_bytes = ?, description = ?, tags = ? WHERE id = ?",
+            "UPDATE assets SET asset_type = ?, status = ?, tile_count = ?, size_bytes = ?, tags = ? WHERE id = ?",
         )
-        .bind(&asset.name)
         .bind(&asset_type)
         .bind(&status)
         .bind(asset.tile_count as i64)
         .bind(asset.size_bytes as i64)
-        .bind(&asset.description)
         .bind(&tags)
         .bind(&id)
         .execute(&self.pool)
@@ -2485,7 +2485,7 @@ fn to_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-fn parse_uuid(text: &str) -> Result<Uuid, sqlx::Error> {
+pub(crate) fn parse_uuid(text: &str) -> Result<Uuid, sqlx::Error> {
     Uuid::parse_str(text).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 

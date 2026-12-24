@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-23: a story editor in the dashboard, and `story.html`, which presents a story from a share link or in an iframe on another site.
+- 2026-12-23: the share token of a story opens the tiles of the assets on its slides while the story is shared.
+- 2026-12-23: `POST /api/v1/stories/{id}/images`, `GET /api/v1/stories/{id}/presentation` and `GET /api/v1/admin/storage`.
+- 2026-12-23: dashboard pages for sign-in, accounts, organizations, access tokens, assets, jobs, users and storage.
+- 2026-12-23: voxel assets are drawn in the dashboard and in stories.
+- 2026-12-23: assets have an attribution, set through `PATCH /v1/assets/{id}` or `POST /v1/assets` and sent by the Ion endpoint.
+- 2026-12-23: `tiletopia serve` serves the built dashboard from `TILETOPIA_GUI_DIR`, and the Docker image includes it.
 - 2026-12-23: Global terrain and DEM upload bundles have vertex normals and a water mask, sent when the client asks for them. The mask is Copernicus' water body mask.
 - 2026-12-23: `tiletopia build-coarse-dem` builds the world elevation file for levels 0 to 6 from Copernicus GLO-90 and the ETOPO 2022 sea floor.
 - 2026-12-23: `/api/v1/terrain/bathymetry/` serves the sea floor from that file, and `TILETOPIA_GLOBAL_BATHYMETRY_ION_ASSET_ID` gives it an ion id.
@@ -50,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-23: breaking: a slide has `text`, `assets`, `terrain`, `buildings`, `time` and `transition_seconds` in place of `description`, `asset_ids` and `style`.
+- 2026-12-23: turning sharing off ends a story's link, and sharing again makes a new one.
 - 2026-12-23: breaking: `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` takes the file `build-coarse-dem` writes and no other DEM. It can be a `file://` path.
 - 2026-12-23: Generated terrain tiles are 65 by 65 vertices at every level, and compressed.
 - 2026-12-23: A read of a global terrain source that fails in passing is repeated once.
@@ -79,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-23: asset names with markup ran as HTML in the dashboard's asset list.
+- 2026-12-23: a rename during a tiling job was lost when the job finished.
 - 2026-12-23: Armenia and Azerbaijan are land in global terrain when the coarse DEM is set. GLO-30 has no cells there.
 - 2026-12-23: The horizon occlusion point of terrain tiles is in the units the format asks for.
 - 2026-12-23: a DXF polygon mesh whose row and column counts overflow is refused. The job never ended.

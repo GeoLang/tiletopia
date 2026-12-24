@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Json};
 use serde::Deserialize;
 
 use crate::api_keys::Scope;
+use crate::asset_details::MOST_ATTRIBUTION_CHARS;
 use crate::ion_account::{
     ItemList, Page, QueryParameters, bad_request, database_failed, parsed_body,
 };
@@ -35,6 +36,7 @@ const MAX_DESCRIPTION_CHARS: usize = 20_000;
 struct ListedAsset {
     asset: Asset,
     ion_id: i64,
+    attribution: String,
     status: String,
     ion_type: String,
     awaiting_files: bool,
@@ -46,6 +48,7 @@ impl ListedAsset {
     fn has_keyword(&self, keyword: &str) -> bool {
         self.asset.name.to_lowercase().contains(keyword)
             || self.asset.description.to_lowercase().contains(keyword)
+            || self.attribution.to_lowercase().contains(keyword)
             || self
                 .labels
                 .iter()
@@ -137,6 +140,7 @@ pub(crate) async fn list_assets(
         .map_err(database_failed)?;
     let running_job_progress = db.running_job_progress().await.map_err(database_failed)?;
     let mut labels = labels_by_asset(db).await.map_err(database_failed)?;
+    let mut attributions = db.asset_attributions().await.map_err(database_failed)?;
     let creators: HashMap<String, String> = db
         .list_users()
         .await
@@ -156,6 +160,7 @@ pub(crate) async fn list_assets(
                 ion_type: map_asset_type(&asset.asset_type),
                 creator: creator.cloned().unwrap_or_default(),
                 labels: labels.remove(&asset.id).unwrap_or_default(),
+                attribution: attributions.remove(&asset.id).unwrap_or_default(),
                 awaiting_files,
                 ion_id,
                 asset,
@@ -188,6 +193,7 @@ pub(crate) async fn list_assets(
             to_ion_asset(
                 &listed.asset,
                 listed.ion_id,
+                listed.attribution,
                 listed.awaiting_files,
                 running_job_progress.get(&listed.asset.id).copied(),
                 listed.labels,
@@ -230,11 +236,6 @@ pub(crate) async fn change_asset(
 ) -> Result<StatusCode, IonError> {
     let (asset, _) = modifiable_asset(&state, caller, &id).await?;
     let change = parsed_body(body)?;
-    if change.attribution.is_some_and(|text| !text.is_empty()) {
-        return Err(bad_request(
-            "attribution: this server stores none, so a value that is not empty is refused",
-        ));
-    }
     let too_long = |text: &Option<String>, most: usize| {
         text.as_ref()
             .is_some_and(|text| text.chars().count() > most)
@@ -254,12 +255,18 @@ pub(crate) async fn change_asset(
             "description takes {MAX_DESCRIPTION_CHARS} characters at most"
         )));
     }
+    if too_long(&change.attribution, MOST_ATTRIBUTION_CHARS) {
+        return Err(bad_request(format!(
+            "attribution takes {MOST_ATTRIBUTION_CHARS} characters at most"
+        )));
+    }
     // a tiling job writes the other columns of this row while it runs
     sqlx::query(
-        "UPDATE assets SET name = COALESCE(?, name), description = COALESCE(?, description) WHERE id = ?",
+        "UPDATE assets SET name = COALESCE(?, name), description = COALESCE(?, description), attribution = COALESCE(?, attribution) WHERE id = ?",
     )
     .bind(change.name)
     .bind(change.description)
+    .bind(change.attribution)
     .bind(asset.id.to_string())
     .execute(&state.db.pool)
     .await

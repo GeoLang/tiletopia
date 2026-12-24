@@ -35,6 +35,14 @@ RUN curl -fsSL -o /tmp/manby.tar.gz \
     mkdir /opt/manby && \
     tar -xzf /tmp/manby.tar.gz -C /opt/manby --strip-components=1
 
+FROM node:22-bookworm-slim AS dashboard
+WORKDIR /gui
+RUN corepack enable
+COPY gui/package.json gui/pnpm-lock.yaml gui/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY gui/ ./
+RUN pnpm build
+
 FROM rust:bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -75,7 +83,7 @@ RUN mkdir -p /opt/mago && \
     echo "${MAGO_SHA256}  /opt/mago/mago-3d-tiler.jar" | sha256sum -c -
 
 COPY --from=builder /app/target/release/tiletopia /usr/local/bin/tiletopia
-COPY gui /opt/tiletopia/gui
+COPY --from=dashboard /gui/dist /opt/tiletopia/gui
 COPY --from=cesium /opt/cesium /opt/tiletopia/cesium
 
 USER tiletopia

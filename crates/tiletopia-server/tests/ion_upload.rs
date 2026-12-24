@@ -482,20 +482,6 @@ async fn unknown_types_and_source_types_are_refused_naming_the_accepted_values()
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("from"), "{message}");
 
-    let (status, body) = create(
-        &state,
-        json!({
-            "name": "credited",
-            "type": "3DTILES",
-            "options": { "sourceType": "POINT_CLOUD" },
-            "attribution": "NASA",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let message = body["message"].as_str().unwrap();
-    assert!(message.contains("attribution"), "{message}");
-
     // viewtopia polls an uploading asset until its status changes, so a refusal leaves no row
     assert!(state.db.list_assets().await.unwrap().is_empty());
 }

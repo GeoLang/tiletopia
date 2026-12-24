@@ -90,16 +90,11 @@ Each item below says whether it is done or still open.
 - **Left**: members of an organization do not share assets, SAML, and ended sessions on the other services
 
 ### 3.2 Admin dashboard
-- **Current**: `/api/v1/admin/stats`, `/health`, `/jobs` and `/users` (list, delete, set role, set org) answer, admin only. The GUI's admin view shows the audit trail from `GET /api/v1/audit` and nothing from those routes
-- **Need**: Usage monitoring, job status, user management and storage metrics in the GUI
-- **Work**: Add those routes to the GUI's admin view
-- **Impact**: Ops visibility
+- **Done**: users, roles, storage per user and asset, job status and the audit trail in the dashboard
 
 ### 3.3 Asset management improvements
-- **Current**: Basic CRUD
-- **Need**: Tagging, search, thumbnails, preview generation, attribution
-- **Work**: Add metadata fields to asset schema, auto-generate thumbnails
-- **Impact**: Usable asset library
+- **Done**: labels, search, preview and attribution
+- **Left**: thumbnails
 
 ### 3.4 Viewer tools
 - **Current**: The GUI measures distance, area and height, places annotations, picks features and has a style editor
@@ -116,8 +111,8 @@ Each item below says whether it is done or still open.
 *Goal: "reasons to choose Tiletopia over Ion"*
 
 ### 4.1 Cesium Stories equivalent
-- **Done on the server**: stories are stored with their slides, an editor authors one, and `GET /api/v1/stories/share/{token}` serves a shared story to anyone holding the token
-- **Left**: no story editor in the GUI
+- **Done**: stories are stored with their slides, edited in the dashboard, and presented by `story.html` from a share link or in an iframe. The share token opens the tiles of the assets on the slides
+- **Left**: styles shared between stories, uploads from inside the editor, and measuring while presenting
 
 ### 4.2 Curated open data catalog
 - **Current**: `catalog.rs` lists open datasets (Copernicus, SRTM, OSM and others) at `GET /api/v1/catalog`. No route copies a dataset into an asset

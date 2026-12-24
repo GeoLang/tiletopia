@@ -14,6 +14,7 @@ use crate::auth::{self, RouteAccess};
 use crate::http_cache::CachePolicy;
 use crate::ion_compat::AssetReader;
 use crate::ion_upload::random_hex;
+use crate::story_sharing::story_key_for;
 use crate::terrain_bundle::cache_headers;
 use crate::{AppState, key_usage, users};
 
@@ -216,6 +217,19 @@ pub(crate) async fn require_tile_access(
     let opened_by_link = found.as_ref().is_some_and(|(asset, _)| {
         asset.tile_access.public || asset.tile_access.tile_key.is_in_query(&uri)
     });
+    let story_key = match &found {
+        Some((asset, _)) if !opened_by_link => {
+            match story_key_for(&state, asset, &presented_tile_keys(&uri)).await {
+                Ok(story_key) => story_key,
+                Err(error) => {
+                    tracing::error!("reading a story for a tile request failed: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
+        _ => None,
+    };
+    let opened_by_link = opened_by_link || story_key.is_some();
     let headers = request.headers().clone();
     let reader = match reader(&state, &headers, &uri).await {
         Ok(reader) => reader,
@@ -227,6 +241,7 @@ pub(crate) async fn require_tile_access(
     };
     let reader = reader.filter(|reader| reader.may_view(&asset, ion_id));
     let link_key = match &reader {
+        _ if story_key.is_some() => LinkKey(story_key),
         _ if opened_by_link => asset.tile_access.link_key(),
         Some(AssetReader::User(_)) => asset.tile_access.link_key(),
         Some(AssetReader::Key(_)) => LinkKey::none(),

@@ -7,34 +7,32 @@
 <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-<div id="app">
+<div id="app" class="shows-viewer">
+  <button id="menu-btn" class="button" aria-expanded="false" aria-controls="sidebar">Menu</button>
   <aside id="sidebar">
-    <h1>🌍 GeoLang</h1>
+    <h1>GeoLang</h1>
     <nav>
       <button class="nav-btn active" data-view="viewer">3D Viewer</button>
-      <button class="nav-btn" data-view="catalog">📦 Data Catalog</button>
+      <button class="nav-btn" data-view="catalog">Data Catalog</button>
       <button class="nav-btn" data-view="assets">Assets</button>
       <button class="nav-btn" data-view="jobs">Jobs</button>
-      <button class="nav-btn" data-view="admin">🔒 Enterprise Admin</button>
-      <button class="nav-btn" data-view="stories">🎬 Stories</button>
-      <button class="nav-btn" data-view="terrain">⛰️ Terrain</button>
+      <button class="nav-btn" data-view="admin">Admin</button>
+      <button class="nav-btn" data-view="stories">Stories</button>
+      <button class="nav-btn" data-view="terrain">Terrain</button>
     </nav>
-    <form id="login-form">
-      <h3>Log in</h3>
-      <input type="email" id="login-email" placeholder="Email" required>
-      <input type="password" id="login-password" placeholder="Password" required>
-      <button type="submit">Log in</button>
-      <p id="login-error"></p>
-    </form>
+    <button id="login-btn" class="button primary" hidden>Log in</button>
     <div id="logged-in" hidden>
-      <span>Logged in</span>
-      <button id="logout-btn">Log out</button>
+      <a href="#/account">Account</a>
+      <a href="#/tokens">Access tokens</a>
+      <button id="logout-btn" class="button">Log out</button>
     </div>
     <div id="asset-list"></div>
     <div id="upload-section">
       <h3>Upload</h3>
-      <input type="file" id="file-input" accept=".las,.laz,.tif,.tiff,.gltf,.glb">
-      <button id="upload-btn">Upload & Tile</button>
+      <input type="file" id="file-input" aria-label="File to upload">
+      <div id="upload-options"></div>
+      <button id="upload-btn">Upload</button>
+      <p id="upload-status" role="status"></p>
     </div>
     <div id="server-status">
       <span class="status-dot"></span>
@@ -44,8 +42,12 @@
   <main id="main-content">
     <div id="cesium-container" class="panel active"></div>
     <div id="panel-catalog" class="panel"></div>
+    <div id="panel-assets" class="panel"></div>
+    <div id="panel-jobs" class="panel"></div>
     <div id="panel-admin" class="panel"></div>
     <div id="panel-stories" class="panel"></div>
+    <div id="panel-account" class="panel"></div>
+    <div id="panel-tokens" class="panel"></div>
     <div id="panel-terrain" class="panel"></div>
     <div id="renderer-selector">
       <label>Renderer:</label>

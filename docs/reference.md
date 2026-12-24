@@ -287,7 +287,7 @@ Storage is the local filesystem.
 Ion's upload flow runs against this server:
 
 - `POST /v1/assets` (editor) takes `name`, `description`, `type` and `options.sourceType`, and answers 200 with `assetMetadata`, `uploadLocation` and `onComplete`. `3DTILES` takes `POINT_CLOUD`, `3D_MODEL`, `3D_CAPTURE`, `BIM_CAD`, `CITYGML`, `KML`, `VECTOR_DATA`, `GEOJSON` and `NETCDF`. `IMAGERY` takes `RASTER_IMAGERY` and `TERRAIN` takes `RASTER_TERRAIN`. `KML`, `CZML` and `GEOJSON` take the source type of the same name and host the document unchanged
-- Options this server does not apply answer 400 instead of being dropped, and so does a non-empty `attribution`. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs`, `position` and `gaussianSplats` on point clouds
+- Options this server does not apply answer 400 instead of being dropped. `attribution` is stored. That includes `clampToTerrain` and `baseTerrainId`. The options it applies are `position` with a height of 0 and `geometryCompression` and `textureFormat` on meshes, and `inputCrs`, `position` and `gaussianSplats` on point clouds
 - `from` imports the source from S3, see [Archives, exports, imports and clips](#archives-exports-imports-and-clips)
 - A mesh other than an IFC needs `position`. Without it the tiling job fails and the asset goes to `ERROR`
 - `POINT_CLOUD` applies `position` to a Gaussian splat capture only, a PLY or an `.spz`. A capture without it, and any other point cloud with it, answers 400 at `uploadComplete`. `gaussianSplats` is optional, since the file shows whether it is a capture, and a value that does not match the file answers 400. Ion takes a PLY only
@@ -831,7 +831,42 @@ The globe needs no Cesium Ion token and no API key:
 | Terrain | this server's `/api/v1/terrain/`, or a flat ellipsoid when it does not answer |
 | Photorealistic 3D | Google 3D Tiles, when `VITE_GOOGLE_3D_TILES_KEY` is set |
 
-Log in from the sidebar with an account made through `POST /api/v1/auth/signup`. The dashboard keeps the token in `localStorage` and sends it as `Authorization: Bearer` on every call to this server, and as the websocket subprotocol for collaboration. Uploading needs the editor role, which `tiletopia set-role` grants.
+Log in or create an account from the sidebar. With single sign-on or mailed password links, put the dashboard's address in `TILETOPIA_ACCOUNT_PAGES`, see [Accounts](#accounts). The dashboard keeps the token in `localStorage` and sends it as `Authorization: Bearer` on every call to this server, and as the websocket subprotocol for collaboration. Uploading needs the editor role, which `tiletopia set-role` grants.
+
+`pnpm --dir gui build` writes the dashboard to `gui/dist`. With `TILETOPIA_GUI_DIR` set to that directory, `tiletopia serve` serves it at `/`, and startup is refused when `index.html` or `story.html` is missing there. The Docker image sets it. Another web server works too, as long as `/api` and `/v1` on the same origin reach this server.
+
+- **Assets**: search, and a page per asset with a preview, its name, description and attribution, its jobs, and the CesiumJS code that loads it. Attribution is text with Markdown links, at most 2,000 characters. The asset's Ion endpoint and shared stories send it as escaped HTML
+- **Jobs**: the last 50 jobs with progress, errors and a cancel button for an admin, and a user's assets that are not ready for anyone else. An asset's page has its own jobs, with cancel
+- **Admin**: users with their role, organization and password links, organizations, storage per user and per asset from `GET /api/v1/admin/storage`, and the last 100 audit rows
+- **Account**: password change, connecting single sign-on, and logging out here or everywhere
+- **Organization**: members, roles, invitations and settings, linked from the account page
+- **Access tokens**: make, change, renew and delete tokens, with requests and bytes per day
+
+The upload form takes every extension of `POST /api/v1/assets`. It asks whether a KML or GeoJSON is tiled or kept as it is, whether a raster is imagery or terrain, and for a longitude, latitude or coordinate system where a file may need one.
+
+Vector tilesets and hosted KML and GeoJSON are draped over the terrain. Voxel assets are drawn with `VoxelPrimitive`, on the asset page and in stories, coloured by the first variable from its least to its greatest value. A slide can choose another variable, range and palette.
+
+### Stories
+
+A story is a list of slides over a globe. An editor writes one under **Stories** in the dashboard, and it is saved 1.2 seconds after the last change. A save names the version it was loaded from in `expected_updated_at`, and answers 409 when the story was changed since.
+
+Each slide has:
+
+- a title and text: headings, paragraphs, lists, bold, italic, links and images
+- a camera view, set with **Capture view**
+- the assets shown, each in its original colours, one colour, a colour range over a numeric property, or a colour per category. The last two draw a legend
+- terrain from `/api/v1/terrain/global` and buildings from `/api/v1/buildings/osm`, both off by default
+- text labels at places on the map
+- an optional date and time, which turns on sunlight and shadows. With an end time the clock runs from start to end while the slide is shown
+- how the camera gets there: fly, fade or cut
+
+Slides are reordered with **Move up** and **Move down** or by dragging. Ctrl+Z undoes and Ctrl+Shift+Z redoes, up to 200 steps, until the page is closed.
+
+`story.html` presents a story. Arrow keys and Page Up/Down change the slide, Home and End go to the first and last, Space plays and pauses, F is full screen. `&play` in the address plays from the start, and `&slide=3` opens slide 3.
+
+**Share** makes a link with a random token and the code of an iframe. The page needs nothing but the token, and the token opens the tiles of the assets on the story's slides and no others. An asset its author may not view stays closed and is left out. Turning sharing off ends the link and the tiles behind it, and sharing again makes a new token. A shared story is also in the list of everyone signed in to the server.
+
+Text is stored as typed blocks and not as HTML, so a story cannot carry a script. Links must be `http`, `https` or `mailto`. Images are PNG, JPEG or WebP up to 5 MB and 8,192 pixels a side, 200 a story, and the editor scales them to 1,600 pixels and drops their EXIF data before sending them. An image on no slide is deleted a day later, at the next upload. The server sends `story.html` with a content security policy that allows scripts from its own origin only, and lets any site frame it. The rest of the dashboard cannot be framed.
 
 ---
 
@@ -1020,7 +1055,8 @@ These are all the `GET` routes that take no token:
 | `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | anyone. The rest of `/api/v1/analysis/` needs a token |
 | `/v1/assets/{id}/endpoint` for world terrain, imagery and buildings | anyone, for the ids below and no other |
 | `/api/v1/health` | anyone |
-| `/api/v1/stories/share/{token}` | whoever has the story's token |
+| `/api/v1/stories/share/{token}`, `/images/{image_id}` | whoever has the story's token |
+| the tile routes of an asset on a slide of a shared story | the story's token as `tile_key`, while the story is shared and its author may view the asset |
 
 "Its owner" includes admins and, for an asset, an access token that covers it.
 
@@ -1064,7 +1100,10 @@ On top of the role tier:
 | `GET /api/v1/tilesets/{id}` | owner of the tileset, or admin. Anyone else gets the 404 a missing tileset gets |
 | `DELETE /api/v1/tilesets/{id}`, `GET /api/v1/tilesets` | owner of the tileset, or admin |
 | `POST /api/v1/stories` | editor or admin, and the story records the caller as its author |
-| `PUT`/`DELETE /api/v1/stories/{id}` | editor and author of the story, or admin |
+| `PUT`/`DELETE /api/v1/stories/{id}`, `POST /api/v1/stories/{id}/images` | editor and author of the story, or admin |
+| `GET /api/v1/stories/{id}/presentation`, `/images/{image_id}` | as `GET /api/v1/stories/{id}`. The presentation lists the assets the caller may view |
+| `PATCH /v1/assets/{id}` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
+| `GET /api/v1/admin/storage` | admin |
 | `GET /api/v1/stories`, `GET /api/v1/stories/{id}` | a public story with any valid token, a private one for its author or an admin. Anyone else gets a 404 |
 
 Assets created before ownership existed have no owner, and only admins can read or modify them. To give one an owner, set `owner_id` on its row in SQLite. `/martin` serves the archives from `TILETOPIA_PMTILES_DIR` to any signed-in caller, and a built tileset to its owner, admins and anyone with its key. Another caller gets the 404 a missing source gets. Deleting the tileset is the only way to end its key. `/martin/catalog` lists the archives plus the caller's own tilesets, and admins see every source.
@@ -1142,7 +1181,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
 | Tile compression | meshopt or Draco on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |
 | Accounts | Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML | Teams with owners and members. SAML when self-hosted |
-| Stories | Stored on the server, shared by token, played in the dashboard. The dashboard has no story editor | Stories |
+| Stories | Editor in the dashboard, slides with text, images, styles, labels and time, shared by link or iframe | Stories |
 | Access tokens | Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once | Scopes, chosen assets and allowed URLs, managed through the token API |
 | Copies of an asset | Zip archive, export to an S3 bucket, or a zip with an offline viewer. Clips by rectangle or polygon, as 3D Tiles or GLB. Splats clip to 3D Tiles only, global buildings do not clip | Zip archive, export to your S3 bucket or Azure storage, clips by rectangle as 3D Tiles or GLB |
 | Uploads from cloud storage | Amazon S3 and other S3 services | Amazon S3, Azure and Sketchfab |

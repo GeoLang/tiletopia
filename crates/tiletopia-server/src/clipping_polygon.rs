@@ -322,7 +322,7 @@ async fn create_clipping_polygon(
     let ion_id = state.db.create_asset(&asset).await.map_err(create_failed)?;
     state.db.create_job(&job).await.map_err(create_failed)?;
 
-    let answer = to_ion_asset(&asset, ion_id, false, None, Vec::new());
+    let answer = to_ion_asset(&asset, ion_id, String::new(), false, None, Vec::new());
     let audited = AuditedResource(asset.id.to_string());
     tokio::spawn(run_clipping_polygon(
         Arc::clone(&state),

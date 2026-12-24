@@ -4,6 +4,7 @@
 //! view-dependent LOD, and provides WebSocket for real-time data.
 
 pub mod admin;
+mod admin_storage;
 pub mod alignment;
 pub mod allowed_urls;
 pub mod analysis;
@@ -11,6 +12,7 @@ pub mod analysis_tiles;
 pub mod api_keys;
 pub mod archives;
 mod asset_clip;
+mod asset_details;
 pub mod asset_exports;
 mod asset_failure;
 mod asset_files;
@@ -29,6 +31,7 @@ pub mod coarse_dem;
 pub mod cog;
 pub(crate) mod crs_search;
 pub mod czml;
+pub mod dashboard_files;
 pub mod db;
 pub mod drawing;
 pub mod dxf_export;
@@ -90,6 +93,9 @@ mod source_sets;
 pub mod stac;
 pub mod static_map;
 pub mod stories_api;
+pub mod story_content;
+mod story_images;
+mod story_sharing;
 pub mod terrain_api;
 pub mod terrain_bundle;
 mod terrain_mosaic;
@@ -423,6 +429,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(annotation_write_routes)
         .merge(realtime_routes)
         .merge(admin_routes)
+        .merge(admin_storage::admin_storage_routes())
         .merge(org_routes)
         .merge(organizations::organization_routes())
         .merge(sign_in::account_routes())

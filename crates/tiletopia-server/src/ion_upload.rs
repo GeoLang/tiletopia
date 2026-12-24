@@ -16,6 +16,7 @@ use tiletopia_ingest::dxf_reader::drawing_unit;
 use tiletopia_ingest::splat_reader::is_splat_capture;
 use uuid::Uuid;
 
+use crate::asset_details::MOST_ATTRIBUTION_CHARS;
 use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
@@ -32,6 +33,7 @@ use crate::s3_import::{
     waiting_imports_of,
 };
 use crate::source_sets::with_geodatabases_as_one_file;
+use crate::story_content::check_length;
 use crate::upload::{lowercase_extension, slash_separated};
 use crate::users::to_hex;
 use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
@@ -303,11 +305,8 @@ fn requested_source(
         }
     };
 
-    if !request.attribution.is_empty() {
-        return Err(bad_request(
-            "attribution: this server stores none, so a value that is not empty is refused",
-        ));
-    }
+    check_length("attribution", &request.attribution, MOST_ATTRIBUTION_CHARS)
+        .map_err(bad_request)?;
 
     let mut options = request.options.clone().unwrap_or_default();
     let source_type = match options.remove("sourceType") {
@@ -528,6 +527,16 @@ pub(crate) async fn create_asset(
             "could not store the asset",
         )
     })?;
+    state
+        .db
+        .set_asset_attribution(asset.id, &request.attribution)
+        .await
+        .map_err(|_| {
+            ion_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store the attribution",
+            )
+        })?;
     if let Some(base_asset) = &base_asset
         && let Err(error) = model_versions::add_version(&state.db, asset.id, base_asset.id).await
     {
@@ -543,7 +552,8 @@ pub(crate) async fn create_asset(
 
     if let Some(import) = import {
         let audited = AuditedResource(asset.id.to_string());
-        let asset_metadata = to_ion_asset(&asset, ion_id, false, None, Vec::new());
+        let asset_metadata =
+            to_ion_asset(&asset, ion_id, request.attribution, false, None, Vec::new());
         tokio::spawn(run_import(Arc::clone(&state), asset, import, tiling));
         return Ok((
             StatusCode::OK,
@@ -600,7 +610,14 @@ pub(crate) async fn create_asset(
         StatusCode::OK,
         Extension(AuditedResource(asset.id.to_string())),
         Json(CreatedIonAsset {
-            asset_metadata: to_ion_asset(&asset, ion_id, true, None, Vec::new()),
+            asset_metadata: to_ion_asset(
+                &asset,
+                ion_id,
+                request.attribution,
+                true,
+                None,
+                Vec::new(),
+            ),
             upload_location: Some(UploadLocation {
                 endpoint: base_url.clone(),
                 bucket: UPLOAD_BUCKET,
