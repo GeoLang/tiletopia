@@ -623,9 +623,7 @@ docker run -p 3000:3000 -e TILETOPIA_ION_BASE_URL=http://localhost:3000 -e TILET
 ```
 
 The current release workflow builds the IDS check sidecar as
-`ghcr.io/geolang/tiletopia-ids-check` with the same tag as the server. The
-sidecar and the imagery API postdate `v0.4.4`. Check for both images under
-your chosen tag, or use the source build for those features.
+`ghcr.io/geolang/tiletopia-ids-check` with the same tag as the server.
 
 ### Try a point-cloud upload
 
@@ -664,8 +662,7 @@ The final request returns the 3D Tiles descriptor once the job finishes.
 
 ### Try an imagery upload
 
-Use a [current source build](#build) to try the imagery API. The v0.4.4
-release predates this endpoint. From the checkout, with an editor token in
+From the checkout, with an editor token in
 `token` and the server's API base in `api`, upload the test GeoTIFF and read
 its TileJSON.
 
@@ -1308,9 +1305,10 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | Large photogrammetry meshes | OBJ, glTF and GLB tiled out of core, many files and textures in one asset, up to a 4 GiB upload | Reality Tiler, out of core |
 | NetCDF voxels | A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables | Tiled to 3D Tiles |
 | Gaussian splats | PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
+| Snapping | To the edges, arcs and faces of an IFC element, through CesiumJS's experimental `IonSnapService`, see [Snapping](#snapping) | The experimental route `IonSnapService` calls |
 | Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
-| Tiling options | Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM | The same, and simplification of vector features |
-| Tile compression | meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures | Includes Draco, meshopt, KTX2 |
+| Tiling options | Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM. After v0.8.0, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88 | The same, and simplification of vector features |
+| Tile compression | meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures. After v0.8.0, meshopt on point clouds | Includes Draco, meshopt, KTX2 |
 | Accounts | Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML | Teams with owners and members. SAML when self-hosted |
 | Stories | Editor in the dashboard, slides with text, images, styles, labels and time, shared by link or iframe | Stories |
 | Access tokens | Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once | Scopes, chosen assets and allowed URLs, managed through the token API |

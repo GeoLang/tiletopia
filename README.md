@@ -5,8 +5,8 @@
 
 TileTopia is a self-hosted 3D Tiles server. It tiles point clouds, meshes and
 vector files, serves terrain, and exposes assets to CesiumJS through its REST
-and Ion-compatible APIs. The current source adds imagery endpoints and IFC
-coordination tools that postdate the `v0.4.4` image.
+and Ion-compatible APIs. The [comparison with Cesium ion](docs/reference.md#tiletopia-vs-cesium-ion)
+lists what each one does.
 
 ## Quick Start
 

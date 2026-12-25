@@ -81,19 +81,20 @@
 </div>
 <div class="card">
 <h3 id="input-formats">Input Formats</h3>
-<p>This list describes the current source tree. Image tags determine which features are available. The imagery API and IFC coordination features postdate the <code>v0.4.4</code> image.</p>
+<p>These formats are in the <code>v0.8.0</code> image.</p>
 <ul>
-<li>LAS, LAZ, E57, and PLY point clouds use the native tiler. A 3D Gaussian splat PLY uses the splat tiler.</li>
-<li>glTF, GLB, OBJ, FBX, COLLADA 1.4.1, DXF surfaces, and CityGML (<code>.gml</code>) use the native mesh tiler</li>
+<li>LAS, LAZ, E57, and PLY point clouds use the native tiler. 3D Gaussian splats in PLY, compressed PLY or SPZ use the splat tiler.</li>
+<li>glTF, GLB, OBJ, FBX, COLLADA 1.4.1, DXF and DWG drawings, and CityGML (<code>.gml</code>) use the native mesh tiler</li>
 <li>Zip of geotagged JPEG photos: reconstructed by OpenDroneMap on a NodeODM server you run, then the native mesh tiler</li>
 <li>Shapefile, file geodatabase, GeoPackage, KML, KMZ, GeoJSON and TopoJSON tile to 3D Tiles with their attributes, drawn as vector data by CesiumJS 1.142 or later</li>
 <li>IFC and IFCZIP use the native mesh tiler. Use the model's georeferencing or provide longitude and latitude. Sending an upload <code>crs</code> field returns 400.</li>
-<li>CZML is served as uploaded</li>
-<li>GeoTIFF, HGT and DTED rasters are tiled to a quantized-mesh terrain bundle</li>
-<li>Georeferenced GeoTIFF, COG, JPEG, PNG and JPEG 2000: XYZ map tiles and TileJSON, reprojected to web mercator. JPEG and PNG need a world file or bounds, and a crs. JPEG 2000 takes GeoJP2 or GMLJP2 boxes in place of those fields</li>
+<li>netCDF grids tile to 3D Tiles voxels</li>
+<li>CZML is served as uploaded, and KML, KMZ and GeoJSON on request</li>
+<li>GeoTIFF, HGT, DTED, USGS DEM, Erdas Imagine, Arc/Info ASCII grid and FLT rasters are tiled to a quantized-mesh terrain bundle</li>
+<li>Georeferenced GeoTIFF, COG, JPEG, PNG, JPEG 2000, Erdas Imagine, Arc/Info ASCII grid and FLT: XYZ map tiles and TileJSON, reprojected to web mercator. JPEG and PNG need a world file or bounds, and a crs. JPEG 2000 takes GeoJP2 or GMLJP2 boxes in place of those fields</li>
 </ul>
 <p>See the <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#tiling">tiling reference</a> for format-specific limits and upload fields.</p>
-<p>Try <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#try-a-point-cloud-upload">tiling a small point cloud</a> with the released image, or <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#try-an-imagery-upload">uploading a GeoTIFF</a> with a current source build.</p>
+<p>Try <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#try-a-point-cloud-upload">tiling a small point cloud</a> or <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#try-an-imagery-upload">uploading a GeoTIFF</a>.</p>
 </div>
 <div class="card">
 <h3>Tile Server</h3>
@@ -162,9 +163,10 @@
 <tr><td>Large photogrammetry meshes</td><td>OBJ, glTF and GLB tiled out of core, many files and textures in one asset, up to a 4 GiB upload</td><td>Reality Tiler, out of core</td></tr>
 <tr><td>NetCDF voxels</td><td>A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables</td><td>Tiled to 3D Tiles</td></tr>
 <tr><td>Gaussian splats</td><td>PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels</td><td>PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones</td></tr>
+<tr><td>Snapping</td><td>To the edges, arcs and faces of an IFC element, through CesiumJS's experimental <code>IonSnapService</code></td><td>The experimental route <code>IonSnapService</code> calls</td></tr>
 <tr><td>Outputs</td><td>3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the <code>martin</code> feature</td><td>3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB</td></tr>
-<tr><td>Tiling options</td><td>Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM</td><td>The same, and simplification of vector features</td></tr>
-<tr><td>Tile compression</td><td>meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures</td><td>Includes Draco, meshopt, KTX2</td></tr>
+<tr><td>Tiling options</td><td>Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM. After v0.8.0, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88</td><td>The same, and simplification of vector features</td></tr>
+<tr><td>Tile compression</td><td>meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures. After v0.8.0, meshopt on point clouds</td><td>Includes Draco, meshopt, KTX2</td></tr>
 <tr><td>Accounts</td><td>Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML</td><td>Teams with owners and members. SAML when self-hosted</td></tr>
 <tr><td>Stories</td><td>Editor in the dashboard, slides with text, images, styles, labels and time, shared by link or iframe</td><td>Stories</td></tr>
 <tr><td>Access tokens</td><td>Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once</td><td>Scopes, chosen assets and allowed URLs, managed through the token API</td></tr>
@@ -178,7 +180,7 @@
 <tr><td>Global imagery and city models</td><td>One imagery tile URL you configure</td><td>Bing Maps until June 2028 at the latest, Google Maps, Sentinel-2, Google Photorealistic 3D Tiles, Vexcel 3D Cities</td></tr>
 </tbody>
 </table></div>
-<p style="margin-top:16px;color:var(--muted);font-size:.85rem">TileTopia is one AGPL binary you run. What answers fixed example data is listed under "What does not work". The Cesium Ion column was read on 2026-12-23 from Cesium's pages, which <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#tiletopia-vs-cesium-ion">the reference</a> lists.</p>
+<p style="margin-top:16px;color:var(--muted);font-size:.85rem">TileTopia is one AGPL binary you run. The Cesium Ion column was read on 2026-12-23 from Cesium's pages, which <a href="https://github.com/GeoLang/tiletopia/blob/master/docs/reference.md#tiletopia-vs-cesium-ion">the reference</a> lists.</p>
 <div class="grid" style="margin-top:28px">
 <div class="card">
 <h3>vs Cesium Ion</h3>
