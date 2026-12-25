@@ -82,7 +82,7 @@
 </div>
 <div class="card">
 <h3 id="input-formats">Input Formats</h3>
-<p>These formats are in the <code>v0.8.0</code> image.</p>
+<p>These formats are in the <code>v0.9.0</code> image.</p>
 <ul>
 <li>LAS, LAZ, E57, and PLY point clouds use the native tiler. 3D Gaussian splats in PLY, compressed PLY or SPZ use the splat tiler.</li>
 <li>glTF, GLB, OBJ, FBX, COLLADA 1.4.1, DXF and DWG drawings, and CityGML (<code>.gml</code>) use the native mesh tiler</li>
@@ -160,8 +160,8 @@
 <tr><td>Gaussian splats</td><td>PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels</td><td>PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones</td></tr>
 <tr><td>Snapping</td><td>To the edges, arcs and faces of an IFC element, through CesiumJS's experimental <code>IonSnapService</code></td><td>The experimental route <code>IonSnapService</code> calls</td></tr>
 <tr><td>Outputs</td><td>3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the <code>martin</code> feature</td><td>3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB</td></tr>
-<tr><td>Tiling options</td><td>Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM. After v0.8.0, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88</td><td>The same, and simplification of vector features</td></tr>
-<tr><td>Tile compression</td><td>meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures. After v0.8.0, meshopt on point clouds</td><td>Includes Draco, meshopt, KTX2</td></tr>
+<tr><td>Tiling options</td><td>Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88</td><td>The same, and simplification of vector features</td></tr>
+<tr><td>Tile compression</td><td>meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures, meshopt on point clouds</td><td>Includes Draco, meshopt, KTX2</td></tr>
 <tr><td>Accounts</td><td>Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML</td><td>Teams with owners and members. SAML when self-hosted</td></tr>
 <tr><td>Stories</td><td>Editor in the dashboard, slides with text, images, styles, labels and time, shared by link or iframe</td><td>Stories</td></tr>
 <tr><td>Access tokens</td><td>Ion's token API: scopes, chosen assets, allowed URLs, expiration and regeneration. Values are shown once</td><td>Scopes, chosen assets and allowed URLs, managed through the token API</td></tr>
