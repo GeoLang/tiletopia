@@ -166,3 +166,19 @@ async fn a_failed_tiling_job_keeps_the_element_edit_previews() {
     assert_eq!(settled.status, JobStatus::Failed);
     assert!(previews.exists());
 }
+
+#[tokio::test]
+async fn an_asset_does_not_read_as_failed_when_its_jobs_error_is_not_stored() {
+    let state = test_state().await;
+    let mut job = queued_point_cloud_job(&state).await;
+    let mut asset = stored_asset(&state, job.asset_id).await;
+    refuse_status_writes(&state, "jobs", "failed").await;
+    asset.status = AssetStatus::DataError;
+    job.status = JobStatus::Failed;
+
+    let refused = state.db.update_asset_and_job(&asset, &job).await;
+
+    assert!(refused.is_err());
+    let asset = stored_asset(&state, job.asset_id).await;
+    assert!(matches!(asset.status, AssetStatus::Uploading), "{asset:?}");
+}

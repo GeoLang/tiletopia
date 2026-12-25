@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqliteExecutor, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
@@ -206,6 +206,63 @@ fn parse_datetime(s: &str) -> Timestamp {
 
 fn parse_optional_datetime(s: Option<String>) -> Option<Timestamp> {
     s.map(|s| parse_datetime(&s))
+}
+
+async fn write_asset(
+    connection: impl SqliteExecutor<'_>,
+    asset: &Asset,
+) -> Result<(), sqlx::Error> {
+    let id = asset.id.to_string();
+    let asset_type = enum_to_str(&asset.asset_type);
+    let status = enum_to_str(&asset.status);
+    let tags = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
+
+    // owner_id is set once at create and deliberately left out here, so an
+    // update carrying a stale Asset can never reassign or clear ownership.
+    // name and description are left out for a rename during a tiling job
+    sqlx::query(
+        "UPDATE assets SET asset_type = ?, status = ?, tile_count = ?, size_bytes = ?, tags = ? WHERE id = ?",
+    )
+    .bind(&asset_type)
+    .bind(&status)
+    .bind(asset.tile_count as i64)
+    .bind(asset.size_bytes as i64)
+    .bind(&tags)
+    .bind(&id)
+    .execute(connection)
+    .await?;
+
+    Ok(())
+}
+
+async fn write_job(
+    connection: impl SqliteExecutor<'_>,
+    job: &JobRecord,
+) -> Result<(), sqlx::Error> {
+    let id = job.id.to_string();
+    let asset_id = job.asset_id.to_string();
+    let status = enum_to_str(&job.status);
+    let started_at = job.started_at.map(rfc3339::format);
+    let completed_at = job.completed_at.map(rfc3339::format);
+
+    sqlx::query(
+        "UPDATE jobs SET asset_id = ?, status = ?, progress = ?, input_path = ?, output_format = ?, started_at = ?, completed_at = ?, error = ?, points_processed = ?, tiles_written = ? WHERE id = ?",
+    )
+    .bind(&asset_id)
+    .bind(&status)
+    .bind(job.progress)
+    .bind(&job.input_path)
+    .bind(&job.output_format)
+    .bind(&started_at)
+    .bind(&completed_at)
+    .bind(&job.error)
+    .bind(job.points_processed as i64)
+    .bind(job.tiles_written as i64)
+    .bind(&id)
+    .execute(connection)
+    .await?;
+
+    Ok(())
 }
 
 impl Database {
@@ -837,27 +894,7 @@ impl Database {
     }
 
     pub async fn update_asset(&self, asset: &Asset) -> Result<(), sqlx::Error> {
-        let id = asset.id.to_string();
-        let asset_type = enum_to_str(&asset.asset_type);
-        let status = enum_to_str(&asset.status);
-        let tags = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
-
-        // owner_id is set once at create and deliberately left out here, so an
-        // update carrying a stale Asset can never reassign or clear ownership.
-        // name and description are left out for a rename during a tiling job
-        sqlx::query(
-            "UPDATE assets SET asset_type = ?, status = ?, tile_count = ?, size_bytes = ?, tags = ? WHERE id = ?",
-        )
-        .bind(&asset_type)
-        .bind(&status)
-        .bind(asset.tile_count as i64)
-        .bind(asset.size_bytes as i64)
-        .bind(&tags)
-        .bind(&id)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+        write_asset(&self.pool, asset).await
     }
 
     pub async fn record_tiled_asset(
@@ -1004,30 +1041,18 @@ impl Database {
     }
 
     pub async fn update_job(&self, job: &JobRecord) -> Result<(), sqlx::Error> {
-        let id = job.id.to_string();
-        let asset_id = job.asset_id.to_string();
-        let status = enum_to_str(&job.status);
-        let started_at = job.started_at.map(rfc3339::format);
-        let completed_at = job.completed_at.map(rfc3339::format);
+        write_job(&self.pool, job).await
+    }
 
-        sqlx::query(
-            "UPDATE jobs SET asset_id = ?, status = ?, progress = ?, input_path = ?, output_format = ?, started_at = ?, completed_at = ?, error = ?, points_processed = ?, tiles_written = ? WHERE id = ?",
-        )
-        .bind(&asset_id)
-        .bind(&status)
-        .bind(job.progress)
-        .bind(&job.input_path)
-        .bind(&job.output_format)
-        .bind(&started_at)
-        .bind(&completed_at)
-        .bind(&job.error)
-        .bind(job.points_processed as i64)
-        .bind(job.tiles_written as i64)
-        .bind(&id)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
+    pub async fn update_asset_and_job(
+        &self,
+        asset: &Asset,
+        job: &JobRecord,
+    ) -> Result<(), sqlx::Error> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        write_asset(&mut *transaction, asset).await?;
+        write_job(&mut *transaction, job).await?;
+        transaction.commit().await
     }
 
     pub async fn queued_jobs(&self) -> Result<Vec<QueuedJob>, sqlx::Error> {

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 2026-12-24: on Windows, a tile read while its asset was tiled again could answer 500. It answers with the new tile.
+- 2026-12-24: an asset whose tiling failed could read as failed a moment before its job did, with no `error` on the job yet. Both change together.
 
 ## [0.8.0] - 2026-12-24
 

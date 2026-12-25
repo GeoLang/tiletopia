@@ -470,6 +470,7 @@ impl JobQueue {
             Ok(None) => {
                 self.finish(
                     job,
+                    None,
                     Err(AssetFailure::Server(format!("asset {asset_id} is gone"))),
                 )
                 .await;
@@ -478,6 +479,7 @@ impl JobQueue {
             Err(error) => {
                 self.finish(
                     job,
+                    None,
                     Err(AssetFailure::Server(format!(
                         "reading asset {asset_id} failed: {error}"
                     ))),
@@ -623,11 +625,12 @@ impl JobQueue {
             Err(error) => {
                 let read_failure = format!("reading asset {asset_id} failed: {error}");
                 let reason = unrecorded_outcome_error(outcome, &read_failure);
-                self.finish(job, Err(AssetFailure::Server(reason))).await;
+                self.finish(job, None, Err(AssetFailure::Server(reason)))
+                    .await;
                 return;
             }
         };
-        let Some(asset) = asset else {
+        let Some(mut asset) = asset else {
             // tilers still writing when the delete route removed this directory recreate it
             let asset_dir = self.data_dir.join(asset_id.to_string());
             if let Err(error) = remove_dir_if_present(&asset_dir).await {
@@ -635,6 +638,7 @@ impl JobQueue {
             }
             self.finish(
                 job,
+                None,
                 Err(AssetFailure::Server(DELETED_ASSET_ERROR.to_string())),
             )
             .await;
@@ -646,29 +650,45 @@ impl JobQueue {
                 Ok(keeps_tiles) => keeps_tiles,
                 Err(error) => {
                     let reason = format!("reading the tiling of asset {asset_id} failed: {error}");
-                    self.finish(job, Err(AssetFailure::Server(reason))).await;
+                    self.finish(job, None, Err(AssetFailure::Server(reason)))
+                        .await;
                     return;
                 }
             };
             if keeps_tiles {
-                let mut asset = asset;
                 asset.status = crate::AssetStatus::Ready;
-                if let Err(error) = self.db.update_asset(&asset).await {
-                    tracing::error!("Asset {asset_id}: status write failed: {error}");
-                }
-                self.finish(job, Err(AssetFailure::Cancelled)).await;
+                self.finish(job, Some(asset), Err(AssetFailure::Cancelled))
+                    .await;
                 return;
             }
         }
 
-        // the asset write goes first: a client polling the job
-        // stops at Done and reads the asset straight after, so
-        // an asset still saying Tiling there never corrects
-        let outcome = if status_follows_job {
-            self.write_asset_outcome(asset, job.id, outcome).await
-        } else {
-            outcome
+        // a client polling the job stops at Done and reads the asset straight after
+        let outcome = match outcome {
+            Ok(tiled) if status_follows_job => {
+                match self
+                    .db
+                    .record_tiled_asset(asset_id, job.id, tiled.tiles_written)
+                    .await
+                {
+                    Ok(()) => Ok(tiled),
+                    Err(write_error) => {
+                        let failed_write =
+                            format!("writing the status of asset {asset_id} failed: {write_error}");
+                        Err(AssetFailure::Server(unrecorded_outcome_error(
+                            Ok(tiled),
+                            &failed_write,
+                        )))
+                    }
+                }
+            }
+            outcome => outcome,
         };
+        if status_follows_job && let Err(failure) = &outcome {
+            asset.status = failure.asset_status();
+            self.finish(job, Some(asset), outcome).await;
+            return;
+        }
         if outcome.is_ok() && status_follows_job {
             // apply_retention removes older version directories
             crate::ids_check::check_ready_asset(
@@ -700,58 +720,36 @@ impl JobQueue {
         {
             tracing::error!("Job {}: {reason}", job.id);
         }
-        self.finish(job, outcome).await;
+        self.finish(job, None, outcome).await;
     }
 
-    async fn write_asset_outcome(
+    async fn write_end(
         &self,
-        mut asset: crate::Asset,
-        job_id: Uuid,
-        outcome: Result<TiledAsset, AssetFailure>,
-    ) -> Result<TiledAsset, AssetFailure> {
-        let written = match &outcome {
-            Ok(tiled) => {
-                self.db
-                    .record_tiled_asset(asset.id, job_id, tiled.tiles_written)
-                    .await
-            }
-            Err(failure) => {
-                asset.status = failure.asset_status();
-                self.db.update_asset(&asset).await
-            }
-        };
-        let Err(write_error) = written else {
-            return outcome;
-        };
-        tracing::error!("Asset {}: status write failed: {write_error}", asset.id);
-
-        asset.status = crate::AssetStatus::Error;
-        if let Err(error) = self.db.update_asset(&asset).await {
-            tracing::error!(
-                "Asset {}: it keeps its old status, writing the error status failed too: {error}",
-                asset.id
-            );
+        settled: &JobRecord,
+        asset: Option<&crate::Asset>,
+    ) -> Result<(), sqlx::Error> {
+        match asset {
+            Some(asset) => self.db.update_asset_and_job(asset, settled).await,
+            None => self.db.update_job(settled).await,
         }
-        let failed_write = format!(
-            "writing the status of asset {} failed: {write_error}",
-            asset.id
-        );
-        Err(AssetFailure::Server(unrecorded_outcome_error(
-            outcome,
-            &failed_write,
-        )))
     }
 
-    /// Write the settled job back and tell the subscribers. Every tiling job
-    /// ends here, so this is the one place the two job events are emitted from.
-    async fn finish(&self, job: JobRecord, outcome: Result<TiledAsset, AssetFailure>) {
+    async fn finish(
+        &self,
+        job: JobRecord,
+        mut asset: Option<crate::Asset>,
+        outcome: Result<TiledAsset, AssetFailure>,
+    ) {
         let (mut settled, mut event) = settled_job(job.clone(), outcome.clone());
-        if let Err(write_error) = self.db.update_job(&settled).await {
+        if let Err(write_error) = self.write_end(&settled, asset.as_ref()).await {
             tracing::error!("Job {}: writing its outcome failed: {write_error}", job.id);
             let failed_write = format!("writing the job's outcome failed: {write_error}");
             let reason = unrecorded_outcome_error(outcome, &failed_write);
             (settled, event) = settled_job(job, Err(AssetFailure::Server(reason)));
-            if let Err(write_error) = self.db.update_job(&settled).await {
+            if let Some(asset) = &mut asset {
+                asset.status = crate::AssetStatus::Error;
+            }
+            if let Err(write_error) = self.write_end(&settled, asset.as_ref()).await {
                 tracing::error!(
                     "Job {}: it reads as running until the next restart, writing its failure failed too: {write_error}",
                     settled.id
