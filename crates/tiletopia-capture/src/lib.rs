@@ -15,7 +15,7 @@ mod triangles;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -35,8 +35,17 @@ use triangles::{GridPoint, Triangle, TriangleSet, TriangleSetFiles, TriangleSetW
 
 // a few large triangles keep one tile, whose atlas is then scaled down
 const LEAST_TRIANGLES_TO_SPLIT: u64 = 128;
-// a worker takes about 80 MB for the atlases of the tile it builds
-const MOST_WORKERS: usize = 2;
+const BYTES_PER_WORKER: u64 = 96 * 1024 * 1024;
+const BYTES_BESIDE_WORKERS: u64 = 148 * 1024 * 1024;
+
+pub fn bytes_held_by_workers(workers: usize) -> u64 {
+    BYTES_BESIDE_WORKERS + workers as u64 * BYTES_PER_WORKER
+}
+
+pub fn workers_that_fit(memory_bytes: u64) -> usize {
+    let workers = memory_bytes.saturating_sub(BYTES_BESIDE_WORKERS) / BYTES_PER_WORKER;
+    workers.max(1) as usize
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -67,7 +76,7 @@ pub enum UpAxis {
     Z,
 }
 
-pub type PlaceVertices = dyn Fn(&mut [[f64; 3]]) -> Result<(), String>;
+pub type PlaceVertices = dyn Fn(&mut [[f64; 3]]) -> Result<(), String> + Send + Sync;
 
 pub struct Placement {
     pub root_transform: [f64; 16],
@@ -84,6 +93,7 @@ pub struct CaptureJob<'a> {
     pub mesh_compression: MeshCompression,
     pub texture_compression: TextureCompression,
     pub refuses_untextured: bool,
+    pub most_workers: usize,
     // takes the centre of the model's z-up bounds
     pub place: &'a PlaceModel<'a>,
 }
@@ -135,6 +145,8 @@ fn read_sources(
     writer.finish()
 }
 
+const VERTICES_PLACED_AT_ONCE: usize = 512;
+
 fn placed_positions(
     source: &SourceMesh,
     placement: &Placement,
@@ -147,7 +159,10 @@ fn placed_positions(
     let mut placed = RecordWriter::create(scratch_dir.join("placed-positions"))?;
     let steps = progress.steps(source.positions.count() as usize);
     source.positions.for_each_chunk(|chunk| {
-        place_vertices(chunk).map_err(CaptureError::Input)?;
+        chunk
+            .par_chunks_mut(VERTICES_PLACED_AT_ONCE)
+            .try_for_each(place_vertices)
+            .map_err(CaptureError::Input)?;
         steps.finish(chunk.len())?;
         placed.extend(chunk)
     })?;
@@ -326,6 +341,7 @@ fn tile_in_pool(
     let (textures, materials) = TextureStore::build(
         job.scratch_dir,
         &source.materials,
+        rayon::current_num_threads(),
         &progress.part(0.07..0.12),
     )?;
     let texture_count = textures.texture_count();
@@ -358,6 +374,8 @@ fn tile_in_pool(
             mesh_compression: job.mesh_compression,
             texture_compression: job.texture_compression,
             atlas_limits: AtlasLimits::of(job.texture_compression),
+            workers: rayon::current_num_threads(),
+            tiles_in_work: AtomicUsize::new(0),
         },
         files: &files,
         leaf_triangles: AtomicU64::new(0),
@@ -460,7 +478,7 @@ pub fn tile_capture(
         TextureCompression::Ktx2 => 1,
         TextureCompression::None => std::thread::available_parallelism()?
             .get()
-            .min(MOST_WORKERS),
+            .min(job.most_workers),
     };
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)

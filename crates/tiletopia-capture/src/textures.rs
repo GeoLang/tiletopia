@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use image::{GenericImage, GenericImageView, ImageFormat, RgbImage};
 use rayon::prelude::*;
@@ -15,13 +15,62 @@ use crate::source::SourceMaterial;
 
 const BLOCK_SIDE: u32 = 512;
 const BLOCK_JPEG_QUALITY: i32 = 95;
-// 25 MB of 512 by 512 RGB blocks
-const BLOCKS_IN_MEMORY: usize = 32;
+// 13 MB of 512 by 512 RGB blocks
+const BLOCKS_IN_MEMORY_PER_WORKER: usize = 16;
 const MOST_TEXTURE_SIDE: u32 = 32_768;
 // a whole decode of a format with no band reader
 const MOST_WHOLE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
-// at least one band of the widest texture stays under 100 MB
-const BAND_ROWS: u32 = BLOCK_SIDE * 2;
+// two workers decode a texture of 8192 by 8192 at once
+const DECODE_BYTES_PER_WORKER: u64 = 80 * 1024 * 1024;
+const DECODE_BYTES_BESIDE_WORKERS: u64 = 64 * 1024 * 1024;
+const PNG_BAND_ROWS: u32 = BLOCK_SIDE;
+
+struct DecodeMemory {
+    total_bytes: u64,
+    free_bytes: Mutex<u64>,
+    freed: Condvar,
+}
+
+struct DecodeShare<'a> {
+    memory: &'a DecodeMemory,
+    bytes: u64,
+}
+
+impl DecodeMemory {
+    fn new(total_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            free_bytes: Mutex::new(total_bytes),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn take(&self, bytes: u64) -> DecodeShare<'_> {
+        let bytes = bytes.min(self.total_bytes);
+        let free = self
+            .free_bytes
+            .lock()
+            .expect("no thread panics with the lock");
+        let mut free = self
+            .freed
+            .wait_while(free, |free| *free < bytes)
+            .expect("no thread panics with the lock");
+        *free -= bytes;
+        DecodeShare {
+            memory: self,
+            bytes,
+        }
+    }
+}
+
+impl Drop for DecodeShare<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut free) = self.memory.free_bytes.lock() {
+            *free += self.bytes;
+        }
+        self.memory.freed.notify_all();
+    }
+}
 
 struct StoredBlock {
     offset: usize,
@@ -51,6 +100,7 @@ pub struct TextureStore {
     // removes the mapped file once the mapping above is gone
     _block_file: RecordFile<u8>,
     cache: Mutex<BlockCache>,
+    most_blocks_in_memory: usize,
 }
 
 #[derive(Clone)]
@@ -107,26 +157,23 @@ impl Material {
 
 fn write_band(
     band: &RgbImage,
-    writer: &mut RecordWriter<u8>,
+    writer: &Mutex<RecordWriter<u8>>,
     blocks: &mut Vec<StoredBlock>,
 ) -> Result<(), CaptureError> {
-    let corners: Vec<(u32, u32)> = (0..band.height())
-        .step_by(BLOCK_SIDE as usize)
-        .flat_map(|y| {
-            (0..band.width())
-                .step_by(BLOCK_SIDE as usize)
-                .map(move |x| (x, y))
-        })
-        .collect();
-    let encoded: Vec<Vec<u8>> = corners
-        .par_iter()
-        .map(|&(x, y)| {
+    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    for y in (0..band.height()).step_by(BLOCK_SIDE as usize) {
+        for x in (0..band.width()).step_by(BLOCK_SIDE as usize) {
             let width = BLOCK_SIDE.min(band.width() - x);
             let height = BLOCK_SIDE.min(band.height() - y);
             let block = band.view(x, y, width, height).to_image();
-            jpeg::encode(&block, BLOCK_JPEG_QUALITY, turbojpeg::Subsamp::None)
-        })
-        .collect();
+            encoded.push(jpeg::encode(
+                &block,
+                BLOCK_JPEG_QUALITY,
+                turbojpeg::Subsamp::None,
+            ));
+        }
+    }
+    let mut writer = writer.lock().expect("no thread panics with the lock");
     for block in encoded {
         blocks.push(StoredBlock {
             offset: writer.count() as usize,
@@ -175,7 +222,7 @@ fn for_each_png_band(
     let samples = reader.output_color_type().0.samples();
     let mut row = 0;
     while row < height {
-        let rows = BAND_ROWS.min(height - row);
+        let rows = PNG_BAND_ROWS.min(height - row);
         let mut band = Vec::with_capacity(width as usize * rows as usize * 3);
         for _ in 0..rows {
             let decoded = reader
@@ -198,7 +245,8 @@ fn for_each_png_band(
 
 fn store_texture(
     path: &Path,
-    writer: &mut RecordWriter<u8>,
+    writer: &Mutex<RecordWriter<u8>>,
+    decode_memory: &DecodeMemory,
     steps: &TilingSteps<'_>,
 ) -> Result<StoredTexture, TextureFailure> {
     let reader = image::ImageReader::open(path)
@@ -211,23 +259,32 @@ fn store_texture(
             "it is {width}x{height} pixels, and a side has at most {MOST_TEXTURE_SIDE}"
         ))));
     }
+    let bytes_per_block_row = u64::from(width) * 3 * u64::from(BLOCK_SIDE);
     let mut blocks = Vec::new();
     let is_stored = match format {
         Some(ImageFormat::Jpeg) => {
             let jpeg = map_file(path).map_err(undecodable)?;
-            jpeg::for_each_band(&jpeg, BAND_ROWS, |band| {
+            let share =
+                decode_memory.take(bytes_per_block_row * u64::from(height.div_ceil(BLOCK_SIDE)));
+            // libjpeg-turbo decodes from the first row again for every band
+            let block_rows = (share.bytes / bytes_per_block_row).max(1) as u32;
+            jpeg::for_each_band(&jpeg, block_rows * BLOCK_SIDE, |band| {
                 steps.finish(0)?;
                 write_band(&band, writer, &mut blocks)
             })?;
             true
         }
-        Some(ImageFormat::Png) => for_each_png_band(path, |band| {
-            steps.finish(0)?;
-            write_band(&band, writer, &mut blocks)
-        })?,
+        Some(ImageFormat::Png) => {
+            let _share = decode_memory.take(bytes_per_block_row);
+            for_each_png_band(path, |band| {
+                steps.finish(0)?;
+                write_band(&band, writer, &mut blocks)
+            })?
+        }
         _ => false,
     };
     if !is_stored {
+        let _share = decode_memory.take(MOST_WHOLE_DECODE_BYTES);
         let mut reader = image::ImageReader::open(path)
             .and_then(image::ImageReader::with_guessed_format)
             .map_err(undecodable)?;
@@ -262,46 +319,66 @@ impl TextureStore {
     pub fn build(
         scratch_dir: &Path,
         source_materials: &[SourceMaterial],
+        workers: usize,
         progress: &TilingProgress<'_>,
     ) -> Result<(Self, Vec<Material>), CaptureError> {
-        let mut writer = RecordWriter::create(scratch_dir.join("texture-blocks"))?;
-        let steps = progress.steps(source_materials.len());
-        let mut textures = Vec::new();
-        let mut by_path: HashMap<&PathBuf, Option<u32>> = HashMap::new();
-        let mut materials = Vec::with_capacity(source_materials.len());
-        for source in source_materials {
-            let texture = match &source.texture_path {
-                None => None,
-                Some(texture_path) => match by_path.get(texture_path) {
-                    Some(&texture) => texture,
-                    None => {
-                        let name = texture_path.file_name().unwrap_or_default().display();
-                        let texture = match store_texture(texture_path, &mut writer, &steps) {
-                            Ok(stored) => {
-                                textures.push(stored);
-                                Some((textures.len() - 1) as u32)
-                            }
-                            Err(TextureFailure::Undecodable(reason)) => {
-                                tracing::warn!(
-                                    "texture {name} undecodable, its faces stay untextured: {reason}"
-                                );
-                                None
-                            }
-                            Err(TextureFailure::Job(CaptureError::Input(reason))) => {
-                                return Err(CaptureError::Input(format!(
-                                    "texture {name}: {reason}"
-                                )));
-                            }
-                            Err(TextureFailure::Job(error)) => return Err(error),
-                        };
-                        by_path.insert(texture_path, texture);
-                        texture
-                    }
-                },
-            };
-            materials.push(Material::new(source, texture));
-            steps.finish(1)?;
+        let writer = Mutex::new(RecordWriter::create(scratch_dir.join("texture-blocks"))?);
+        let decode_memory = DecodeMemory::new(
+            workers as u64 * DECODE_BYTES_PER_WORKER + DECODE_BYTES_BESIDE_WORKERS,
+        );
+        let mut index_of_path: HashMap<&PathBuf, usize> = HashMap::new();
+        let mut paths: Vec<&PathBuf> = Vec::new();
+        for path in source_materials
+            .iter()
+            .filter_map(|source| source.texture_path.as_ref())
+        {
+            index_of_path.entry(path).or_insert_with(|| {
+                paths.push(path);
+                paths.len() - 1
+            });
         }
+        let steps = progress.steps(paths.len());
+        let stored: Vec<Option<StoredTexture>> = paths
+            .par_iter()
+            .with_max_len(1)
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().display();
+                let stored = match store_texture(path, &writer, &decode_memory, &steps) {
+                    Ok(stored) => Some(stored),
+                    Err(TextureFailure::Undecodable(reason)) => {
+                        tracing::warn!(
+                            "texture {name} undecodable, its faces stay untextured: {reason}"
+                        );
+                        None
+                    }
+                    Err(TextureFailure::Job(CaptureError::Input(reason))) => {
+                        return Err(CaptureError::Input(format!("texture {name}: {reason}")));
+                    }
+                    Err(TextureFailure::Job(error)) => return Err(error),
+                };
+                steps.finish(1)?;
+                Ok(stored)
+            })
+            .collect::<Result<_, CaptureError>>()?;
+        let mut textures = Vec::new();
+        let texture_of_path: Vec<Option<u32>> = stored
+            .into_iter()
+            .map(|stored| {
+                textures.push(stored?);
+                Some((textures.len() - 1) as u32)
+            })
+            .collect();
+        let materials = source_materials
+            .iter()
+            .map(|source| {
+                let path = source.texture_path.as_ref();
+                Material::new(
+                    source,
+                    path.and_then(|path| texture_of_path[index_of_path[path]]),
+                )
+            })
+            .collect();
+        let writer = writer.into_inner().expect("no thread panics with the lock");
         let block_file = writer.finish()?;
         Ok((
             Self {
@@ -309,6 +386,7 @@ impl TextureStore {
                 blocks: block_file.map()?,
                 _block_file: block_file,
                 cache: Mutex::default(),
+                most_blocks_in_memory: workers * BLOCKS_IN_MEMORY_PER_WORKER,
             },
             materials,
         ))
@@ -338,7 +416,7 @@ impl TextureStore {
         let pixels = Arc::new(jpeg::decode(encoded));
 
         let mut cache = self.cache.lock().expect("no thread panics with the lock");
-        if cache.blocks.len() >= BLOCKS_IN_MEMORY {
+        if cache.blocks.len() >= self.most_blocks_in_memory {
             let oldest = cache
                 .blocks
                 .iter()

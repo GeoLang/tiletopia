@@ -93,8 +93,23 @@ pub(crate) struct JobSchedule {
     pub(crate) changed: Notify,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JobMemory {
+    pub(crate) least_bytes: u64,
+    pub(crate) most_bytes: u64,
+}
+
+impl JobMemory {
+    pub(crate) fn fixed(bytes: u64) -> Self {
+        Self {
+            least_bytes: bytes,
+            most_bytes: bytes,
+        }
+    }
+}
+
 pub(crate) enum Admission {
-    Started(JobPlace),
+    Started { place: JobPlace, memory_bytes: u64 },
     // the other owners' jobs are still worth a look
     KeepsMemoryForOtherOwners,
     WaitsForMemory,
@@ -162,22 +177,25 @@ impl JobSchedule {
         next
     }
 
-    pub(crate) fn admit(self: &Arc<Self>, queued: &QueuedJob, memory_bytes: u64) -> Admission {
+    pub(crate) fn admit(self: &Arc<Self>, queued: &QueuedJob, memory: JobMemory) -> Admission {
         let mut state = self.lock();
         let free = self.tiling_memory_bytes - state.memory_in_use();
-        if memory_bytes > 0 {
-            let has_no_room = memory_bytes > free
+        let left_for_others = JOB_BUDGET_BYTES.min(self.tiling_memory_bytes / 2);
+        if memory.least_bytes > 0 {
+            let has_no_room = memory.least_bytes > free
                 || state.tiling_jobs() >= self.most_tiling_jobs
                 || state.jobs_waiting_for_memory > 0;
-            let left_for_others = JOB_BUDGET_BYTES.min(self.tiling_memory_bytes / 2);
             let owner_is_tiling = state.tiling_jobs_of(&queued.owner_id) > 0;
-            if owner_is_tiling && (has_no_room || free - memory_bytes < left_for_others) {
+            if owner_is_tiling && (has_no_room || free - memory.least_bytes < left_for_others) {
                 return Admission::KeepsMemoryForOtherOwners;
             }
             if has_no_room {
                 return Admission::WaitsForMemory;
             }
         }
+        let memory_bytes = free
+            .saturating_sub(left_for_others)
+            .clamp(memory.least_bytes, memory.most_bytes);
         state.turns += 1;
         let turn = state.turns;
         state
@@ -193,11 +211,14 @@ impl JobSchedule {
                 cancellation: cancellation.clone(),
             },
         );
-        Admission::Started(JobPlace {
-            schedule: Arc::clone(self),
-            job_id: queued.job.id,
-            cancellation,
-        })
+        Admission::Started {
+            place: JobPlace {
+                schedule: Arc::clone(self),
+                job_id: queued.job.id,
+                cancellation,
+            },
+            memory_bytes,
+        }
     }
 
     // photo sets hold no memory while NodeODM works, so they ask for it once they have something to tile
@@ -280,7 +301,7 @@ mod tests {
 
     fn started(admission: Admission) -> JobPlace {
         match admission {
-            Admission::Started(place) => place,
+            Admission::Started { place, .. } => place,
             Admission::KeepsMemoryForOtherOwners | Admission::WaitsForMemory => {
                 panic!("the job did not start")
             }
@@ -308,35 +329,67 @@ mod tests {
 
         let first = schedule.next_of_each_owner(waiting.clone());
         assert_eq!(first[0].owner_id.as_deref(), Some("many"));
-        let place = started(schedule.admit(&first[0], 100 * MEBIBYTE));
+        let place = started(schedule.admit(&first[0], JobMemory::fixed(100 * MEBIBYTE)));
         waiting.retain(|job| job.job.id != first[0].job.id);
 
         let while_running = schedule.next_of_each_owner(waiting.clone());
         assert_eq!(while_running[0].owner_id.as_deref(), Some("one"));
         assert!(matches!(
-            schedule.admit(&while_running[0], 10 * MEBIBYTE),
+            schedule.admit(&while_running[0], JobMemory::fixed(10 * MEBIBYTE)),
             Admission::WaitsForMemory
         ));
         drop(place);
         let after = schedule.next_of_each_owner(waiting);
         assert_eq!(after[0].owner_id.as_deref(), Some("one"));
-        started(schedule.admit(&after[0], 10 * MEBIBYTE));
+        started(schedule.admit(&after[0], JobMemory::fixed(10 * MEBIBYTE)));
     }
 
     #[test]
     fn jobs_of_one_owner_leave_memory_for_the_next_owner() {
         let schedule = JobSchedule::new(100 * MEBIBYTE);
-        let _first = started(schedule.admit(&queued("many", 0), 30 * MEBIBYTE));
-        let _second = started(schedule.admit(&queued("many", 1), 20 * MEBIBYTE));
+        let _first = started(schedule.admit(&queued("many", 0), JobMemory::fixed(30 * MEBIBYTE)));
+        let _second = started(schedule.admit(&queued("many", 1), JobMemory::fixed(20 * MEBIBYTE)));
         assert!(matches!(
-            schedule.admit(&queued("many", 2), 10 * MEBIBYTE),
+            schedule.admit(&queued("many", 2), JobMemory::fixed(10 * MEBIBYTE)),
             Admission::KeepsMemoryForOtherOwners
         ));
-        let _other = started(schedule.admit(&queued("one", 3), 50 * MEBIBYTE));
+        let _other = started(schedule.admit(&queued("one", 3), JobMemory::fixed(50 * MEBIBYTE)));
         assert!(matches!(
-            schedule.admit(&queued("third", 4), MEBIBYTE),
+            schedule.admit(&queued("third", 4), JobMemory::fixed(MEBIBYTE)),
             Admission::WaitsForMemory
         ));
+    }
+
+    #[test]
+    fn a_job_that_can_use_more_memory_leaves_one_share_free() {
+        let schedule = JobSchedule::new(4 * JOB_BUDGET_BYTES);
+        let elastic = |most_bytes| JobMemory {
+            least_bytes: JOB_BUDGET_BYTES,
+            most_bytes,
+        };
+        let Admission::Started {
+            place,
+            memory_bytes,
+        } = schedule.admit(&queued("first", 0), elastic(u64::MAX))
+        else {
+            panic!("the job did not start");
+        };
+        assert_eq!(memory_bytes, 3 * JOB_BUDGET_BYTES);
+        let Admission::Started {
+            place: _second,
+            memory_bytes,
+        } = schedule.admit(&queued("second", 1), elastic(u64::MAX))
+        else {
+            panic!("the job did not start");
+        };
+        assert_eq!(memory_bytes, JOB_BUDGET_BYTES);
+        drop(place);
+        let Admission::Started { memory_bytes, .. } =
+            schedule.admit(&queued("third", 2), elastic(2 * JOB_BUDGET_BYTES))
+        else {
+            panic!("the job did not start");
+        };
+        assert_eq!(memory_bytes, 2 * JOB_BUDGET_BYTES);
     }
 
     #[test]
@@ -345,7 +398,7 @@ mod tests {
         let first = queued("owner", 0);
         let mut again = queued("owner", 1);
         again.job.asset_id = first.job.asset_id;
-        let place = started(schedule.admit(&first, MEBIBYTE));
+        let place = started(schedule.admit(&first, JobMemory::fixed(MEBIBYTE)));
 
         assert!(schedule.next_of_each_owner(vec![again.clone()]).is_empty());
         drop(place);

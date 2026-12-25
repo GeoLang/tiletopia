@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use image::RgbImage;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -10,7 +11,7 @@ use tiletopia_core::mesh_tiler::{TextureCompression, ktx2_texture};
 use tiletopia_core::{BoundingVolume, Refine, Tile, TileContent};
 
 use crate::CaptureError;
-use crate::atlas::{self, ChartLayout};
+use crate::atlas::{self, ChartLayout, PlacedChart};
 use crate::jpeg;
 use crate::nearest::{Point, TriangleTree, cross, subtract, weighted};
 use crate::simplify::simplified;
@@ -68,6 +69,8 @@ pub struct TileWriter {
     pub mesh_compression: MeshCompression,
     pub texture_compression: TextureCompression,
     pub atlas_limits: AtlasLimits,
+    pub workers: usize,
+    pub tiles_in_work: AtomicUsize,
 }
 
 pub struct Border<'a> {
@@ -78,6 +81,21 @@ pub struct Border<'a> {
 impl Border<'_> {
     fn has(&self, vertex: &GridPoint) -> bool {
         self.vertices.contains(vertex) || self.outer.is_some_and(|outer| outer.has(vertex))
+    }
+}
+
+struct TileInWork<'a>(&'a AtomicUsize);
+
+impl<'a> TileInWork<'a> {
+    fn new(tiles_in_work: &'a AtomicUsize) -> Self {
+        tiles_in_work.fetch_add(1, Ordering::Relaxed);
+        Self(tiles_in_work)
+    }
+}
+
+impl Drop for TileInWork<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -224,6 +242,7 @@ impl TileWriter {
     }
 
     pub fn write_leaf(&self, set: TriangleSet, path: &str) -> Result<WrittenTile, CaptureError> {
+        let _in_work = TileInWork::new(&self.tiles_in_work);
         let mut triangles = Vec::with_capacity(set.count as usize);
         set.for_each(|triangle| {
             triangles.push(*triangle);
@@ -470,6 +489,7 @@ impl TileWriter {
         outer: Option<&Border<'_>>,
         path: &str,
     ) -> Result<WrittenTile, CaptureError> {
+        let _in_work = TileInWork::new(&self.tiles_in_work);
         let low = std::array::from_fn(|axis| {
             children
                 .iter()
@@ -580,6 +600,7 @@ impl TileWriter {
                 source,
                 surface_error,
                 self.atlas_limits.most_parent_side,
+                self.workers / self.tiles_in_work.load(Ordering::Relaxed).max(1),
             )
         } else {
             TileMesh {
@@ -729,6 +750,35 @@ struct MergedChildren<'a> {
     corners: Vec<[Point; 3]>,
 }
 
+const FILLED_TEXEL: u32 = 1 << 24;
+
+fn filled_texel(color: [u8; 3]) -> u32 {
+    let [red, green, blue] = color;
+    FILLED_TEXEL | u32::from_be_bytes([0, red, green, blue])
+}
+
+// rayon runs other tiles on a thread that waits, and each of those takes memory for its atlases
+fn for_each_index(count: usize, threads: usize, work: impl Fn(usize) + Sync) {
+    let next = AtomicUsize::new(0);
+    let take_all = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            work(index);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(count) {
+            scope.spawn(take_all);
+        }
+        take_all();
+    });
+}
+
+const TRIANGLES_COLORED_AT_ONCE: usize = 256;
+
 fn parent_with_atlas(
     positions: &[GridPoint],
     local: &[Point],
@@ -736,6 +786,7 @@ fn parent_with_atlas(
     source: MergedChildren<'_>,
     surface_error: f32,
     most_atlas_side: u32,
+    threads: usize,
 ) -> TileMesh {
     let finest = |texel_size: fn(&TileMesh) -> f32| {
         let texel_sizes = source.meshes.iter().map(|mesh| texel_size(mesh));
@@ -790,18 +841,26 @@ fn parent_with_atlas(
         height,
         texel_size,
     } = layout;
-    let mut image = RgbImage::new(width, height);
-    let mut is_filled = vec![false; (width * height) as usize];
-    let mut placed_positions = Vec::new();
-    let mut texcoords = Vec::new();
-    let mut placed_triangles = Vec::with_capacity(triangles.len());
-    let mut hint = None;
-    for placed in &charts {
-        let mut vertex_of = FxHashMap::default();
-        let mut has_texel = false;
-        for &triangle in &placed.chart.triangles {
-            let corners = triangles[triangle as usize];
-            let points = corners.map(|corner| local[corner as usize]);
+    let texels: Vec<AtomicU32> = (0..width * height).map(|_| AtomicU32::new(0)).collect();
+    let placed_corners: Vec<(&PlacedChart, [Point; 3])> = charts
+        .iter()
+        .flat_map(|placed| {
+            placed
+                .chart
+                .triangles
+                .iter()
+                .map(move |&index| (placed, index))
+        })
+        .map(|(placed, index)| {
+            let corners = triangles[index as usize];
+            (placed, corners.map(|corner| local[corner as usize]))
+        })
+        .collect();
+    let groups: Vec<&[(&PlacedChart, [Point; 3])]> =
+        placed_corners.chunks(TRIANGLES_COLORED_AT_ONCE).collect();
+    for_each_index(groups.len(), threads, |group| {
+        let mut hint = None;
+        for &(placed, points) in groups[group] {
             let facing = cross(
                 subtract(points[1], points[0]),
                 subtract(points[2], points[0]),
@@ -809,11 +868,27 @@ fn parent_with_atlas(
             let flat = points.map(|point| placed.texel_of(point, texel_size));
             atlas::for_each_texel(flat, [width, height], |x, y, weights| {
                 let color = color_at(weighted(points, weights), facing, &mut hint);
-                image.put_pixel(x, y, image::Rgb(color));
-                is_filled[(y * width + x) as usize] = true;
-                has_texel = true;
+                // a texel two triangles reach gets the same one of their colours on every run
+                texels[(y * width + x) as usize].fetch_max(filled_texel(color), Ordering::Relaxed);
             });
-            placed_triangles.push(corners.map(|corner| {
+        }
+    });
+    let mut image = RgbImage::new(width, height);
+    let mut is_filled = Vec::with_capacity(texels.len());
+    for (pixel, texel) in image.pixels_mut().zip(texels) {
+        let texel = texel.into_inner();
+        let [_, red, green, blue] = texel.to_be_bytes();
+        *pixel = image::Rgb([red, green, blue]);
+        is_filled.push(texel != 0);
+    }
+
+    let mut placed_positions = Vec::new();
+    let mut texcoords = Vec::new();
+    let mut placed_triangles = Vec::with_capacity(triangles.len());
+    for placed in &charts {
+        let mut vertex_of = FxHashMap::default();
+        for &triangle in &placed.chart.triangles {
+            placed_triangles.push(triangles[triangle as usize].map(|corner| {
                 *vertex_of.entry(corner).or_insert_with(|| {
                     let [x, y] = placed.texel_of(local[corner as usize], texel_size);
                     placed_positions.push(positions[corner as usize]);
@@ -822,6 +897,10 @@ fn parent_with_atlas(
                 })
             }));
         }
+        let [left, top] = placed.corner;
+        let [rect_width, rect_height] = placed.size;
+        let mut rows = (top..top + rect_height).map(|y| (y * width + left) as usize);
+        let has_texel = rows.any(|row| is_filled[row..row + rect_width as usize].contains(&true));
         if !has_texel {
             let corners = triangles[placed.chart.triangles[0] as usize];
             let points = corners.map(|corner| local[corner as usize]);
@@ -829,9 +908,7 @@ fn parent_with_atlas(
                 subtract(points[1], points[0]),
                 subtract(points[2], points[0]),
             );
-            let color = color_at(weighted(points, [1.0 / 3.0; 3]), facing, &mut hint);
-            let [left, top] = placed.corner;
-            let [rect_width, rect_height] = placed.size;
+            let color = color_at(weighted(points, [1.0 / 3.0; 3]), facing, &mut None);
             fill_rect(&mut image, [left, top, rect_width, rect_height], color);
             for y in top..top + rect_height {
                 let row = (y * width) as usize;

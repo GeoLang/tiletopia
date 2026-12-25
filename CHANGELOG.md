@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - 2026-12-24: a DEM's heights are converted from the vertical CRS and unit its file names to metres above the ellipsoid, as on Ion, where they passed through. A DEM whose geoid grid is missing fails its job: EGM96 takes the geoid of global terrain, and other grids are read from `PROJ_DATA`. `heightReference` replaces the datum of the file and `toMeters` its unit.
+- 2026-12-24: reality capture meshes tile on every core in `tiletopia tile`, and on a server on as many as the free memory for jobs allows, where they used two. Each JPEG texture is decoded once, where it was decoded from the top for every 1,024 rows. Melbourne's 2018 photomesh, 70.3 million triangles, tiles in 4 minutes 45 seconds on 48 threads.
 
 ## [0.8.0] - 2026-12-24
 

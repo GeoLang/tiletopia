@@ -248,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
                             crs,
                             ..ModelPlacement::default()
                         },
+                        most_workers: std::thread::available_parallelism()?.get(),
                     },
                     mesh_compression,
                     texture_compression,

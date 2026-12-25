@@ -14,6 +14,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::JobRecord;
+use crate::elevation::JOB_BUDGET_BYTES;
 use crate::reality_capture::{self, CaptureModels};
 use crate::upload::MAX_UPLOAD_BYTES;
 
@@ -191,6 +192,7 @@ fn tile_downloaded_result(
             obj_up_axis: UpAxis::Z,
             refuses_untextured: true,
             place: &place,
+            most_workers: tiletopia_capture::workers_that_fit(JOB_BUDGET_BYTES),
         },
         job.mesh_compression,
         job.texture_compression,

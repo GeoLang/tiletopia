@@ -187,6 +187,7 @@ pub(crate) struct CaptureModels<'a> {
     pub(crate) obj_up_axis: UpAxis,
     pub(crate) refuses_untextured: bool,
     pub(crate) place: &'a PlaceModel<'a>,
+    pub(crate) most_workers: usize,
 }
 
 pub(crate) fn tile_models(
@@ -206,6 +207,7 @@ pub(crate) fn tile_models(
         mesh_compression,
         texture_compression,
         refuses_untextured: models.refuses_untextured,
+        most_workers: models.most_workers,
         place: models.place,
     };
     let tiled = tiletopia_capture::tile_capture(&capture_job, progress);
@@ -220,6 +222,7 @@ pub struct CaptureUpload<'a> {
     pub model_files: &'a [PathBuf],
     pub obj_up_axis: UpAxis,
     pub placement: &'a ModelPlacement,
+    pub most_workers: usize,
 }
 
 fn tile_placed_by_upload(
@@ -240,6 +243,7 @@ fn tile_placed_by_upload(
             obj_up_axis: upload.obj_up_axis,
             refuses_untextured: false,
             place: &|center| placement_in(&frame, center),
+            most_workers: upload.most_workers,
         },
         mesh_compression,
         texture_compression,
@@ -269,6 +273,7 @@ pub(crate) fn tile_job(
     model_files: &[PathBuf],
     obj_up_axis: UpAxis,
     output_dir: &Path,
+    memory_bytes: u64,
     progress: &TilingProgress<'_>,
 ) -> Result<u64, AssetFailure> {
     let input_path = Path::new(&job.input_path);
@@ -277,6 +282,7 @@ pub(crate) fn tile_job(
         model_files,
         obj_up_axis,
         placement: &job.placement,
+        most_workers: tiletopia_capture::workers_that_fit(memory_bytes),
     };
     let stats = tile_placed_by_upload(
         &upload,

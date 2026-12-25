@@ -16,7 +16,7 @@ use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
 use crate::ion_upload::remove_dir_if_present;
-use crate::job_schedule::{Admission, JobPlace, JobSchedule};
+use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule};
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
@@ -353,18 +353,22 @@ impl JobQueue {
         Ok(recovered)
     }
 
-    async fn memory_needed(&self, queued: &QueuedJob, asset_type: AssetType) -> u64 {
+    async fn memory_needed(&self, queued: &QueuedJob, asset_type: AssetType) -> JobMemory {
         let tiling_memory = self.schedule.tiling_memory_bytes();
         // a job that was running when the process ended can be what ended it, so it runs alone
         if queued.starts > 0 {
-            return tiling_memory;
+            return JobMemory::fixed(tiling_memory);
         }
         let asset_dir = self.data_dir.join(queued.job.asset_id.to_string());
         let job = job_with_input_in_asset_dir(&queued.job, &asset_dir);
         let needed = tokio::task::spawn_blocking(move || memory_needed(&asset_type, &job))
             .await
-            .unwrap_or(LEAST_JOB_MEMORY_BYTES);
-        needed.max(LEAST_JOB_MEMORY_BYTES).min(tiling_memory)
+            .unwrap_or(JobMemory::fixed(LEAST_JOB_MEMORY_BYTES));
+        let within_limits = |bytes: u64| bytes.max(LEAST_JOB_MEMORY_BYTES).min(tiling_memory);
+        JobMemory {
+            least_bytes: within_limits(needed.least_bytes),
+            most_bytes: within_limits(needed.most_bytes),
+        }
     }
 
     async fn next_startable_job(&self) -> Result<Option<StartedJob>, sqlx::Error> {
@@ -375,13 +379,18 @@ impl JobQueue {
                 .get_asset(candidate.job.asset_id)
                 .await?
                 .map(|asset| asset.asset_type);
-            let memory_bytes = match asset_type {
-                Some(asset_type) if is_photo_set_job(&asset_type, &candidate.job) => 0,
+            let memory = match asset_type {
+                Some(asset_type) if is_photo_set_job(&asset_type, &candidate.job) => {
+                    JobMemory::fixed(0)
+                }
                 Some(asset_type) => self.memory_needed(&candidate, asset_type).await,
-                None => 0,
+                None => JobMemory::fixed(0),
             };
-            let place = match self.schedule.admit(&candidate, memory_bytes) {
-                Admission::Started(place) => place,
+            let (place, memory_bytes) = match self.schedule.admit(&candidate, memory) {
+                Admission::Started {
+                    place,
+                    memory_bytes,
+                } => (place, memory_bytes),
                 Admission::KeepsMemoryForOtherOwners => continue,
                 Admission::WaitsForMemory => return Ok(None),
             };
@@ -844,17 +853,24 @@ fn stored_bytes(files: &[PathBuf]) -> u64 {
         .sum()
 }
 
+fn is_tiled_out_of_core(job: &JobRecord, model_files: &[PathBuf]) -> bool {
+    matches!(
+        tiler_of_input(Path::new(&job.input_path)),
+        Ok(Tiler::RealityCapture)
+    ) || passes_the_job_budget(model_files).unwrap_or(false)
+}
+
 // 0 for a file the tiler is about to refuse
-fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
+fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
     let Ok(files) = main_files(Path::new(&job.input_path)) else {
-        return 0;
+        return JobMemory::fixed(0);
     };
-    match asset_type {
+    let bytes = match asset_type {
         AssetType::PointCloud => {
             if let [file] = files.as_slice()
                 && splat_reader::is_splat_capture(file).unwrap_or(false)
             {
-                return splat_reader::bytes_held_by_tiling(file);
+                return JobMemory::fixed(splat_reader::bytes_held_by_tiling(file));
             }
             tiletopia_ingest::bytes_held_by_point_cloud_tiling(&files).unwrap_or(0)
         }
@@ -869,6 +885,14 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
         AssetType::Model if files.iter().all(|path| tiletopia_capture::takes(path)) => {
             // a file read into memory fits the budget, and a larger one goes to the out-of-core tiler
             match job.texture_compression {
+                TextureCompression::None if is_tiled_out_of_core(job, &files) => {
+                    let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+                    return JobMemory {
+                        least_bytes: JOB_BUDGET_BYTES,
+                        most_bytes: JOB_BUDGET_BYTES
+                            .max(tiletopia_capture::bytes_held_by_workers(cores)),
+                    };
+                }
                 TextureCompression::None => JOB_BUDGET_BYTES,
                 TextureCompression::Ktx2 => JOB_BUDGET_BYTES.max(CAPTURE_PEAK_WITH_KTX2_BYTES),
             }
@@ -878,7 +902,8 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> u64 {
         }
         AssetType::Imagery | AssetType::Voxels => JOB_BUDGET_BYTES,
         AssetType::Czml | AssetType::Kml | AssetType::Geojson => 0,
-    }
+    };
+    JobMemory::fixed(bytes)
 }
 
 struct TilingRun<'a> {
@@ -929,6 +954,7 @@ fn tile(
                         &model_files,
                         up_axis,
                         run.output_dir,
+                        run.memory_bytes,
                         &run.progress,
                     )?
                 }
@@ -1333,6 +1359,7 @@ fn tile_native(
                 &model_files,
                 UpAxis::Y,
                 run.output_dir,
+                run.memory_bytes,
                 &run.progress,
             )?,
             dropped_elements: None,

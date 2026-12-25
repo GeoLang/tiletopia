@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{CaptureJob, CaptureStats, Placement, UpAxis, tile_capture};
+use crate::{
+    CaptureJob, CaptureStats, Placement, UpAxis, bytes_held_by_workers, tile_capture,
+    workers_that_fit,
+};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
@@ -90,6 +93,7 @@ fn tile_with_textures(
         mesh_compression,
         texture_compression,
         refuses_untextured: false,
+        most_workers: 2,
         place: &|_| {
             Ok(Placement {
                 root_transform: IDENTITY,
@@ -172,6 +176,62 @@ fn source_vertices(directory: &Path, tile: &Tile) -> HashSet<[u64; 3]> {
         .iter()
         .flat_map(|child| source_vertices(directory, child))
         .collect()
+}
+
+#[test]
+fn the_number_of_workers_does_not_change_a_tile() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let sheets = [
+        write_sheet(&directory.join("west"), "west", 0, RED),
+        write_sheet(&directory.join("east"), "east", SIDE, BLUE),
+    ];
+    let files_with = |most_workers: usize| -> BTreeMap<String, Vec<u8>> {
+        let output_dir = directory.join(format!("workers-{most_workers}"));
+        let scratch_dir = output_dir.join("scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let job = CaptureJob {
+            model_files: &sheets,
+            obj_up_axis: UpAxis::Z,
+            output_dir: &output_dir,
+            scratch_dir: &scratch_dir,
+            mesh_compression: MeshCompression::None,
+            texture_compression: TextureCompression::None,
+            refuses_untextured: false,
+            most_workers,
+            place: &|_| {
+                Ok(Placement {
+                    root_transform: IDENTITY,
+                    place_vertices: None,
+                })
+            },
+        };
+        tile_capture(&job, &TilingProgress::unreported()).unwrap();
+        std::fs::read_dir(output_dir.join("tiles"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .chain([output_dir.join("tileset.json")])
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect()
+    };
+    let with_one = files_with(1);
+    assert!(with_one.len() > 4, "{:?}", with_one.keys());
+    assert!(with_one == files_with(8));
+}
+
+#[test]
+fn workers_fit_the_memory_they_are_counted_for() {
+    for workers in [1, 2, 48] {
+        assert_eq!(workers_that_fit(bytes_held_by_workers(workers)), workers);
+        assert_eq!(
+            workers_that_fit(bytes_held_by_workers(workers + 1) - 1),
+            workers
+        );
+    }
+    assert_eq!(workers_that_fit(0), 1);
 }
 
 #[test]
@@ -408,6 +468,7 @@ fn a_face_that_names_a_missing_vertex_is_refused() {
         mesh_compression: MeshCompression::None,
         texture_compression: TextureCompression::None,
         refuses_untextured: false,
+        most_workers: 2,
         place: &|_| unreachable!(),
     };
     let error = tile_capture(&job, &TilingProgress::unreported())
@@ -434,6 +495,7 @@ fn progress_climbs_to_the_end_and_a_stop_ends_the_tiling_at_once() {
         mesh_compression: MeshCompression::None,
         texture_compression: TextureCompression::None,
         refuses_untextured: false,
+        most_workers: 2,
         place: &|_| {
             Ok(Placement {
                 root_transform: IDENTITY,
