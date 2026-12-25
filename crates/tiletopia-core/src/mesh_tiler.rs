@@ -2082,7 +2082,9 @@ pub fn ktx2_from_image(
     threads: EncoderThreads,
 ) -> io::Result<TextureData> {
     use basisu_c_sys::BasisTextureFormat;
-    use basisu_c_sys::common::{BU_COMP_FLAGS_GEN_MIPS_CLAMP, BU_COMP_FLAGS_THREADED};
+    use basisu_c_sys::common::{
+        BU_COMP_FLAGS_GEN_MIPS_CLAMP, BU_COMP_FLAGS_THREADED, BU_EFFORT_SUPER_FAST,
+    };
     use basisu_c_sys::extra::{
         BasisuEncoder, BasisuEncoderParams, SourceImage, SourceImageFormat, basisu_encoder_init,
         types::Extent3d,
@@ -2115,6 +2117,8 @@ pub fn ktx2_from_image(
     // KHR_texture_basisu images under a mipmap sampler should carry a full mip pyramid
     let mut params = BasisuEncoderParams::new_with_srgb_defaults(BasisTextureFormat::Etc1s)
         .with_flags(BU_COMP_FLAGS_GEN_MIPS_CLAMP);
+    // basis universal's default effort takes twice the cpu time for 0.4 dB more on Melbourne's 2018 photomesh
+    params.effort_level = BU_EFFORT_SUPER_FAST;
     if threads == EncoderThreads::One {
         params = params.with_removed_flags(BU_COMP_FLAGS_THREADED);
     }

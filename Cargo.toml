@@ -10,6 +10,7 @@ members = [
     "crates/tiletopia-scan-wasm",
     "crates/tiletopia-wasm",
 ]
+exclude = ["crates/basisu_c_sys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -98,7 +99,7 @@ image = { version = "0.25", default-features = false, features = ["rayon", "bmp"
 ifc-lite-processing = "35.0"
 
 # KHR_texture_basisu tile textures
-basisu_c_sys = { version = "0.9", features = ["encoder", "extra"] }
+basisu_c_sys = { path = "crates/basisu_c_sys", features = ["encoder", "extra"] }
 ktx2 = "0.5"
 
 # Model Context Protocol server
