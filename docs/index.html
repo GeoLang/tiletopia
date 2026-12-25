@@ -71,6 +71,7 @@
 <ul>
 <li>OGC 3D Tiles 1.1 point-cloud tiles</li>
 <li>Octree spatial partitioning with LOD</li>
+<li>Implicit tiling for netCDF voxels and global OpenStreetMap buildings</li>
 <li>Parallel octree build (Rayon)</li>
 <li>meshopt simplification builds the lower LODs of a mesh tile. Tile geometry is compressed with EXT_meshopt_compression by default, or KHR_draco_mesh_compression on request. Textures can be written as KTX2 through KHR_texture_basisu</li>
 <li>Native mesh tiling preserves UVs, diffuse textures and diffuse colours. Place meshes with longitude and latitude or a supported EPSG code.</li>
@@ -135,12 +136,6 @@
 <li>Single binary, Docker</li>
 <li>JWT roles admin / editor / viewer + per-asset ownership</li>
 <li>Web dashboard with CesiumJS</li>
-</ul>
-</div>
-<div class="card">
-<h3>What does not work</h3>
-<ul>
-<li>Implicit tiling compiles and is not called when a tile is written</li>
 </ul>
 </div>
 </div>
