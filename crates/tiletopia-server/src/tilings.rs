@@ -76,7 +76,7 @@ pub(crate) async fn read_live_file(
     asset_id: Uuid,
     path: &Path,
 ) -> Result<Vec<u8>, StatusCode> {
-    let mut missing_from = None;
+    let mut failed_read: Option<(Uuid, std::io::Error)> = None;
     loop {
         let tiling = live_tiling(&state.db, &state.data_dir, asset_id)
             .await
@@ -85,30 +85,26 @@ pub(crate) async fn read_live_file(
                 StatusCode::INTERNAL_SERVER_ERROR
             })?
             .ok_or(StatusCode::NOT_FOUND)?;
-        if missing_from == Some(tiling.id) {
-            return Err(StatusCode::NOT_FOUND);
+        if let Some((_, error)) = failed_read.take_if(|(id, _)| *id == tiling.id) {
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound
+                    | ErrorKind::IsADirectory
+                    | ErrorKind::NotADirectory
+                    | ErrorKind::InvalidFilename
+            ) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            tracing::error!(
+                "reading {} of asset {asset_id} failed: {error}",
+                path.display()
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         match tokio::fs::read(tiling.directory.join(path)).await {
             Ok(contents) => return Ok(contents),
-            // a new tiling can replace this one and remove its folder before the read
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound
-                        | ErrorKind::IsADirectory
-                        | ErrorKind::NotADirectory
-                        | ErrorKind::InvalidFilename
-                ) =>
-            {
-                missing_from = Some(tiling.id);
-            }
-            Err(error) => {
-                tracing::error!(
-                    "reading {} of asset {asset_id} failed: {error}",
-                    path.display()
-                );
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
+            // windows answers access denied, not missing, for a file in a folder that is being removed
+            Err(error) => failed_read = Some((tiling.id, error)),
         }
     }
 }
