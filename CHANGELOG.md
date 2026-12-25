@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-24: reality capture meshes tile on every core in `tiletopia tile`, and on a server on as many as the free memory for jobs allows, where they used two. Each JPEG texture is decoded once, where it was decoded from the top for every 1,024 rows. Melbourne's 2018 photomesh, 70.3 million triangles, tiles in 4 minutes 45 seconds on 48 threads.
 - 2026-12-24: reality capture meshes with KTX2 textures tile on every core too, where they used one worker. A street block of Denver, 127 tiles, takes 28 seconds on 16 threads, where it took 117. A KTX2 job on a server takes 448 MiB and up to 150 MiB for each core past the second.
 
+### Removed
+
+- 2026-12-24: the GitHub Actions workflow generator and its pipeline types, which nothing called. `tiletopia validate` is unchanged.
+
 ### Fixed
 
 - 2026-12-24: on Windows, a tile read while its asset was tiled again could answer 500. It answers with the new tile.

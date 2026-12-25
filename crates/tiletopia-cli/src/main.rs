@@ -656,7 +656,7 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Validate { path } => {
             let data = std::fs::read_to_string(&path)?;
-            let errors = tiletopia_server::cicd::validate_tileset(&data);
+            let errors = tiletopia_server::tileset_validation::validate_tileset(&data);
             if errors.is_empty() {
                 println!("✓ {} is valid", path.display());
             } else {

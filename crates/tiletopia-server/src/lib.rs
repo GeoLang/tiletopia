@@ -25,7 +25,6 @@ pub mod bcf;
 pub(crate) mod bcf_xml;
 pub mod catalog;
 pub mod change_reports;
-pub mod cicd;
 mod citygml_tiling;
 mod clip_area;
 pub mod clipping_polygon;
@@ -107,6 +106,7 @@ pub mod terrain_bundle;
 mod terrain_mosaic;
 pub mod terrain_rgb;
 mod tile_cache;
+pub mod tileset_validation;
 #[cfg(feature = "martin")]
 pub mod tilesets;
 mod tiling_output;
