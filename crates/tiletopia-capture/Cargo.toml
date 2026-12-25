@@ -28,4 +28,5 @@ turbojpeg = { version = "1.6", default-features = false, features = ["cmake", "r
 turbojpeg-sys = { version = "1.2", default-features = false, features = ["cmake", "require-simd"] }
 
 [dev-dependencies]
+tiletopia-core = { path = "../tiletopia-core", default-features = false, features = ["ktx2"] }
 tempfile = "3"

@@ -35,15 +35,22 @@ use triangles::{GridPoint, Triangle, TriangleSet, TriangleSetFiles, TriangleSetW
 
 // a few large triangles keep one tile, whose atlas is then scaled down
 const LEAST_TRIANGLES_TO_SPLIT: u64 = 128;
-const BYTES_PER_WORKER: u64 = 96 * 1024 * 1024;
 const BYTES_BESIDE_WORKERS: u64 = 148 * 1024 * 1024;
 
-pub fn bytes_held_by_workers(workers: usize) -> u64 {
-    BYTES_BESIDE_WORKERS + workers as u64 * BYTES_PER_WORKER
+fn bytes_per_worker(texture_compression: TextureCompression) -> u64 {
+    match texture_compression {
+        TextureCompression::None => 96 * 1024 * 1024,
+        TextureCompression::Ktx2 => 150 * 1024 * 1024,
+    }
 }
 
-pub fn workers_that_fit(memory_bytes: u64) -> usize {
-    let workers = memory_bytes.saturating_sub(BYTES_BESIDE_WORKERS) / BYTES_PER_WORKER;
+pub fn bytes_held_by_workers(workers: usize, texture_compression: TextureCompression) -> u64 {
+    BYTES_BESIDE_WORKERS + workers as u64 * bytes_per_worker(texture_compression)
+}
+
+pub fn workers_that_fit(memory_bytes: u64, texture_compression: TextureCompression) -> usize {
+    let workers =
+        memory_bytes.saturating_sub(BYTES_BESIDE_WORKERS) / bytes_per_worker(texture_compression);
     workers.max(1) as usize
 }
 
@@ -473,13 +480,9 @@ pub fn tile_capture(
     job: &CaptureJob<'_>,
     progress: &TilingProgress<'_>,
 ) -> Result<CaptureStats, CaptureError> {
-    let workers = match job.texture_compression {
-        // the basis encoder runs threads of its own and takes over 200 MB for each tile it is in
-        TextureCompression::Ktx2 => 1,
-        TextureCompression::None => std::thread::available_parallelism()?
-            .get()
-            .min(job.most_workers),
-    };
+    let workers = std::thread::available_parallelism()?
+        .get()
+        .min(job.most_workers);
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()

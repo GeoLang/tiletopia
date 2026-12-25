@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::compression::reorder_vertices_for_meshopt;
 use tiletopia_core::glb_writer::{self, GlbMesh, GlbStyle, MeshCompression, TextureData};
-use tiletopia_core::mesh_tiler::{TextureCompression, ktx2_texture};
+use tiletopia_core::mesh_tiler::{EncoderThreads, TextureCompression, ktx2_from_image};
 use tiletopia_core::{BoundingVolume, Refine, Tile, TileContent};
 
 use crate::CaptureError;
@@ -215,6 +215,10 @@ fn y_up<T: Copy + std::ops::Neg<Output = T>>([x, y, z]: [T; 3]) -> [T; 3] {
 }
 
 impl TileWriter {
+    fn threads_for_a_tile(&self) -> usize {
+        self.workers / self.tiles_in_work.load(Ordering::Relaxed).max(1)
+    }
+
     pub fn texels(&self, triangle: &Triangle) -> f64 {
         let Some(texture) = self.materials[triangle.material as usize].texture else {
             return 0.0;
@@ -600,7 +604,7 @@ impl TileWriter {
                 source,
                 surface_error,
                 self.atlas_limits.most_parent_side,
-                self.workers / self.tiles_in_work.load(Ordering::Relaxed).max(1),
+                self.threads_for_a_tile(),
             )
         } else {
             TileMesh {
@@ -729,16 +733,12 @@ impl TileWriter {
                 height,
             }),
             TextureCompression::Ktx2 => {
-                let mut png = std::io::Cursor::new(Vec::new());
-                image
-                    .write_to(&mut png, image::ImageFormat::Png)
-                    .map_err(std::io::Error::other)?;
-                Ok(ktx2_texture(&TextureData {
-                    image_data: png.into_inner(),
-                    mime_type: "image/png".to_string(),
-                    width,
-                    height,
-                })?)
+                let threads = if self.threads_for_a_tile() > 1 {
+                    EncoderThreads::EveryCore
+                } else {
+                    EncoderThreads::One
+                };
+                Ok(ktx2_from_image(image.into(), threads)?)
             }
         }
     }

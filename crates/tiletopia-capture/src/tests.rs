@@ -186,8 +186,17 @@ fn the_number_of_workers_does_not_change_a_tile() {
         write_sheet(&directory.join("west"), "west", 0, RED),
         write_sheet(&directory.join("east"), "east", SIDE, BLUE),
     ];
-    let files_with = |most_workers: usize| -> BTreeMap<String, Vec<u8>> {
-        let output_dir = directory.join(format!("workers-{most_workers}"));
+    let pattern = image::RgbImage::from_fn(768, 768, |x, y| {
+        image::Rgb([x as u8, y as u8, (x * y / 64) as u8])
+    });
+    for name in ["west", "east"] {
+        let texture = directory.join(name).join(format!("{name}.png"));
+        pattern.save(texture).unwrap();
+    }
+    let files_with = |most_workers: usize,
+                      texture_compression: TextureCompression|
+     -> BTreeMap<String, Vec<u8>> {
+        let output_dir = directory.join(format!("{texture_compression:?}-{most_workers}"));
         let scratch_dir = output_dir.join("scratch");
         std::fs::create_dir_all(&scratch_dir).unwrap();
         let job = CaptureJob {
@@ -196,7 +205,7 @@ fn the_number_of_workers_does_not_change_a_tile() {
             output_dir: &output_dir,
             scratch_dir: &scratch_dir,
             mesh_compression: MeshCompression::None,
-            texture_compression: TextureCompression::None,
+            texture_compression,
             refuses_untextured: false,
             most_workers,
             place: &|_| {
@@ -217,21 +226,24 @@ fn the_number_of_workers_does_not_change_a_tile() {
             })
             .collect()
     };
-    let with_one = files_with(1);
-    assert!(with_one.len() > 4, "{:?}", with_one.keys());
-    assert!(with_one == files_with(8));
+    for compression in [TextureCompression::None, TextureCompression::Ktx2] {
+        let with_one = files_with(1, compression);
+        assert!(with_one.len() > 4, "{:?}", with_one.keys());
+        assert!(with_one == files_with(8, compression));
+    }
 }
 
 #[test]
 fn workers_fit_the_memory_they_are_counted_for() {
-    for workers in [1, 2, 48] {
-        assert_eq!(workers_that_fit(bytes_held_by_workers(workers)), workers);
-        assert_eq!(
-            workers_that_fit(bytes_held_by_workers(workers + 1) - 1),
-            workers
-        );
+    for compression in [TextureCompression::None, TextureCompression::Ktx2] {
+        for workers in [1, 2, 48] {
+            let bytes = bytes_held_by_workers(workers, compression);
+            assert_eq!(workers_that_fit(bytes, compression), workers);
+            let bytes = bytes_held_by_workers(workers + 1, compression) - 1;
+            assert_eq!(workers_that_fit(bytes, compression), workers);
+        }
+        assert_eq!(workers_that_fit(0, compression), 1);
     }
-    assert_eq!(workers_that_fit(0), 1);
 }
 
 #[test]

@@ -192,7 +192,10 @@ fn tile_downloaded_result(
             obj_up_axis: UpAxis::Z,
             refuses_untextured: true,
             place: &place,
-            most_workers: tiletopia_capture::workers_that_fit(JOB_BUDGET_BYTES),
+            most_workers: tiletopia_capture::workers_that_fit(
+                JOB_BUDGET_BYTES,
+                job.texture_compression,
+            ),
         },
         job.mesh_compression,
         job.texture_compression,

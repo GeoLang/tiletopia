@@ -2055,29 +2055,49 @@ fn lossless_texture(texture: &TextureData) -> TextureData {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderThreads {
+    One,
+    EveryCore,
+}
+
+fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
+    let image = image::load_from_memory(&texture.image_data).map_err(io::Error::other)?;
+    ktx2_from_image(image, EncoderThreads::EveryCore)
+}
+
 #[cfg(not(feature = "ktx2"))]
-pub fn ktx2_texture(_texture: &TextureData) -> io::Result<TextureData> {
+pub fn ktx2_from_image(
+    _image: image::DynamicImage,
+    _threads: EncoderThreads,
+) -> io::Result<TextureData> {
     Err(io::Error::other(
         "this build has no KTX2 encoder, the ktx2 feature adds it",
     ))
 }
 
 #[cfg(feature = "ktx2")]
-pub fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
+pub fn ktx2_from_image(
+    image: image::DynamicImage,
+    threads: EncoderThreads,
+) -> io::Result<TextureData> {
     use basisu_c_sys::BasisTextureFormat;
-    use basisu_c_sys::common::BU_COMP_FLAGS_GEN_MIPS_CLAMP;
+    use basisu_c_sys::common::{BU_COMP_FLAGS_GEN_MIPS_CLAMP, BU_COMP_FLAGS_THREADED};
     use basisu_c_sys::extra::{
         BasisuEncoder, BasisuEncoderParams, SourceImage, SourceImageFormat, basisu_encoder_init,
         types::Extent3d,
     };
 
-    let image = image::load_from_memory(&texture.image_data).map_err(io::Error::other)?;
     // KHR_texture_basisu images must have a width and height that are multiples of 4
     let width = image.width().next_multiple_of(4);
     let height = image.height().next_multiple_of(4);
-    let pixels = image
-        .resize_exact(width, height, image::imageops::FilterType::Triangle)
-        .into_rgba8();
+    let pixels = if [width, height] == [image.width(), image.height()] {
+        image.into_rgba8()
+    } else {
+        image
+            .resize_exact(width, height, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
 
     basisu_encoder_init();
     let mut encoder = BasisuEncoder::new();
@@ -2093,8 +2113,11 @@ pub fn ktx2_texture(texture: &TextureData) -> io::Result<TextureData> {
         })
         .map_err(io::Error::other)?;
     // KHR_texture_basisu images under a mipmap sampler should carry a full mip pyramid
-    let params = BasisuEncoderParams::new_with_srgb_defaults(BasisTextureFormat::Etc1s)
+    let mut params = BasisuEncoderParams::new_with_srgb_defaults(BasisTextureFormat::Etc1s)
         .with_flags(BU_COMP_FLAGS_GEN_MIPS_CLAMP);
+    if threads == EncoderThreads::One {
+        params = params.with_removed_flags(BU_COMP_FLAGS_THREADED);
+    }
     let image_data = encoder.compress(params).map_err(io::Error::other)?;
 
     Ok(TextureData {

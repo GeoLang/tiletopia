@@ -282,7 +282,7 @@ pub(crate) fn tile_job(
         model_files,
         obj_up_axis,
         placement: &job.placement,
-        most_workers: tiletopia_capture::workers_that_fit(memory_bytes),
+        most_workers: tiletopia_capture::workers_that_fit(memory_bytes, job.texture_compression),
     };
     let stats = tile_placed_by_upload(
         &upload,

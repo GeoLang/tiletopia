@@ -843,7 +843,6 @@ const LEAST_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
 // a geometry read peaks near ten times the IFC size
 const MODEL_PEAK_PER_SOURCE_BYTE: u64 = 10;
 const VECTOR_PEAK_PER_SOURCE_BYTE: u64 = 20;
-const CAPTURE_PEAK_WITH_KTX2_BYTES: u64 = 448 * 1024 * 1024;
 
 fn stored_bytes(files: &[PathBuf]) -> u64 {
     files
@@ -884,18 +883,18 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
             .max(vector_files::bytes_held(&files).unwrap_or(0)),
         AssetType::Model if files.iter().all(|path| tiletopia_capture::takes(path)) => {
             // a file read into memory fits the budget, and a larger one goes to the out-of-core tiler
-            match job.texture_compression {
-                TextureCompression::None if is_tiled_out_of_core(job, &files) => {
-                    let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
-                    return JobMemory {
-                        least_bytes: JOB_BUDGET_BYTES,
-                        most_bytes: JOB_BUDGET_BYTES
-                            .max(tiletopia_capture::bytes_held_by_workers(cores)),
-                    };
-                }
-                TextureCompression::None => JOB_BUDGET_BYTES,
-                TextureCompression::Ktx2 => JOB_BUDGET_BYTES.max(CAPTURE_PEAK_WITH_KTX2_BYTES),
+            if is_tiled_out_of_core(job, &files) {
+                let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+                let held_by = |workers: usize| {
+                    tiletopia_capture::bytes_held_by_workers(workers, job.texture_compression)
+                        .max(JOB_BUDGET_BYTES)
+                };
+                return JobMemory {
+                    least_bytes: held_by(2),
+                    most_bytes: held_by(cores.max(2)),
+                };
             }
+            JOB_BUDGET_BYTES
         }
         AssetType::Model => {
             JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE))
