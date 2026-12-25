@@ -29,7 +29,7 @@ use crate::upload::{lowercase_extension, slash_separated};
 use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic, tilings};
-use tiletopia_capture::{CaptureError, UpAxis};
+use tiletopia_capture::{CaptureError, CaptureWorkers, Ktx2AtlasSide, UpAxis};
 use tiletopia_core::crs::CrsDef;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
@@ -883,13 +883,18 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
             // a file read into memory fits the budget, and a larger one goes to the out-of-core tiler
             if is_tiled_out_of_core(job, &files) {
                 let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
-                let held_by = |workers: usize| {
-                    tiletopia_capture::bytes_held_by_workers(workers, job.texture_compression)
+                let held_by = |count: usize| {
+                    let workers = CaptureWorkers {
+                        count,
+                        ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+                    };
+                    workers
+                        .bytes_held(job.texture_compression)
                         .max(JOB_BUDGET_BYTES)
                 };
                 return JobMemory {
-                    least_bytes: held_by(2),
-                    most_bytes: held_by(cores.max(2)),
+                    least_bytes: held_by(1),
+                    most_bytes: held_by(cores),
                 };
             }
             JOB_BUDGET_BYTES
@@ -2271,6 +2276,25 @@ pub(crate) mod tests {
     async fn jobs_tile_at_once_only_while_their_memory_fits() {
         assert_eq!(most_tilers_at_once(LEAST_JOB_MEMORY_BYTES).await, 1);
         assert_eq!(most_tilers_at_once(4 * LEAST_JOB_MEMORY_BYTES).await, 2);
+    }
+
+    #[test]
+    fn a_ktx2_capture_has_2048_atlases_with_the_least_and_the_most_memory_it_can_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("city.obj");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(JOB_BUDGET_BYTES)
+            .unwrap();
+        let mut job = dxf_job(&path, None);
+        job.texture_compression = TextureCompression::Ktx2;
+        let memory = memory_needed(&AssetType::Model, &job);
+        for bytes in [memory.least_bytes, memory.most_bytes] {
+            assert_eq!(
+                CaptureWorkers::that_fit(bytes, job.texture_compression).ktx2_atlas_side,
+                Ktx2AtlasSide::Texels2048
+            );
+        }
     }
 
     #[test]

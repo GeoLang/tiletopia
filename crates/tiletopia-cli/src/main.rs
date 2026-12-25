@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tiletopia_capture::{CaptureWorkers, Ktx2AtlasSide};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshTilingConfig, TextureCompression, tile_meshes};
 use tiletopia_core::point_cloud_tiler::PointCompression;
@@ -248,7 +249,10 @@ async fn main() -> anyhow::Result<()> {
                             crs,
                             ..ModelPlacement::default()
                         },
-                        most_workers: std::thread::available_parallelism()?.get(),
+                        workers: CaptureWorkers {
+                            count: std::thread::available_parallelism()?.get(),
+                            ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+                        },
                     },
                     mesh_compression,
                     texture_compression,

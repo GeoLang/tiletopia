@@ -5,13 +5,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    CaptureJob, CaptureStats, Placement, UpAxis, bytes_held_by_workers, tile_capture,
-    workers_that_fit,
+    CaptureJob, CaptureStats, CaptureWorkers, Ktx2AtlasSide, Placement, UpAxis, tile_capture,
 };
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tiletopia_core::{BoundingVolume, Tile, Tileset};
+
+const TWO_WORKERS: CaptureWorkers = CaptureWorkers {
+    count: 2,
+    ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+};
 
 const IDENTITY: [f64; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -93,7 +97,7 @@ fn tile_with_textures(
         mesh_compression,
         texture_compression,
         refuses_untextured: false,
-        most_workers: 2,
+        workers: TWO_WORKERS,
         place: &|_| {
             Ok(Placement {
                 root_transform: IDENTITY,
@@ -193,10 +197,13 @@ fn the_number_of_workers_does_not_change_a_tile() {
         let texture = directory.join(name).join(format!("{name}.png"));
         pattern.save(texture).unwrap();
     }
-    let files_with = |most_workers: usize,
-                      texture_compression: TextureCompression|
+    let files_with = |count: usize,
+                      texture_compression: TextureCompression,
+                      ktx2_atlas_side: Ktx2AtlasSide|
      -> BTreeMap<String, Vec<u8>> {
-        let output_dir = directory.join(format!("{texture_compression:?}-{most_workers}"));
+        let output_dir = directory.join(format!(
+            "{texture_compression:?}-{ktx2_atlas_side:?}-{count}"
+        ));
         let scratch_dir = output_dir.join("scratch");
         std::fs::create_dir_all(&scratch_dir).unwrap();
         let job = CaptureJob {
@@ -207,7 +214,10 @@ fn the_number_of_workers_does_not_change_a_tile() {
             mesh_compression: MeshCompression::None,
             texture_compression,
             refuses_untextured: false,
-            most_workers,
+            workers: CaptureWorkers {
+                count,
+                ktx2_atlas_side,
+            },
             place: &|_| {
                 Ok(Placement {
                     root_transform: IDENTITY,
@@ -226,24 +236,44 @@ fn the_number_of_workers_does_not_change_a_tile() {
             })
             .collect()
     };
-    for compression in [TextureCompression::None, TextureCompression::Ktx2] {
-        let with_one = files_with(1, compression);
+    for (compression, side) in [
+        (TextureCompression::None, Ktx2AtlasSide::Texels2048),
+        (TextureCompression::Ktx2, Ktx2AtlasSide::Texels1024),
+        (TextureCompression::Ktx2, Ktx2AtlasSide::Texels2048),
+    ] {
+        let with_one = files_with(1, compression, side);
         assert!(with_one.len() > 4, "{:?}", with_one.keys());
-        assert!(with_one == files_with(8, compression));
+        assert!(with_one == files_with(8, compression, side));
     }
 }
 
 #[test]
 fn workers_fit_the_memory_they_are_counted_for() {
     for compression in [TextureCompression::None, TextureCompression::Ktx2] {
-        for workers in [1, 2, 48] {
-            let bytes = bytes_held_by_workers(workers, compression);
-            assert_eq!(workers_that_fit(bytes, compression), workers);
-            let bytes = bytes_held_by_workers(workers + 1, compression) - 1;
-            assert_eq!(workers_that_fit(bytes, compression), workers);
+        let large = |count| CaptureWorkers {
+            count,
+            ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+        };
+        for count in [1, 2, 48] {
+            let bytes = large(count).bytes_held(compression);
+            assert_eq!(CaptureWorkers::that_fit(bytes, compression), large(count));
+            let bytes = large(count + 1).bytes_held(compression) - 1;
+            assert_eq!(CaptureWorkers::that_fit(bytes, compression), large(count));
         }
-        assert_eq!(workers_that_fit(0, compression), 1);
+        assert_eq!(CaptureWorkers::that_fit(0, compression).count, 1);
     }
+}
+
+#[test]
+fn ktx2_atlases_are_1024_wide_where_no_worker_fits_a_2048_one() {
+    let one_large = CaptureWorkers {
+        count: 1,
+        ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+    };
+    let bytes = one_large.bytes_held(TextureCompression::Ktx2) - 1;
+    let fitting = CaptureWorkers::that_fit(bytes, TextureCompression::Ktx2);
+    assert_eq!(fitting.ktx2_atlas_side, Ktx2AtlasSide::Texels1024);
+    assert!(fitting.bytes_held(TextureCompression::Ktx2) <= bytes);
 }
 
 #[test]
@@ -480,7 +510,7 @@ fn a_face_that_names_a_missing_vertex_is_refused() {
         mesh_compression: MeshCompression::None,
         texture_compression: TextureCompression::None,
         refuses_untextured: false,
-        most_workers: 2,
+        workers: TWO_WORKERS,
         place: &|_| unreachable!(),
     };
     let error = tile_capture(&job, &TilingProgress::unreported())
@@ -507,7 +537,7 @@ fn progress_climbs_to_the_end_and_a_stop_ends_the_tiling_at_once() {
         mesh_compression: MeshCompression::None,
         texture_compression: TextureCompression::None,
         refuses_untextured: false,
-        most_workers: 2,
+        workers: TWO_WORKERS,
         place: &|_| {
             Ok(Placement {
                 root_transform: IDENTITY,

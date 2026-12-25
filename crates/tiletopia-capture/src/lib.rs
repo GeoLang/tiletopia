@@ -37,21 +37,52 @@ use triangles::{GridPoint, Triangle, TriangleSet, TriangleSetFiles, TriangleSetW
 const LEAST_TRIANGLES_TO_SPLIT: u64 = 128;
 const BYTES_BESIDE_WORKERS: u64 = 148 * 1024 * 1024;
 
-fn bytes_per_worker(texture_compression: TextureCompression) -> u64 {
-    match texture_compression {
-        TextureCompression::None => 96 * 1024 * 1024,
-        TextureCompression::Ktx2 => 150 * 1024 * 1024,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ktx2AtlasSide {
+    Texels1024,
+    Texels2048,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureWorkers {
+    pub count: usize,
+    pub ktx2_atlas_side: Ktx2AtlasSide,
+}
+
+impl CaptureWorkers {
+    pub fn that_fit(memory_bytes: u64, texture_compression: TextureCompression) -> Self {
+        let one_large = Self {
+            count: 1,
+            ktx2_atlas_side: Ktx2AtlasSide::Texels2048,
+        };
+        let ktx2_atlas_side = if memory_bytes >= one_large.bytes_held(texture_compression) {
+            Ktx2AtlasSide::Texels2048
+        } else {
+            Ktx2AtlasSide::Texels1024
+        };
+        let bytes_per_worker = bytes_per_worker(texture_compression, ktx2_atlas_side);
+        let count = memory_bytes.saturating_sub(BYTES_BESIDE_WORKERS) / bytes_per_worker;
+        Self {
+            count: count.max(1) as usize,
+            ktx2_atlas_side,
+        }
+    }
+
+    pub fn bytes_held(self, texture_compression: TextureCompression) -> u64 {
+        BYTES_BESIDE_WORKERS
+            + self.count as u64 * bytes_per_worker(texture_compression, self.ktx2_atlas_side)
     }
 }
 
-pub fn bytes_held_by_workers(workers: usize, texture_compression: TextureCompression) -> u64 {
-    BYTES_BESIDE_WORKERS + workers as u64 * bytes_per_worker(texture_compression)
-}
-
-pub fn workers_that_fit(memory_bytes: u64, texture_compression: TextureCompression) -> usize {
-    let workers =
-        memory_bytes.saturating_sub(BYTES_BESIDE_WORKERS) / bytes_per_worker(texture_compression);
-    workers.max(1) as usize
+fn bytes_per_worker(
+    texture_compression: TextureCompression,
+    ktx2_atlas_side: Ktx2AtlasSide,
+) -> u64 {
+    match (texture_compression, ktx2_atlas_side) {
+        (TextureCompression::None, _) => 96 * 1024 * 1024,
+        (TextureCompression::Ktx2, Ktx2AtlasSide::Texels1024) => 150 * 1024 * 1024,
+        (TextureCompression::Ktx2, Ktx2AtlasSide::Texels2048) => 400 * 1024 * 1024,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,7 +131,7 @@ pub struct CaptureJob<'a> {
     pub mesh_compression: MeshCompression,
     pub texture_compression: TextureCompression,
     pub refuses_untextured: bool,
-    pub most_workers: usize,
+    pub workers: CaptureWorkers,
     // takes the centre of the model's z-up bounds
     pub place: &'a PlaceModel<'a>,
 }
@@ -380,7 +411,7 @@ fn tile_in_pool(
             grid_step: grid.step,
             mesh_compression: job.mesh_compression,
             texture_compression: job.texture_compression,
-            atlas_limits: AtlasLimits::of(job.texture_compression),
+            atlas_limits: AtlasLimits::of(job.texture_compression, job.workers.ktx2_atlas_side),
             workers: rayon::current_num_threads(),
             tiles_in_work: AtomicUsize::new(0),
         },
@@ -482,7 +513,7 @@ pub fn tile_capture(
 ) -> Result<CaptureStats, CaptureError> {
     let workers = std::thread::available_parallelism()?
         .get()
-        .min(job.most_workers);
+        .min(job.workers.count);
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()

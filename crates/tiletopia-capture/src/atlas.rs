@@ -607,6 +607,9 @@ pub fn sample(image: &RgbImage, [u, v]: [f32; 2]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ktx2AtlasSide;
+    use crate::tile::AtlasLimits;
+    use tiletopia_core::mesh_tiler::TextureCompression;
 
     #[test]
     fn packed_rectangles_stay_inside_and_never_overlap() {
@@ -678,11 +681,12 @@ mod tests {
 
     #[test]
     fn a_ktx2_atlas_holds_a_tile_of_loose_triangles() {
-        let limits =
-            crate::tile::AtlasLimits::of(tiletopia_core::mesh_tiler::TextureCompression::Ktx2);
-        let loose_triangles = vec![[5, 5]; limits.most_parent_triangles];
-        assert!(pack(&loose_triangles, limits.most_parent_side).is_some());
-        let loose_triangles = vec![[5, 5]; limits.most_leaf_triangles as usize];
-        assert!(pack(&loose_triangles, limits.most_leaf_side).is_some());
+        for side in [Ktx2AtlasSide::Texels1024, Ktx2AtlasSide::Texels2048] {
+            let limits = AtlasLimits::of(TextureCompression::Ktx2, side);
+            let loose_triangles = vec![[5, 5]; limits.most_parent_triangles];
+            assert!(pack(&loose_triangles, limits.most_parent_side).is_some());
+            let loose_triangles = vec![[5, 5]; limits.most_leaf_triangles as usize];
+            assert!(pack(&loose_triangles, limits.most_leaf_side).is_some());
+        }
     }
 }

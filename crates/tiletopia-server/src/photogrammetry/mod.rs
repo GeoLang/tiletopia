@@ -8,7 +8,7 @@ use std::path::Path;
 
 use axum::{Json, Router, routing::get};
 use serde::{Deserialize, Serialize};
-use tiletopia_capture::{Placement, UpAxis};
+use tiletopia_capture::{CaptureWorkers, Placement, UpAxis};
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -192,10 +192,7 @@ fn tile_downloaded_result(
             obj_up_axis: UpAxis::Z,
             refuses_untextured: true,
             place: &place,
-            most_workers: tiletopia_capture::workers_that_fit(
-                JOB_BUDGET_BYTES,
-                job.texture_compression,
-            ),
+            workers: CaptureWorkers::that_fit(JOB_BUDGET_BYTES, job.texture_compression),
         },
         job.mesh_compression,
         job.texture_compression,

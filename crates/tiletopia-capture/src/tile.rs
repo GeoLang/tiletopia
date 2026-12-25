@@ -10,13 +10,13 @@ use tiletopia_core::glb_writer::{self, GlbMesh, GlbStyle, MeshCompression, Textu
 use tiletopia_core::mesh_tiler::{EncoderThreads, TextureCompression, ktx2_from_image};
 use tiletopia_core::{BoundingVolume, Refine, Tile, TileContent};
 
-use crate::CaptureError;
 use crate::atlas::{self, ChartLayout, PlacedChart};
 use crate::jpeg;
 use crate::nearest::{Point, TriangleTree, cross, subtract, weighted};
 use crate::simplify::simplified;
 use crate::textures::{Material, TextureRegion, TextureStore, fill_rect};
 use crate::triangles::{GridPoint, Triangle, TriangleSet, cross_product, grid_area};
+use crate::{CaptureError, Ktx2AtlasSide};
 
 pub struct AtlasLimits {
     pub most_leaf_side: u32,
@@ -27,17 +27,23 @@ pub struct AtlasLimits {
 }
 
 impl AtlasLimits {
-    pub fn of(texture_compression: TextureCompression) -> Self {
-        match texture_compression {
-            TextureCompression::None => Self {
+    pub fn of(texture_compression: TextureCompression, ktx2_atlas_side: Ktx2AtlasSide) -> Self {
+        match (texture_compression, ktx2_atlas_side) {
+            (TextureCompression::None, _) => Self {
                 most_leaf_side: 4096,
                 most_parent_side: 2048,
                 most_leaf_texels: 2_500_000.0,
                 most_leaf_triangles: if cfg!(test) { 2_000 } else { 50_000 },
                 most_parent_triangles: 60_000,
             },
-            // the basis encoder took over 500 MB for one 2048 by 2048 atlas
-            TextureCompression::Ktx2 => Self {
+            (TextureCompression::Ktx2, Ktx2AtlasSide::Texels2048) => Self {
+                most_leaf_side: 2048,
+                most_parent_side: 2048,
+                most_leaf_texels: 2_000_000.0,
+                most_leaf_triangles: if cfg!(test) { 2_000 } else { 50_000 },
+                most_parent_triangles: 60_000,
+            },
+            (TextureCompression::Ktx2, Ktx2AtlasSide::Texels1024) => Self {
                 most_leaf_side: 1024,
                 most_parent_side: 1024,
                 most_leaf_texels: 500_000.0,
