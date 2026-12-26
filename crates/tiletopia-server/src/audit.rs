@@ -599,6 +599,12 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "quantity_grouping",
     },
     AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/carbon-factors",
+        action: AuditAction::Update,
+        resource_type: "carbon_factors",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v1/assets/compare",
         action: AuditAction::Create,

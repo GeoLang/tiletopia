@@ -1392,19 +1392,6 @@ pub async fn aggregate_elements(
     Ok((total, in_request_order(keys, found)))
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ElementQuantities {
-    pub elements: i64,
-    pub elements_without_volume: i64,
-    pub cubic_metres: f64,
-}
-
-pub struct QuantitiesPerFilter {
-    pub per_filter: Vec<ElementQuantities>,
-    pub unmatched: ElementQuantities,
-}
-
 pub(crate) async fn has_element_column(
     connection: &mut SqliteConnection,
     column: &str,
@@ -1418,6 +1405,11 @@ pub(crate) async fn has_element_column(
 }
 
 fn push_filter_position(query: &mut QueryBuilder<Sqlite>, filters: &[ElementFilter]) {
+    if filters.is_empty() {
+        // sqlite fails on a CASE without a WHEN
+        query.push("NULL AS filter_position");
+        return;
+    }
     query.push("CASE");
     for (position, filter) in filters.iter().enumerate() {
         query.push(" WHEN ");
@@ -1476,6 +1468,7 @@ pub async fn measured_elements(
         "SELECT e.element_row, e.global_id, e.name, e.class, e.storey, e.cubic_metres, ",
     );
     push_filter_position(&mut query, filters);
+    // only an element with a mesh has a radius, so storeys and rooms are left out
     // the backslash is the character after [, so this range is every key that starts with Material[
     query.push(
         ", p.key AS property_key, p.value_text, p.value_number FROM elements e \
@@ -1507,40 +1500,6 @@ pub async fn measured_elements(
         }
     }
     Ok(elements)
-}
-
-pub async fn quantities_per_filter(
-    connection: &mut SqliteConnection,
-    filters: &[ElementFilter],
-) -> Result<QuantitiesPerFilter, sqlx::Error> {
-    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
-    push_filter_position(&mut query, filters);
-    // only an element with a mesh has a radius, so storeys and rooms are left out
-    query.push(
-        ", COUNT(*) AS elements, \
-         COUNT(*) - COUNT(e.cubic_metres) AS elements_without_volume, \
-         TOTAL(e.cubic_metres) AS cubic_metres \
-         FROM elements e WHERE e.radius IS NOT NULL GROUP BY 1",
-    );
-    let rows = query.build().fetch_all(connection).await?;
-
-    let mut per_filter = vec![ElementQuantities::default(); filters.len()];
-    let mut unmatched = ElementQuantities::default();
-    for row in &rows {
-        let quantities = ElementQuantities {
-            elements: row.try_get("elements")?,
-            elements_without_volume: row.try_get("elements_without_volume")?,
-            cubic_metres: row.try_get("cubic_metres")?,
-        };
-        match row.try_get::<Option<i64>, _>("filter_position")? {
-            Some(position) => per_filter[position as usize] = quantities,
-            None => unmatched = quantities,
-        }
-    }
-    Ok(QuantitiesPerFilter {
-        per_filter,
-        unmatched,
-    })
 }
 
 fn push_group_select(query: &mut QueryBuilder<Sqlite>, group_by: &GroupBy) {

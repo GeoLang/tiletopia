@@ -2044,11 +2044,12 @@ async fn a_grouping_totals_each_element_once_and_counts_missing_volumes() {
         json!({
             "name": "Walls",
             "groups": [
-                { "name": "Rated", "elements": 1, "elementsWithoutVolume": 0, "cubicMetres": 6.0 },
-                { "name": "All walls", "elements": 2, "elementsWithoutVolume": 1, "cubicMetres": 4.5 },
-                { "name": "Roofs", "elements": 0, "elementsWithoutVolume": 0, "cubicMetres": 0.0 },
+                { "name": "Rated", "elements": 1, "elementsWithoutVolume": 0, "cubicMetres": 6.0, "cubicMetresWithFactor": 0.0, "kgCo2e": 0.0 },
+                { "name": "All walls", "elements": 2, "elementsWithoutVolume": 1, "cubicMetres": 4.5, "cubicMetresWithFactor": 0.0, "kgCo2e": 0.0 },
+                { "name": "Roofs", "elements": 0, "elementsWithoutVolume": 0, "cubicMetres": 0.0, "cubicMetresWithFactor": 0.0, "kgCo2e": 0.0 },
             ],
-            "notGrouped": { "elements": 1, "elementsWithoutVolume": 1, "cubicMetres": 0.0 },
+            "notGrouped": { "elements": 1, "elementsWithoutVolume": 1, "cubicMetres": 0.0, "cubicMetresWithFactor": 0.0, "kgCo2e": 0.0 },
+            "hasCarbonFactors": false,
         })
     );
 
@@ -2206,10 +2207,8 @@ async fn text_as(
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-#[tokio::test]
-async fn the_csv_splits_layers_and_flags_materials_without_shares() {
-    let state = test_state().await;
-    let (id, ion_id) = create_asset(&state, Some(OWNER)).await;
+async fn layered_building(state: &Arc<AppState>) -> i64 {
+    let (id, ion_id) = create_asset(state, Some(OWNER)).await;
     build_store_with_shapes(
         state.data_dir.join(id.to_string()),
         SMALL_BUILDING_IFC.replace("ENDSEC;\nEND-ISO", LAYERS_FOR_WALLS),
@@ -2222,6 +2221,13 @@ async fn the_csv_splits_layers_and_flags_materials_without_shares() {
         },
     )
     .await;
+    ion_id
+}
+
+#[tokio::test]
+async fn the_csv_splits_layers_and_flags_materials_without_shares() {
+    let state = test_state().await;
+    let ion_id = layered_building(&state).await;
     let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
     let owner = token(OWNER, "editor");
     send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
@@ -2232,15 +2238,15 @@ async fn the_csv_splits_layers_and_flags_materials_without_shares() {
 
     assert_eq!(status, StatusCode::OK, "{csv}");
     let expected = [
-        "element_id,name,class,storey,group,material,material_share,volume_m3".to_string(),
-        format!("{OUTER_WALL},Exterior Wall,IfcWall,Level 1,Rated,Concrete,1,6"),
+        "element_id,name,class,storey,group,material,material_share,volume_m3,kg_co2e".to_string(),
+        format!("{OUTER_WALL},Exterior Wall,IfcWall,Level 1,Rated,Concrete,1,6,"),
         format!(
-            "{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"\",0.75,3"
+            "{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"\",0.75,3,"
         ),
-        format!("{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,Insulation,0.25,1"),
-        format!("{DOOR},Fire Door,IfcDoor,Level 1,Not grouped,,1,"),
+        format!("{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,Insulation,0.25,1,"),
+        format!("{DOOR},Fire Door,IfcDoor,Level 1,Not grouped,,1,,"),
         format!(
-            "{INJECTION_WALL},{INJECTION_NAME},IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"; Insulation\",,2"
+            "{INJECTION_WALL},{INJECTION_NAME},IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"; Insulation\",,2,"
         ),
     ];
     let mut lines: Vec<&str> = csv.trim_end().split("\r\n").collect();
@@ -2258,4 +2264,86 @@ async fn the_csv_splits_layers_and_flags_materials_without_shares() {
     let key = tile_key_of(&state, ion_id).await;
     let (status, _) = text_as(&state, &format!("{csv_uri}?tile_key={key}"), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "the share link's key");
+}
+
+#[tokio::test]
+async fn carbon_counts_only_the_volume_with_a_factor() {
+    let state = test_state().await;
+    let ion_id = layered_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let grouping_uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &grouping_uri, &owner, &walls_by_rating()).await;
+    let factors_uri = format!("/v1/assets/{ion_id}/carbon-factors");
+    let factors = json!([
+        { "material": "Concrete", "kgCo2ePerCubicMetre": 250.0 },
+        { "material": "Insulation", "kgCo2ePerCubicMetre": -40.0 },
+    ]);
+
+    let (status, body) = send_grouping(
+        &state,
+        "PUT",
+        &factors_uri,
+        &owner,
+        &json!({ "factors": factors }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    assert_eq!(
+        owner_get(&state, &factors_uri).await,
+        json!({
+            "factors": factors,
+            "materials": [
+                { "material": "Brick, \"red\"", "cubicMetres": 3.0 },
+                { "material": "Concrete", "cubicMetres": 6.0 },
+                { "material": "Insulation", "cubicMetres": 1.0 },
+            ],
+        })
+    );
+    let quantities = owner_get(&state, &format!("{grouping_uri}/quantities")).await;
+    let carbon_of = |group: &Value| {
+        ["cubicMetres", "cubicMetresWithFactor", "kgCo2e"].map(|key| group[key].as_f64().unwrap())
+    };
+    assert_eq!(quantities["hasCarbonFactors"], true);
+    assert_eq!(carbon_of(&quantities["groups"][0]), [6.0, 6.0, 1500.0]);
+    assert_eq!(carbon_of(&quantities["groups"][1]), [6.0, 1.0, -40.0]);
+    assert_eq!(carbon_of(&quantities["notGrouped"]), [0.0, 0.0, 0.0]);
+
+    let bearer = format!("Bearer {owner}");
+    let csv_uri = format!("{grouping_uri}/quantities.csv");
+    let (_, csv) = text_as(&state, &csv_uri, Some(("authorization", &bearer))).await;
+    assert!(csv.contains("Concrete,1,6,1500\r\n"), "{csv}");
+    assert!(csv.contains("Insulation,0.25,1,-40\r\n"), "{csv}");
+    assert!(csv.contains("0.75,3,\r\n"), "{csv}");
+}
+
+#[tokio::test]
+async fn carbon_factors_are_changed_by_the_owner_only_and_checked() {
+    let state = test_state().await;
+    let ion_id = layered_building(&state).await;
+    let uri = format!("/v1/assets/{ion_id}/carbon-factors");
+    let steel = json!({ "material": "Steel", "kgCo2ePerCubicMetre": 12000.0 });
+    let one = json!({ "factors": [steel] });
+
+    for (bearer, expected) in [
+        (token(OWNER, "viewer"), StatusCode::FORBIDDEN),
+        (token("someone-else", "editor"), StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = send_grouping(&state, "PUT", &uri, &bearer, &one).await;
+        assert_eq!(status, expected);
+    }
+    let owner = token(OWNER, "editor");
+    for refused in [
+        json!({ "factors": [steel, steel] }),
+        json!({ "factors": [{ "material": " ", "kgCo2ePerCubicMetre": 1.0 }] }),
+        json!({ "factors": [{ "material": "Steel", "kgCo2ePerCubicMetre": "12" }] }),
+    ] {
+        let (status, body) = send_grouping(&state, "PUT", &uri, &owner, &refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(body["code"], "INVALID_CARBON_FACTORS");
+    }
+    let key = tile_key_of(&state, ion_id).await;
+    let (status, _) = get_as(&state, &format!("{uri}?tile_key={key}"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(owner_get(&state, &uri).await["factors"], json!([]));
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
@@ -15,17 +15,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::element_query::{ElementFilter, parse_filter};
-use crate::element_store::{
-    ElementQuantities, MaterialPart, MeasuredElement, has_element_column, measured_elements,
-    quantities_per_filter,
-};
+use crate::element_store::{MaterialPart, MeasuredElement, has_element_column, measured_elements};
 use crate::elements::{
     ElementReader, ReadableStore, element_error, open_store_of_asset, permitted_asset,
     run_past_disconnect, server_failure, store_error, viewable_asset,
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
-use crate::{AppState, may_modify_asset, users};
+use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const MOST_NAME_CHARACTERS: usize = 200;
 const MOST_GROUPS: usize = 100;
@@ -54,6 +51,12 @@ pub fn grouping_routes() -> Router<Arc<AppState>> {
             put(put_grouping)
                 .delete(delete_grouping)
                 .layer(middleware::from_fn(users::require_editor)),
+        )
+        .route(
+            "/v1/assets/{id}/carbon-factors",
+            put(put_carbon_factors)
+                .layer(middleware::from_fn(users::require_editor))
+                .get(carbon_factors),
         )
         .route("/v1/assets/{id}/groupings", get(list_groupings))
         .route(
@@ -250,6 +253,35 @@ async fn delete_grouping(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ElementQuantities {
+    elements: i64,
+    elements_without_volume: i64,
+    cubic_metres: f64,
+    cubic_metres_with_factor: f64,
+    kg_co2e: f64,
+}
+
+impl ElementQuantities {
+    fn add(&mut self, element: &MeasuredElement, factors: &HashMap<String, f64>) {
+        self.elements += 1;
+        let Some(cubic_metres) = element.cubic_metres else {
+            self.elements_without_volume += 1;
+            return;
+        };
+        self.cubic_metres += cubic_metres;
+        for part in material_shares(&element.materials) {
+            let Some(factor) = part.factor(factors) else {
+                continue;
+            };
+            let part_cubic_metres = cubic_metres * part.share.unwrap_or(1.0);
+            self.cubic_metres_with_factor += part_cubic_metres;
+            self.kg_co2e += part_cubic_metres * factor;
+        }
+    }
+}
+
 fn named_quantities(name: &str, quantities: &ElementQuantities) -> serde_json::Value {
     let mut body = json!(quantities);
     body["name"] = json!(name);
@@ -258,6 +290,7 @@ fn named_quantities(name: &str, quantities: &ElementQuantities) -> serde_json::V
 
 struct GroupedModel {
     grouping: Grouping,
+    factors: HashMap<String, f64>,
     filters: Vec<ElementFilter>,
     store: ReadableStore,
 }
@@ -274,7 +307,26 @@ async fn open_grouped_model(
         .map_err(read_failure)?;
     let grouping = stored_grouping(state, base_asset_id, grouping_id).await?;
     let filters = filters_of(&grouping).map_err(grouping_refusal)?;
-    let mut store = open_store_of_asset(state, &asset, id).await?;
+    let factors = stored_factors(state, base_asset_id)
+        .await?
+        .into_iter()
+        .map(|factor| (factor.material, factor.kg_co2e_per_cubic_metre))
+        .collect();
+    let store = open_measured_store(state, &asset, id).await?;
+    Ok(GroupedModel {
+        grouping,
+        factors,
+        filters,
+        store,
+    })
+}
+
+async fn open_measured_store(
+    state: &AppState,
+    asset: &Asset,
+    id: &str,
+) -> Result<ReadableStore, IonError> {
+    let mut store = open_store_of_asset(state, asset, id).await?;
     if !has_element_column(&mut store.connection, "cubic_metres")
         .await
         .map_err(store_error)?
@@ -285,11 +337,19 @@ async fn open_grouped_model(
             format!("asset {id} was tiled before volumes were stored: tile it again"),
         ));
     }
-    Ok(GroupedModel {
-        grouping,
-        filters,
-        store,
+    Ok(store)
+}
+
+async fn read_measured_elements(
+    store: ReadableStore,
+    filters: Vec<ElementFilter>,
+) -> Result<Vec<MeasuredElement>, IonError> {
+    run_past_disconnect(store, move |mut connection| async move {
+        measured_elements(&mut connection, &filters)
+            .await
+            .map_err(store_error)
     })
+    .await
 }
 
 async fn quantities(
@@ -299,31 +359,36 @@ async fn quantities(
 ) -> Result<Json<serde_json::Value>, IonError> {
     let GroupedModel {
         grouping,
+        factors,
         filters,
         store,
     } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
-    run_past_disconnect(store, move |mut connection| async move {
-        let quantities = quantities_per_filter(&mut connection, &filters)
-            .await
-            .map_err(store_error)?;
-        let groups: Vec<serde_json::Value> = grouping
-            .groups
-            .iter()
-            .zip(&quantities.per_filter)
-            .map(|(group, quantities)| named_quantities(&group.name, quantities))
-            .collect();
-        Ok(Json(json!({
-            "name": grouping.name,
-            "groups": groups,
-            "notGrouped": quantities.unmatched,
-        })))
-    })
-    .await
+    let mut per_group = vec![ElementQuantities::default(); grouping.groups.len()];
+    let mut not_grouped = ElementQuantities::default();
+    for element in read_measured_elements(store, filters).await? {
+        match element.filter_position {
+            Some(position) => per_group[position].add(&element, &factors),
+            None => not_grouped.add(&element, &factors),
+        }
+    }
+    let groups: Vec<serde_json::Value> = grouping
+        .groups
+        .iter()
+        .zip(&per_group)
+        .map(|(group, quantities)| named_quantities(&group.name, quantities))
+        .collect();
+    Ok(Json(json!({
+        "name": grouping.name,
+        "groups": groups,
+        "notGrouped": not_grouped,
+        "hasCarbonFactors": !factors.is_empty(),
+    })))
 }
 
-const CSV_HEADER: &str = "element_id,name,class,storey,group,material,material_share,volume_m3\r\n";
+const CSV_HEADER: &str =
+    "element_id,name,class,storey,group,material,material_share,volume_m3,kg_co2e\r\n";
 
-fn push_csv_row(csv: &mut String, fields: [&str; 8]) {
+fn push_csv_row(csv: &mut String, fields: [&str; 9]) {
     for (position, field) in fields.into_iter().enumerate() {
         if position > 0 {
             csv.push(',');
@@ -344,8 +409,16 @@ struct MaterialShare {
     share: Option<f64>,
 }
 
-fn material_shares(parts: Vec<MaterialPart>) -> Vec<MaterialShare> {
-    let shares_by = |size_of: fn(&MaterialPart) -> Option<f64>| -> Option<Vec<f64>> {
+impl MaterialShare {
+    fn factor(&self, factors: &HashMap<String, f64>) -> Option<f64> {
+        self.share
+            .and_then(|_| factors.get(&self.material).copied())
+    }
+}
+
+fn material_shares(materials: &BTreeMap<u32, MaterialPart>) -> Vec<MaterialShare> {
+    let parts: Vec<&MaterialPart> = materials.values().collect();
+    let shares_by = |size_of: fn(&&MaterialPart) -> Option<f64>| -> Option<Vec<f64>> {
         let sizes: Vec<f64> = parts.iter().map(size_of).collect::<Option<_>>()?;
         let total: f64 = sizes.iter().sum();
         let is_usable = total > 0.0 && sizes.iter().all(|size| *size >= 0.0);
@@ -357,7 +430,7 @@ fn material_shares(parts: Vec<MaterialPart>) -> Vec<MaterialShare> {
     };
     let mut names: Vec<String> = parts
         .into_iter()
-        .map(|part| part.name.unwrap_or_default())
+        .map(|part| part.name.clone().unwrap_or_default())
         .collect();
     if names.is_empty() {
         names.push(String::new());
@@ -378,13 +451,20 @@ fn material_shares(parts: Vec<MaterialPart>) -> Vec<MaterialShare> {
     }
 }
 
-fn push_element(csv: &mut String, group: &str, element: MeasuredElement) {
-    for MaterialShare { material, share } in
-        material_shares(element.materials.into_values().collect())
-    {
-        let volume = element
+fn push_element(
+    csv: &mut String,
+    group: &str,
+    element: &MeasuredElement,
+    factors: &HashMap<String, f64>,
+) {
+    let number_text = |number: Option<f64>| number.map(|number| number.to_string());
+    for part in material_shares(&element.materials) {
+        let cubic_metres = element
             .cubic_metres
-            .map(|cubic_metres| cubic_metres * share.unwrap_or(1.0));
+            .map(|cubic_metres| cubic_metres * part.share.unwrap_or(1.0));
+        let kg_co2e = cubic_metres
+            .zip(part.factor(factors))
+            .map(|(cubic_metres, factor)| cubic_metres * factor);
         push_csv_row(
             csv,
             [
@@ -393,9 +473,10 @@ fn push_element(csv: &mut String, group: &str, element: MeasuredElement) {
                 &element.class,
                 element.storey.as_deref().unwrap_or_default(),
                 group,
-                &material,
-                &share.map(|share| share.to_string()).unwrap_or_default(),
-                &volume.map(|volume| volume.to_string()).unwrap_or_default(),
+                &part.material,
+                &number_text(part.share).unwrap_or_default(),
+                &number_text(cubic_metres).unwrap_or_default(),
+                &number_text(kg_co2e).unwrap_or_default(),
             ],
         );
     }
@@ -408,21 +489,122 @@ async fn quantities_csv(
 ) -> Result<Response, IonError> {
     let GroupedModel {
         grouping,
+        factors,
         filters,
         store,
     } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
-    let elements = run_past_disconnect(store, move |mut connection| async move {
-        measured_elements(&mut connection, &filters)
-            .await
-            .map_err(store_error)
-    })
-    .await?;
     let mut csv = CSV_HEADER.to_string();
-    for element in elements {
+    for element in read_measured_elements(store, filters).await? {
         let group = element
             .filter_position
             .map_or("Not grouped", |position| &grouping.groups[position].name);
-        push_element(&mut csv, group, element);
+        push_element(&mut csv, group, &element, &factors);
     }
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv).into_response())
+}
+
+const MOST_CARBON_FACTORS: usize = 5000;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CarbonFactor {
+    material: String,
+    kg_co2e_per_cubic_metre: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CarbonFactors {
+    factors: Vec<CarbonFactor>,
+}
+
+fn check_factors(factors: &[CarbonFactor]) -> Result<(), String> {
+    if factors.len() > MOST_CARBON_FACTORS {
+        return Err(format!(
+            "a model has up to {MOST_CARBON_FACTORS} carbon factors"
+        ));
+    }
+    let mut materials = HashSet::new();
+    for factor in factors {
+        if factor.material.trim().is_empty() {
+            return Err("a carbon factor needs a material name".to_string());
+        }
+        if !materials.insert(&factor.material) {
+            return Err(format!("two factors are for {:?}", factor.material));
+        }
+    }
+    Ok(())
+}
+
+async fn stored_factors(
+    state: &AppState,
+    base_asset_id: Uuid,
+) -> Result<Vec<CarbonFactor>, IonError> {
+    let text: Option<String> =
+        sqlx::query_scalar("SELECT factors FROM carbon_factors WHERE base_asset_id = ?")
+            .bind(base_asset_id.to_string())
+            .fetch_optional(&state.db.pool)
+            .await
+            .map_err(read_failure)?;
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&text).map_err(|error| read_failure(sqlx::Error::Decode(Box::new(error))))
+}
+
+async fn carbon_factors(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, IonError> {
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_view_asset).await?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+    let factors = stored_factors(&state, base_asset_id).await?;
+    let store = open_measured_store(&state, &asset, &id).await?;
+    let mut cubic_metres_by_material: BTreeMap<String, f64> = BTreeMap::new();
+    for element in read_measured_elements(store, Vec::new()).await? {
+        for part in material_shares(&element.materials) {
+            let (Some(share), false) = (part.share, part.material.is_empty()) else {
+                continue;
+            };
+            *cubic_metres_by_material.entry(part.material).or_default() +=
+                element.cubic_metres.unwrap_or_default() * share;
+        }
+    }
+    let materials: Vec<serde_json::Value> = cubic_metres_by_material
+        .into_iter()
+        .map(
+            |(material, cubic_metres)| json!({ "material": material, "cubicMetres": cubic_metres }),
+        )
+        .collect();
+    Ok(Json(json!({ "factors": factors, "materials": materials })))
+}
+
+async fn put_carbon_factors(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<CarbonFactors>, JsonRejection>,
+) -> Result<StatusCode, IonError> {
+    let refusal =
+        |message: String| element_error(StatusCode::BAD_REQUEST, "INVALID_CARBON_FACTORS", message);
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
+    let Json(CarbonFactors { factors }) =
+        body.map_err(|rejection| refusal(rejection.body_text()))?;
+    check_factors(&factors).map_err(refusal)?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+    sqlx::query(
+        "INSERT INTO carbon_factors (base_asset_id, factors) VALUES (?, ?) \
+         ON CONFLICT (base_asset_id) DO UPDATE SET factors = excluded.factors",
+    )
+    .bind(base_asset_id.to_string())
+    .bind(json!(factors).to_string())
+    .execute(&state.db.pool)
+    .await
+    .map_err(|error| server_failure("the carbon factors could not be written", error))?;
+    Ok(StatusCode::NO_CONTENT)
 }

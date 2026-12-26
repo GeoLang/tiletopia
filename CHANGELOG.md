@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-26: tiling an IFC stores the volume of each closed element shape in cubic metres, with its openings cut out. An open shape and one that lost geometry get none.
 - 2026-12-26: `/v1/assets/{id}/groupings` saves named groups of elements for all versions of a model, and `/quantities` under a grouping answers the element count and volume of each group. A guest with the model's key can read both. A model tiled before the volumes were stored answers 409 until it is tiled again.
 - 2026-12-26: `/quantities.csv` under a grouping has one row per element and material, for Power BI and Excel. Layered elements are split by layer thickness.
+- 2026-12-26: `/v1/assets/{id}/carbon-factors` saves kg CO2e per cubic metre for the materials of a model. The quantities and the CSV then have the carbon, and the volume it covers.
 
 ### Fixed
 
