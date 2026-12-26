@@ -669,6 +669,7 @@ pub(crate) async fn create_asset(
         tags: Vec::new(),
         owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
         tile_access: TileAccess::private(),
+        converted_from_revit: false,
     };
     let ion_id = state.db.create_asset(&asset).await.map_err(|_| {
         ion_error(

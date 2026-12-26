@@ -26,6 +26,7 @@ use crate::element_store::{
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
 use crate::model_versions::versions_newest_first;
+use crate::revit::refuse_converted;
 use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, past_disconnect, users};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
@@ -65,6 +66,7 @@ pub fn element_routes() -> Router<Arc<AppState>> {
             "/v1/assets/{id}/elements/property-index",
             get(property_index),
         )
+        .route("/v1/assets/{id}/elements/source", get(source))
         .route("/v1/assets/{id}/elements/{element_id}", get(get_one))
         .route(
             "/v1/assets/{id}/elements/{element_id}/properties",
@@ -693,6 +695,17 @@ async fn property_index(
     .await
 }
 
+async fn source(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    reader: Result<ElementReader, StatusCode>,
+) -> Result<Json<serde_json::Value>, IonError> {
+    let asset = viewable_asset(&state, reader, &id).await?;
+    Ok(Json(
+        json!({ "convertedFromRevit": asset.converted_from_revit }),
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 struct ChildrenParameters {
     #[serde(rename = "nodeKey")]
@@ -775,6 +788,7 @@ async fn update_property(
     }
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
     let (writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
+    refuse_converted(&asset, "its properties are not edited")?;
     let slot = OPEN_STORE_SLOTS
         .acquire()
         .await

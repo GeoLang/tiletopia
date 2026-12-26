@@ -87,6 +87,7 @@ mod raster_files;
 pub mod reality_capture;
 pub mod realtime;
 pub(crate) mod request_limits;
+mod revit;
 pub mod rfc3339;
 pub mod s3_client;
 mod s3_import;
@@ -244,6 +245,8 @@ pub struct Asset {
     pub owner_id: Option<String>,
     #[serde(flatten)]
     pub tile_access: TileAccess,
+    #[serde(default)]
+    pub converted_from_revit: bool,
 }
 
 pub fn may_modify_asset(claims: &auth::Claims, owner_id: Option<&str>) -> bool {

@@ -24,6 +24,7 @@ use crate::ion_compat::IonError;
 use crate::job_queue::{
     Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_of_input,
 };
+use crate::revit::refuse_converted;
 use crate::section::{
     MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
 };
@@ -547,6 +548,7 @@ async fn export_dxf(
     Query(parameters): Query<DxfParameters>,
 ) -> Result<Response, IonError> {
     let (asset, ion_id) = permitted_asset(&state, &headers, &id, may_view_asset).await?;
+    refuse_converted(&asset, "it is not exported as DXF")?;
     let section = if parameters.axis.is_some() || parameters.position.is_some() {
         if parameters.cut_height.is_some() {
             return Err(invalid_parameter(

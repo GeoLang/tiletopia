@@ -49,6 +49,7 @@ async fn seed_imagery(state: &Arc<AppState>, owner: &str, size_bytes: u64) -> (A
         tags: Vec::new(),
         owner_id: Some(owner.to_string()),
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+        converted_from_revit: false,
     };
     let ion_id = state.db.create_asset(&asset).await.unwrap();
     (asset, ion_id)

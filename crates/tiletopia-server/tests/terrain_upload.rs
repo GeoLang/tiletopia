@@ -924,6 +924,7 @@ async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
             tags: vec![],
             owner_id: None,
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         })
         .await
         .unwrap();

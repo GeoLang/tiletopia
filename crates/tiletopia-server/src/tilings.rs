@@ -314,6 +314,7 @@ pub(crate) mod seeded {
             tags: Vec::new(),
             owner_id: None,
             tile_access: crate::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         })
         .await
         .unwrap();

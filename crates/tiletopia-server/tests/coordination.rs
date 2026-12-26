@@ -199,6 +199,16 @@ async fn upload_ifc(
     ifc: &str,
     base_asset_id: Option<&str>,
 ) -> Answer {
+    upload_file(state, subject, "model.ifc", ifc.as_bytes(), base_asset_id).await
+}
+
+async fn upload_file(
+    state: &Arc<AppState>,
+    subject: &str,
+    file_name: &str,
+    file: &[u8],
+    base_asset_id: Option<&str>,
+) -> Answer {
     let mut fields = vec![("longitude", "10"), ("latitude", "20")];
     if let Some(base_asset_id) = base_asset_id {
         fields.push(("base_asset_id", base_asset_id));
@@ -211,11 +221,7 @@ async fn upload_ifc(
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
         .header("authorization", bearer(subject, "editor"))
-        .body(Body::from(multipart_body(
-            &fields,
-            "model.ifc",
-            ifc.as_bytes(),
-        )))
+        .body(Body::from(multipart_body(&fields, file_name, file)))
         .unwrap();
     send(state, request).await
 }
@@ -239,8 +245,17 @@ async fn upload_and_tile_ifc(
     ifc: &str,
     base_asset_id: Option<&str>,
 ) -> UploadedModel {
-    let answer = upload_ifc(state, OWNER, ifc, base_asset_id).await;
-    assert_eq!(answer.status, StatusCode::CREATED);
+    upload_and_tile_file(state, "model.ifc", ifc.as_bytes(), base_asset_id).await
+}
+
+async fn upload_and_tile_file(
+    state: &Arc<AppState>,
+    file_name: &str,
+    file: &[u8],
+    base_asset_id: Option<&str>,
+) -> UploadedModel {
+    let answer = upload_file(state, OWNER, file_name, file, base_asset_id).await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.json());
     let id = Uuid::parse_str(answer.json()["id"].as_str().unwrap()).unwrap();
 
     let worker = Arc::clone(&state.job_queue).start().await;
@@ -1315,6 +1330,7 @@ async fn model_row(state: &Arc<AppState>, status: AssetStatus) -> Uuid {
             tags: Vec::new(),
             owner_id: Some(OWNER.to_string()),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         })
         .await
         .unwrap();
@@ -1513,6 +1529,7 @@ async fn a_version_of_an_ownerless_model_has_no_owner() {
             tags: Vec::new(),
             owner_id: None,
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         })
         .await
         .unwrap();
@@ -2546,4 +2563,163 @@ async fn a_clash_test_between_two_models_reads_the_newest_one_and_refuses_models
     no_clearance["clearanceMetres"] = json!(0);
     let refused = send_json(&state, "PUT", &test_uri, OWNER, &no_clearance).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+}
+
+const REVIT_MODEL: &[u8] = include_bytes!("fixtures/revit/rooms-lshape-2020.rvt");
+const REVIT_IFC_EXPORT: &str = include_str!("fixtures/revit/rooms-lshape-2020.ifc");
+const GROUPING_ID: &str = "af5d5bad-6a6a-4f7f-9faa-5e8fc1e26d06";
+
+fn wall_ids(ifc: &str) -> Vec<&str> {
+    ifc.lines()
+        .filter(|line| line.contains("=IFCWALL") || line.contains("= IFCWALL"))
+        .filter(|line| !line.contains("IFCWALLTYPE"))
+        .map(|line| line.split('\'').nth(1).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_to_be_exact() {
+    let state = test_state().await;
+    let model = upload_and_tile_file(&state, "rooms.rvt", REVIT_MODEL, None).await;
+    let ion_id = model.ion_id;
+
+    assert_eq!(model.input_path.file_name().unwrap(), "rooms.ifc");
+    assert!(model.input_path.is_file());
+    assert!(!model.input_path.with_extension("rvt").exists());
+    let asset = owner_get(&state, &format!("/api/v1/assets/{}", model.id)).await;
+    assert_eq!(asset["name"], "rooms.rvt");
+    assert_eq!(asset["converted_from_revit"], true);
+    let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
+    assert_eq!(source, json!({ "convertedFromRevit": true }));
+
+    let revit_wall_ids = wall_ids(REVIT_IFC_EXPORT);
+    assert_eq!(revit_wall_ids.len(), 6);
+    for wall_id in &revit_wall_ids {
+        owner_get(&state, &format!("/v1/assets/{ion_id}/elements/{wall_id}")).await;
+    }
+
+    let grouping = json!({
+        "name": "Walls",
+        "groups": [{ "name": "Walls", "filter": { "@classFullName": "IfcWall" } }],
+    });
+    let grouping_uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    let saved = send_json(&state, "PUT", &grouping_uri, OWNER, &grouping).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.json());
+    save_clash_test(&state, ion_id, &walls_against(json!({}))).await;
+
+    let wall = revit_wall_ids[0];
+    let refused_reads = [
+        format!("groupings/{GROUPING_ID}/quantities"),
+        format!("groupings/{GROUPING_ID}/quantities.csv"),
+        "carbon-factors".to_string(),
+        "dxf".to_string(),
+        "drawing?axis=z".to_string(),
+        format!("elements/{wall}/volume"),
+    ];
+    for path in refused_reads {
+        let answer = get_as(&state, &format!("/v1/assets/{ion_id}/{path}"), OWNER).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT", "{path}");
+    }
+    let refused_writes = [
+        (
+            "POST",
+            format!("clash-tests/{CLASH_TEST_ID}/run"),
+            json!({}),
+        ),
+        (
+            "POST",
+            "edits".to_string(),
+            json!({ "kind": "delete", "elementId": wall }),
+        ),
+        (
+            "PUT",
+            format!("elements/{wall}/properties"),
+            json!({ "key": "Pset_WallCommon.Reference", "value": "W1" }),
+        ),
+    ];
+    for (method, path, body) in refused_writes {
+        let uri = format!("/v1/assets/{ion_id}/{path}");
+        let answer = send_json(&state, method, &uri, OWNER, &body).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT", "{path}");
+    }
+
+    let other = upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_WALL]), None).await;
+    let against_revit = walls_against(json!({ "baseAssetId": model.id }));
+    save_clash_test(&state, other.ion_id, &against_revit).await;
+    let uri = format!(
+        "/v1/assets/{}/clash-tests/{CLASH_TEST_ID}/run",
+        other.ion_id
+    );
+    let answer = send_json(&state, "POST", &uri, OWNER, &json!({})).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+    assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT");
+}
+
+#[tokio::test]
+async fn revits_ifc_export_as_the_next_version_has_quantities_and_the_same_walls() {
+    let state = test_state().await;
+    let converted = upload_and_tile_file(&state, "rooms.rvt", REVIT_MODEL, None).await;
+    let base = converted.id.to_string();
+    let exported = upload_and_tile_ifc(&state, REVIT_IFC_EXPORT, Some(&base)).await;
+
+    let uri = format!("/v1/assets/{}/tileset-revisions", exported.ion_id);
+    let revisions = owner_get(&state, &uri).await;
+    let marks: Vec<&Value> = revisions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|version| &version["convertedFromRevit"])
+        .collect();
+    assert_eq!(marks, [&json!(false), &json!(true)]);
+
+    let pair = json!({ "fromAssetId": converted.ion_id, "toAssetId": exported.ion_id });
+    let compared = send_json(&state, "POST", "/v1/assets/compare", OWNER, &pair).await;
+    assert_eq!(compared.status, StatusCode::CONFLICT);
+    assert_eq!(compared.json()["code"], "CONVERTED_FROM_REVIT");
+
+    let materials = owner_get(
+        &state,
+        &format!("/v1/assets/{}/carbon-factors", exported.ion_id),
+    )
+    .await;
+    assert!(!materials["materials"].as_array().unwrap().is_empty());
+    for wall_id in wall_ids(REVIT_IFC_EXPORT) {
+        for ion_id in [converted.ion_id, exported.ion_id] {
+            owner_get(&state, &format!("/v1/assets/{ion_id}/elements/{wall_id}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_revit_file_that_cannot_be_converted_is_refused_at_the_upload() {
+    let state = test_state().await;
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let (release, older_release) = (utf16("2020"), utf16("2016"));
+    let mut saved_by_revit_2016 = REVIT_MODEL.to_vec();
+    for start in 0..saved_by_revit_2016.len() - release.len() {
+        if saved_by_revit_2016[start..].starts_with(&release) {
+            saved_by_revit_2016[start..start + release.len()].copy_from_slice(&older_release);
+        }
+    }
+
+    let mut damaged = REVIT_MODEL.to_vec();
+    for byte in damaged[512..].iter_mut().step_by(97) {
+        *byte = !*byte;
+    }
+
+    for (file, reason) in [
+        (b"not a Revit file".to_vec(), "Not a Revit file"),
+        (damaged, "the Revit file is damaged"),
+        (saved_by_revit_2016, "saved by Revit 2016"),
+        (vec![0; 50_000_001], "up to 50 MB, this one has 51 MB"),
+    ] {
+        let answer = upload_file(&state, OWNER, "rooms.rvt", &file, None).await;
+        let message = String::from_utf8(answer.bytes).unwrap();
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("coordination_scratch"), "{message}");
+    }
 }

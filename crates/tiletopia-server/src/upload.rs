@@ -27,6 +27,7 @@ use crate::job_queue::{Tiler, stored_input_path, tiler_for};
 use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
+use crate::revit::{self, REVIT_EXTENSION};
 use crate::scratch_files::UploadDir;
 use crate::source_options::{HeightReference, SourceOptions};
 use crate::source_sets;
@@ -39,7 +40,7 @@ use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
      jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -315,6 +316,11 @@ async fn store_upload(
     }
     let tiles_natively = matches!(tiler_for(&extension), Ok(Tiler::Native { .. }));
     if crs.is_some() && tiles_natively {
+        if extension == REVIT_EXTENSION {
+            return Err(bad_request(format!(
+                "{asset_name}: crs does not apply to a Revit file, which is placed by longitude and latitude"
+            )));
+        }
         if extension == "ifc" || extension == "ifczip" {
             return Err(bad_request(format!(
                 "{asset_name}: crs does not apply to an IFC, which is placed by its map conversion or by longitude and latitude"
@@ -384,6 +390,14 @@ async fn store_upload(
     } else {
         input_path
     };
+
+    if extension == REVIT_EXTENSION {
+        let revit_path = input_path.clone();
+        tokio::task::spawn_blocking(move || revit::check_file(&revit_path))
+            .await
+            .expect("Revit file check task panicked")
+            .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
+    }
 
     if is_drawing(&extension) {
         let drawing_path = input_path.clone();
@@ -460,6 +474,7 @@ async fn store_upload(
         tags: vec![],
         owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
         tile_access: TileAccess::private(),
+        converted_from_revit: false,
     };
 
     if state.db.create_asset(&asset).await.is_err() {
@@ -876,9 +891,8 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
         "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" | "asc" | "flt" | "img" => {
             Some(AssetType::Terrain)
         }
-        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "dwg" | "zip" => {
-            Some(AssetType::Model)
-        }
+        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | REVIT_EXTENSION | "dae" | "dxf"
+        | "dwg" | "zip" => Some(AssetType::Model),
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "gml" | "shp" | "gdb" => {
             Some(AssetType::Vector)
         }
@@ -1104,7 +1118,7 @@ mod tests {
             );
         }
         for ext in [
-            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "dae", "dxf", "dwg", "zip",
+            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "dae", "dxf", "dwg", "zip",
         ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),

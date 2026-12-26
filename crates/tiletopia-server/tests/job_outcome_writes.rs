@@ -25,6 +25,7 @@ async fn queued_point_cloud_job(state: &Arc<AppState>) -> JobRecord {
         tags: Vec::new(),
         owner_id: None,
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+        converted_from_revit: false,
     };
     state.db.create_asset(&asset).await.unwrap();
     let input_dir = state.data_dir.join(asset.id.to_string()).join("input");

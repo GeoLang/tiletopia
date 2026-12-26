@@ -52,5 +52,8 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "warn"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GeoLang/excalibur.git"]
+allow-git = [
+    "https://github.com/GeoLang/excalibur.git",
+    "https://github.com/DrunkOnJava/rvt-rs.git",
+]
 

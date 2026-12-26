@@ -22,6 +22,7 @@ use crate::elements::{
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
+use crate::revit::refuse_converted;
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const MOST_NAME_CHARACTERS: usize = 200;
@@ -326,6 +327,7 @@ async fn open_grouped_model(
 }
 
 async fn open_measured_store(state: &AppState, asset: &Asset) -> Result<ReadableStore, IonError> {
+    refuse_converted(asset, "its quantities are not measured")?;
     let id = asset.id.to_string();
     let mut store = open_store_of_asset(state, asset, &id).await?;
     if !has_element_column(&mut store.connection, "cubic_metres")

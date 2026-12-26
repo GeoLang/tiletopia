@@ -34,6 +34,7 @@ use crate::groupings::check_name;
 use crate::ion_compat::IonError;
 use crate::job_queue::east_north_up_placement;
 use crate::model_versions::{base_asset_id_of, versions_newest_first};
+use crate::revit::refuse_converted;
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const MOST_TESTS_PER_MODEL: i64 = 100;
@@ -372,6 +373,7 @@ async fn side_of(
     side: &str,
     filter: Option<ElementFilter>,
 ) -> Result<ClashSide, IonError> {
+    refuse_converted(asset, "clash tests do not run on it")?;
     let id = asset.id.to_string();
     let store = open_store_of_asset(state, asset, &id).await?;
     let (elements, origin) = run_past_disconnect(store, move |mut connection| async move {

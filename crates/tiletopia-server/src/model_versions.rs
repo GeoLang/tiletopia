@@ -234,6 +234,7 @@ async fn tileset_revisions(
             "versionNumber": version.version_number,
             "name": member.name,
             "status": member.status.without_failure_cause(),
+            "convertedFromRevit": member.converted_from_revit,
             "hasElementStore": element_store::store_path(&asset_dir).is_file(),
         }));
     }

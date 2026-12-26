@@ -88,6 +88,9 @@ percent-encoding = "2"
 ifc-lite-core = "35.0"
 ifc-lite-geometry = "35.0"
 
+# rvt 0.31.0 places walls of Revit 2018 to 2022 files worse than this later commit
+rvt = { git = "https://github.com/DrunkOnJava/rvt-rs.git", rev = "eb968d76b9783f2d5960b40751aa65dfee9ca034" }
+
 # XML parsing (CityGML, KML)
 quick-xml = "0.41"
 

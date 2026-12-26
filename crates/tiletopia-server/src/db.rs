@@ -172,7 +172,7 @@ pub enum SignupOutcome {
     AddressRateLimited { signups_per_address_per_hour: u64 },
 }
 
-const ASSET_COLUMNS: &str = "id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id, public, tile_key";
+const ASSET_COLUMNS: &str = "id, name, asset_type, status, created_at, tile_count, size_bytes, description, tags, owner_id, public, tile_key, converted_from_revit";
 
 const JOB_COLUMNS: &str = "id, asset_id, status, progress, input_path, output_format, created_at, started_at, completed_at, error, points_processed, tiles_written, longitude, latitude, crs, mesh_compression, texture_compression, units, photogrammetry_preset, ellipsoid_height, source_options";
 
@@ -295,7 +295,8 @@ impl Database {
                 public INTEGER NOT NULL CHECK (public IN (0, 1)),
                 tile_key TEXT NOT NULL CHECK (length(tile_key) = 32),
                 org_id TEXT,
-                tiling_id TEXT
+                tiling_id TEXT,
+                converted_from_revit INTEGER NOT NULL DEFAULT 0 CHECK (converted_from_revit IN (0, 1))
             )",
         )
         .execute(&self.pool)
@@ -1116,6 +1117,16 @@ impl Database {
     ) -> Result<(), sqlx::Error> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         write_asset(&mut *transaction, asset).await?;
+        write_job(&mut *transaction, job).await?;
+        transaction.commit().await
+    }
+
+    pub async fn record_revit_conversion(&self, job: &JobRecord) -> Result<(), sqlx::Error> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE assets SET converted_from_revit = 1 WHERE id = ?")
+            .bind(job.asset_id.to_string())
+            .execute(&mut *transaction)
+            .await?;
         write_job(&mut *transaction, job).await?;
         transaction.commit().await
     }
@@ -2488,6 +2499,7 @@ fn row_to_asset(row: &sqlx::sqlite::SqliteRow) -> Asset {
             public: row.get("public"),
             tile_key: TileKey::stored(row.get("tile_key")),
         },
+        converted_from_revit: row.get("converted_from_revit"),
     }
 }
 

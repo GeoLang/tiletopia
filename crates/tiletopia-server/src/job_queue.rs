@@ -21,6 +21,7 @@ use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
 use crate::reality_capture;
+use crate::revit;
 use crate::source_options::SourceOptions;
 use crate::terrain_bundle::LAYER_JSON;
 use crate::terrain_mosaic::DemMeaning;
@@ -440,7 +441,7 @@ impl JobQueue {
 
     async fn run_job(self: Arc<Self>, started: StartedJob) {
         let StartedJob {
-            job,
+            mut job,
             place,
             memory_bytes,
         } = started;
@@ -501,8 +502,22 @@ impl JobQueue {
             let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
             self.write_progress_during(job.id, &progress, work).await
         } else {
-            let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
-            self.write_progress_during(job.id, &progress, work).await
+            match self.convert_revit_input(&mut job, &asset_dir, &place).await {
+                Ok(left_out) => {
+                    let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
+                    let tiled = self.write_progress_during(job.id, &progress, work).await;
+                    tiled.map(|tiled| TiledAsset {
+                        dropped_elements: join_dropped(
+                            &left_out
+                                .into_iter()
+                                .chain(tiled.dropped_elements)
+                                .collect::<Vec<_>>(),
+                        ),
+                        ..tiled
+                    })
+                }
+                Err(failure) => Err(failure),
+            }
         };
         let job_id = job.id;
         let outcome = self
@@ -565,6 +580,45 @@ impl JobQueue {
     async fn has_finished_tiles(&self, asset_id: Uuid) -> Result<bool, sqlx::Error> {
         let tiling = tilings::live_tiling(&self.db, &self.data_dir, asset_id).await?;
         Ok(tiling.is_some() || has_finished_layer(&self.data_dir, asset_id))
+    }
+
+    async fn convert_revit_input(
+        &self,
+        job: &mut JobRecord,
+        asset_dir: &Path,
+        place: &JobPlace,
+    ) -> Result<Vec<String>, AssetFailure> {
+        let revit_path = asset_dir.join(&job.input_path);
+        if lowercase_extension(&revit_path) != revit::REVIT_EXTENSION {
+            return Ok(Vec::new());
+        }
+        let ifc_path = revit_path.with_extension("ifc");
+        let (source, output) = (revit_path.clone(), ifc_path.clone());
+        let cancellation = place.cancellation.clone();
+        let left_out = self
+            .run_tiler(move || {
+                // rvt reads nested records on the calling thread, and a stack overflow aborts the server
+                let pool = ifc_lite_processing::geometry_pool_builder()
+                    .num_threads(1)
+                    .build()
+                    .map_err(|error| format!("could not start the conversion thread: {error}"))?;
+                pool.install(|| revit::write_ifc(&source, &output, &cancellation))
+            })
+            .await?;
+        job.input_path = Path::new(&job.input_path)
+            .with_extension("ifc")
+            .to_string_lossy()
+            .into_owned();
+        self.db
+            .record_revit_conversion(job)
+            .await
+            .map_err(|error| {
+                format!("recording the conversion of the Revit file failed: {error}")
+            })?;
+        tokio::fs::remove_file(&revit_path)
+            .await
+            .map_err(|error| format!("removing {} failed: {error}", revit_path.display()))?;
+        Ok(left_out)
     }
 
     async fn tile_asset(
@@ -900,7 +954,13 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
             JOB_BUDGET_BYTES
         }
         AssetType::Model => {
-            JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(MODEL_PEAK_PER_SOURCE_BYTE))
+            let peak_per_source_byte =
+                if lowercase_extension(Path::new(&job.input_path)) == revit::REVIT_EXTENSION {
+                    revit::REVIT_PEAK_PER_SOURCE_BYTE
+                } else {
+                    MODEL_PEAK_PER_SOURCE_BYTE
+                };
+            JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(peak_per_source_byte))
         }
         AssetType::Imagery | AssetType::Voxels => JOB_BUDGET_BYTES,
         AssetType::Czml | AssetType::Kml | AssetType::Geojson => 0,
@@ -1093,7 +1153,7 @@ pub(crate) enum Tiler {
 pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
     let mesh = |source_is_z_up| Ok(Tiler::Native { source_is_z_up });
     match extension {
-        "ifc" | "ifczip" => mesh(true),
+        "ifc" | "ifczip" | revit::REVIT_EXTENSION => mesh(true),
         "gltf" | "glb" => mesh(false),
         "obj" => mesh(false),
         // the reader turns the file's GlobalSettings UpAxis into y up itself
@@ -2223,6 +2283,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             owner_id: None,
             tile_access: crate::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         };
         queue.db.create_asset(&asset).await.unwrap();
         let input_dir = data_dir.join(asset.id.to_string()).join("input");

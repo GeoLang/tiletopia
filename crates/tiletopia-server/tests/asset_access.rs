@@ -97,6 +97,7 @@ async fn seed_asset(
             tags: Vec::new(),
             owner_id: owner.map(str::to_string),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
+            converted_from_revit: false,
         })
         .await
         .unwrap();

@@ -30,6 +30,7 @@ use crate::elements::{
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::version_of;
+use crate::revit::refuse_converted;
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const REPORTS_DIR: &str = "change_reports";
@@ -345,6 +346,12 @@ async fn create_report(
             "fromAssetId is version {} and toAssetId is version {}: fromAssetId must be the earlier one",
             from_version.version_number, to_version.version_number
         )));
+    }
+
+    if from_asset.converted_from_revit != to_asset.converted_from_revit {
+        for asset in [&from_asset, &to_asset] {
+            refuse_converted(asset, "it is not compared with a version from an IFC")?;
+        }
     }
 
     let from_store = store_path(&state.data_dir.join(from_asset.id.to_string()));

@@ -34,6 +34,7 @@ use crate::elements::{
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::past_disconnect::run_past_disconnect;
+use crate::revit::refuse_converted;
 use crate::{AppState, may_modify_asset, may_view_asset, users};
 
 const MAX_PREVIEW_VERTICES: usize = 200_000;
@@ -208,6 +209,7 @@ async fn get_volume(
     headers: HeaderMap,
 ) -> Result<Json<VolumeBody>, crate::ion_compat::IonError> {
     let (asset, _) = permitted_asset(&state, &headers, &id, may_view_asset).await?;
+    refuse_converted(&asset, "its volumes are not measured")?;
     let source = mesh_source(&state, &asset, &id).await?;
     if source.extension != "ifc" {
         return Err(not_ifc(&id, &source.extension));
@@ -242,6 +244,7 @@ async fn post_edit(
 ) -> Result<Json<EditResponse>, crate::ion_compat::IonError> {
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
     let (writes, asset) = lock_asset_for_edit(&state, asset.id, &id).await?;
+    refuse_converted(&asset, "its elements are not edited")?;
     let source = mesh_source(&state, &asset, &id).await?;
     if source.extension != "ifc" {
         return Err(not_ifc(&id, &source.extension));

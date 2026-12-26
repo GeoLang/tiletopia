@@ -14,6 +14,7 @@ parry3d-f64 = { workspace = true }
 tiletopia-capture = { path = "../tiletopia-capture" }
 ifc-lite-geometry = { workspace = true }
 ifc-lite-processing = { workspace = true }
+rvt = { workspace = true }
 geo = { workspace = true }
 earcutr = { workspace = true }
 osmpbf = { workspace = true }

@@ -951,6 +951,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6385,6 +6396,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvt"
+version = "0.31.0"
+source = "git+https://github.com/DrunkOnJava/rvt-rs.git?rev=eb968d76b9783f2d5960b40751aa65dfee9ca034#eb968d76b9783f2d5960b40751aa65dfee9ca034"
+dependencies = [
+ "anyhow",
+ "cfb",
+ "clap",
+ "earcut",
+ "encoding_rs",
+ "flate2",
+ "js-sys",
+ "md-5",
+ "memchr",
+ "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "simd-adler32",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7638,6 +7671,7 @@ dependencies = [
  "rayon",
  "reqwest",
  "rmcp",
+ "rvt",
  "serde",
  "serde_json",
  "sha2 0.10.9",
