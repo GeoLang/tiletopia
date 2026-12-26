@@ -17,10 +17,10 @@ use tiletopia_ingest::mesh_snap::{Snap, SnapMode, SnapRequest, SnappedGeometry};
 use crate::AppState;
 use crate::element_store::{GeographicPoint, load_snap_mesh, model_origin, stored_element_id};
 use crate::elements::{
-    ION_PATH_PREFIXES, element_error, element_not_found, open_readable_store, run_past_disconnect,
-    server_failure, store_error,
+    ElementReader, ION_PATH_PREFIXES, element_error, element_not_found, open_readable_store,
+    run_past_disconnect, server_failure, store_error,
 };
-use crate::ion_compat::{AssetReader, IonError};
+use crate::ion_compat::IonError;
 use crate::job_queue::model_to_ecef;
 
 pub fn snap_routes() -> Router<Arc<AppState>> {
@@ -73,7 +73,7 @@ impl ModelFrame {
 async fn ecef(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, |mut connection| async move {
@@ -228,7 +228,7 @@ impl SnapAnswer {
 async fn snap(
     State(state): State<Arc<AppState>>,
     Path((id, element_id)): Path<(String, String)>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     body: Bytes,
 ) -> Result<Json<SnapAnswer>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;

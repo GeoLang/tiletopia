@@ -439,7 +439,7 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
-- The `GET` routes and `snap` take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
+- The `GET` routes and `snap` take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `GET` routes under `/v1/assets/{id}/elements` and `/tree` also take the asset's `tile_key`, so a map shared with someone who has no account shows the model's tree and properties, see [Access](#access). The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`
 
 CesiumJS 1.148.1's `IonAssetElementService.fromAssetId` sends `Ion.defaultAccessToken` in the query string, so it needs an access token. With a JWT, build the service from a `Resource` that has the header:
@@ -1165,7 +1165,7 @@ An asset is private when it is created, and has a random 128 bit key in `tile_ke
 - `Authorization: Bearer <jwt>` of the owner or an admin
 - An [access token](#access-tokens) with `assets:read` that covers the asset. A token that is unknown, expired or used from a page it does not allow answers as on every other route
 
-`GET /api/v1/assets` and `GET /api/v1/assets/{id}` give the key to the owner and admins. `POST /api/v1/assets/{id}/tile-key` replaces it, and every link with the old one answers 404. `PATCH /api/v1/assets/{id}` with `{"public": true}` lets anyone who has the uuid read the tiles, and `{"public": false}` ends that.
+`GET /api/v1/assets` and `GET /api/v1/assets/{id}` give the key to the owner and admins. `POST /api/v1/assets/{id}/tile-key` replaces it, and every link with the old one answers 404. `PATCH /api/v1/assets/{id}` with `{"public": true}` lets anyone read the tiles, and the elements of an IFC, and `{"public": false}` ends that.
 
 These are all the `GET` routes that take no token:
 
@@ -1175,6 +1175,7 @@ These are all the `GET` routes that take no token:
 | `/api/v1/assets/{id}/ifc-pieces/...`, `/mesh-batches/...` | the asset's key, or its owner |
 | `/api/v1/assets/{id}/imagery/...`: XYZ tiles, TileJSON, WMTS and TMS | the asset's key, or its owner |
 | `/api/v1/assets/{id}/czml` | the asset's key, or its owner |
+| `/v1/assets/{id}/elements`, `/elements/...`, `/tree/children`, `/tree/parents` | the asset's key, or its owner. A story's token does not open them. Without either, 401 |
 | `/api/v1/terrain/bundles/{name}/...`, where the name is a uuid | the asset's key, or its owner |
 | `/martin/{source}` and its tiles, for a tileset from `POST /api/v1/tilesets` | the key in the tile URL of its TileJSON, or its owner |
 | `/api/v1/terrain/bundles/{name}/...`, any other name | anyone |

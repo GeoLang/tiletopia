@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 2026-12-25: files can be attached to the issues of a model. BCF import and export carry them, where an import dropped them.
+- 2026-12-26: the key in a model's tile URL also opens its element tree, properties, search and totals, so a guest on a shared map can read them. Links that were already shared open them too. Replacing the key ends that. The elements of a public model are open to everyone.
 
 ### Fixed
 

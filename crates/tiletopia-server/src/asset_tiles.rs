@@ -83,6 +83,10 @@ impl TileAccess {
         }
     }
 
+    pub(crate) fn is_opened_by(&self, uri: &Uri) -> bool {
+        self.public || self.tile_key.is_in_query(uri)
+    }
+
     pub(crate) fn link_key(&self) -> LinkKey {
         LinkKey((!self.public).then(|| self.tile_key.clone()))
     }
@@ -214,9 +218,9 @@ pub(crate) async fn require_tile_access(
     };
 
     let uri = request.uri().clone();
-    let opened_by_link = found.as_ref().is_some_and(|(asset, _)| {
-        asset.tile_access.public || asset.tile_access.tile_key.is_in_query(&uri)
-    });
+    let opened_by_link = found
+        .as_ref()
+        .is_some_and(|(asset, _)| asset.tile_access.is_opened_by(&uri));
     let story_key = match &found {
         Some((asset, _)) if !opened_by_link => {
             match story_key_for(&state, asset, &presented_tile_keys(&uri)).await {

@@ -1284,6 +1284,137 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
     }
 }
 
+async fn tile_key_of(state: &AppState, ion_id: i64) -> String {
+    let (asset, _) = state.db.get_asset_by_ion_id(ion_id).await.unwrap().unwrap();
+    asset.tile_access.tile_key.as_str().to_string()
+}
+
+fn link_reads() -> [String; 10] {
+    [
+        "elements".to_string(),
+        format!("elements/{}", encoded(OUTER_WALL)),
+        "elements/search?search=wall".to_string(),
+        "elements/aggregate?groupBy=@storey".to_string(),
+        "elements/properties".to_string(),
+        "elements/properties/Spatial.Storey".to_string(),
+        "elements/properties/values?propertyKey=Spatial.Storey&type=string".to_string(),
+        "elements/property-index".to_string(),
+        "tree/children".to_string(),
+        format!("tree/parents?elementId={}", encoded(OUTER_WALL)),
+    ]
+}
+
+#[tokio::test]
+async fn a_models_link_opens_its_elements_and_no_others() {
+    let state = test_state().await;
+    let ion_id = small_building(&state).await;
+    let other_ion_id = small_building(&state).await;
+    let key = tile_key_of(&state, ion_id).await;
+    let other_key = tile_key_of(&state, other_ion_id).await;
+    let with_key =
+        |uri: &str, key: &str| format!("{uri}{}", separator(uri, &format!("tile_key={key}")));
+
+    for route in link_reads() {
+        let uri = format!("/v1/assets/{ion_id}/{route}");
+
+        let (status, body) = get_as(&state, &with_key(&uri, &key), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body, owner_get(&state, &uri).await, "{uri}");
+
+        let stranger = token("someone-else", "viewer");
+        for bearer in [stranger.as_str(), "an-ended-session"] {
+            let (status, _) = get_as(&state, &with_key(&uri, &key), Some(bearer)).await;
+            assert_eq!(status, StatusCode::OK, "{bearer} with the key {uri}");
+        }
+
+        for wrong in ["", "0", other_key.as_str()] {
+            let (status, _) = get_as(&state, &with_key(&uri, wrong), None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "key {wrong:?} {uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_models_link_opens_nothing_but_element_reads() {
+    let state = test_state().await;
+    let ion_id = small_building(&state).await;
+    let key = tile_key_of(&state, ion_id).await;
+
+    for route in [
+        "",
+        "/ecef",
+        "/endpoint",
+        "/versions",
+        "/bcf/topics",
+        "/alignments",
+    ] {
+        let uri = format!("/v1/assets/{ion_id}{route}?tile_key={key}");
+        let (status, _) = get_as(&state, &uri, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+
+    let element = encoded(OUTER_WALL);
+    for (method, route) in [("PUT", "properties"), ("POST", "snap")] {
+        let uri = format!("/v1/assets/{ion_id}/elements/{element}/{route}?tile_key={key}");
+        let request = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "key": "Pset_WallCommon.FireRating", "value": "REI0" }).to_string(),
+            ))
+            .unwrap();
+        let response = router(Arc::clone(&state)).oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_key_closes_the_elements_and_a_public_model_needs_none() {
+    let state = test_state().await;
+    let ion_id = small_building(&state).await;
+    let old_key = tile_key_of(&state, ion_id).await;
+    let (asset, _) = state.db.get_asset_by_ion_id(ion_id).await.unwrap().unwrap();
+    let uri = format!("/v1/assets/{ion_id}/tree/children");
+    let owner = token(OWNER, "editor");
+    let send = |method: &'static str, path: String, body: Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {owner}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router(Arc::clone(&state)).oneshot(request)
+    };
+
+    let replaced = send(
+        "POST",
+        format!("/api/v1/assets/{}/tile-key", asset.id),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replaced.status(), StatusCode::OK);
+    let (status, _) = get_as(&state, &format!("{uri}?tile_key={old_key}"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let published = send(
+        "PATCH",
+        format!("/api/v1/assets/{}", asset.id),
+        json!({ "public": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    let (status, _) = get_as(&state, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 fn separator(uri: &str, parameter: &str) -> String {
     if uri.contains('?') {
         format!("&{parameter}")

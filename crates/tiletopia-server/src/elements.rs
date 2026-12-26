@@ -1,7 +1,7 @@
 use axum::{
     Router,
-    extract::{OriginalUri, Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{FromRequestParts, OriginalUri, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware,
     response::{IntoResponse, Json, Response},
     routing::{get, put},
@@ -12,6 +12,7 @@ use sqlx::SqliteConnection;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::auth::LinkedElementRead;
 use crate::dxf_export::mesh_source;
 use crate::edits::{lock_asset_for_edit, replace_file};
 use crate::element_query::{parse_aggregation_keys, parse_filter, parse_group_by, parse_search};
@@ -170,6 +171,33 @@ pub(crate) async fn permitted_asset(
     .await
 }
 
+pub(crate) enum ElementReader {
+    Caller(AssetReader),
+    Link(LinkedElementRead),
+}
+
+impl ElementReader {
+    fn may_view(&self, asset: &Asset, ion_id: i64) -> bool {
+        match self {
+            Self::Caller(caller) => caller.may_view(asset, ion_id),
+            Self::Link(link) => link.asset_id == asset.id,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ElementReader {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
+        match parts.extensions.get::<LinkedElementRead>() {
+            Some(link) => Ok(Self::Link(*link)),
+            None => AssetReader::from_request_parts(parts, state)
+                .await
+                .map(Self::Caller),
+        }
+    }
+}
+
 pub(crate) async fn readable_asset(
     state: &AppState,
     reader: &AssetReader,
@@ -199,11 +227,11 @@ async fn find_asset(
 
 pub(crate) async fn open_readable_store(
     state: &AppState,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     id: &str,
 ) -> Result<ReadableStore, IonError> {
     let reader = reader.map_err(unauthorized)?;
-    let (asset, _) = readable_asset(state, &reader, id).await?;
+    let (asset, _) = find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
 
     let slot = OPEN_STORE_SLOTS
         .acquire()
@@ -269,7 +297,7 @@ struct ListParameters {
 async fn list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     Query(parameters): Query<ListParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
@@ -293,7 +321,7 @@ async fn list(
 async fn get_one(
     State(state): State<Arc<AppState>>,
     Path((id, element_id)): Path<(String, String)>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<element_store::ElementDetails>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, move |mut connection| async move {
@@ -316,7 +344,7 @@ struct SearchParameters {
 async fn search(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     Query(parameters): Query<SearchParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
@@ -352,7 +380,7 @@ struct AggregateParameters {
 async fn aggregate(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     Query(parameters): Query<AggregateParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
@@ -491,7 +519,7 @@ impl PropertyPage {
 async fn properties(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     OriginalUri(uri): OriginalUri,
     Query(parameters): Query<PageParameters>,
 ) -> Result<Response, IonError> {
@@ -542,7 +570,7 @@ async fn values_page(
 async fn property_values(
     State(state): State<Arc<AppState>>,
     Path((id, property_name)): Path<(String, String)>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     OriginalUri(uri): OriginalUri,
     Query(parameters): Query<PageParameters>,
 ) -> Result<Response, IonError> {
@@ -568,7 +596,7 @@ struct TypedValuesParameters {
 async fn typed_property_values(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     OriginalUri(uri): OriginalUri,
     Query(parameters): Query<TypedValuesParameters>,
 ) -> Result<Response, IonError> {
@@ -598,7 +626,7 @@ async fn typed_property_values(
 async fn property_index(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<element_store::PropertyIndexStatus>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
     run_past_disconnect(store, |mut connection| async move {
@@ -619,7 +647,7 @@ struct ChildrenParameters {
 async fn children(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     Query(parameters): Query<ChildrenParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;
@@ -653,7 +681,7 @@ struct ParentsParameters {
 async fn parents(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
     Query(parameters): Query<ParentsParameters>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let store = open_readable_store(&state, reader, &id).await?;

@@ -4,8 +4,8 @@ use axum::{
     Json,
     extract::{Query, Request, State},
     http::{
-        HeaderMap, Method, StatusCode, Uri,
-        header::{AUTHORIZATION, RETRY_AFTER},
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
+        header::{AUTHORIZATION, CACHE_CONTROL, RETRY_AFTER},
     },
     middleware::Next,
     response::{IntoResponse, Response},
@@ -17,8 +17,10 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::allowed_urls::referer_is_allowed;
 use crate::api_keys::{ApiKey, KEY_PREFIX, KeyCaller, RateLimitResult, Scope, hash_presented_key};
+use crate::ion_compat::resolve_asset;
 use crate::{key_usage, users};
 use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
+use uuid::Uuid;
 
 pub const TILETOPIA_READ_SCOPE: &str = "tiletopia:read";
 pub const TILETOPIA_WRITE_SCOPE: &str = "tiletopia:write";
@@ -255,6 +257,41 @@ pub fn is_asset_tile_read(method: &Method, path: &str) -> bool {
         ["imagery", _, _, _] => true,
         _ => false,
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LinkedElementRead {
+    pub(crate) asset_id: Uuid,
+}
+
+fn asset_of_element_read<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    if *method != Method::GET {
+        return None;
+    }
+    match path_segments(path).as_slice() {
+        ["v1", "assets", id, "elements"]
+        | ["v1", "assets", id, "elements", _]
+        | ["v1", "assets", id, "elements", "properties", _]
+        | ["v1", "assets", id, "tree", "children" | "parents"] => Some(id),
+        _ => None,
+    }
+}
+
+async fn linked_element_read(
+    state: &AppState,
+    method: &Method,
+    uri: &Uri,
+) -> Result<Option<LinkedElementRead>, StatusCode> {
+    let Some(id) = asset_of_element_read(method, uri.path()) else {
+        return Ok(None);
+    };
+    let found = resolve_asset(state, id).await.map_err(|error| {
+        tracing::error!("reading asset {id} for an element request failed: {error}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(found
+        .filter(|(asset, _)| asset.tile_access.is_opened_by(uri))
+        .map(|(asset, _)| LinkedElementRead { asset_id: asset.id }))
 }
 
 // axum never matches a route with an empty segment, so dropping them keeps a
@@ -684,6 +721,14 @@ pub async fn auth_middleware(
     #[cfg(feature = "martin")]
     if is_keyed_tileset_read(&state, request.method(), request.uri()).await? {
         return Ok(next.run(request).await);
+    }
+
+    if let Some(link) = linked_element_read(&state, request.method(), request.uri()).await? {
+        request.extensions_mut().insert(link);
+        let mut response = next.run(request).await;
+        let no_store = HeaderValue::from_static("no-store");
+        response.headers_mut().insert(CACHE_CONTROL, no_store);
+        return Ok(response);
     }
 
     // a key is the credential for the request that sends it: a bad key is
