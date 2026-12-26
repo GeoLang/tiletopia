@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-25: files can be attached to the issues of a model. BCF import and export carry them, where an import dropped them.
+
 ## [0.9.0] - 2026-12-25
 
 ### Added

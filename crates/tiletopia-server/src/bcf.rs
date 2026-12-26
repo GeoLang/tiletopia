@@ -5,11 +5,12 @@ use std::sync::Arc;
 use axum::extract::rejection::JsonRejection;
 use axum::{
     Router,
+    body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Json, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,8 +18,8 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::bcf_xml::{
-    BcfArchive, BcfProject, BcfTopic, BcfViewpoint, SnapshotFormat, checked_topic, read_archive,
-    referenced_ifc_guids, write_archive,
+    BcfArchive, BcfDocument, BcfProject, BcfTopic, BcfViewpoint, SnapshotFormat, checked_file_name,
+    checked_topic, read_archive, referenced_ifc_guids, write_archive,
 };
 use crate::db::Database;
 use crate::element_store::{known_global_ids, store_path};
@@ -33,6 +34,7 @@ use crate::zip_unpack::unpack_zip;
 use crate::{AppState, may_modify_asset, may_view_asset, scratch_files, users};
 
 const SNAPSHOTS_DIR: &str = "bcf_snapshots";
+const DOCUMENTS_DIR: &str = "documents";
 const UPLOAD_FILE: &str = "upload.bcf";
 const UNPACKED_DIR: &str = "unpacked";
 const STAGED_DIR: &str = "staged";
@@ -41,6 +43,7 @@ const BCF_CONTENT_TYPE: &str = "application/zip";
 
 const MOST_BCF_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MOST_TOPIC_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MOST_DOCUMENT_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 const DEFAULT_TOPICS_PER_PAGE: i64 = 100;
 const MOST_TOPICS_PER_PAGE: i64 = 1000;
@@ -57,6 +60,14 @@ pub fn bcf_routes() -> Router<Arc<AppState>> {
                 .delete(delete_topic)
                 .layer(DefaultBodyLimit::max(MOST_TOPIC_BODY_BYTES)),
         )
+        .route(
+            "/v1/assets/{id}/bcf/topics/{guid}/documents",
+            post(attach_document).layer(DefaultBodyLimit::max(MOST_DOCUMENT_UPLOAD_BYTES)),
+        )
+        .route(
+            "/v1/assets/{id}/bcf/topics/{guid}/documents/{document_guid}",
+            delete(remove_document),
+        )
         .layer(middleware::from_fn(users::require_editor));
     Router::new()
         .route("/v1/assets/{id}/bcf/export", get(export_bcf))
@@ -65,6 +76,10 @@ pub fn bcf_routes() -> Router<Arc<AppState>> {
         .route(
             "/v1/assets/{id}/bcf/topics/{guid}/viewpoints/{viewpoint_guid}/snapshot",
             get(get_snapshot),
+        )
+        .route(
+            "/v1/assets/{id}/bcf/topics/{guid}/documents/{document_guid}",
+            get(get_document),
         )
         .merge(write_routes)
 }
@@ -107,6 +122,17 @@ fn snapshot_path(
         .join(format!("{viewpoint_guid}.{}", format.extension()))
 }
 
+fn document_path(
+    data_dir: &Path,
+    base_asset_id: Uuid,
+    topic_guid: &str,
+    document_guid: &str,
+) -> PathBuf {
+    topic_directory(data_dir, base_asset_id, topic_guid)
+        .join(DOCUMENTS_DIR)
+        .join(document_guid)
+}
+
 pub(crate) async fn remove_dir_if_present(path: &Path) -> Result<(), String> {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
@@ -124,7 +150,7 @@ fn parsed_topic(text: &str) -> Result<BcfTopic, sqlx::Error> {
 }
 
 async fn stored_topic(
-    db: &Database,
+    executor: impl sqlx::SqliteExecutor<'_>,
     base_asset_id: Uuid,
     guid: &str,
 ) -> Result<Option<BcfTopic>, sqlx::Error> {
@@ -132,9 +158,38 @@ async fn stored_topic(
         sqlx::query_scalar("SELECT topic FROM bcf_topics WHERE base_asset_id = ? AND guid = ?")
             .bind(base_asset_id.to_string())
             .bind(guid)
-            .fetch_optional(&db.pool)
+            .fetch_optional(executor)
             .await?;
     text.as_deref().map(parsed_topic).transpose()
+}
+
+async fn write_topic(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    base_asset_id: Uuid,
+    topic: &BcfTopic,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO bcf_topics (base_asset_id, guid, topic) VALUES (?, ?, ?) \
+         ON CONFLICT (base_asset_id, guid) DO UPDATE SET topic = excluded.topic",
+    )
+    .bind(base_asset_id.to_string())
+    .bind(&topic.guid)
+    .bind(encoded(topic)?)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn begin_write(
+    state: &AppState,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, IonError> {
+    // sqlite answers a deferred transaction's first write with SQLITE_BUSY while another connection writes, without waiting
+    state
+        .db
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(write_failure)
 }
 
 async fn all_topics(db: &Database, base_asset_id: Uuid) -> Result<Vec<BcfTopic>, sqlx::Error> {
@@ -190,15 +245,7 @@ async fn store_archive(
             Some(_) => counts.updated += 1,
             None => counts.created += 1,
         }
-        sqlx::query(
-            "INSERT INTO bcf_topics (base_asset_id, guid, topic) VALUES (?, ?, ?) \
-             ON CONFLICT (base_asset_id, guid) DO UPDATE SET topic = excluded.topic",
-        )
-        .bind(&base)
-        .bind(&topic.guid)
-        .bind(encoded(topic)?)
-        .execute(&mut *connection)
-        .await?;
+        write_topic(&mut *connection, base_asset_id, topic).await?;
     }
     sqlx::query(
         "INSERT INTO bcf_projects (base_asset_id, project) VALUES (?, ?) \
@@ -211,12 +258,12 @@ async fn store_archive(
     Ok(counts)
 }
 
-async fn stage_snapshots(
+async fn stage_files(
     staged_root: &Path,
     base_asset_id: Uuid,
     archive: &BcfArchive,
 ) -> Result<(), String> {
-    for snapshot in &archive.snapshots {
+    let snapshots = archive.snapshots.iter().map(|snapshot| {
         let target = snapshot_path(
             staged_root,
             base_asset_id,
@@ -224,13 +271,25 @@ async fn stage_snapshots(
             &snapshot.viewpoint_guid,
             snapshot.format,
         );
+        (&snapshot.source, target)
+    });
+    let documents = archive.documents.iter().map(|document| {
+        let target = document_path(
+            staged_root,
+            base_asset_id,
+            &document.topic_guid,
+            &document.document_guid,
+        );
+        (&document.source, target)
+    });
+    for (source, target) in snapshots.chain(documents) {
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
         }
         // two viewpoints in one markup may name the same snapshot file
-        tokio::fs::copy(&snapshot.source, &target)
+        tokio::fs::copy(source, &target)
             .await
             .map_err(|error| format!("could not store {}: {error}", target.display()))?;
     }
@@ -322,16 +381,10 @@ async fn import_unpacked(
             .map_err(store_error)?;
     }
 
-    stage_snapshots(&scratch.join(STAGED_DIR), base_asset_id, &archive)
+    stage_files(&scratch.join(STAGED_DIR), base_asset_id, &archive)
         .await
         .map_err(write_failure)?;
-    // sqlite answers a deferred transaction's first write with SQLITE_BUSY while another connection writes, without waiting
-    let mut transaction = state
-        .db
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(write_failure)?;
+    let mut transaction = begin_write(state).await?;
     let topic_counts = store_archive(&mut transaction, base_asset_id, &archive)
         .await
         .map_err(write_failure)?;
@@ -360,6 +413,7 @@ async fn import_unpacked(
         "comments": archive.topics.iter().map(|topic| topic.comments.len()).sum::<usize>(),
         "viewpoints": archive.topics.iter().map(|topic| topic.viewpoints.len()).sum::<usize>(),
         "snapshots": archive.snapshots.len(),
+        "documents": archive.documents.len(),
         "elementReferences": references,
         "dropped": archive.dropped,
     }))
@@ -449,6 +503,9 @@ async fn export_bcf(
                     &viewpoint.guid,
                     format,
                 )
+            },
+            |topic: &BcfTopic, document: &BcfDocument| {
+                document_path(&data_dir, base_asset_id, &topic.guid, &document.guid)
             },
         )
     })
@@ -557,7 +614,7 @@ async fn get_topic(
     let base_asset_id = base_asset_id_of(&state.db, asset.id)
         .await
         .map_err(read_failure)?;
-    stored_topic(&state.db, base_asset_id, &guid)
+    stored_topic(&state.db.pool, base_asset_id, &guid)
         .await
         .map_err(read_failure)?
         .map(Json)
@@ -586,7 +643,8 @@ async fn put_topic(
     let base_asset_id = base_asset_id_of(&state.db, asset.id)
         .await
         .map_err(read_failure)?;
-    let previous = stored_topic(&state.db, base_asset_id, &guid)
+    let mut transaction = begin_write(&state).await?;
+    let previous = stored_topic(&mut *transaction, base_asset_id, &guid)
         .await
         .map_err(read_failure)?;
     let previous_formats: HashMap<String, SnapshotFormat> = previous
@@ -598,17 +656,15 @@ async fn put_topic(
     for viewpoint in &mut topic.viewpoints {
         viewpoint.snapshot_format = previous_formats.get(&viewpoint.guid).copied();
     }
+    topic.documents = previous
+        .iter()
+        .flat_map(|previous| previous.documents.clone())
+        .collect();
 
-    sqlx::query(
-        "INSERT INTO bcf_topics (base_asset_id, guid, topic) VALUES (?, ?, ?) \
-         ON CONFLICT (base_asset_id, guid) DO UPDATE SET topic = excluded.topic",
-    )
-    .bind(base_asset_id.to_string())
-    .bind(&guid)
-    .bind(encoded(&topic).map_err(write_failure)?)
-    .execute(&state.db.pool)
-    .await
-    .map_err(write_failure)?;
+    write_topic(&mut *transaction, base_asset_id, &topic)
+        .await
+        .map_err(write_failure)?;
+    transaction.commit().await.map_err(write_failure)?;
 
     for (viewpoint_guid, format) in previous_formats {
         let is_kept = topic
@@ -674,7 +730,7 @@ async fn get_snapshot(
     let base_asset_id = base_asset_id_of(&state.db, asset.id)
         .await
         .map_err(read_failure)?;
-    let topic = stored_topic(&state.db, base_asset_id, &guid)
+    let topic = stored_topic(&state.db.pool, base_asset_id, &guid)
         .await
         .map_err(read_failure)?
         .ok_or_else(|| no_topic(&guid))?;
@@ -705,6 +761,181 @@ async fn get_snapshot(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
+    )
+        .into_response())
+}
+
+struct UploadedDocument {
+    filename: String,
+    description: Option<String>,
+}
+
+async fn receive_document(
+    multipart: &mut Multipart,
+    destination: &Path,
+) -> Result<UploadedDocument, IonError> {
+    let mut filename = None;
+    let mut description = None;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| bcf_refusal("malformed multipart body"))?
+    {
+        match field.name() {
+            Some("file") => {
+                let given = field.file_name().unwrap_or_default();
+                filename = Some(checked_file_name(given).map_err(bcf_refusal)?);
+                write_field(&mut field, destination)
+                    .await
+                    .map_err(|(status, message)| element_error(status, "INVALID_BCF", message))?;
+            }
+            Some("description") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|_| bcf_refusal("the description could not be read"))?;
+                description = Some(text.trim().to_string()).filter(|text| !text.is_empty());
+            }
+            _ => {}
+        }
+    }
+    let filename = filename.ok_or_else(|| bcf_refusal("no file field in the upload"))?;
+    Ok(UploadedDocument {
+        filename,
+        description,
+    })
+}
+
+async fn attach_document(
+    State(state): State<Arc<AppState>>,
+    RoutePath((id, guid)): RoutePath<(String, String)>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<BcfTopic>), IonError> {
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
+    let guid = route_guid(&guid)?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+
+    let scratch = scratch_files::UploadDir::new(&state.data_dir)
+        .await
+        .map_err(write_failure)?;
+    let received = scratch.path().join(UPLOAD_FILE);
+    let UploadedDocument {
+        filename,
+        description,
+    } = receive_document(&mut multipart, &received).await?;
+
+    let mut transaction = begin_write(&state).await?;
+    let mut topic = stored_topic(&mut *transaction, base_asset_id, &guid)
+        .await
+        .map_err(read_failure)?
+        .ok_or_else(|| no_topic(&guid))?;
+    let document_guid = Uuid::new_v4().to_string();
+    let stored_at = document_path(&state.data_dir, base_asset_id, &guid, &document_guid);
+    topic.documents.push(BcfDocument {
+        guid: document_guid,
+        reference_guid: Uuid::new_v4().to_string(),
+        filename,
+        description,
+    });
+    write_topic(&mut *transaction, base_asset_id, &topic)
+        .await
+        .map_err(write_failure)?;
+    if let Some(folder) = stored_at.parent() {
+        tokio::fs::create_dir_all(folder)
+            .await
+            .map_err(write_failure)?;
+    }
+    tokio::fs::rename(&received, &stored_at)
+        .await
+        .map_err(write_failure)?;
+    if let Err(error) = transaction.commit().await {
+        remove_document_file(&stored_at).await;
+        return Err(write_failure(error));
+    }
+    Ok((StatusCode::CREATED, Json(topic)))
+}
+
+async fn remove_document_file(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await {
+        tracing::warn!("removing {} failed: {error}", path.display());
+    }
+}
+
+fn no_document(guid: &str) -> IonError {
+    element_error(
+        StatusCode::NOT_FOUND,
+        "DOCUMENT_NOT_FOUND",
+        format!("no document {guid} on this topic"),
+    )
+}
+
+async fn remove_document(
+    State(state): State<Arc<AppState>>,
+    RoutePath((id, guid, document_guid)): RoutePath<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<BcfTopic>, IonError> {
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
+    let guid = route_guid(&guid)?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+    let mut transaction = begin_write(&state).await?;
+    let mut topic = stored_topic(&mut *transaction, base_asset_id, &guid)
+        .await
+        .map_err(read_failure)?
+        .ok_or_else(|| no_topic(&guid))?;
+    let position = topic
+        .documents
+        .iter()
+        .position(|document| document.guid == document_guid)
+        .ok_or_else(|| no_document(&document_guid))?;
+    let removed = topic.documents.remove(position);
+    write_topic(&mut *transaction, base_asset_id, &topic)
+        .await
+        .map_err(write_failure)?;
+    transaction.commit().await.map_err(write_failure)?;
+    remove_document_file(&document_path(
+        &state.data_dir,
+        base_asset_id,
+        &guid,
+        &removed.guid,
+    ))
+    .await;
+    Ok(Json(topic))
+}
+
+async fn get_document(
+    State(state): State<Arc<AppState>>,
+    RoutePath((id, guid, document_guid)): RoutePath<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, IonError> {
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_view_asset).await?;
+    let guid = route_guid(&guid)?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+    let topic = stored_topic(&state.db.pool, base_asset_id, &guid)
+        .await
+        .map_err(read_failure)?
+        .ok_or_else(|| no_topic(&guid))?;
+    let document = topic
+        .documents
+        .iter()
+        .find(|document| document.guid == document_guid)
+        .ok_or_else(|| no_document(&document_guid))?;
+    let path = document_path(&state.data_dir, base_asset_id, &guid, &document.guid);
+    let file = tokio::fs::File::open(&path).await.map_err(read_failure)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            // an attached html file opened as a page would run its scripts on this origin
+            (header::CONTENT_DISPOSITION, "attachment"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
     )
         .into_response())
 }

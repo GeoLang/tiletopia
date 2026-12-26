@@ -830,6 +830,105 @@ async fn a_topic_written_through_the_route_reaches_the_export_and_can_be_deleted
     );
 }
 
+async fn attach(
+    state: &Arc<AppState>,
+    topic_uri: &str,
+    subject: &str,
+    file_name: &str,
+    content: &[u8],
+) -> Answer {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("{topic_uri}/documents"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header("authorization", bearer(subject, "editor"))
+        .body(Body::from(multipart_body(
+            &[("description", "Site photo")],
+            file_name,
+            content,
+        )))
+        .unwrap();
+    send(state, request).await
+}
+
+#[tokio::test]
+async fn a_file_attached_to_a_topic_reaches_another_model_through_a_bcf_file() {
+    let state = test_state().await;
+    let first_model = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let second_model = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let topic_on = |ion_id: i64| format!("/v1/assets/{ion_id}/bcf/topics/{TOPIC_GUID}");
+    let topic_uri = topic_on(first_model.ion_id);
+    let photo = texture_png();
+
+    let without_topic = attach(&state, &topic_uri, OWNER, "photo.png", &photo).await;
+    assert_eq!(without_topic.status, StatusCode::NOT_FOUND);
+
+    let topic = minimal_topic(TOPIC_GUID, "Cracked wall");
+    send_json(&state, "PUT", &topic_uri, OWNER, &topic).await;
+    let attached = attach(&state, &topic_uri, OWNER, "Mur & photo.png", &photo).await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.json());
+    let document = attached.json()["documents"][0].clone();
+    assert_eq!(document["filename"], "Mur & photo.png");
+    assert_eq!(document["description"], "Site photo");
+    let document_guid = document["guid"].as_str().unwrap();
+
+    let by_stranger = attach(&state, &topic_uri, STRANGER, "x.png", &photo).await;
+    assert!(by_stranger.status.is_client_error());
+    let document_uri = format!("{topic_uri}/documents/{document_guid}");
+    let read_by_stranger = get_as(&state, &document_uri, STRANGER).await;
+    assert!(read_by_stranger.status.is_client_error());
+
+    // the body has no documents, as from a client that does not know them
+    let edited = send_json(&state, "PUT", &topic_uri, OWNER, &topic).await;
+    assert_eq!(edited.json()["documents"], json!([document]));
+    let downloaded = get_as(&state, &document_uri, OWNER).await;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.bytes, photo);
+
+    let export_uri = format!("/v1/assets/{}/bcf/export", first_model.ion_id);
+    let exported = get_as(&state, &export_uri, OWNER).await;
+    assert_eq!(
+        zip_entry(&exported.bytes, &format!("Documents/{document_guid}")),
+        photo
+    );
+    let imported = import_bcf(&state, second_model.ion_id, OWNER, &exported.bytes).await;
+    assert_eq!(imported.status, StatusCode::OK, "{}", imported.json());
+    assert_eq!(imported.json()["documents"], 1);
+    assert_eq!(imported.json()["dropped"]["documents"], 0);
+    assert_eq!(imported.json()["dropped"]["internalDocumentReferences"], 0);
+    let second_uri = topic_on(second_model.ion_id);
+    let arrived = owner_get(&state, &second_uri).await;
+    assert_eq!(arrived["documents"], json!([document]));
+    let copied = get_as(
+        &state,
+        &format!("{second_uri}/documents/{document_guid}"),
+        OWNER,
+    )
+    .await;
+    assert_eq!(copied.bytes, photo);
+
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(&document_uri)
+        .header("authorization", bearer(OWNER, "editor"))
+        .body(Body::empty())
+        .unwrap();
+    let removed = send(&state, request).await;
+    assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(removed.json()["documents"], json!([]));
+    let gone = get_as(&state, &document_uri, OWNER).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let stored_at = state.data_dir.join("bcf_snapshots").join(format!(
+        "{}/{TOPIC_GUID}/documents/{document_guid}",
+        first_model.id
+    ));
+    assert!(!stored_at.exists());
+    assert!(scratch_is_empty(&state));
+}
+
 async fn wait_for_report(state: &Arc<AppState>, report_id: &str) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {

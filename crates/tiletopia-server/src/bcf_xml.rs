@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,11 +15,13 @@ const EXTENSIONS_FILE: &str = "extensions.xml";
 const PROJECT_FILE: &str = "project.bcfp";
 const DOCUMENTS_FILE: &str = "documents.xml";
 const MARKUP_FILE: &str = "markup.bcf";
+const DOCUMENTS_FOLDER: &str = "Documents";
 
 const MOST_XML_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MOST_XML_BYTES_PER_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MOST_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 const MOST_XML_DEPTH: usize = 32;
+const MOST_FILE_NAME_CHARACTERS: usize = 255;
 
 const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_SIGNATURE: &[u8] = &[0xFF, 0xD8, 0xFF];
@@ -76,6 +78,15 @@ pub struct BcfExternalSnippet {
 pub struct BcfExternalDocument {
     pub guid: String,
     pub url: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BcfDocument {
+    pub guid: String,
+    pub reference_guid: String,
+    pub filename: String,
     pub description: Option<String>,
 }
 
@@ -221,6 +232,8 @@ pub struct BcfTopic {
     #[serde(default)]
     pub external_documents: Vec<BcfExternalDocument>,
     #[serde(default)]
+    pub documents: Vec<BcfDocument>,
+    #[serde(default)]
     pub related_topics: Vec<String>,
     #[serde(default)]
     pub files: Vec<BcfFile>,
@@ -249,10 +262,17 @@ pub(crate) struct ImportedSnapshot {
     pub(crate) format: SnapshotFormat,
 }
 
+pub(crate) struct ImportedDocument {
+    pub(crate) topic_guid: String,
+    pub(crate) document_guid: String,
+    pub(crate) source: PathBuf,
+}
+
 pub(crate) struct BcfArchive {
     pub(crate) project: BcfProject,
     pub(crate) topics: Vec<BcfTopic>,
     pub(crate) snapshots: Vec<ImportedSnapshot>,
+    pub(crate) documents: Vec<ImportedDocument>,
     pub(crate) dropped: DroppedContent,
 }
 
@@ -439,6 +459,18 @@ fn canonical_guid(guid: &str) -> Result<String, String> {
     Uuid::try_parse(guid)
         .map(|guid| guid.to_string())
         .map_err(|_| format!("{guid:?} is not a BCF Guid"))
+}
+
+pub(crate) fn checked_file_name(name: &str) -> Result<String, String> {
+    // some browsers and BCF writers put a whole path here
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    if name.is_empty()
+        || name.chars().count() > MOST_FILE_NAME_CHARACTERS
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("{name:?} is not a usable file name"));
+    }
+    Ok(name.to_string())
 }
 
 fn is_blank(text: &str) -> bool {
@@ -697,11 +729,18 @@ fn read_capped(path: &Path, most_bytes: u64) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(describe)
 }
 
+struct ListedDocument {
+    filename: String,
+    source: PathBuf,
+}
+
 struct ArchiveReading<'a> {
     directory: &'a Path,
     xml_bytes_left: u64,
     dropped: DroppedContent,
     snapshots: Vec<ImportedSnapshot>,
+    listed_documents: HashMap<String, ListedDocument>,
+    documents: Vec<ImportedDocument>,
 }
 
 impl ArchiveReading<'_> {
@@ -719,13 +758,13 @@ impl ArchiveReading<'_> {
     }
 }
 
-fn file_in_topic_folder(folder: &Path, name: &str) -> Result<PathBuf, String> {
+fn file_in_folder(folder: &Path, name: &str) -> Result<PathBuf, String> {
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(_)), None) if !name.contains(['/', '\\', ':']) => {
             Ok(folder.join(name))
         }
-        _ => Err(format!("{name:?} is not one file name in the topic folder")),
+        _ => Err(format!("{name:?} is not one file name")),
     }
 }
 
@@ -764,7 +803,7 @@ fn read_markup_viewpoint(
     let topic_directory = reading.directory.join(relative_folder);
 
     if let Some(file_name) = node.child_text("Viewpoint") {
-        let path = file_in_topic_folder(&topic_directory, &file_name)?;
+        let path = file_in_folder(&topic_directory, &file_name)?;
         if path.is_file() {
             let relative = relative_folder.join(&file_name);
             let root = reading.parse(&relative)?;
@@ -776,7 +815,7 @@ fn read_markup_viewpoint(
     }
 
     if let Some(file_name) = node.child_text("Snapshot") {
-        let path = file_in_topic_folder(&topic_directory, &file_name)?;
+        let path = file_in_folder(&topic_directory, &file_name)?;
         if !path.is_file() {
             reading.dropped.missing_snapshot_files += 1;
             return Ok(viewpoint);
@@ -857,9 +896,28 @@ fn read_markup(
     };
 
     let mut external_documents = Vec::new();
+    let mut documents: Vec<BcfDocument> = Vec::new();
     for reference in topic.grandchildren("DocumentReferences", "DocumentReference") {
         let Some(url) = reference.child_text("Url") else {
-            reading.dropped.internal_document_references += 1;
+            let document_guid = canonical_guid(&reference.required_child_text("DocumentGuid")?)?;
+            let Some(listed) = reading.listed_documents.get(&document_guid) else {
+                reading.dropped.internal_document_references += 1;
+                continue;
+            };
+            if documents.iter().any(|known| known.guid == document_guid) {
+                continue;
+            }
+            reading.documents.push(ImportedDocument {
+                topic_guid: guid.clone(),
+                document_guid: document_guid.clone(),
+                source: listed.source.clone(),
+            });
+            documents.push(BcfDocument {
+                guid: document_guid,
+                reference_guid: canonical_guid(&reference.required_attribute("Guid")?)?,
+                filename: listed.filename.clone(),
+                description: reference.child_text("Description"),
+            });
             continue;
         };
         external_documents.push(BcfExternalDocument {
@@ -899,6 +957,7 @@ fn read_markup(
         description: topic.child_text("Description"),
         external_bim_snippet,
         external_documents,
+        documents,
         related_topics: topic
             .grandchildren("RelatedTopics", "RelatedTopic")
             .into_iter()
@@ -942,6 +1001,8 @@ pub(crate) fn read_archive(
         xml_bytes_left: MOST_XML_BYTES_PER_ARCHIVE,
         dropped: DroppedContent::default(),
         snapshots: Vec::new(),
+        listed_documents: HashMap::new(),
+        documents: Vec::new(),
     };
 
     let has_file = |name: &str| relative_paths.iter().any(|path| path == Path::new(name));
@@ -969,8 +1030,21 @@ pub(crate) fn read_archive(
         }
     }
     if has_file(DOCUMENTS_FILE) {
-        let documents = reading.parse(Path::new(DOCUMENTS_FILE))?;
-        reading.dropped.documents = documents.grandchildren("Documents", "Document").len() as u64;
+        let root = reading.parse(Path::new(DOCUMENTS_FILE))?;
+        let folder = directory.join(DOCUMENTS_FOLDER);
+        for document in root.grandchildren("Documents", "Document") {
+            let name_in_archive = document.required_attribute("Guid")?;
+            let source = file_in_folder(&folder, &name_in_archive)?;
+            if !source.is_file() {
+                reading.dropped.documents += 1;
+                continue;
+            }
+            let filename = checked_file_name(&document.required_child_text("Filename")?)?;
+            reading.listed_documents.insert(
+                canonical_guid(&name_in_archive)?,
+                ListedDocument { filename, source },
+            );
+        }
     }
 
     let mut topics: BTreeMap<String, BcfTopic> = BTreeMap::new();
@@ -996,10 +1070,18 @@ pub(crate) fn read_archive(
         }
     }
 
+    let referenced: BTreeSet<&String> = reading
+        .documents
+        .iter()
+        .map(|document| &document.document_guid)
+        .collect();
+    reading.dropped.documents += (reading.listed_documents.len() - referenced.len()) as u64;
+
     Ok(BcfArchive {
         project,
         topics: topics.into_values().collect(),
         snapshots: reading.snapshots,
+        documents: reading.documents,
         dropped: reading.dropped,
     })
 }
@@ -1170,13 +1252,21 @@ fn markup_xml(topic: &BcfTopic) -> String {
         push_text_element(&mut xml, "ReferenceSchema", &snippet.reference_schema);
         xml.push_str("</BimSnippet>");
     }
-    if !topic.external_documents.is_empty() {
+    if !topic.external_documents.is_empty() || !topic.documents.is_empty() {
         xml.push_str("<DocumentReferences>");
         for document in &topic.external_documents {
             xml.push_str("<DocumentReference");
             push_attribute(&mut xml, "Guid", Some(&document.guid));
             xml.push('>');
             push_text_element(&mut xml, "Url", &document.url);
+            push_optional_element(&mut xml, "Description", document.description.as_ref());
+            xml.push_str("</DocumentReference>");
+        }
+        for document in &topic.documents {
+            xml.push_str("<DocumentReference");
+            push_attribute(&mut xml, "Guid", Some(&document.reference_guid));
+            xml.push('>');
+            push_text_element(&mut xml, "DocumentGuid", &document.guid);
             push_optional_element(&mut xml, "Description", document.description.as_ref());
             xml.push_str("</DocumentReference>");
         }
@@ -1390,11 +1480,26 @@ fn project_xml(project: &BcfProject) -> String {
     xml
 }
 
+fn documents_xml<'a>(documents: impl Iterator<Item = &'a BcfDocument>) -> String {
+    let mut xml = String::from(XML_DECLARATION);
+    xml.push_str("<DocumentInfo><Documents>");
+    for document in documents {
+        xml.push_str("<Document");
+        push_attribute(&mut xml, "Guid", Some(&document.guid));
+        xml.push('>');
+        push_text_element(&mut xml, "Filename", &document.filename);
+        xml.push_str("</Document>");
+    }
+    xml.push_str("</Documents></DocumentInfo>");
+    xml
+}
+
 pub(crate) fn write_archive(
     output: &Path,
     project: &BcfProject,
     topics: &[BcfTopic],
     snapshot_path: impl Fn(&BcfTopic, &BcfViewpoint, SnapshotFormat) -> PathBuf,
+    document_path: impl Fn(&BcfTopic, &BcfDocument) -> PathBuf,
 ) -> Result<(), String> {
     let describe = |error: zip::result::ZipError| format!("writing the BCF zip failed: {error}");
     let written = |error: std::io::Error| format!("writing the BCF zip failed: {error}");
@@ -1448,6 +1553,31 @@ pub(crate) fn write_archive(
             }
         }
     }
+    // two topics may refer to one document, which the archive has once
+    let documents: BTreeMap<&String, (&BcfTopic, &BcfDocument)> = topics
+        .iter()
+        .flat_map(|topic| {
+            topic
+                .documents
+                .iter()
+                .map(move |document| (topic, document))
+        })
+        .map(|(topic, document)| (&document.guid, (topic, document)))
+        .collect();
+    if !documents.is_empty() {
+        add_text(
+            &mut archive,
+            DOCUMENTS_FILE.to_string(),
+            documents_xml(documents.values().map(|(_, document)| *document)),
+        )?;
+    }
+    for (guid, (topic, document)) in &documents {
+        let mut content = File::open(document_path(topic, document)).map_err(written)?;
+        archive
+            .start_file(format!("{DOCUMENTS_FOLDER}/{guid}"), options)
+            .map_err(describe)?;
+        std::io::copy(&mut content, &mut archive).map_err(written)?;
+    }
     archive.finish().map_err(describe)?;
     Ok(())
 }
@@ -1473,6 +1603,15 @@ mod tests {
     }
 
     #[test]
+    fn a_document_keeps_the_last_part_of_a_path_as_its_name() {
+        assert_eq!(checked_file_name("C:\\site\\a b.pdf").unwrap(), "a b.pdf");
+        assert_eq!(checked_file_name("../../plan.pdf").unwrap(), "plan.pdf");
+        for name in ["", "folder/", "a\nb.pdf"] {
+            assert!(checked_file_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
     fn a_viewpoint_file_outside_its_topic_folder_is_refused() {
         for name in [
             "../x.bcfv",
@@ -1482,13 +1621,10 @@ mod tests {
             "c:\\x",
             "a\\b",
         ] {
-            assert!(
-                file_in_topic_folder(Path::new("/f"), name).is_err(),
-                "{name}"
-            );
+            assert!(file_in_folder(Path::new("/f"), name).is_err(), "{name}");
         }
         assert_eq!(
-            file_in_topic_folder(Path::new("/f"), "v.bcfv").unwrap(),
+            file_in_folder(Path::new("/f"), "v.bcfv").unwrap(),
             Path::new("/f/v.bcfv")
         );
     }
