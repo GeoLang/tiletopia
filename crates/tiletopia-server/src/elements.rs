@@ -11,6 +11,7 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use uuid::Uuid;
 
 use crate::auth::LinkedElementRead;
 use crate::dxf_export::mesh_source;
@@ -24,6 +25,7 @@ use crate::element_store::{
     search_elements, store_edited_property, tree_children, tree_path,
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
+use crate::model_versions::versions_newest_first;
 use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, past_disconnect, users};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
@@ -233,6 +235,43 @@ pub(crate) async fn viewable_asset(
     let reader = reader.map_err(unauthorized)?;
     let (asset, _) = find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
     Ok(asset)
+}
+
+pub(crate) async fn newest_viewable_version(
+    state: &AppState,
+    reader: Result<ElementReader, StatusCode>,
+    base_asset_id: Uuid,
+) -> Result<Asset, IonError> {
+    let reader = reader.map_err(unauthorized)?;
+    let lookup_failed = |error| internal_error("model version lookup failed", error);
+    let mut asset_ids: Vec<Uuid> = versions_newest_first(&state.db, base_asset_id)
+        .await
+        .map_err(lookup_failed)?
+        .into_iter()
+        .map(|version| version.asset_id)
+        .collect();
+    if asset_ids.is_empty() {
+        asset_ids.push(base_asset_id);
+    }
+    for asset_id in asset_ids {
+        let found = state
+            .db
+            .get_asset_with_ion_id(asset_id)
+            .await
+            .map_err(lookup_failed)?;
+        let asset_dir = state.data_dir.join(asset_id.to_string());
+        let is_tiled = element_store::store_path(&asset_dir).is_file();
+        if let Some((asset, _)) =
+            found.filter(|(asset, ion_id)| is_tiled && reader.may_view(asset, *ion_id))
+        {
+            return Ok(asset);
+        }
+    }
+    Err(element_error(
+        StatusCode::NOT_FOUND,
+        "ResourceNotFound",
+        format!("no tiled version of model {base_asset_id}"),
+    ))
 }
 
 pub(crate) async fn open_readable_store(

@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::element_query::{ElementFilter, parse_filter};
 use crate::element_store::{MaterialPart, MeasuredElement, has_element_column, measured_elements};
 use crate::elements::{
-    ElementReader, ReadableStore, element_error, open_store_of_asset, permitted_asset,
-    run_past_disconnect, server_failure, store_error, viewable_asset,
+    ElementReader, ReadableStore, element_error, newest_viewable_version, open_store_of_asset,
+    permitted_asset, run_past_disconnect, server_failure, store_error, viewable_asset,
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
@@ -66,6 +66,10 @@ pub fn grouping_routes() -> Router<Arc<AppState>> {
         .route(
             "/v1/assets/{id}/groupings/{grouping_id}/quantities.csv",
             get(quantities_csv),
+        )
+        .route(
+            "/v1/assets/{id}/groupings/{grouping_id}/newest-quantities.csv",
+            get(newest_quantities_csv),
         )
 }
 
@@ -170,7 +174,9 @@ async fn list_groupings(
             "groups": grouping.groups,
         }));
     }
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(
+        json!({ "baseAssetId": base_asset_id, "items": items }),
+    ))
 }
 
 async fn put_grouping(
@@ -297,11 +303,9 @@ struct GroupedModel {
 
 async fn open_grouped_model(
     state: &AppState,
-    reader: Result<ElementReader, StatusCode>,
-    id: &str,
+    asset: &Asset,
     grouping_id: &str,
 ) -> Result<GroupedModel, IonError> {
-    let asset = viewable_asset(state, reader, id).await?;
     let base_asset_id = base_asset_id_of(&state.db, asset.id)
         .await
         .map_err(read_failure)?;
@@ -312,7 +316,7 @@ async fn open_grouped_model(
         .into_iter()
         .map(|factor| (factor.material, factor.kg_co2e_per_cubic_metre))
         .collect();
-    let store = open_measured_store(state, &asset, id).await?;
+    let store = open_measured_store(state, asset).await?;
     Ok(GroupedModel {
         grouping,
         factors,
@@ -321,12 +325,9 @@ async fn open_grouped_model(
     })
 }
 
-async fn open_measured_store(
-    state: &AppState,
-    asset: &Asset,
-    id: &str,
-) -> Result<ReadableStore, IonError> {
-    let mut store = open_store_of_asset(state, asset, id).await?;
+async fn open_measured_store(state: &AppState, asset: &Asset) -> Result<ReadableStore, IonError> {
+    let id = asset.id.to_string();
+    let mut store = open_store_of_asset(state, asset, &id).await?;
     if !has_element_column(&mut store.connection, "cubic_metres")
         .await
         .map_err(store_error)?
@@ -357,12 +358,13 @@ async fn quantities(
     Path((id, grouping_id)): Path<(String, String)>,
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
+    let asset = viewable_asset(&state, reader, &id).await?;
     let GroupedModel {
         grouping,
         factors,
         filters,
         store,
-    } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
+    } = open_grouped_model(&state, &asset, &grouping_id).await?;
     let mut per_group = vec![ElementQuantities::default(); grouping.groups.len()];
     let mut not_grouped = ElementQuantities::default();
     for element in read_measured_elements(store, filters).await? {
@@ -487,12 +489,30 @@ async fn quantities_csv(
     Path((id, grouping_id)): Path<(String, String)>,
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Response, IonError> {
+    let asset = viewable_asset(&state, reader, &id).await?;
+    csv_of_asset(&state, &asset, &grouping_id).await
+}
+
+async fn newest_quantities_csv(
+    State(state): State<Arc<AppState>>,
+    Path((base_asset_id, grouping_id)): Path<(Uuid, String)>,
+    reader: Result<ElementReader, StatusCode>,
+) -> Result<Response, IonError> {
+    let asset = newest_viewable_version(&state, reader, base_asset_id).await?;
+    csv_of_asset(&state, &asset, &grouping_id).await
+}
+
+async fn csv_of_asset(
+    state: &AppState,
+    asset: &Asset,
+    grouping_id: &str,
+) -> Result<Response, IonError> {
     let GroupedModel {
         grouping,
         factors,
         filters,
         store,
-    } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
+    } = open_grouped_model(state, asset, grouping_id).await?;
     let mut csv = CSV_HEADER.to_string();
     for element in read_measured_elements(store, filters).await? {
         let group = element
@@ -562,7 +582,7 @@ async fn carbon_factors(
         .await
         .map_err(read_failure)?;
     let factors = stored_factors(&state, base_asset_id).await?;
-    let store = open_measured_store(&state, &asset, &id).await?;
+    let store = open_measured_store(&state, &asset).await?;
     let mut cubic_metres_by_material: BTreeMap<String, f64> = BTreeMap::new();
     for element in read_measured_elements(store, Vec::new()).await? {
         for part in material_shares(&element.materials) {

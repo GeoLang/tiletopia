@@ -2025,7 +2025,7 @@ fn walls_by_rating() -> Value {
 #[tokio::test]
 async fn a_grouping_totals_each_element_once_and_counts_missing_volumes() {
     let state = test_state().await;
-    let (_, ion_id) = measured_building(&state).await;
+    let (id, ion_id) = measured_building(&state).await;
     let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
     let owner = token(OWNER, "editor");
 
@@ -2035,7 +2035,7 @@ async fn a_grouping_totals_each_element_once_and_counts_missing_volumes() {
     let listed = owner_get(&state, &format!("/v1/assets/{ion_id}/groupings")).await;
     let mut expected = walls_by_rating();
     expected["id"] = json!(GROUPING_ID);
-    assert_eq!(listed, json!({ "items": [expected] }));
+    assert_eq!(listed, json!({ "baseAssetId": id, "items": [expected] }));
 
     // the outer wall has a rating and is a wall, and the storeys have no mesh
     let quantities = owner_get(&state, &format!("{uri}/quantities")).await;
@@ -2091,6 +2091,53 @@ async fn a_grouping_is_shared_by_the_versions_and_deleted_with_the_last() {
             .unwrap();
         assert_eq!(stored().await, left);
     }
+}
+
+#[tokio::test]
+async fn the_newest_csv_follows_the_tiled_versions_past_the_first_one() {
+    let state = test_state().await;
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let grouping_uri = format!("/v1/assets/{first_ion_id}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &grouping_uri, &owner, &walls_by_rating()).await;
+    let bearer = format!("Bearer {owner}");
+    let csv_at = async |uri: String| {
+        let (status, csv) = text_as(&state, &uri, Some(("authorization", &bearer))).await;
+        assert_eq!(status, StatusCode::OK, "{csv}");
+        csv
+    };
+    let version_uri =
+        |ion_id: i64| format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}/quantities.csv");
+    let newest_uri = format!("/v1/assets/{first_id}/groupings/{GROUPING_ID}/newest-quantities.csv");
+    let first_csv = csv_at(version_uri(first_ion_id)).await;
+    assert_eq!(csv_at(newest_uri.clone()).await, first_csv);
+
+    let second_ion_id = layered_building(&state).await;
+    let second = state.db.get_asset_by_ion_id(second_ion_id).await.unwrap();
+    let second_id = second.unwrap().0.id;
+    let (untiled_id, _) = create_asset(&state, Some(OWNER)).await;
+    for version_id in [second_id, untiled_id] {
+        tiletopia_server::model_versions::add_version(&state.db, version_id, first_id)
+            .await
+            .unwrap();
+    }
+    let second_csv = csv_at(version_uri(second_ion_id)).await;
+    assert_ne!(second_csv, first_csv);
+    assert_eq!(csv_at(newest_uri.clone()).await, second_csv);
+    let listed = owner_get(&state, &format!("/v1/assets/{second_ion_id}/groupings")).await;
+    assert_eq!(listed["baseAssetId"], json!(first_id));
+
+    tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, first_id)
+        .await
+        .unwrap();
+    assert_eq!(csv_at(newest_uri.clone()).await, second_csv);
+
+    let stranger = format!("Bearer {}", token("someone-else", "editor"));
+    let (status, _) = text_as(&state, &newest_uri, Some(("authorization", &stranger))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let key = tile_key_of(&state, second_ion_id).await;
+    let (status, _) = text_as(&state, &format!("{newest_uri}?tile_key={key}"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -346,7 +346,7 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
             _,
             "groupings",
             _,
-            "quantities" | "quantities.csv",
+            "quantities" | "quantities.csv" | "newest-quantities.csv",
         ]
         | ["v1", "assets", _, "elements", "properties", _]
         | ["assets", _, "elements", "properties"]
