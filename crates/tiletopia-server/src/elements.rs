@@ -225,14 +225,30 @@ async fn find_asset(
     Ok((asset, ion_id))
 }
 
+pub(crate) async fn viewable_asset(
+    state: &AppState,
+    reader: Result<ElementReader, StatusCode>,
+    id: &str,
+) -> Result<Asset, IonError> {
+    let reader = reader.map_err(unauthorized)?;
+    let (asset, _) = find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
+    Ok(asset)
+}
+
 pub(crate) async fn open_readable_store(
     state: &AppState,
     reader: Result<ElementReader, StatusCode>,
     id: &str,
 ) -> Result<ReadableStore, IonError> {
-    let reader = reader.map_err(unauthorized)?;
-    let (asset, _) = find_asset(state, id, |asset, ion_id| reader.may_view(asset, ion_id)).await?;
+    let asset = viewable_asset(state, reader, id).await?;
+    open_store_of_asset(state, &asset, id).await
+}
 
+pub(crate) async fn open_store_of_asset(
+    state: &AppState,
+    asset: &Asset,
+    id: &str,
+) -> Result<ReadableStore, IonError> {
     let slot = OPEN_STORE_SLOTS
         .acquire()
         .await

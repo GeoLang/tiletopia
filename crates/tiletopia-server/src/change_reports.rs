@@ -21,7 +21,8 @@ use uuid::Uuid;
 use crate::audit::AuditedResource;
 use crate::db::Database;
 use crate::element_store::{
-    ComparableElement, ElementsInGlobalIdOrder, Location, open_immutable_file, store_path,
+    ComparableElement, ElementsInGlobalIdOrder, Location, has_element_column, open_immutable_file,
+    store_path,
 };
 use crate::elements::{
     bounded_integer, continuation_position, element_error, invalid_parameter, permitted_asset,
@@ -299,12 +300,7 @@ fn no_store(asset: &Asset) -> IonError {
 
 async fn store_has_mesh_hashes(store: &Path) -> Result<bool, sqlx::Error> {
     let mut connection = open_immutable_file(store).await?;
-    let columns: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pragma_table_info('elements') WHERE name = 'mesh_hash'",
-    )
-    .fetch_one(&mut connection)
-    .await?;
-    Ok(columns > 0)
+    has_element_column(&mut connection, "mesh_hash").await
 }
 
 async fn create_report(

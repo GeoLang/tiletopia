@@ -697,6 +697,17 @@ impl Database {
         .await?;
 
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS quantity_groupings (
+                base_asset_id TEXT NOT NULL,
+                grouping_id TEXT NOT NULL,
+                grouping TEXT NOT NULL,
+                PRIMARY KEY (base_asset_id, grouping_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS ids_checks (
                 asset_id TEXT PRIMARY KEY,
                 ids_file_name TEXT NOT NULL,
@@ -943,6 +954,7 @@ impl Database {
             for statement in [
                 "DELETE FROM bcf_topics WHERE base_asset_id = ?",
                 "DELETE FROM bcf_projects WHERE base_asset_id = ?",
+                "DELETE FROM quantity_groupings WHERE base_asset_id = ?",
             ] {
                 sqlx::query(statement)
                     .bind(&base_asset_id)

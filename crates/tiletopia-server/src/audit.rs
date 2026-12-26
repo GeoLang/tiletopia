@@ -587,6 +587,18 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "bcf_topic",
     },
     AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/groupings/{grouping_id}",
+        action: AuditAction::Update,
+        resource_type: "quantity_grouping",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/groupings/{grouping_id}",
+        action: AuditAction::Delete,
+        resource_type: "quantity_grouping",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v1/assets/compare",
         action: AuditAction::Create,

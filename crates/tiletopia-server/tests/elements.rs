@@ -90,13 +90,17 @@ const ORIGIN: ModelOrigin = ModelOrigin {
 };
 
 fn wall_mesh() -> MeshData {
+    mesh_of(OUTER_WALL)
+}
+
+fn mesh_of(element_id: &str) -> MeshData {
     MeshData {
         positions: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 3.0, 0.0]],
         normals: Vec::new(),
         texcoords: Vec::new(),
         indices: vec![0, 1, 2],
         name: "Exterior Wall".to_string(),
-        asset_id: Some(OUTER_WALL.to_string()),
+        asset_id: Some(element_id.to_string()),
         class: None,
         storey: None,
         element_color: None,
@@ -134,6 +138,15 @@ async fn build_store(
     ifc: impl AsRef<[u8]> + Send + 'static,
     meshes: Vec<MeshData>,
 ) -> Vec<MeshData> {
+    build_store_with_shapes(asset_dir, ifc, meshes, ElementShapes::default()).await
+}
+
+async fn build_store_with_shapes(
+    asset_dir: std::path::PathBuf,
+    ifc: impl AsRef<[u8]> + Send + 'static,
+    meshes: Vec<MeshData>,
+    shapes: ElementShapes,
+) -> Vec<MeshData> {
     tokio::task::spawn_blocking(move || {
         let labelled = build_store_and_label_meshes(
             ifc.as_ref(),
@@ -141,7 +154,7 @@ async fn build_store(
             ORIGIN,
             None,
             meshes,
-            ElementShapes::default(),
+            shapes,
             None,
         )
         .unwrap();
@@ -1290,8 +1303,9 @@ async fn tile_key_of(state: &AppState, ion_id: i64) -> String {
     asset.tile_access.tile_key.as_str().to_string()
 }
 
-fn link_reads() -> [String; 10] {
+fn link_reads() -> [String; 11] {
     [
+        "groupings".to_string(),
         "elements".to_string(),
         format!("elements/{}", encoded(OUTER_WALL)),
         "elements/search?search=wall".to_string(),
@@ -1944,4 +1958,213 @@ async fn a_snap_answers_the_edge_of_the_uploaded_wall_in_cesiumjs_shape() {
     let (status, body) = post_snap(&state, &wall, Some(&stranger), ask(1, 1.0)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "ResourceNotFound");
+}
+
+const GROUPING_ID: &str = "5f0c1d52-6a55-4d0c-9d3b-0a3a5f6b7c81";
+
+async fn measured_building(state: &Arc<AppState>) -> (Uuid, i64) {
+    let (id, ion_id) = create_asset(state, Some(OWNER)).await;
+    let shapes = ElementShapes {
+        cubic_metres_by_express_id: [(30, 6.0), (31, 4.5)].into(),
+        ..ElementShapes::default()
+    };
+    build_store_with_shapes(
+        state.data_dir.join(id.to_string()),
+        SMALL_BUILDING_IFC,
+        [OUTER_WALL, INNER_WALL, INJECTION_WALL, DOOR]
+            .map(mesh_of)
+            .into(),
+        shapes,
+    )
+    .await;
+    (id, ion_id)
+}
+
+async fn send_grouping(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    bearer: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let response = router(Arc::clone(state))
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, json_body(&bytes))
+}
+
+fn walls_by_rating() -> Value {
+    json!({
+        "name": "Walls",
+        "groups": [
+            { "name": "Rated", "filter": { "Pset_WallCommon.FireRating": { "$ne": null } } },
+            { "name": "All walls", "filter": { "@classFullName": "IfcWall" } },
+            { "name": "Roofs", "filter": { "@classFullName": "IfcRoof" } },
+        ]
+    })
+}
+
+#[tokio::test]
+async fn a_grouping_totals_each_element_once_and_counts_missing_volumes() {
+    let state = test_state().await;
+    let (_, ion_id) = measured_building(&state).await;
+    let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    let owner = token(OWNER, "editor");
+
+    let (status, body) = send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let listed = owner_get(&state, &format!("/v1/assets/{ion_id}/groupings")).await;
+    let mut expected = walls_by_rating();
+    expected["id"] = json!(GROUPING_ID);
+    assert_eq!(listed, json!({ "items": [expected] }));
+
+    // the outer wall has a rating and is a wall, and the storeys have no mesh
+    let quantities = owner_get(&state, &format!("{uri}/quantities")).await;
+    assert_eq!(
+        quantities,
+        json!({
+            "name": "Walls",
+            "groups": [
+                { "name": "Rated", "elements": 1, "elementsWithoutVolume": 0, "cubicMetres": 6.0 },
+                { "name": "All walls", "elements": 2, "elementsWithoutVolume": 1, "cubicMetres": 4.5 },
+                { "name": "Roofs", "elements": 0, "elementsWithoutVolume": 0, "cubicMetres": 0.0 },
+            ],
+            "notGrouped": { "elements": 1, "elementsWithoutVolume": 1, "cubicMetres": 0.0 },
+        })
+    );
+
+    let (status, _) = send_grouping(&state, "DELETE", &uri, &owner, &Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = get_as(&state, &format!("{uri}/quantities"), Some(&owner)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "GROUPING_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn a_grouping_is_shared_by_the_versions_and_deleted_with_the_last() {
+    let state = test_state().await;
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let (second_id, second_ion_id) = measured_building(&state).await;
+    tiletopia_server::model_versions::add_version(&state.db, second_id, first_id)
+        .await
+        .unwrap();
+    let owner = token(OWNER, "editor");
+    let uri = format!("/v1/assets/{first_ion_id}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+
+    let from_second = owner_get(
+        &state,
+        &format!("/v1/assets/{second_ion_id}/groupings/{GROUPING_ID}/quantities"),
+    )
+    .await;
+    assert_eq!(from_second["groups"][0]["cubicMetres"], 6.0);
+
+    let stored = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM quantity_groupings")
+            .fetch_one(&state.db.pool)
+            .await
+            .unwrap()
+    };
+    for (asset_id, left) in [(first_id, 1), (second_id, 0)] {
+        tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, asset_id)
+            .await
+            .unwrap();
+        assert_eq!(stored().await, left);
+    }
+}
+
+#[tokio::test]
+async fn a_guest_with_the_models_key_reads_quantities_and_changes_nothing() {
+    let state = test_state().await;
+    let (_, ion_id) = measured_building(&state).await;
+    let key = tile_key_of(&state, ion_id).await;
+    let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    let owner = token(OWNER, "editor");
+    send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+
+    let guest_uri = format!("{uri}/quantities?tile_key={key}");
+    let (status, body) = get_as(&state, &guest_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["groups"][0]["cubicMetres"], 6.0);
+    let (status, _) = get_as(&state, &format!("{uri}/quantities?tile_key=0"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let refused = [
+        ("an-ended-session".to_string(), StatusCode::UNAUTHORIZED),
+        (token(OWNER, "viewer"), StatusCode::FORBIDDEN),
+        (token("someone-else", "editor"), StatusCode::NOT_FOUND),
+    ];
+    for (bearer, expected) in &refused {
+        for method in ["PUT", "DELETE"] {
+            let with_key = format!("{uri}?tile_key={key}");
+            let (status, _) =
+                send_grouping(&state, method, &with_key, bearer, &walls_by_rating()).await;
+            assert_eq!(status, *expected, "{method} {bearer}");
+        }
+    }
+    let listed = owner_get(&state, &format!("/v1/assets/{ion_id}/groupings")).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_grouping_that_cannot_be_totalled_is_refused() {
+    let state = test_state().await;
+    let (_, ion_id) = measured_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    let wall = json!({ "name": "Walls", "filter": { "@classFullName": "IfcWall" } });
+
+    for (grouping, reason) in [
+        (json!({ "name": " ", "groups": [wall] }), "needs a name"),
+        (json!({ "name": "Empty", "groups": [] }), "1 to 100 groups"),
+        (
+            json!({ "name": "Twice", "groups": [wall, wall] }),
+            "two groups are named",
+        ),
+        (
+            json!({ "name": "Bad", "groups": [{ "name": "Walls", "filter": { "@nope": "x" } }] }),
+            "@nope",
+        ),
+    ] {
+        let (status, body) = send_grouping(&state, "PUT", &uri, &owner, &grouping).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{grouping}");
+        assert_eq!(body["code"], "INVALID_GROUPING");
+        assert!(body["message"].as_str().unwrap().contains(reason), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_tiled_before_volumes_were_stored_asks_to_be_tiled_again() {
+    let state = test_state().await;
+    let (id, ion_id) = measured_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+    let store = store_path(&state.data_dir.join(id.to_string()));
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", store.display()))
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE elements DROP COLUMN cubic_metres")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let (status, body) = get_as(&state, &format!("{uri}/quantities"), Some(&owner)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "ELEMENT_STORE_OUTDATED");
 }

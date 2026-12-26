@@ -48,6 +48,7 @@ mod footprint;
 pub mod geoprocessing;
 pub mod geostatistics;
 pub mod global_terrain;
+pub mod groupings;
 mod horizon_occlusion;
 pub mod hosted_documents;
 pub mod http_cache;
@@ -486,6 +487,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(elements::element_routes())
         .merge(element_snap::snap_routes())
         .merge(bcf::bcf_routes())
+        .merge(groupings::grouping_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())
         .merge(section::section_routes())

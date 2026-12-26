@@ -427,6 +427,9 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 | `POST /v1/assets/{id}/elements/{elementId}/snap` | The point of the element's geometry a cursor snaps to, see [Snapping](#snapping) |
 | `GET /v1/assets/{id}/ecef` | `ecefTransform`, the four rows of the matrix from the model's metres to ECEF |
 | `GET /v1/assets/{id}/elements/property-index` | `Completed`, and what the extraction dropped or repaired |
+| `GET /v1/assets/{id}/groupings` | The saved groupings of the model, each with an `id`, a `name` and `groups` of `{name, filter}` |
+| `PUT`/`DELETE /v1/assets/{id}/groupings/{groupingId}` | Saves `{name, groups}` under a UUID the caller picks, or removes it |
+| `GET /v1/assets/{id}/groupings/{groupingId}/quantities` | `elements`, `elementsWithoutVolume` and `cubicMetres` of each group and of `notGrouped` |
 | `GET /v1/assets/{id}/tree/children?nodeKey=` | Children of a node in the spatial tree |
 | `GET /v1/assets/{id}/tree/parents?elementId=` | The path from the root to an element |
 
@@ -438,6 +441,7 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `elements/properties` and `elements/properties/{key}` take `limit`, up to 1000, and `page`, with `next` and `prev` in the `Link` header. They take `top` and `continuationToken` instead, as `elements/properties/values` does, the form CesiumJS's `listProperties` and `listPropertyValues` send. A key no element has answers 400. A number stored with two units is one value on `{key}` and two on `values`
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
+- A grouping belongs to the model and applies to each of its versions. An element counts in the first group whose `filter` it matches, and only elements with a mesh count. A volume is computed from the shape at tiling, with openings cut out, in cubic metres. A shape that is not closed has none and counts in `elementsWithoutVolume`. A model has up to 100 groupings of up to 100 groups. A model tiled before volumes were stored answers 409 `ELEMENT_STORE_OUTDATED`
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
 - The `GET` routes and `snap` take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `GET` routes under `/v1/assets/{id}/elements` and `/tree` also take the asset's `tile_key`, so a map shared with someone who has no account shows the model's tree and properties, see [Access](#access). The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`
@@ -1217,7 +1221,7 @@ On top of the role tier:
 | `POST /api/v1/scheduler/jobs` with `retile_asset` | editor and owner of the asset, or admin, otherwise 404. The run checks again when it fires, against the creator's stored role, and fails if the check no longer passes |
 | webhook deliveries | an event goes only to subscriptions whose creator may view the asset, by the asset's owner when the event is emitted and the creator's stored role. An event for an asset whose row is gone goes to admins only |
 | `POST`/`DELETE /api/v1/assets/{id}/annotations` | editor and owner of the asset, or admin. Deletes are scoped to the asset in the path. These serve the `gui/` dashboard. Viewtopia keeps annotations in Agora's live documents |
-| `POST /v1/assets/{id}/bcf/import`, `PUT`/`DELETE /v1/assets/{id}/bcf/topics/{guid}`, `POST /v1/assets/{id}/bcf/topics/{guid}/documents`, `DELETE /v1/assets/{id}/bcf/topics/{guid}/documents/{documentGuid}`, `POST /v1/assets/compare`, `POST /v1/assets/{id}/ids` | editor and owner of the asset, or admin. Another owner's asset answers 404, as on the reads |
+| `POST /v1/assets/{id}/bcf/import`, `PUT`/`DELETE /v1/assets/{id}/bcf/topics/{guid}`, `POST /v1/assets/{id}/bcf/topics/{guid}/documents`, `DELETE /v1/assets/{id}/bcf/topics/{guid}/documents/{documentGuid}`, `PUT`/`DELETE /v1/assets/{id}/groupings/{groupingId}`, `POST /v1/assets/compare`, `POST /v1/assets/{id}/ids` | editor and owner of the asset, or admin. Another owner's asset answers 404, as on the reads |
 | `GET /api/v1/users/names` | any valid platform token, or a tool token with `tiletopia:read`. An agora share link session and an access token are refused. Ids match exactly, and an unknown id is left out. So is a user whose name has an `@` in it or is the account's email, because signup accepts any text as a name |
 | `/v2/tokens`, `/api/v1/token-usage` | your own tokens. An admin login also lists every account's with `?allAccounts=true`, and reads and deletes them by id. Anyone else gets the 404 a missing token gets |
 | `/v1/labels` | your own labels |
