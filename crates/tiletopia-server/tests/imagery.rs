@@ -1293,8 +1293,8 @@ async fn the_ion_endpoint_answers_the_way_cesium_reads_a_url_template() {
 }
 
 mod jp2 {
-    use primejpeg::api::{EncodeSettings, encode_image, image_from_samples};
-    use primejpeg::jp2::{SIGNATURE, association_box, label_box, xml_box};
+    use excalibur::api::{EncodeSettings, encode_image, image_from_samples};
+    use excalibur::jp2::{SIGNATURE, association_box, label_box, xml_box};
 
     use super::*;
 

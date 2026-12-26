@@ -2,12 +2,12 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
+use excalibur::Codestream;
+use excalibur::codestream::{ComponentSiz, TilePart};
+use excalibur::decode::geom::Rect;
+use excalibur::decode::image;
+use excalibur::jp2::{SIGNATURE, is_jp2};
 use memmap2::Mmap;
-use primejpeg::Codestream;
-use primejpeg::codestream::{ComponentSiz, TilePart};
-use primejpeg::decode::geom::Rect;
-use primejpeg::decode::image;
-use primejpeg::jp2::{SIGNATURE, is_jp2};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use terrano_core::SampleFormat;
@@ -18,7 +18,7 @@ const MAX_WINDOW_BYTES: u64 = 64 << 20;
 
 const DECODED_SAMPLE_BYTES: u64 = size_of::<i32>() as u64;
 
-// primejpeg counts 160 bytes a code-block, 112 MB for 2 GiB of samples in 64 pixel blocks
+// excalibur counts 160 bytes a code-block, 112 MB for 2 GiB of samples in 64 pixel blocks
 const MAX_DECODER_ALLOCATION_BYTES: u64 = 256 << 20;
 
 pub(crate) fn rows_per_window(
@@ -367,7 +367,7 @@ fn has_every_declared_tile_part(codestream: &Codestream, bytes: &[u8]) -> bool {
 
 fn parse_codestream(bytes: &[u8]) -> Result<Codestream, String> {
     const START_OF_TILE_PART: [u8; 4] = [0xff, 0x90, 0x00, 0x0a];
-    // primejpeg takes about 650 bytes for each tile-part, and empty ones are 14 bytes in the file
+    // excalibur takes about 650 bytes for each tile-part, and empty ones are 14 bytes in the file
     const MAX_TILE_PARTS: usize = 1 << 18;
     let tile_part_count = bytes
         .windows(START_OF_TILE_PART.len())
@@ -379,7 +379,7 @@ fn parse_codestream(bytes: &[u8]) -> Result<Codestream, String> {
         ));
     }
     let codestream = Codestream::parse_strict(bytes).map_err(|e| e.to_string())?;
-    // primejpeg decodes missing tiles and tile-parts as zeros, in strict parsing too
+    // excalibur decodes missing tiles and tile-parts as zeros, in strict parsing too
     let has_every_tile = codestream.tiles_seen() as u64 == codestream.siz.tile_count();
     if !has_every_tile || !codestream.has_eoc && !has_every_declared_tile_part(&codestream, bytes) {
         return Err("its codestream is cut short".into());
@@ -397,7 +397,7 @@ pub(crate) struct Jp2File {
 
 impl Jp2File {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        primejpeg::set_memory_limit(MAX_DECODER_ALLOCATION_BYTES);
+        excalibur::set_memory_limit(MAX_DECODER_ALLOCATION_BYTES);
         let unreadable = |reason: String| format!("not a readable JPEG 2000 file: {reason}");
         let file = File::open(path).map_err(|e| e.to_string())?;
         // uploads are never rewritten once they are stored
@@ -483,7 +483,7 @@ impl Jp2File {
 
 #[cfg(test)]
 mod tests {
-    use primejpeg::api::{EncodeSettings, encode_image, image_from_samples};
+    use excalibur::api::{EncodeSettings, encode_image, image_from_samples};
 
     use super::*;
 

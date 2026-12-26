@@ -177,7 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- 2026-12-22: `.jp2` and `.j2k` uploads decode through the `primejpeg` crate in every build, where they needed the `jp2` cargo feature and a Grok library. The feature, the Grok stage of the Docker image and the CI `jp2` job are gone. A truncated file, or one with a tile missing, is refused.
+- 2026-12-22: `.jp2` and `.j2k` uploads decode through the `excalibur` crate in every build, where they needed the `jp2` cargo feature and a Grok library. The feature, the Grok stage of the Docker image and the CI `jp2` job are gone. A truncated file, or one with a tile missing, is refused.
 - 2026-12-22: the tiles of an asset are private. `tileset.json`, tiles, imagery, WMTS, TMS, CZML and the terrain of a DEM upload need `?tile_key=` with the asset's key, or the token of its owner or an admin, where anyone with the uuid read them. `POST /api/v1/assets/{id}/tile-key` replaces the key, and `PATCH /api/v1/assets/{id}` with `{"public": true}` opens the tiles to everyone. A `/martin` tileset is read by its owner, an admin or a holder of the key in its tile URL, where any signed-in caller read it. There is no migration: the Docker image does not start on the database of an older version, so begin with an empty data directory.
 
 ## [0.5.0] - 2026-12-22

@@ -58,7 +58,7 @@ percent-encoding = { workspace = true }
 argon2 = { workspace = true }
 tiff = { workspace = true }
 png = { workspace = true }
-primejpeg = { workspace = true }
+excalibur = { workspace = true }
 quick-xml = { workspace = true }
 sqlx = { workspace = true }
 cron = { workspace = true }
