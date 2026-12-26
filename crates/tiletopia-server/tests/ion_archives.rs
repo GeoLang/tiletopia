@@ -135,6 +135,9 @@ async fn complete_upload(
     let id = uploaded.json()["id"].as_str().unwrap().to_string();
     let asset = settled(state, &format!("/v1/assets/{id}")).await;
     worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    // tokio can stop an aborted worker before its tiling is settled
+    state.job_queue.recover_interrupted_jobs().await.unwrap();
     assert_eq!(asset["status"], "COMPLETE", "{asset}");
     assert_eq!(asset["archivable"], true);
     asset["id"].as_i64().unwrap()
@@ -716,8 +719,6 @@ async fn a_clipping_polygon_is_a_geojson_asset_around_the_model() {
 async fn tile_again(state: &Arc<AppState>, ion_id: i64) {
     let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
     let asset_id = found.unwrap().0.id;
-    // the worker before this one can have been aborted before it settled its tiling
-    state.job_queue.recover_interrupted_jobs().await.unwrap();
     let replaced = common::live_tileset_dir(state, asset_id).await;
     let uri = format!("/api/v1/assets/{asset_id}/tile");
     let started = call(state, OWNER, "POST", &uri, None).await;
