@@ -371,5 +371,6 @@ pub async fn recover_after_restart(db: &Database, data_dir: &Path) -> Result<u64
     }
     crate::archives::recover_after_restart(db, data_dir).await?;
     crate::asset_exports::fail_interrupted_exports(db).await?;
+    crate::clash_tests::fail_interrupted_runs(db).await?;
     change_reports::fail_interrupted_reports(db).await
 }

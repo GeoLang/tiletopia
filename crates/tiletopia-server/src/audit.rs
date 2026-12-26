@@ -605,6 +605,36 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "carbon_factors",
     },
     AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/clash-tests/{test_id}",
+        action: AuditAction::Update,
+        resource_type: "clash_test",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/clash-tests/{test_id}",
+        action: AuditAction::Delete,
+        resource_type: "clash_test",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/v1/assets/{id}/clash-tests/{test_id}/run",
+        action: AuditAction::Create,
+        resource_type: "clash_run",
+    },
+    AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/clash-tests/{test_id}/accepted/{first_id}/{second_id}",
+        action: AuditAction::Create,
+        resource_type: "accepted_clash",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/clash-tests/{test_id}/accepted/{first_id}/{second_id}",
+        action: AuditAction::Delete,
+        resource_type: "accepted_clash",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v1/assets/compare",
         action: AuditAction::Create,

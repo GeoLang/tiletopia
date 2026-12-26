@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiletopia_core::spatial::geodetic_to_ecef;
-use tiletopia_ingest::ifc_elements::ecef_to_geodetic;
+use tiletopia_ingest::ifc_elements::{ModelOrigin, ecef_to_geodetic};
 use tiletopia_ingest::mesh_snap::{Snap, SnapMode, SnapRequest, SnappedGeometry};
 
 use crate::AppState;
@@ -36,12 +36,18 @@ pub fn snap_routes() -> Router<Arc<AppState>> {
         })
 }
 
-struct ModelFrame {
+pub(crate) struct ModelFrame {
     to_ecef: [f64; 16],
 }
 
 impl ModelFrame {
-    fn place(&self, point: [f64; 3]) -> GeographicPoint {
+    pub(crate) fn at(origin: ModelOrigin) -> Self {
+        ModelFrame {
+            to_ecef: model_to_ecef(origin),
+        }
+    }
+
+    pub(crate) fn place(&self, point: [f64; 3]) -> GeographicPoint {
         let ecef = std::array::from_fn(|row| {
             self.to_ecef[12 + row]
                 + (0..3)
@@ -252,9 +258,7 @@ async fn snap(
             .await
             .map_err(store_error)?
             .ok_or_else(|| no_snap("it has no geometry of its own"))?;
-        let frame = ModelFrame {
-            to_ecef: model_to_ecef(model_origin(&mut connection).await.map_err(store_error)?),
-        };
+        let frame = ModelFrame::at(model_origin(&mut connection).await.map_err(store_error)?);
         drop(connection);
         let test_point = frame.local(&body.test_point);
         let request = SnapRequest {

@@ -93,7 +93,7 @@ fn write_failure(error: sqlx::Error) -> IonError {
     server_failure("the grouping could not be written", error)
 }
 
-fn check_name(what: &str, name: &str) -> Result<(), String> {
+pub(crate) fn check_name(what: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name.chars().count() > MOST_NAME_CHARACTERS {
         return Err(format!(
             "{what} needs a name of 1 to {MOST_NAME_CHARACTERS} characters"

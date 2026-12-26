@@ -190,6 +190,15 @@ async fn upload(
     revision: &ModelRevision<'_>,
     base_asset_id: Option<&str>,
 ) -> Answer {
+    upload_ifc(state, subject, &model_ifc(revision), base_asset_id).await
+}
+
+async fn upload_ifc(
+    state: &Arc<AppState>,
+    subject: &str,
+    ifc: &str,
+    base_asset_id: Option<&str>,
+) -> Answer {
     let mut fields = vec![("longitude", "10"), ("latitude", "20")];
     if let Some(base_asset_id) = base_asset_id {
         fields.push(("base_asset_id", base_asset_id));
@@ -205,7 +214,7 @@ async fn upload(
         .body(Body::from(multipart_body(
             &fields,
             "model.ifc",
-            model_ifc(revision).as_bytes(),
+            ifc.as_bytes(),
         )))
         .unwrap();
     send(state, request).await
@@ -222,7 +231,15 @@ async fn upload_and_tile(
     revision: &ModelRevision<'_>,
     base_asset_id: Option<&str>,
 ) -> UploadedModel {
-    let answer = upload(state, OWNER, revision, base_asset_id).await;
+    upload_and_tile_ifc(state, &model_ifc(revision), base_asset_id).await
+}
+
+async fn upload_and_tile_ifc(
+    state: &Arc<AppState>,
+    ifc: &str,
+    base_asset_id: Option<&str>,
+) -> UploadedModel {
+    let answer = upload_ifc(state, OWNER, ifc, base_asset_id).await;
     assert_eq!(answer.status, StatusCode::CREATED);
     let id = Uuid::parse_str(answer.json()["id"].as_str().unwrap()).unwrap();
 
@@ -2236,4 +2253,297 @@ async fn reads_and_writes_of_the_whole_model_wait_for_a_build_slot() {
         let answer = request.await.unwrap();
         assert_eq!(answer.status, StatusCode::OK, "{name}: {}", answer.json());
     }
+}
+
+struct BoxElement {
+    class: &'static str,
+    id: &'static str,
+    center: [f64; 2],
+    bottom: f64,
+    size: [f64; 3],
+}
+
+const CLASH_WALL: BoxElement = BoxElement {
+    class: "IFCWALL",
+    id: "0clashwall000000000000",
+    center: [0.0, 0.0],
+    bottom: 0.0,
+    size: [5.0, 0.2, 3.0],
+};
+const CLASH_SLAB: BoxElement = BoxElement {
+    class: "IFCSLAB",
+    id: "0clashslab000000000000",
+    center: [0.0, 0.0],
+    bottom: -0.3,
+    size: [8.0, 8.0, 0.3],
+};
+const CLASH_BEAM: BoxElement = BoxElement {
+    class: "IFCBEAM",
+    id: "0clashbeam000000000000",
+    center: [1.0, 0.0],
+    bottom: 2.0,
+    size: [0.3, 4.0, 0.3],
+};
+const NEAR_COLUMN: BoxElement = BoxElement {
+    class: "IFCCOLUMN",
+    id: "0nearcolumn00000000000",
+    center: [0.0, 0.33],
+    bottom: 0.5,
+    size: [0.4, 0.4, 2.0],
+};
+
+fn boxes_ifc(boxes: &[BoxElement]) -> String {
+    let mut elements = String::new();
+    let mut references = Vec::new();
+    for (index, element) in boxes.iter().enumerate() {
+        let first = 100 + 10 * index;
+        let [point, axes, placement, profile, solid, body, shape, product] =
+            std::array::from_fn(|offset| first + offset);
+        let BoxElement {
+            class,
+            id,
+            center: [x, y],
+            bottom,
+            size: [length, width, height],
+        } = element;
+        elements.push_str(&format!(
+            "#{point}=IFCCARTESIANPOINT(({x:?},{y:?},{bottom:?}));
+#{axes}=IFCAXIS2PLACEMENT3D(#{point},$,$);
+#{placement}=IFCLOCALPLACEMENT($,#{axes});
+#{profile}=IFCRECTANGLEPROFILEDEF(.AREA.,$,#11,{length:?},{width:?});
+#{solid}=IFCEXTRUDEDAREASOLID(#{profile},#11,#21,{height:?});
+#{body}=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#{solid}));
+#{shape}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{body}));
+#{product}={class}('{id}',$,'{class}',$,$,#{placement},#{shape},$);
+"
+        ));
+        references.push(format!("#{product}"));
+    }
+    format!(
+        "ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('model.ifc','2026-12-26',(''),(''),'','','');
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('{PROJECT}',$,'Model',$,$,$,$,$,$);
+#4=IFCBUILDINGSTOREY('{STOREY}',$,'Ground',$,$,$,$,$,.ELEMENT.,0.);
+#5=IFCRELAGGREGATES('0rel1',$,$,$,#1,(#4));
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#21=IFCDIRECTION((0.,0.,1.));
+{elements}#43=IFCRELCONTAINEDINSPATIALSTRUCTURE('0rel4',$,$,$,({}),#4);
+ENDSEC;
+END-ISO-10303-21;
+",
+        references.join(",")
+    )
+}
+
+const CLASH_TEST_ID: &str = "9e4c4a9c-5f5f-4e6e-8e99-4d7eb0d15c05";
+
+fn walls_against(second: Value) -> Value {
+    json!({
+        "name": "Walls",
+        "first": { "filter": { "@classFullName": "IfcWall" } },
+        "second": second,
+        "overlapToleranceMetres": 0.01,
+        "clearanceMetres": 0.05,
+        "includeTouching": false,
+    })
+}
+
+async fn save_clash_test(state: &Arc<AppState>, ion_id: i64, test: &Value) {
+    let uri = format!("/v1/assets/{ion_id}/clash-tests/{CLASH_TEST_ID}");
+    let saved = send_json(state, "PUT", &uri, OWNER, test).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.json());
+}
+
+async fn finished_clash_run(state: &Arc<AppState>, ion_id: i64) -> Value {
+    let uri = format!("/v1/assets/{ion_id}/clash-tests/{CLASH_TEST_ID}/run");
+    let started = send_json(state, "POST", &uri, OWNER, &json!({})).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.json());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let listed = owner_get(state, &format!("/v1/assets/{ion_id}/clash-tests")).await;
+        let run = listed["items"][0]["run"].clone();
+        if run["status"] != "IN_PROGRESS" {
+            return run;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the clash test never settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn clashes_of(state: &Arc<AppState>, ion_id: i64) -> Vec<Value> {
+    let uri = format!("/v1/assets/{ion_id}/clash-tests/{CLASH_TEST_ID}/clashes");
+    owner_get(state, &uri).await["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn second_ids(clashes: &[Value]) -> Vec<&str> {
+    clashes
+        .iter()
+        .map(|clash| clash["second"]["id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_clash_test_lists_overlaps_and_gaps_and_an_accepted_pair_stays_accepted() {
+    let state = test_state().await;
+    let ifc = boxes_ifc(&[CLASH_WALL, CLASH_SLAB, CLASH_BEAM, NEAR_COLUMN]);
+    let first = upload_and_tile_ifc(&state, &ifc, None).await;
+    let everything = json!({ "baseAssetId": null, "filter": null });
+    save_clash_test(&state, first.ion_id, &walls_against(everything.clone())).await;
+    let run = finished_clash_run(&state, first.ion_id).await;
+    assert_eq!(run["status"], "COMPLETE", "{run}");
+
+    let clashes = clashes_of(&state, first.ion_id).await;
+    assert_eq!(second_ids(&clashes), [CLASH_BEAM.id, NEAR_COLUMN.id]);
+    let [through, near] = [&clashes[0], &clashes[1]];
+    assert_eq!(through["kind"], "overlap");
+    assert!((through["metres"].as_f64().unwrap() - 0.2).abs() < 1e-3);
+    assert_eq!(through["first"]["class"], "IfcWall");
+    assert_eq!(through["accepted"], false);
+    let metres_east = (through["position"]["longitude"].as_f64().unwrap() - 10.0)
+        * 111_320.0
+        * 20.0_f64.to_radians().cos();
+    assert!((metres_east - 1.0).abs() < 0.2, "{through}");
+    assert_eq!(near["kind"], "clearance");
+    assert!((near["metres"].as_f64().unwrap() - 0.03).abs() < 1e-3);
+
+    let accepted_uri = |ion_id: i64, second: &str| {
+        format!(
+            "/v1/assets/{ion_id}/clash-tests/{CLASH_TEST_ID}/accepted/{second}/{}",
+            CLASH_WALL.id
+        )
+    };
+    let accept = async |ion_id: i64, method: &str, second: &str| {
+        let uri = accepted_uri(ion_id, second);
+        send_json(&state, method, &uri, OWNER, &json!({}))
+            .await
+            .status
+    };
+    assert_eq!(
+        accept(first.ion_id, "PUT", CLASH_BEAM.id).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        accept(first.ion_id, "PUT", CLASH_SLAB.id).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let without_column = boxes_ifc(&[CLASH_WALL, CLASH_SLAB, CLASH_BEAM]);
+    let first_id = first.id.to_string();
+    let second = upload_and_tile_ifc(&state, &without_column, Some(&first_id)).await;
+    let listed = owner_get(&state, &format!("/v1/assets/{}/clash-tests", second.ion_id)).await;
+    assert_eq!(listed["items"][0]["run"], Value::Null);
+    finished_clash_run(&state, second.ion_id).await;
+    let clashes = clashes_of(&state, second.ion_id).await;
+    assert_eq!(second_ids(&clashes), [CLASH_BEAM.id]);
+    assert_eq!(clashes[0]["accepted"], true);
+    assert_eq!(clashes_of(&state, first.ion_id).await.len(), 2);
+
+    assert_eq!(
+        accept(second.ion_id, "DELETE", CLASH_BEAM.id).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        clashes_of(&state, second.ion_id).await[0]["accepted"],
+        false
+    );
+
+    let mut touching = walls_against(everything);
+    touching["includeTouching"] = json!(true);
+    save_clash_test(&state, second.ion_id, &touching).await;
+    finished_clash_run(&state, second.ion_id).await;
+    let clashes = clashes_of(&state, second.ion_id).await;
+    assert_eq!(second_ids(&clashes), [CLASH_BEAM.id, CLASH_SLAB.id]);
+
+    for asset_id in [first.id, second.id] {
+        model_versions::delete_asset(&state.db, &state.data_dir, asset_id)
+            .await
+            .unwrap();
+    }
+    for table in ["clash_tests", "clash_runs", "accepted_clashes"] {
+        let left: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&state.db.pool)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn a_clash_test_between_two_models_reads_the_newest_one_and_refuses_models_that_lie_apart() {
+    let state = test_state().await;
+    let walls = upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_WALL]), None).await;
+    let beams = upload_and_tile_ifc(&state, &boxes_ifc(&[NEAR_COLUMN]), None).await;
+    let beams_id = beams.id.to_string();
+    upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_BEAM]), Some(&beams_id)).await;
+    let far_beam = BoxElement {
+        center: [500.0, 0.0],
+        ..CLASH_BEAM
+    };
+    let far = upload_and_tile_ifc(&state, &boxes_ifc(&[far_beam]), None).await;
+
+    let against = |model: Uuid| walls_against(json!({ "baseAssetId": model, "filter": null }));
+    save_clash_test(&state, walls.ion_id, &against(beams.id)).await;
+    let run = finished_clash_run(&state, walls.ion_id).await;
+    assert_eq!(run["status"], "COMPLETE", "{run}");
+    assert_eq!(
+        second_ids(&clashes_of(&state, walls.ion_id).await),
+        [CLASH_BEAM.id]
+    );
+
+    let (asset, _) = state
+        .db
+        .get_asset_with_ion_id(walls.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let clashes_uri = format!(
+        "/v1/assets/{}/clash-tests/{CLASH_TEST_ID}/clashes",
+        walls.ion_id
+    );
+    let as_guest = |key: &str| {
+        Request::builder()
+            .uri(format!("{clashes_uri}?tile_key={key}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let guest = send(&state, as_guest(asset.tile_access.tile_key.as_str())).await;
+    assert_eq!(guest.status, StatusCode::OK);
+    assert_eq!(guest.json(), owner_get(&state, &clashes_uri).await);
+    assert_eq!(
+        send(&state, as_guest("0")).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    save_clash_test(&state, walls.ion_id, &against(far.id)).await;
+    let run = finished_clash_run(&state, walls.ion_id).await;
+    assert_eq!(run["status"], "ERROR");
+    assert!(run["error"].as_str().unwrap().contains("do not overlap"));
+
+    let no_roofs = json!({ "baseAssetId": null, "filter": { "@classFullName": "IfcRoof" } });
+    save_clash_test(&state, walls.ion_id, &walls_against(no_roofs)).await;
+    let test_uri = format!("/v1/assets/{}/clash-tests/{CLASH_TEST_ID}", walls.ion_id);
+    let run_uri = format!("{test_uri}/run");
+    let refused = send_json(&state, "POST", &run_uri, OWNER, &json!({})).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.json()["code"], "INVALID_CLASH_TEST");
+
+    let stranger = send_json(&state, "POST", &run_uri, STRANGER, &json!({})).await;
+    assert_eq!(stranger.status, StatusCode::NOT_FOUND);
+    let mut no_clearance = against(beams.id);
+    no_clearance["clearanceMetres"] = json!(0);
+    let refused = send_json(&state, "PUT", &test_uri, OWNER, &no_clearance).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 }

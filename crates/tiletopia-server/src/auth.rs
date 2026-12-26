@@ -274,6 +274,8 @@ fn asset_of_element_read<'a>(method: &Method, path: &'a str) -> Option<&'a str> 
         | ["v1", "assets", id, "elements", "properties", _]
         | ["v1", "assets", id, "groupings"]
         | ["v1", "assets", id, "groupings", _, "quantities"]
+        | ["v1", "assets", id, "clash-tests"]
+        | ["v1", "assets", id, "clash-tests", _, "clashes"]
         | ["v1", "assets", id, "tree", "children" | "parents"] => Some(id),
         _ => None,
     }
@@ -340,6 +342,8 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         | ["v1", "assets", _, "elements", _]
         | ["v1", "assets", _, "tree", "children" | "parents"]
         | ["v1", "assets", _, "groupings"]
+        | ["v1", "assets", _, "clash-tests"]
+        | ["v1", "assets", _, "clash-tests", _, "clashes"]
         | [
             "v1",
             "assets",

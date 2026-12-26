@@ -1419,6 +1419,30 @@ fn push_filter_position(query: &mut QueryBuilder<Sqlite>, filters: &[ElementFilt
     query.push(" END AS filter_position");
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub(crate) struct ShapedElement {
+    pub(crate) id: String,
+    name: Option<String>,
+    class: String,
+    storey: Option<String>,
+}
+
+pub(crate) async fn shaped_elements(
+    connection: &mut SqliteConnection,
+    filter: Option<&ElementFilter>,
+) -> Result<Vec<ShapedElement>, sqlx::Error> {
+    // only an element with a mesh has a radius
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT e.global_id AS id, e.name, e.class, e.storey FROM elements e \
+         WHERE e.radius IS NOT NULL",
+    );
+    if let Some(filter) = filter {
+        query.push(" AND ");
+        filter.push_sql(&mut query);
+    }
+    query.build_query_as().fetch_all(connection).await
+}
+
 #[derive(Debug, Default)]
 pub struct MaterialPart {
     pub name: Option<String>,

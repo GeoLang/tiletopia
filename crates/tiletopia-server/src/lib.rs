@@ -26,6 +26,8 @@ pub(crate) mod bcf_xml;
 pub mod catalog;
 pub mod change_reports;
 mod citygml_tiling;
+pub mod clash;
+pub mod clash_tests;
 mod clip_area;
 pub mod clipping_polygon;
 pub mod coarse_dem;
@@ -488,6 +490,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(element_snap::snap_routes())
         .merge(bcf::bcf_routes())
         .merge(groupings::grouping_routes())
+        .merge(clash_tests::clash_test_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())
         .merge(section::section_routes())

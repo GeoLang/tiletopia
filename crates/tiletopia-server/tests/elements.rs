@@ -1308,8 +1308,9 @@ async fn tile_key_of(state: &AppState, ion_id: i64) -> String {
     asset.tile_access.tile_key.as_str().to_string()
 }
 
-fn link_reads() -> [String; 11] {
+fn link_reads() -> [String; 12] {
     [
+        "clash-tests".to_string(),
         "groupings".to_string(),
         "elements".to_string(),
         format!("elements/{}", encoded(OUTER_WALL)),

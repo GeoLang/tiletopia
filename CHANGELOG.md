@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-26: `/quantities.csv` under a grouping has one row per element and material, for Power BI and Excel. Layered elements are split by layer thickness.
 - 2026-12-26: `/v1/assets/{id}/carbon-factors` saves kg CO2e per cubic metre for the materials of a model. The quantities and the CSV then have the carbon, and the volume it covers.
 - 2026-12-26: `newest-quantities.csv` under a grouping serves the newest tiled version of a model, so a Power BI report follows new uploads.
+- 2026-12-26: `/v1/assets/{id}/clash-tests` finds the elements of an IFC model that overlap or lie too close together, within one model or between two. A pair can be accepted, and stays accepted on the next version.
 
 ### Fixed
 

@@ -10,6 +10,7 @@ tiletopia-core = { path = "../tiletopia-core", default-features = false, feature
 tiletopia-terrain = { path = "../tiletopia-terrain" }
 tiletopia-ingest = { path = "../tiletopia-ingest" }
 rayon = { workspace = true }
+parry3d-f64 = { workspace = true }
 tiletopia-capture = { path = "../tiletopia-capture" }
 ifc-lite-geometry = { workspace = true }
 ifc-lite-processing = { workspace = true }

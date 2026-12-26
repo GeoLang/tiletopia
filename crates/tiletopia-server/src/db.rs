@@ -717,6 +717,46 @@ impl Database {
         .await?;
 
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS clash_tests (
+                base_asset_id TEXT NOT NULL,
+                test_id TEXT NOT NULL,
+                test TEXT NOT NULL,
+                PRIMARY KEY (base_asset_id, test_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS clash_runs (
+                id TEXT PRIMARY KEY,
+                base_asset_id TEXT NOT NULL,
+                test_id TEXT NOT NULL,
+                first_asset_id TEXT NOT NULL,
+                second_asset_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                clashes TEXT NOT NULL DEFAULT '[]',
+                error TEXT,
+                UNIQUE (base_asset_id, test_id, first_asset_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS accepted_clashes (
+                base_asset_id TEXT NOT NULL,
+                test_id TEXT NOT NULL,
+                lower_element_id TEXT NOT NULL,
+                higher_element_id TEXT NOT NULL,
+                PRIMARY KEY (base_asset_id, test_id, lower_element_id, higher_element_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS ids_checks (
                 asset_id TEXT PRIMARY KEY,
                 ids_file_name TEXT NOT NULL,
@@ -965,6 +1005,8 @@ impl Database {
                 "DELETE FROM bcf_projects WHERE base_asset_id = ?",
                 "DELETE FROM quantity_groupings WHERE base_asset_id = ?",
                 "DELETE FROM carbon_factors WHERE base_asset_id = ?",
+                "DELETE FROM clash_tests WHERE base_asset_id = ?",
+                "DELETE FROM accepted_clashes WHERE base_asset_id = ?",
             ] {
                 sqlx::query(statement)
                     .bind(&base_asset_id)
@@ -973,6 +1015,7 @@ impl Database {
             }
         }
         for statement in [
+            "DELETE FROM clash_runs WHERE ? IN (first_asset_id, second_asset_id)",
             "DELETE FROM ids_checks WHERE asset_id = ?",
             "DELETE FROM asset_exports WHERE asset_id = ?",
             "DELETE FROM annotations WHERE asset_id = ?",

@@ -61,6 +61,9 @@ spade = "2.15"
 osmpbf = "0.3.8"
 csscolorparser = "0.9"
 
+# Clash detection
+parry3d-f64 = "0.31.1"
+
 # CRS transforms
 projicio-core = "0.10.0"
 
