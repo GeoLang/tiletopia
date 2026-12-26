@@ -430,6 +430,7 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 | `GET /v1/assets/{id}/groupings` | The saved groupings of the model, each with an `id`, a `name` and `groups` of `{name, filter}` |
 | `PUT`/`DELETE /v1/assets/{id}/groupings/{groupingId}` | Saves `{name, groups}` under a UUID the caller picks, or removes it |
 | `GET /v1/assets/{id}/groupings/{groupingId}/quantities` | `elements`, `elementsWithoutVolume` and `cubicMetres` of each group and of `notGrouped` |
+| `GET /v1/assets/{id}/groupings/{groupingId}/quantities.csv` | One row per element and material: `element_id`, `name`, `class`, `storey`, `group`, `material`, `material_share`, `volume_m3` |
 | `GET /v1/assets/{id}/tree/children?nodeKey=` | Children of a node in the spatial tree |
 | `GET /v1/assets/{id}/tree/parents?elementId=` | The path from the root to an element |
 
@@ -442,6 +443,7 @@ These routes follow Ion's Asset Elements API. `{id}` is the Ion id or the asset'
 - `filter` is JSON with `$and`, `$or`, `$eq`, `$ne`, `$in`, `$like`, `$gt`, `$gte`, `$lt` and `$lte`, under Ion's limits of 100 clauses and 65536 characters. `@label`, `@classFullName`, `@id` and `@storey` filter on those fields. Any other operator or `@` field answers 400 naming it
 - A query running longer than 10 seconds answers 422
 - A grouping belongs to the model and applies to each of its versions. An element counts in the first group whose `filter` it matches, and only elements with a mesh count. A volume is computed from the shape at tiling, with openings cut out, in cubic metres. A shape that is not closed has none and counts in `elementsWithoutVolume`. A model has up to 100 groupings of up to 100 groups. A model tiled before volumes were stored answers 409 `ELEMENT_STORE_OUTDATED`
+- `quantities.csv` splits the volume of an element with several materials by layer thickness, or by the fractions of its constituents. Without either, it has one row with every material name and an empty `material_share`. `volume_m3` is empty for a shape that is not closed. The model's tile key does not open it. Power BI and Excel read it with an API key that has `assets:read`, in the `X-Api-Key` header or as `access_token` in the URL
 - A numeric value stays in the unit the file wrote, and `units` on an aggregation lists every symbol it summed
 - The `GET` routes and `snap` take `Authorization: Bearer <jwt>` from the asset's owner or an admin, or an [access token](#access-tokens) with `assets:read`. The `GET` routes under `/v1/assets/{id}/elements` and `/tree` also take the asset's `tile_key`, so a map shared with someone who has no account shows the model's tree and properties, see [Access](#access). The `PUT` takes the JWT only. Another caller gets the same 404 as a missing asset
 - An asset with no store, which is anything but an IFC that finished tiling, answers 404 with code `ASSET_HAS_NO_ELEMENT_STORE`

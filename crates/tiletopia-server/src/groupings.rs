@@ -5,9 +5,9 @@ use axum::extract::rejection::JsonRejection;
 use axum::{
     Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware,
-    response::Json,
+    response::{IntoResponse, Json, Response},
     routing::{get, put},
 };
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::element_query::{ElementFilter, parse_filter};
-use crate::element_store::{ElementQuantities, has_element_column, quantities_per_filter};
+use crate::element_store::{
+    ElementQuantities, MaterialPart, MeasuredElement, has_element_column, measured_elements,
+    quantities_per_filter,
+};
 use crate::elements::{
-    ElementReader, element_error, open_store_of_asset, permitted_asset, run_past_disconnect,
-    server_failure, store_error, viewable_asset,
+    ElementReader, ReadableStore, element_error, open_store_of_asset, permitted_asset,
+    run_past_disconnect, server_failure, store_error, viewable_asset,
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
@@ -56,6 +59,10 @@ pub fn grouping_routes() -> Router<Arc<AppState>> {
         .route(
             "/v1/assets/{id}/groupings/{grouping_id}/quantities",
             get(quantities),
+        )
+        .route(
+            "/v1/assets/{id}/groupings/{grouping_id}/quantities.csv",
+            get(quantities_csv),
         )
 }
 
@@ -249,30 +256,53 @@ fn named_quantities(name: &str, quantities: &ElementQuantities) -> serde_json::V
     body
 }
 
+struct GroupedModel {
+    grouping: Grouping,
+    filters: Vec<ElementFilter>,
+    store: ReadableStore,
+}
+
+async fn open_grouped_model(
+    state: &AppState,
+    reader: Result<ElementReader, StatusCode>,
+    id: &str,
+    grouping_id: &str,
+) -> Result<GroupedModel, IonError> {
+    let asset = viewable_asset(state, reader, id).await?;
+    let base_asset_id = base_asset_id_of(&state.db, asset.id)
+        .await
+        .map_err(read_failure)?;
+    let grouping = stored_grouping(state, base_asset_id, grouping_id).await?;
+    let filters = filters_of(&grouping).map_err(grouping_refusal)?;
+    let mut store = open_store_of_asset(state, &asset, id).await?;
+    if !has_element_column(&mut store.connection, "cubic_metres")
+        .await
+        .map_err(store_error)?
+    {
+        return Err(element_error(
+            StatusCode::CONFLICT,
+            "ELEMENT_STORE_OUTDATED",
+            format!("asset {id} was tiled before volumes were stored: tile it again"),
+        ));
+    }
+    Ok(GroupedModel {
+        grouping,
+        filters,
+        store,
+    })
+}
+
 async fn quantities(
     State(state): State<Arc<AppState>>,
     Path((id, grouping_id)): Path<(String, String)>,
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let asset = viewable_asset(&state, reader, &id).await?;
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    let grouping = stored_grouping(&state, base_asset_id, &grouping_id).await?;
-    let filters = filters_of(&grouping).map_err(grouping_refusal)?;
-
-    let store = open_store_of_asset(&state, &asset, &id).await?;
+    let GroupedModel {
+        grouping,
+        filters,
+        store,
+    } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
     run_past_disconnect(store, move |mut connection| async move {
-        if !has_element_column(&mut connection, "cubic_metres")
-            .await
-            .map_err(store_error)?
-        {
-            return Err(element_error(
-                StatusCode::CONFLICT,
-                "ELEMENT_STORE_OUTDATED",
-                format!("asset {id} was tiled before volumes were stored: tile it again"),
-            ));
-        }
         let quantities = quantities_per_filter(&mut connection, &filters)
             .await
             .map_err(store_error)?;
@@ -289,4 +319,110 @@ async fn quantities(
         })))
     })
     .await
+}
+
+const CSV_HEADER: &str = "element_id,name,class,storey,group,material,material_share,volume_m3\r\n";
+
+fn push_csv_row(csv: &mut String, fields: [&str; 8]) {
+    for (position, field) in fields.into_iter().enumerate() {
+        if position > 0 {
+            csv.push(',');
+        }
+        if field.contains(['"', ',', '\r', '\n']) {
+            csv.push('"');
+            csv.push_str(&field.replace('"', "\"\""));
+            csv.push('"');
+        } else {
+            csv.push_str(field);
+        }
+    }
+    csv.push_str("\r\n");
+}
+
+struct MaterialShare {
+    material: String,
+    share: Option<f64>,
+}
+
+fn material_shares(parts: Vec<MaterialPart>) -> Vec<MaterialShare> {
+    let shares_by = |size_of: fn(&MaterialPart) -> Option<f64>| -> Option<Vec<f64>> {
+        let sizes: Vec<f64> = parts.iter().map(size_of).collect::<Option<_>>()?;
+        let total: f64 = sizes.iter().sum();
+        let is_usable = total > 0.0 && sizes.iter().all(|size| *size >= 0.0);
+        is_usable.then(|| sizes.iter().map(|size| size / total).collect())
+    };
+    let shares = match parts.len() {
+        0 | 1 => Some(vec![1.0]),
+        _ => shares_by(|part| part.thickness).or_else(|| shares_by(|part| part.fraction)),
+    };
+    let mut names: Vec<String> = parts
+        .into_iter()
+        .map(|part| part.name.unwrap_or_default())
+        .collect();
+    if names.is_empty() {
+        names.push(String::new());
+    }
+    match shares {
+        Some(shares) => names
+            .into_iter()
+            .zip(shares)
+            .map(|(material, share)| MaterialShare {
+                material,
+                share: Some(share),
+            })
+            .collect(),
+        None => vec![MaterialShare {
+            material: names.join("; "),
+            share: None,
+        }],
+    }
+}
+
+fn push_element(csv: &mut String, group: &str, element: MeasuredElement) {
+    for MaterialShare { material, share } in
+        material_shares(element.materials.into_values().collect())
+    {
+        let volume = element
+            .cubic_metres
+            .map(|cubic_metres| cubic_metres * share.unwrap_or(1.0));
+        push_csv_row(
+            csv,
+            [
+                &element.global_id,
+                element.name.as_deref().unwrap_or_default(),
+                &element.class,
+                element.storey.as_deref().unwrap_or_default(),
+                group,
+                &material,
+                &share.map(|share| share.to_string()).unwrap_or_default(),
+                &volume.map(|volume| volume.to_string()).unwrap_or_default(),
+            ],
+        );
+    }
+}
+
+async fn quantities_csv(
+    State(state): State<Arc<AppState>>,
+    Path((id, grouping_id)): Path<(String, String)>,
+    reader: Result<ElementReader, StatusCode>,
+) -> Result<Response, IonError> {
+    let GroupedModel {
+        grouping,
+        filters,
+        store,
+    } = open_grouped_model(&state, reader, &id, &grouping_id).await?;
+    let elements = run_past_disconnect(store, move |mut connection| async move {
+        measured_elements(&mut connection, &filters)
+            .await
+            .map_err(store_error)
+    })
+    .await?;
+    let mut csv = CSV_HEADER.to_string();
+    for element in elements {
+        let group = element
+            .filter_position
+            .map_or("Not grouped", |position| &grouping.groups[position].name);
+        push_element(&mut csv, group, element);
+    }
+    Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv).into_response())
 }

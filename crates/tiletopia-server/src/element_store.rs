@@ -1417,19 +1417,107 @@ pub(crate) async fn has_element_column(
     Ok(columns > 0)
 }
 
+fn push_filter_position(query: &mut QueryBuilder<Sqlite>, filters: &[ElementFilter]) {
+    query.push("CASE");
+    for (position, filter) in filters.iter().enumerate() {
+        query.push(" WHEN ");
+        filter.push_sql(query);
+        query.push(format!(" THEN {position}"));
+    }
+    query.push(" END AS filter_position");
+}
+
+#[derive(Debug, Default)]
+pub struct MaterialPart {
+    pub name: Option<String>,
+    pub thickness: Option<f64>,
+    pub fraction: Option<f64>,
+}
+
+pub struct MeasuredElement {
+    pub global_id: String,
+    pub name: Option<String>,
+    pub class: String,
+    pub storey: Option<String>,
+    pub cubic_metres: Option<f64>,
+    pub filter_position: Option<usize>,
+    pub materials: BTreeMap<u32, MaterialPart>,
+}
+
+fn add_material_property(
+    element: &mut MeasuredElement,
+    row: &SqliteRow,
+) -> Result<(), sqlx::Error> {
+    let Some(key) = row.try_get::<Option<String>, _>("property_key")? else {
+        return Ok(());
+    };
+    let Some((index, field)) = key
+        .strip_prefix("Material[")
+        .and_then(|rest| rest.split_once("]."))
+        .and_then(|(index, field)| Some((index.parse::<u32>().ok()?, field)))
+    else {
+        return Ok(());
+    };
+    let part = element.materials.entry(index).or_default();
+    match field {
+        "Name" => part.name = row.try_get("value_text")?,
+        "Thickness" => part.thickness = row.try_get("value_number")?,
+        "Fraction" => part.fraction = row.try_get("value_number")?,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn measured_elements(
+    connection: &mut SqliteConnection,
+    filters: &[ElementFilter],
+) -> Result<Vec<MeasuredElement>, sqlx::Error> {
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT e.element_row, e.global_id, e.name, e.class, e.storey, e.cubic_metres, ",
+    );
+    push_filter_position(&mut query, filters);
+    // the backslash is the character after [, so this range is every key that starts with Material[
+    query.push(
+        ", p.key AS property_key, p.value_text, p.value_number FROM elements e \
+         LEFT JOIN properties p ON p.element_row = e.element_row \
+         AND p.key >= 'Material[' AND p.key < 'Material\\' \
+         WHERE e.radius IS NOT NULL ORDER BY e.element_row",
+    );
+    let mut elements: Vec<MeasuredElement> = Vec::new();
+    let mut last_row = None;
+    let mut rows = query.build().fetch(connection);
+    while let Some(row) = rows.try_next().await? {
+        let element_row: i64 = row.try_get("element_row")?;
+        if last_row != Some(element_row) {
+            last_row = Some(element_row);
+            elements.push(MeasuredElement {
+                global_id: row.try_get("global_id")?,
+                name: row.try_get("name")?,
+                class: row.try_get("class")?,
+                storey: row.try_get("storey")?,
+                cubic_metres: row.try_get("cubic_metres")?,
+                filter_position: row
+                    .try_get::<Option<i64>, _>("filter_position")?
+                    .map(|position| position as usize),
+                materials: BTreeMap::new(),
+            });
+        }
+        if let Some(element) = elements.last_mut() {
+            add_material_property(element, &row)?;
+        }
+    }
+    Ok(elements)
+}
+
 pub async fn quantities_per_filter(
     connection: &mut SqliteConnection,
     filters: &[ElementFilter],
 ) -> Result<QuantitiesPerFilter, sqlx::Error> {
-    let mut query = QueryBuilder::<Sqlite>::new("SELECT CASE");
-    for (position, filter) in filters.iter().enumerate() {
-        query.push(" WHEN ");
-        filter.push_sql(&mut query);
-        query.push(format!(" THEN {position}"));
-    }
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    push_filter_position(&mut query, filters);
     // only an element with a mesh has a radius, so storeys and rooms are left out
     query.push(
-        " END AS filter_position, COUNT(*) AS elements, \
+        ", COUNT(*) AS elements, \
          COUNT(*) - COUNT(e.cubic_metres) AS elements_without_volume, \
          TOTAL(e.cubic_metres) AS cubic_metres \
          FROM elements e WHERE e.radius IS NOT NULL GROUP BY 1",

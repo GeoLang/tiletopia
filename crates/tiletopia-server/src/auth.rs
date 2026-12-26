@@ -340,7 +340,14 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         | ["v1", "assets", _, "elements", _]
         | ["v1", "assets", _, "tree", "children" | "parents"]
         | ["v1", "assets", _, "groupings"]
-        | ["v1", "assets", _, "groupings", _, "quantities"]
+        | [
+            "v1",
+            "assets",
+            _,
+            "groupings",
+            _,
+            "quantities" | "quantities.csv",
+        ]
         | ["v1", "assets", _, "elements", "properties", _]
         | ["assets", _, "elements", "properties"]
         | ["assets", _, "elements", "properties", _]

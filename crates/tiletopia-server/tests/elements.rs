@@ -1194,18 +1194,7 @@ async fn meshes_get_the_class_and_storey_their_element_is_stored_under() {
     assert_eq!(wall["properties"]["Spatial.Storey"]["value"], "Level 1");
 }
 
-#[tokio::test]
-async fn access_needs_a_token_and_the_listing_read_rule() {
-    let state = test_state().await;
-    let ion_id = small_building(&state).await;
-    let (no_owner_id, no_owner_ion_id) = create_asset(&state, None).await;
-    build_store(
-        state.data_dir.join(no_owner_id.to_string()),
-        SMALL_BUILDING_IFC,
-        Vec::new(),
-    )
-    .await;
-    let missing = 999_999;
+async fn assets_read_key(state: &Arc<AppState>, ion_id: i64) -> String {
     let key = generate_key();
     state
         .db
@@ -1221,13 +1210,29 @@ async fn access_needs_a_token_and_the_listing_read_rule() {
             },
             tier: RateLimitTier::Enterprise,
             is_default: false,
-            created_by: common::stored_admin(&state).await,
+            created_by: common::stored_admin(state).await,
             created_at: jiff::Timestamp::now(),
             modified_at: jiff::Timestamp::now(),
             last_used_at: None,
         })
         .await
         .unwrap();
+    key
+}
+
+#[tokio::test]
+async fn access_needs_a_token_and_the_listing_read_rule() {
+    let state = test_state().await;
+    let ion_id = small_building(&state).await;
+    let (no_owner_id, no_owner_ion_id) = create_asset(&state, None).await;
+    build_store(
+        state.data_dir.join(no_owner_id.to_string()),
+        SMALL_BUILDING_IFC,
+        Vec::new(),
+    )
+    .await;
+    let missing = 999_999;
+    let key = assets_read_key(&state, ion_id).await;
 
     let routes = [
         "elements".to_string(),
@@ -2167,4 +2172,90 @@ async fn a_model_tiled_before_volumes_were_stored_asks_to_be_tiled_again() {
     let (status, body) = get_as(&state, &format!("{uri}/quantities"), Some(&owner)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["code"], "ELEMENT_STORE_OUTDATED");
+}
+
+const LAYERS_FOR_WALLS: &str = "\
+#70=IFCMATERIAL('Brick, \"red\"',$,$);
+#71=IFCMATERIAL('Insulation',$,$);
+#72=IFCMATERIALLAYER(#70,150.,$,$,$,$,$);
+#73=IFCMATERIALLAYER(#71,50.,$,$,$,$,$);
+#74=IFCMATERIALLAYERSET((#72,#73),'Cavity',$);
+#75=IFCRELASSOCIATESMATERIAL('0rel000000000000000011',$,$,$,(#31),#74);
+#76=IFCMATERIALLIST((#70,#71));
+#77=IFCRELASSOCIATESMATERIAL('0rel000000000000000012',$,$,$,(#34),#76);
+ENDSEC;
+END-ISO";
+
+async fn text_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    header: Option<(&str, &str)>,
+) -> (StatusCode, String) {
+    let mut request = Request::builder().uri(uri);
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    let response = router(Arc::clone(state))
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn the_csv_splits_layers_and_flags_materials_without_shares() {
+    let state = test_state().await;
+    let (id, ion_id) = create_asset(&state, Some(OWNER)).await;
+    build_store_with_shapes(
+        state.data_dir.join(id.to_string()),
+        SMALL_BUILDING_IFC.replace("ENDSEC;\nEND-ISO", LAYERS_FOR_WALLS),
+        [OUTER_WALL, INNER_WALL, INJECTION_WALL, DOOR]
+            .map(mesh_of)
+            .into(),
+        ElementShapes {
+            cubic_metres_by_express_id: [(30, 6.0), (31, 4.0), (34, 2.0)].into(),
+            ..ElementShapes::default()
+        },
+    )
+    .await;
+    let uri = format!("/v1/assets/{ion_id}/groupings/{GROUPING_ID}");
+    let owner = token(OWNER, "editor");
+    send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+
+    let csv_uri = format!("{uri}/quantities.csv");
+    let bearer = format!("Bearer {owner}");
+    let (status, csv) = text_as(&state, &csv_uri, Some(("authorization", &bearer))).await;
+
+    assert_eq!(status, StatusCode::OK, "{csv}");
+    let expected = [
+        "element_id,name,class,storey,group,material,material_share,volume_m3".to_string(),
+        format!("{OUTER_WALL},Exterior Wall,IfcWall,Level 1,Rated,Concrete,1,6"),
+        format!(
+            "{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"\",0.75,3"
+        ),
+        format!("{INNER_WALL},Interior Wall,IfcWall,Level 2,All walls,Insulation,0.25,1"),
+        format!("{DOOR},Fire Door,IfcDoor,Level 1,Not grouped,,1,"),
+        format!(
+            "{INJECTION_WALL},{INJECTION_NAME},IfcWall,Level 2,All walls,\"Brick, \"\"red\"\"; Insulation\",,2"
+        ),
+    ];
+    let mut lines: Vec<&str> = csv.trim_end().split("\r\n").collect();
+    let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    lines[1..].sort_unstable();
+    expected[1..].sort_unstable();
+    assert_eq!(lines, expected);
+
+    let api_key = assets_read_key(&state, ion_id).await;
+    let in_header = text_as(&state, &csv_uri, Some(("x-api-key", &api_key))).await;
+    assert_eq!(in_header, (StatusCode::OK, csv.clone()));
+    let in_url = text_as(&state, &format!("{csv_uri}?access_token={api_key}"), None).await;
+    assert_eq!(in_url, (StatusCode::OK, csv.clone()));
+
+    let key = tile_key_of(&state, ion_id).await;
+    let (status, _) = text_as(&state, &format!("{csv_uri}?tile_key={key}"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the share link's key");
 }
