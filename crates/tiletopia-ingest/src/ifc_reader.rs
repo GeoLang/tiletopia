@@ -536,7 +536,7 @@ fn with_edges_split_at_vertices(part: &Mesh) -> Mesh {
             })
         })
         .collect();
-    let mut triangles: Vec<[u32; 3]> = part
+    let triangles: Vec<[u32; 3]> = part
         .indices
         .as_chunks::<3>()
         .0
@@ -599,26 +599,33 @@ fn with_edges_split_at_vertices(part: &Mesh) -> Mesh {
             .collect(),
         ..Mesh::default()
     };
-    while let Some([first, second, third]) = triangles.pop() {
-        let edges = [
-            (first, second, third),
-            (second, third, first),
-            (third, first, second),
-        ];
-        let divided = edges.into_iter().find_map(|(from, to, opposite)| {
-            if !triangles_at_edge.contains_key(&edge_key(from, to)) {
+    let mut undivided: Vec<([u32; 3], [bool; 3])> = triangles
+        .into_iter()
+        .map(|triangle| (triangle, [true; 3]))
+        .collect();
+    while let Some((triangle, may_divide)) = undivided.pop() {
+        let divided = (0..3).find_map(|edge| {
+            let [from, to, opposite] = [0, 1, 2].map(|step| triangle[(edge + step) % 3]);
+            if !may_divide[edge] || !triangles_at_edge.contains_key(&edge_key(from, to)) {
                 return None;
             }
             let between = corners_along(from, to);
-            (!between.is_empty()).then_some((from, between, to, opposite))
+            (!between.is_empty()).then_some((edge, from, between, to, opposite))
         });
-        let Some((from, between, to, opposite)) = divided else {
-            split.indices.extend([first, second, third]);
+        let Some((edge, from, between, to, opposite)) = divided else {
+            split.indices.extend(triangle);
             continue;
         };
+        let last = between.len();
         let mut start = from;
-        for end in between.into_iter().chain([to]) {
-            triangles.push([start, end, opposite]);
+        for (piece, end) in between.into_iter().chain([to]).enumerate() {
+            // corners closer than ON_EDGE_WITHIN_METRES lie on each other's edges, and dividing an edge twice never ends
+            let piece_may_divide = [
+                false,
+                piece == last && may_divide[(edge + 1) % 3],
+                piece == 0 && may_divide[(edge + 2) % 3],
+            ];
+            undivided.push(([start, end, opposite], piece_may_divide));
             start = end;
         }
     }
@@ -1913,6 +1920,17 @@ END-ISO-10303-21;
         );
         let cubic_metres = cubic_metres_of(source.as_bytes(), 604).expect("a volume");
         assert!((cubic_metres - 6.0).abs() < 1e-6, "{cubic_metres}");
+    }
+
+    #[test]
+    fn a_triangle_smaller_than_the_edge_tolerance_is_divided_once_per_edge() {
+        let tiny = Mesh {
+            positions: vec![0.0, 0.0, 0.0, 2e-5, 0.0, 0.0, 1e-5, 1.8e-5, 0.0],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        };
+        let triangles = with_edges_split_at_vertices(&tiny).indices.len() / 3;
+        assert!((1..=4).contains(&triangles), "{triangles} triangles");
     }
 
     #[test]
