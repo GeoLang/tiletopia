@@ -878,6 +878,7 @@ END-ISO-10303-21;
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("model.dxf");
@@ -996,6 +997,7 @@ END-ISO-10303-21;
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
         }
     }
 

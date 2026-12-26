@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 2026-12-25: files can be attached to the issues of a model. BCF import and export carry them, where an import dropped them.
 
+### Fixed
+
+- 2026-12-26: IFC faces that point into their element were missing in the viewer, such as the front of cabinets exported by Revit as `IfcFaceBasedSurfaceModel`. The faces of a closed shape are turned outwards, and an open shape is written with `doubleSided`. Tile an IFC again to get this. A version tiled before it and one tiled after it can compare as changed geometry.
+
 ## [0.9.0] - 2026-12-25
 
 ### Added

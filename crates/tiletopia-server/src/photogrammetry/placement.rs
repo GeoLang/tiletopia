@@ -249,6 +249,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
         }
     }
 

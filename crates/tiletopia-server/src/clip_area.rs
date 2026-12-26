@@ -504,6 +504,7 @@ impl MeshClipper<'_> {
                 storey: mesh.storey.clone(),
                 element_color: mesh.element_color,
                 drawing: mesh.drawing.clone(),
+                double_sided: mesh.double_sided,
             },
         };
         let plans: Vec<[f64; 2]> = mesh
@@ -588,6 +589,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
         }
     }
 

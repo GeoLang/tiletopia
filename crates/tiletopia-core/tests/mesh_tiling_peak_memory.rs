@@ -71,6 +71,7 @@ fn grid_mesh(quads_per_side: u32) -> MeshData {
         storey: None,
         element_color: None,
         drawing: None,
+        double_sided: false,
         base_color_factor: None,
         texture: None,
     }

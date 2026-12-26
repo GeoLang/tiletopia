@@ -166,6 +166,7 @@ pub struct MeshData {
     pub storey: Option<String>,
     pub element_color: Option<[u8; 4]>,
     pub drawing: Option<Box<DrawingProperties>>,
+    pub double_sided: bool,
 }
 
 /// The single material a `MeshData` is painted with.
@@ -203,6 +204,7 @@ impl From<MeshData> for tiletopia_core::mesh_tiler::MeshData {
             storey: mesh.storey,
             element_color: mesh.element_color,
             drawing: mesh.drawing,
+            double_sided: mesh.double_sided,
             base_color_factor,
             texture: texture.map(|texture| tiletopia_core::glb_writer::TextureData {
                 image_data: texture.image_data,

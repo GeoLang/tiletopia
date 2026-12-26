@@ -125,8 +125,7 @@ impl GlbParts {
             // gltf draws alpha only under BLEND or MASK, its default OPAQUE ignores it
             material["alphaMode"] = json!("BLEND");
         }
-        if mesh.drawing.is_some() {
-            // a drawing's faces are open surfaces seen from both sides
+        if mesh.double_sided {
             material["doubleSided"] = json!(true);
         }
         let has_texcoords = mesh.texcoords.len() == mesh.positions.len();

@@ -532,6 +532,7 @@ fn terrain_mesh(
         storey: None,
         element_color: None,
         drawing: None,
+        double_sided: false,
     };
     for ([plan_longitude, latitude], height) in grid.points.iter().zip(heights) {
         mesh.positions.push(frame.local(geodetic_to_ecef(

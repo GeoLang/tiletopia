@@ -14,8 +14,8 @@ use ifc_lite_geometry::representation::{
     Flow, NestedMaps, RepresentationWalk, Select, WalkCtx, WalkRefusal, WalkVisitor,
 };
 use ifc_lite_geometry::{
-    BoolFailureReason, GeometryRouter, Mesh, SubMeshCollection, format_unsupported_breakdown,
-    resolve_void_index,
+    BoolFailureReason, GeometryRouter, Mesh, SubMeshCollection, calculate_normals,
+    format_unsupported_breakdown, orient_mesh_outward_verdict, resolve_void_index,
 };
 use ifc_lite_processing::prepass::{PrepassSpans, ResolveOptions, resolve_prepass};
 use ifc_lite_processing::style::{
@@ -233,8 +233,28 @@ fn append_part(mesh: &mut MeshData, part: &Mesh) {
         .extend(part.indices.iter().map(|index| index + start));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FaceSides {
+    Outward,
+    Both,
+}
+
+fn orient_outward(part: &mut Mesh) -> FaceSides {
+    // the faces of IfcFaceBasedSurfaceModel and IfcShellBasedSurfaceModel can point either way
+    let verdict = orient_mesh_outward_verdict(part);
+    if verdict.flipped {
+        calculate_normals(part);
+    }
+    if verdict.all_closed && verdict.all_orientable {
+        FaceSides::Outward
+    } else {
+        FaceSides::Both
+    }
+}
+
 fn meshes_of_styled_parts(
     parts: &SubMeshCollection,
+    face_sides: &[FaceSides],
     mut direct_color: impl FnMut(u32) -> Option<[f32; 4]>,
     material_colors: Option<&[[f32; 4]]>,
     element_color: [f32; 4],
@@ -243,7 +263,9 @@ fn meshes_of_styled_parts(
 ) -> Vec<MeshData> {
     let mut cursor = 0usize;
     let mut meshes: Vec<MeshData> = Vec::new();
-    for part in parts.sub_meshes.iter().filter(|part| !part.mesh.is_empty()) {
+    let sided_parts = parts.sub_meshes.iter().zip(face_sides);
+    for (part, sides) in sided_parts.filter(|(part, _)| !part.mesh.is_empty()) {
+        let double_sided = *sides == FaceSides::Both;
         let color = stored_element_color(resolve_submesh_color(
             direct_color(part.geometry_id),
             material_colors,
@@ -255,6 +277,7 @@ fn meshes_of_styled_parts(
             .find(|mesh| mesh.element_color == Some(color))
         {
             append_part(mesh, &part.mesh);
+            mesh.double_sided |= double_sided;
             continue;
         }
         let mut mesh = MeshData {
@@ -269,6 +292,7 @@ fn meshes_of_styled_parts(
             storey: None,
             element_color: Some(color),
             drawing: None,
+            double_sided,
         };
         append_part(&mut mesh, &part.mesh);
         meshes.push(mesh);
@@ -494,9 +518,14 @@ fn mesh_geometry(
     let outcome = router
         .process_element_with_submeshes(&entity, decoder)
         .map(|mut parts| {
+            let face_sides: Vec<FaceSides> = parts
+                .sub_meshes
+                .iter_mut()
+                .map(|part| orient_outward(&mut part.mesh))
+                .collect();
             // process_element_with_submeshes_and_voids cuts the bounding box of an opening with a step in it
             let opening_cuts = cut_openings(&mut parts, openings, router, decoder);
-            (parts, opening_cuts)
+            (parts, face_sides, opening_cuts)
         });
     let unsupported_items = router.take_unsupported_items();
     let failed_clips: Vec<String> = router
@@ -506,7 +535,7 @@ fn mesh_geometry(
         .filter(|failure| !left_the_right_shape(&failure.reason))
         .map(|failure| failure.reason.to_string())
         .collect();
-    let (parts, opening_cuts) = match outcome {
+    let (parts, face_sides, opening_cuts) = match outcome {
         Ok(cut) => cut,
         Err(error) => {
             return MeshOutcome {
@@ -558,6 +587,7 @@ fn mesh_geometry(
     let ids_are_materials = parts.ids_are_materials;
     let mut meshes = meshes_of_styled_parts(
         &parts,
+        &face_sides,
         |geometry_id| {
             if ids_are_materials {
                 material_styles
@@ -1584,6 +1614,72 @@ END-ISO-10303-21;
         assert!(meshes.iter().all(|mesh| !mesh.indices.is_empty()));
     }
 
+    fn mesh_of_surface_model(face_corners: &[[u32; 4]]) -> MeshData {
+        let faces: String = face_corners
+            .iter()
+            .enumerate()
+            .map(|(index, [a, b, c, d])| {
+                let id = 520 + 10 * index;
+                format!(
+                    "#{id}=IFCPOLYLOOP((#50{a},#50{b},#50{c},#50{d}));\n\
+                     #{}=IFCFACEOUTERBOUND(#{id},.T.);\n#{}=IFCFACE((#{}));\n",
+                    id + 1,
+                    id + 2,
+                    id + 1,
+                )
+            })
+            .collect();
+        let face_ids: Vec<String> = (0..face_corners.len())
+            .map(|index| format!("#{}", 522 + 10 * index))
+            .collect();
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}#20=IFCLOCALPLACEMENT($,#11);\n\
+             #500=IFCCARTESIANPOINT((5.,5.,5.));\n#501=IFCCARTESIANPOINT((7.,5.,5.));\n\
+             #502=IFCCARTESIANPOINT((7.,6.,5.));\n#503=IFCCARTESIANPOINT((5.,6.,5.));\n\
+             #504=IFCCARTESIANPOINT((5.,5.,8.));\n#505=IFCCARTESIANPOINT((7.,5.,8.));\n\
+             #506=IFCCARTESIANPOINT((7.,6.,8.));\n#507=IFCCARTESIANPOINT((5.,6.,8.));\n\
+             {faces}\
+             #600=IFCCONNECTEDFACESET(({}));\n#601=IFCFACEBASEDSURFACEMODEL((#600));\n\
+             #602=IFCSHAPEREPRESENTATION(#13,'Body','SurfaceModel',(#601));\n\
+             #603=IFCPRODUCTDEFINITIONSHAPE($,$,(#602));\n\
+             #604=IFCFURNISHINGELEMENT('0Cabinet00000000000000',$,'Cabinet',$,$,#20,#603,$);\n",
+            face_ids.join(","),
+        ));
+        let meshes = read_elements(&source, u64::MAX).unwrap().meshes;
+        let [mesh] = <[MeshData; 1]>::try_from(meshes).expect("the cabinet is one mesh");
+        mesh
+    }
+
+    #[test]
+    fn a_closed_surface_model_with_faces_pointing_inwards_is_turned_outwards() {
+        let mesh = mesh_of_surface_model(&[
+            [0, 3, 2, 1],
+            // the top and the side at x 7 point into the box
+            [4, 7, 6, 5],
+            [1, 5, 6, 2],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ]);
+
+        assert!((volume(&mesh) - 6.0).abs() < 1e-6, "{}", volume(&mesh));
+        assert!(!mesh.double_sided);
+        for (position, normal) in mesh.positions.iter().zip(&mesh.normals) {
+            let from_centre = [position[0] - 6.0, position[1] - 5.5, position[2] - 6.5];
+            let outwards: f64 = (0..3)
+                .map(|axis| from_centre[axis] * f64::from(normal[axis]))
+                .sum();
+            assert!(outwards > 0.0, "{normal:?} at {position:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_surface_model_is_seen_from_both_sides() {
+        let mesh = mesh_of_surface_model(&[[0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6]]);
+
+        assert!(mesh.double_sided);
+    }
+
     #[test]
     fn an_opening_cuts_its_wall_and_is_no_mesh_of_its_own() {
         let uncut = read_elements(
@@ -1607,6 +1703,7 @@ END-ISO-10303-21;
         assert_ne!(cut[0].indices.len(), uncut[0].indices.len());
         assert!((volume(&uncut[0]) - 3.0).abs() < 0.01);
         assert!((volume(&uncut[0]) - volume(&cut[0]) - 0.54).abs() < 0.04);
+        assert!(!cut[0].double_sided);
     }
 
     fn surface_area(mesh: &MeshData) -> f64 {
@@ -1783,8 +1880,16 @@ END-ISO-10303-21;
         let cuts = cut_openings(&mut parts, &[200], &router, &mut decoder);
 
         assert_eq!(cuts.failures, Vec::<String>::new());
-        let cut =
-            meshes_of_styled_parts(&parts, |_| None, None, [1.0; 4], String::new(), None).remove(0);
+        let cut = meshes_of_styled_parts(
+            &parts,
+            &[FaceSides::Outward],
+            |_| None,
+            None,
+            [1.0; 4],
+            String::new(),
+            None,
+        )
+        .remove(0);
         assert!((volume(&cut) - (3.0 - 0.3)).abs() < 0.005);
         let on_the_hole = |position: &[f64; 3]| {
             let [x, _, z] = *position;

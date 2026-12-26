@@ -1073,6 +1073,8 @@ impl<'a> Placement<'a> {
                 entity_type: surface.kind.to_string(),
                 block: within.map(|insert| insert.block_name.to_string()),
             })),
+            // a drawing's faces and extruded lines are open surfaces seen from both sides
+            double_sided: true,
         };
         self.placed_bytes += bytes_held_by_mesh(&mesh);
         if self.stored_bytes + self.placed_bytes > self.max_bytes_held {

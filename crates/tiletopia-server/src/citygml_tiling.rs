@@ -505,6 +505,7 @@ mod tests {
                 storey: None,
                 element_color: None,
                 drawing: None,
+                double_sided: false,
             }],
             vertices_of_meshes: vec![vertices],
             city_objects: vec![

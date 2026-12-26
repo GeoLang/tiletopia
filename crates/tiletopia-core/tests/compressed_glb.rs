@@ -844,6 +844,7 @@ fn split_tiles_of_either_compression_cover_the_mesh_with_only_their_own_vertices
         storey: None,
         element_color: None,
         drawing: None,
+        double_sided: false,
         base_color_factor: None,
         texture: None,
     };
@@ -940,6 +941,7 @@ fn element_grid(origin: [f64; 3], first_x: u32, last_x: u32, asset_id: &str) -> 
         storey: None,
         element_color: None,
         drawing: None,
+        double_sided: false,
         base_color_factor: None,
         texture: None,
     }

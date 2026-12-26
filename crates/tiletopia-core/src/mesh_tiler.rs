@@ -39,6 +39,7 @@ pub struct MeshData {
     pub texture: Option<TextureData>,
     pub element_color: Option<[u8; 4]>,
     pub drawing: Option<Box<DrawingProperties>>,
+    pub double_sided: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,8 +642,7 @@ fn group_by_material(meshes: &[MeshData]) -> Vec<MaterialGroup> {
                     colors: Vec::new(),
                     vertex_colors: mesh.vertex_colors(),
                     shading,
-                    // a drawing's faces and extruded lines are open surfaces seen from both sides
-                    double_sided: mesh.drawing.is_some(),
+                    double_sided: mesh.double_sided,
                     base_color_factor: mesh.base_color_factor,
                     texture: mesh.texture.clone(),
                     elements: Vec::new(),
@@ -992,7 +992,7 @@ impl MaterialGroup {
         if self.base_color_factor != mesh.base_color_factor
             || self.vertex_colors != mesh.vertex_colors()
             || self.shading != shading
-            || self.double_sided != mesh.drawing.is_some()
+            || self.double_sided != mesh.double_sided
         {
             return false;
         }
@@ -2234,6 +2234,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
             base_color_factor: None,
             texture: None,
         }
@@ -2273,6 +2274,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
             base_color_factor: None,
             texture: None,
         }
@@ -2603,6 +2605,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
             base_color_factor: None,
             texture: None,
         };
@@ -2637,6 +2640,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
             base_color_factor: None,
             texture: None,
         };
@@ -2669,6 +2673,7 @@ mod tests {
             storey: None,
             element_color: None,
             drawing: None,
+            double_sided: false,
             base_color_factor: None,
             texture: None,
         }
@@ -2749,6 +2754,7 @@ mod tests {
                 entity_type: "LINE".to_string(),
                 block: None,
             }));
+            mesh.double_sided = true;
         }
 
         let written = write_tileset(&meshes, &MeshTilingConfig::default());
