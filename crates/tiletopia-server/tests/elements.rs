@@ -1,6 +1,5 @@
 mod common;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -14,7 +13,9 @@ use tiletopia_server::api_keys::{
     ApiKey, KeyGrant, RateLimitTier, Scope, generate_key, hash_presented_key,
 };
 use tiletopia_server::db::{JobRecord, JobStatus, ModelPlacement};
-use tiletopia_server::element_store::{build_store_and_label_meshes, finish_build, store_path};
+use tiletopia_server::element_store::{
+    ElementShapes, build_store_and_label_meshes, finish_build, store_path,
+};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -140,7 +141,7 @@ async fn build_store(
             ORIGIN,
             None,
             meshes,
-            HashMap::new(),
+            ElementShapes::default(),
             None,
         )
         .unwrap();

@@ -50,6 +50,7 @@ const SCHEMA: &[&str] = &[
         height REAL,
         radius REAL,
         mesh_hash TEXT,
+        cubic_metres REAL,
         base_height REAL
     )",
     "CREATE TABLE properties (
@@ -217,10 +218,16 @@ fn snap_mesh_of<'a>(parts: impl Iterator<Item = (&'a [[f64; 3]], &'a [u32])>) ->
     SnapMesh::new(&positions, &indices)
 }
 
+#[derive(Default)]
+pub struct ElementShapes {
+    pub hash_by_global_id: HashMap<String, String>,
+    pub cubic_metres_by_express_id: HashMap<u32, f64>,
+}
+
 struct StoreWriter {
     connection: SqliteConnection,
     origin: ModelOrigin,
-    mesh_hashes: HashMap<String, String>,
+    shapes: ElementShapes,
     pending: Vec<ExtractedElement>,
     pending_property_rows: usize,
     pending_text_bytes: usize,
@@ -231,7 +238,7 @@ impl StoreWriter {
     async fn create(
         path: &Path,
         origin: ModelOrigin,
-        mesh_hashes: HashMap<String, String>,
+        shapes: ElementShapes,
     ) -> Result<Self, sqlx::Error> {
         // the build file is thrown away on any failure, so it needs no journal
         let mut connection = SqliteConnectOptions::new()
@@ -248,7 +255,7 @@ impl StoreWriter {
         Ok(Self {
             connection,
             origin,
-            mesh_hashes,
+            shapes,
             pending: Vec::with_capacity(ELEMENTS_PER_FLUSH),
             pending_property_rows: 0,
             pending_text_bytes: 0,
@@ -306,7 +313,8 @@ impl StoreWriter {
     ) -> Result<(), sqlx::Error> {
         let mut query = QueryBuilder::<Sqlite>::new(
             "INSERT INTO elements (element_row, express_id, global_id, class, name, tree_kind, \
-             parent_express_id, storey, longitude, latitude, height, radius, mesh_hash, base_height) ",
+             parent_express_id, storey, longitude, latitude, height, radius, mesh_hash, \
+             cubic_metres, base_height) ",
         );
         query.push_values(rows, |mut row, (element_row, element)| {
             let location: Option<ElementLocation> = element.location;
@@ -322,7 +330,18 @@ impl StoreWriter {
                 .push_bind(location.map(|location| location.latitude))
                 .push_bind(location.map(|location| location.height))
                 .push_bind(location.map(|location| location.radius))
-                .push_bind(self.mesh_hashes.get(&element.global_id).cloned())
+                .push_bind(
+                    self.shapes
+                        .hash_by_global_id
+                        .get(&element.global_id)
+                        .cloned(),
+                )
+                .push_bind(
+                    self.shapes
+                        .cubic_metres_by_express_id
+                        .get(&element.express_id)
+                        .copied(),
+                )
                 .push_bind(element.base_height);
         });
         query.build().execute(&mut self.connection).await?;
@@ -434,7 +453,7 @@ pub fn build_store_and_label_meshes(
     origin: ModelOrigin,
     east_north_up_placement: Option<&MapConversionPlacement>,
     mut meshes: Vec<MeshData>,
-    mesh_hashes: HashMap<String, String>,
+    shapes: ElementShapes,
     scan: Option<&IfcScan>,
 ) -> Result<Vec<MeshData>, String> {
     let locations = element_locations(
@@ -452,7 +471,7 @@ pub fn build_store_and_label_meshes(
     let requested_at = jiff::Timestamp::now();
 
     let mut writer = runtime
-        .block_on(StoreWriter::create(&building, origin, mesh_hashes))
+        .block_on(StoreWriter::create(&building, origin, shapes))
         .map_err(write_failure)?;
     runtime
         .block_on(writer.insert_meshes(&meshes))
@@ -519,7 +538,11 @@ impl ElementStoreBuilder {
         let building = asset_dir.join(BUILDING_FILE_NAME);
         remove_file_if_present(&building)?;
         let writer = tokio::runtime::Handle::current()
-            .block_on(StoreWriter::create(&building, origin, HashMap::new()))
+            .block_on(StoreWriter::create(
+                &building,
+                origin,
+                ElementShapes::default(),
+            ))
             .map_err(write_failure)?;
         Ok(Self {
             writer,
@@ -529,8 +552,12 @@ impl ElementStoreBuilder {
         })
     }
 
-    pub fn note_mesh_hashes(&mut self, hashes: HashMap<String, String>) {
-        self.writer.mesh_hashes.extend(hashes);
+    pub fn note_shapes(&mut self, shapes: ElementShapes) {
+        let noted = &mut self.writer.shapes;
+        noted.hash_by_global_id.extend(shapes.hash_by_global_id);
+        noted
+            .cubic_metres_by_express_id
+            .extend(shapes.cubic_metres_by_express_id);
     }
 
     pub fn add_meshes(&mut self, meshes: &[MeshData]) -> Result<(), String> {
@@ -1844,7 +1871,7 @@ mod tests {
                 x_axis_from_east_radians: 0.0,
                 model_point: [0.0; 3],
             },
-            HashMap::new(),
+            ElementShapes::default(),
         )
         .await
         .unwrap();

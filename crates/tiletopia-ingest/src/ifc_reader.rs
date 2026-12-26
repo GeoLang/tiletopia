@@ -25,6 +25,7 @@ use ifc_lite_processing::style::{
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -92,6 +93,7 @@ pub struct IfcMeshBatch {
 pub struct IfcMeshRead {
     pub dropped: DroppedElements,
     pub scan: IfcScan,
+    pub cubic_metres_by_express_id: HashMap<u32, f64>,
 }
 
 pub fn for_each_mesh_batch(
@@ -308,6 +310,7 @@ struct GeometryJob {
 struct MeshOutcome {
     id: u32,
     meshes: Vec<MeshData>,
+    cubic_metres: Option<f64>,
     dropped: Option<String>,
 }
 
@@ -492,6 +495,169 @@ fn has_surface_to_mesh(element: &DecodedEntity, decoder: &mut EntityDecoder) -> 
     search.found || walked.is_err()
 }
 
+fn enclosed_cubic_metres(part: &Mesh) -> f64 {
+    let corners = part.positions.as_chunks::<3>().0;
+    let reference = corners[0].map(f64::from);
+    let from_reference = |index: u32| -> [f64; 3] {
+        let corner = corners[index as usize];
+        std::array::from_fn(|axis| f64::from(corner[axis]) - reference[axis])
+    };
+    part.indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|triangle| {
+            let [first, second, third] = triangle.map(from_reference);
+            let normal = cross(second, third);
+            (0..3).map(|axis| first[axis] * normal[axis]).sum::<f64>() / 6.0
+        })
+        .sum()
+}
+
+// ifc-lite's orient_mesh_outward_verdict joins vertices on the same grid
+const JOINED_VERTICES_PER_METRE: f64 = 1e5;
+const ON_EDGE_WITHIN_METRES: f64 = 2e-5;
+
+fn with_edges_split_at_vertices(part: &Mesh) -> Mesh {
+    // ifc-lite drops the flat triangle of a face with three corners on one line
+    let mut index_of_corner: FxHashMap<[i64; 3], u32> = FxHashMap::default();
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    let joined: Vec<u32> = part
+        .positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|position| {
+            let position = position.map(f64::from);
+            let key = position.map(|value| (value * JOINED_VERTICES_PER_METRE).round() as i64);
+            *index_of_corner.entry(key).or_insert_with(|| {
+                corners.push(position);
+                corners.len() as u32 - 1
+            })
+        })
+        .collect();
+    let mut triangles: Vec<[u32; 3]> = part
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|triangle| triangle.map(|index| joined[index as usize]))
+        .filter(|[first, second, third]| first != second && second != third && third != first)
+        .collect();
+
+    let edge_key = |from: u32, to: u32| (from.min(to), from.max(to));
+    let mut triangles_at_edge: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    for [first, second, third] in &triangles {
+        for (from, to) in [(*first, *second), (*second, *third), (*third, *first)] {
+            *triangles_at_edge.entry(edge_key(from, to)).or_default() += 1;
+        }
+    }
+    triangles_at_edge.retain(|_, count| *count % 2 == 1);
+    let mut open_corners: Vec<u32> = triangles_at_edge
+        .keys()
+        .flat_map(|(from, to)| [*from, *to])
+        .collect();
+    open_corners.sort_unstable();
+    open_corners.dedup();
+    open_corners.sort_by(|a, b| corners[*a as usize][0].total_cmp(&corners[*b as usize][0]));
+
+    let corners_along = |from: u32, to: u32| -> Vec<u32> {
+        let [start, end] = [from, to].map(|index| corners[index as usize]);
+        let along: [f64; 3] = std::array::from_fn(|axis| end[axis] - start[axis]);
+        let length = along.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let lowest_x = start[0].min(end[0]) - ON_EDGE_WITHIN_METRES;
+        let highest_x = start[0].max(end[0]) + ON_EDGE_WITHIN_METRES;
+        let first = open_corners.partition_point(|index| corners[*index as usize][0] < lowest_x);
+        let mut found: Vec<(f64, u32)> = open_corners[first..]
+            .iter()
+            .take_while(|index| corners[**index as usize][0] <= highest_x)
+            .filter(|index| **index != from && **index != to)
+            .filter_map(|index| {
+                let corner = corners[*index as usize];
+                let offset: [f64; 3] = std::array::from_fn(|axis| corner[axis] - start[axis]);
+                let distance = (0..3).map(|axis| offset[axis] * along[axis]).sum::<f64>() / length;
+                let beside = cross(offset, along)
+                    .iter()
+                    .map(|value| value * value)
+                    .sum::<f64>()
+                    .sqrt()
+                    / length;
+                (distance > 0.0 && distance < length && beside < ON_EDGE_WITHIN_METRES)
+                    .then_some((distance, *index))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, index)| index).collect()
+    };
+
+    let mut split = Mesh {
+        origin: part.origin,
+        positions: corners
+            .iter()
+            .flatten()
+            .map(|value| *value as f32)
+            .collect(),
+        ..Mesh::default()
+    };
+    while let Some([first, second, third]) = triangles.pop() {
+        let edges = [
+            (first, second, third),
+            (second, third, first),
+            (third, first, second),
+        ];
+        let divided = edges.into_iter().find_map(|(from, to, opposite)| {
+            if !triangles_at_edge.contains_key(&edge_key(from, to)) {
+                return None;
+            }
+            let between = corners_along(from, to);
+            (!between.is_empty()).then_some((from, between, to, opposite))
+        });
+        let Some((from, between, to, opposite)) = divided else {
+            split.indices.extend([first, second, third]);
+            continue;
+        };
+        let mut start = from;
+        for end in between.into_iter().chain([to]) {
+            triangles.push([start, end, opposite]);
+            start = end;
+        }
+    }
+    split
+}
+
+fn has_no_open_edge(joined: &Mesh) -> bool {
+    // orient_mesh_outward_verdict finds an edge that two touching solids share open
+    let mut surplus: FxHashMap<(u32, u32), i32> = FxHashMap::default();
+    for [first, second, third] in joined.indices.as_chunks::<3>().0 {
+        for (from, to) in [(*first, *second), (*second, *third), (*third, *first)] {
+            *surplus.entry((from.min(to), from.max(to))).or_default() +=
+                if from < to { 1 } else { -1 };
+        }
+    }
+    surplus.values().all(|surplus| *surplus == 0)
+}
+
+fn cubic_metres_of_closed_parts(
+    parts: &SubMeshCollection,
+    face_sides: &[FaceSides],
+) -> Option<f64> {
+    let mut cubic_metres = 0.0;
+    let sided_parts = parts.sub_meshes.iter().zip(face_sides);
+    for (part, sides) in sided_parts.filter(|(part, _)| !part.mesh.is_empty()) {
+        cubic_metres += match sides {
+            FaceSides::Outward => enclosed_cubic_metres(&part.mesh),
+            FaceSides::Both => {
+                let mut split = with_edges_split_at_vertices(&part.mesh);
+                if orient_outward(&mut split) == FaceSides::Both && !has_no_open_edge(&split) {
+                    return None;
+                }
+                enclosed_cubic_metres(&split)
+            }
+        };
+    }
+    (cubic_metres > 0.0).then_some(cubic_metres)
+}
+
 fn mesh_geometry(
     decoder: &mut EntityDecoder<'_>,
     router: &GeometryRouter,
@@ -507,6 +673,7 @@ fn mesh_geometry(
             return MeshOutcome {
                 id: job.id,
                 meshes: Vec::new(),
+                cubic_metres: None,
                 dropped: Some(format!("{} #{}: {error}", job.ifc_type.name(), job.id)),
             };
         }
@@ -541,6 +708,7 @@ fn mesh_geometry(
             return MeshOutcome {
                 id: job.id,
                 meshes: Vec::new(),
+                cubic_metres: None,
                 dropped: Some(format!("{} #{}: {error}", job.ifc_type.name(), job.id)),
             };
         }
@@ -567,6 +735,10 @@ fn mesh_geometry(
         Some(format!("{} #{}: no triangles", job.ifc_type.name(), job.id))
     } else {
         None
+    };
+    let cubic_metres = match dropped {
+        Some(_) => None,
+        None => cubic_metres_of_closed_parts(&parts, &face_sides),
     };
     let element_color = resolve_element_color(&entity, geometry_colors, decoder)
         .or_else(|| {
@@ -611,6 +783,7 @@ fn mesh_geometry(
     MeshOutcome {
         id: job.id,
         meshes,
+        cubic_metres,
         dropped,
     }
 }
@@ -761,6 +934,7 @@ fn stream_ifc_meshes(
     let mut accumulator_bytes = 0u64;
     let mut handed_off = false;
     let mut dropped = DroppedElements::default();
+    let mut cubic_metres_by_express_id = HashMap::new();
     let mut mesh_count = 0usize;
     let mut vertex_count = 0usize;
 
@@ -781,6 +955,10 @@ fn stream_ifc_meshes(
         for mut outcome in outcomes {
             if let Some(reason) = outcome.dropped.take() {
                 dropped.record(reason);
+            }
+            if let Some(cubic_metres) = outcome.cubic_metres {
+                let resized_by: f64 = axis_factors.unwrap_or([1.0; 3]).iter().product();
+                cubic_metres_by_express_id.insert(outcome.id, cubic_metres * resized_by);
             }
             if let Some(axis_factors) = axis_factors {
                 for mesh in &mut outcome.meshes {
@@ -813,7 +991,11 @@ fn stream_ifc_meshes(
                         },
                     )?;
                     if after_batch.is_break() {
-                        return Ok(IfcMeshRead { dropped, scan });
+                        return Ok(IfcMeshRead {
+                            dropped,
+                            scan,
+                            cubic_metres_by_express_id,
+                        });
                     }
                     accumulator_bytes = 0;
                     handed_off = true;
@@ -855,7 +1037,11 @@ fn stream_ifc_meshes(
             },
         )?;
         if after_batch.is_break() {
-            return Ok(IfcMeshRead { dropped, scan });
+            return Ok(IfcMeshRead {
+                dropped,
+                scan,
+                cubic_metres_by_express_id,
+            });
         }
     }
 
@@ -864,7 +1050,11 @@ fn stream_ifc_meshes(
         dropped.count,
     );
 
-    Ok(IfcMeshRead { dropped, scan })
+    Ok(IfcMeshRead {
+        dropped,
+        scan,
+        cubic_metres_by_express_id,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1614,7 +1804,17 @@ END-ISO-10303-21;
         assert!(meshes.iter().all(|mesh| !mesh.indices.is_empty()));
     }
 
-    fn mesh_of_surface_model(face_corners: &[[u32; 4]]) -> MeshData {
+    fn cubic_metres_of(source: &[u8], express_id: u32) -> Option<f64> {
+        for_each_mesh_batch(source, u64::MAX, &TilingProgress::unreported(), |_, _| {
+            Ok(())
+        })
+        .unwrap()
+        .cubic_metres_by_express_id
+        .get(&express_id)
+        .copied()
+    }
+
+    fn ifc_of_surface_model(face_corners: &[[u32; 4]]) -> Vec<u8> {
         let faces: String = face_corners
             .iter()
             .enumerate()
@@ -1632,7 +1832,7 @@ END-ISO-10303-21;
         let face_ids: Vec<String> = (0..face_corners.len())
             .map(|index| format!("#{}", 522 + 10 * index))
             .collect();
-        let source = ifc_file(&format!(
+        ifc_file(&format!(
             "{PROJECT_IN_METRES}#20=IFCLOCALPLACEMENT($,#11);\n\
              #500=IFCCARTESIANPOINT((5.,5.,5.));\n#501=IFCCARTESIANPOINT((7.,5.,5.));\n\
              #502=IFCCARTESIANPOINT((7.,6.,5.));\n#503=IFCCARTESIANPOINT((5.,6.,5.));\n\
@@ -1644,15 +1844,18 @@ END-ISO-10303-21;
              #603=IFCPRODUCTDEFINITIONSHAPE($,$,(#602));\n\
              #604=IFCFURNISHINGELEMENT('0Cabinet00000000000000',$,'Cabinet',$,$,#20,#603,$);\n",
             face_ids.join(","),
-        ));
-        let meshes = read_elements(&source, u64::MAX).unwrap().meshes;
+        ))
+    }
+
+    fn only_mesh_of(source: &[u8]) -> MeshData {
+        let meshes = read_elements(source, u64::MAX).unwrap().meshes;
         let [mesh] = <[MeshData; 1]>::try_from(meshes).expect("the cabinet is one mesh");
         mesh
     }
 
     #[test]
     fn a_closed_surface_model_with_faces_pointing_inwards_is_turned_outwards() {
-        let mesh = mesh_of_surface_model(&[
+        let source = ifc_of_surface_model(&[
             [0, 3, 2, 1],
             // the top and the side at x 7 point into the box
             [4, 7, 6, 5],
@@ -1661,7 +1864,10 @@ END-ISO-10303-21;
             [2, 3, 7, 6],
             [3, 0, 4, 7],
         ]);
+        let mesh = only_mesh_of(&source);
 
+        let cubic_metres = cubic_metres_of(&source, 604).expect("a closed shape has a volume");
+        assert!((cubic_metres - 6.0).abs() < 1e-6, "{cubic_metres}");
         assert!((volume(&mesh) - 6.0).abs() < 1e-6, "{}", volume(&mesh));
         assert!(!mesh.double_sided);
         for (position, normal) in mesh.positions.iter().zip(&mesh.normals) {
@@ -1674,10 +1880,100 @@ END-ISO-10303-21;
     }
 
     #[test]
-    fn an_open_surface_model_is_seen_from_both_sides() {
-        let mesh = mesh_of_surface_model(&[[0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6]]);
+    fn an_open_surface_model_is_seen_from_both_sides_and_has_no_volume() {
+        let source = ifc_of_surface_model(&[[0, 3, 2, 1], [0, 1, 5, 4], [2, 3, 7, 6]]);
 
-        assert!(mesh.double_sided);
+        assert!(only_mesh_of(&source).double_sided);
+        assert_eq!(cubic_metres_of(&source, 604), None);
+    }
+
+    #[test]
+    fn a_box_with_a_corner_on_the_edge_of_one_face_has_a_volume() {
+        let box_faces = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [1, 2, 6, 5],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        let source = String::from_utf8(ifc_of_surface_model(&box_faces)).unwrap();
+        // the front is two faces that meet at #508, and the bottom still has the whole edge from #500 to #501
+        let source = source
+            .replace(
+                "IFCPOLYLOOP((#500,#501,#505,#504));",
+                "IFCPOLYLOOP((#508,#501,#505,#504));\n#508=IFCCARTESIANPOINT((6.,5.,5.));\n\
+                 #610=IFCPOLYLOOP((#500,#508,#504));\n#611=IFCFACEOUTERBOUND(#610,.T.);\n\
+                 #612=IFCFACE((#611));",
+            )
+            .replace("IFCCONNECTEDFACESET((", "IFCCONNECTEDFACESET((#612,");
+        assert!(
+            only_mesh_of(source.as_bytes()).double_sided,
+            "ifc-lite finds the edge at the extra corner open"
+        );
+        let cubic_metres = cubic_metres_of(source.as_bytes(), 604).expect("a volume");
+        assert!((cubic_metres - 6.0).abs() < 1e-6, "{cubic_metres}");
+    }
+
+    #[test]
+    fn two_blocks_that_share_an_edge_have_the_volume_of_both() {
+        let prism = |a: u32, b: u32, c: u32| {
+            format!(
+                "(#50{a},#50{c},#50{b})|(#51{a},#51{b},#51{c})|(#50{a},#50{b},#51{b},#51{a})|\
+                 (#50{b},#50{c},#51{c},#51{b})|(#50{c},#50{a},#51{a},#51{c})"
+            )
+        };
+        let mut data = format!("{PROJECT_IN_METRES}#20=IFCLOCALPLACEMENT($,#11);\n");
+        // the blocks meet at the upright edge through corner 0
+        for (corner, [x, y]) in [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0], [-2.0, 0.0], [0.0, -1.0]]
+            .iter()
+            .enumerate()
+        {
+            data.push_str(&format!(
+                "#50{corner}=IFCCARTESIANPOINT(({x:?},{y:?},0.));\n\
+                 #51{corner}=IFCCARTESIANPOINT(({x:?},{y:?},3.));\n"
+            ));
+        }
+        let mut faces = Vec::new();
+        for (index, corners) in [prism(0, 1, 2), prism(0, 3, 4)]
+            .join("|")
+            .split('|')
+            .enumerate()
+        {
+            let id = 520 + 3 * index;
+            data.push_str(&format!(
+                "#{id}=IFCPOLYLOOP({corners});\n#{}=IFCFACEOUTERBOUND(#{id},.T.);\n#{}=IFCFACE((#{}));\n",
+                id + 1,
+                id + 2,
+                id + 1
+            ));
+            faces.push(format!("#{}", id + 2));
+        }
+        data.push_str(&format!(
+            "#600=IFCCLOSEDSHELL(({}));\n#601=IFCFACETEDBREP(#600);\n\
+             #602=IFCSHAPEREPRESENTATION(#13,'Body','Brep',(#601));\n\
+             #603=IFCPRODUCTDEFINITIONSHAPE($,$,(#602));\n\
+             #604=IFCSTAIR('0Stair0000000000000000',$,'Stair',$,$,#20,#603,$,$);\n",
+            faces.join(",")
+        ));
+        let source = ifc_file(&data);
+
+        assert!(
+            only_mesh_of(&source).double_sided,
+            "ifc-lite finds the shared edge open"
+        );
+        let cubic_metres = cubic_metres_of(&source, 604).expect("a volume");
+        assert!((cubic_metres - 6.0).abs() < 1e-6, "{cubic_metres}");
+    }
+
+    #[test]
+    fn a_walls_volume_leaves_out_its_opening() {
+        let source = ifc_file(&format!(
+            "{PROJECT_IN_METRES}{WALL}{OPENING}{OPENING_VOIDS_WALL}"
+        ));
+
+        let cubic_metres = cubic_metres_of(&source, 100).expect("the cut wall has a volume");
+        assert!((cubic_metres - 2.46).abs() < 1e-3, "{cubic_metres}");
     }
 
     #[test]

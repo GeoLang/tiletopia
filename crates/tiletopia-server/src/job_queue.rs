@@ -1540,7 +1540,10 @@ fn tile_ifc(
             model_origin(&origin),
             map_conversion.as_ref(),
             meshes,
-            hashes.finish(),
+            element_store::ElementShapes {
+                hash_by_global_id: hashes.finish(),
+                cubic_metres_by_express_id: read.cubic_metres_by_express_id,
+            },
             Some(&read.scan),
         )?;
         let config = mesh_tiling_config(job, &origin, source_is_z_up, "ifc");
@@ -1559,7 +1562,10 @@ fn tile_ifc(
         return Err(no_geometry("ifc", read.dropped.summary()));
     };
     let stats = batch_tiles.finish()?;
-    store.note_mesh_hashes(hashes.finish());
+    store.note_shapes(element_store::ElementShapes {
+        hash_by_global_id: hashes.finish(),
+        cubic_metres_by_express_id: read.cubic_metres_by_express_id,
+    });
     store.ingest(
         source,
         &locations_of(&meshes_for_element_locations(bounds), &origin),
@@ -1832,7 +1838,10 @@ fn tile_one_piece(
                 .lock()
                 .map_err(|_| "the element store was poisoned".to_string())?;
             store.add_meshes(&meshes)?;
-            store.note_mesh_hashes(hashes.finish());
+            store.note_shapes(element_store::ElementShapes {
+                hash_by_global_id: hashes.finish(),
+                cubic_metres_by_express_id: read.cubic_metres_by_express_id,
+            });
             store.ingest(
                 source,
                 &locations,
@@ -1865,7 +1874,10 @@ fn tile_one_piece(
             .store
             .lock()
             .map_err(|_| "the element store was poisoned".to_string())?;
-        store.note_mesh_hashes(hashes.finish());
+        store.note_shapes(element_store::ElementShapes {
+            hash_by_global_id: hashes.finish(),
+            cubic_metres_by_express_id: read.cubic_metres_by_express_id,
+        });
         store.ingest(
             source,
             &locations,
@@ -2874,17 +2886,22 @@ pub(crate) mod tests {
         );
     }
 
-    async fn stored_mesh_hashes(asset_dir: &Path) -> HashMap<String, Option<String>> {
+    type StoredShape = (Option<String>, Option<f64>);
+
+    async fn stored_shapes(asset_dir: &Path) -> HashMap<String, StoredShape> {
         let mut store = element_store::open_store(asset_dir)
             .await
             .unwrap()
             .expect("an element store");
-        sqlx::query_as::<_, (String, Option<String>)>("SELECT global_id, mesh_hash FROM elements")
-            .fetch_all(&mut store)
-            .await
-            .unwrap()
-            .into_iter()
-            .collect()
+        sqlx::query_as::<_, (String, Option<String>, Option<f64>)>(
+            "SELECT global_id, mesh_hash, cubic_metres FROM elements",
+        )
+        .fetch_all(&mut store)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(global_id, hash, cubic_metres)| (global_id, (hash, cubic_metres)))
+        .collect()
     }
 
     async fn middle_of_the_top_of_0002(asset_dir: &Path) -> [f64; 3] {
@@ -2964,13 +2981,19 @@ pub(crate) mod tests {
         }
         assert!(!asset_dirs[2].join(IFC_SPLIT_DIRECTORY).exists());
 
-        let one_read = stored_mesh_hashes(&asset_dirs[0]).await;
-        assert!(
-            one_read["0002"].is_some() && one_read["0003"].is_some(),
-            "{one_read:?}"
-        );
-        assert_eq!(stored_mesh_hashes(&asset_dirs[1]).await, one_read);
-        assert_eq!(stored_mesh_hashes(&asset_dirs[2]).await, one_read);
+        let one_read = stored_shapes(&asset_dirs[0]).await;
+        for (global_id, box_cubic_metres) in [("0002", 6.0), ("0003", 24.0)] {
+            let (hash, cubic_metres) = &one_read[global_id];
+            assert!(hash.is_some(), "{one_read:?}");
+            let cubic_metres = cubic_metres.expect("a closed box has a volume");
+            assert!(
+                (cubic_metres - box_cubic_metres).abs() < 1e-6,
+                "{one_read:?}"
+            );
+        }
+        assert_eq!(one_read["0001"], (None, None));
+        assert_eq!(stored_shapes(&asset_dirs[1]).await, one_read);
+        assert_eq!(stored_shapes(&asset_dirs[2]).await, one_read);
 
         let one_read = middle_of_the_top_of_0002(&asset_dirs[0]).await;
         for asset_dir in &asset_dirs[1..] {
