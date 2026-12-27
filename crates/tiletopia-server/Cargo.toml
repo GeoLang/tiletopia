@@ -62,6 +62,7 @@ tiff = { workspace = true }
 png = { workspace = true }
 excalibur = { workspace = true }
 quick-xml = { workspace = true }
+encoding_rs = { workspace = true }
 sqlx = { workspace = true }
 cron = { workspace = true }
 # cron's schedule iterators take and yield chrono times

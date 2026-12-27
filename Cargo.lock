@@ -7632,6 +7632,7 @@ dependencies = [
  "cron",
  "csscolorparser",
  "earcutr",
+ "encoding_rs",
  "excalibur",
  "flate2",
  "fs4",

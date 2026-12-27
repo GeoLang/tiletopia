@@ -33,7 +33,7 @@ rustc-hash = "2"
 flate2 = "1"
 # spz version 4 streams, in Rust so the browser builds need no C compiler
 ruzstd = "0.9"
-encoding_rs = "0.8"
+encoding_rs = { workspace = true }
 opendwg = "0.1.0"
 uuid = { workspace = true }
 # std::time::Instant::now panics in a browser

@@ -91,6 +91,7 @@ mod revit;
 pub mod rfc3339;
 pub mod s3_client;
 mod s3_import;
+pub mod schedule_files;
 pub mod scheduler;
 pub(crate) mod scratch_files;
 mod section;

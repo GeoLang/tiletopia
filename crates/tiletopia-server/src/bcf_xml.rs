@@ -276,11 +276,11 @@ pub(crate) struct BcfArchive {
     pub(crate) dropped: DroppedContent,
 }
 
-struct XmlNode {
-    name: String,
+pub(crate) struct XmlNode {
+    pub(crate) name: String,
     attributes: Vec<(String, String)>,
     text: String,
-    children: Vec<XmlNode>,
+    pub(crate) children: Vec<XmlNode>,
 }
 
 fn opened_node(start: &BytesStart<'_>) -> Result<XmlNode, String> {
@@ -302,7 +302,7 @@ fn opened_node(start: &BytesStart<'_>) -> Result<XmlNode, String> {
     })
 }
 
-fn parse_xml(bytes: &[u8]) -> Result<XmlNode, String> {
+pub(crate) fn parse_xml(bytes: &[u8]) -> Result<XmlNode, String> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().expand_empty_elements = true;
     let mut open: Vec<XmlNode> = Vec::new();
@@ -369,7 +369,7 @@ fn parse_xml(bytes: &[u8]) -> Result<XmlNode, String> {
 }
 
 impl XmlNode {
-    fn child(&self, name: &str) -> Option<&XmlNode> {
+    pub(crate) fn child(&self, name: &str) -> Option<&XmlNode> {
         self.children.iter().find(|child| child.name == name)
     }
 
@@ -397,11 +397,11 @@ impl XmlNode {
         (!text.is_empty()).then(|| text.to_string())
     }
 
-    fn child_text(&self, name: &str) -> Option<String> {
+    pub(crate) fn child_text(&self, name: &str) -> Option<String> {
         self.child(name).and_then(XmlNode::own_text)
     }
 
-    fn required_child_text(&self, name: &str) -> Result<String, String> {
+    pub(crate) fn required_child_text(&self, name: &str) -> Result<String, String> {
         self.child_text(name)
             .ok_or_else(|| format!("{} has no {name}", self.name))
     }
