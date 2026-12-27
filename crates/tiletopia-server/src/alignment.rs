@@ -13,6 +13,7 @@ use ifc_lite_geometry::{
 use serde::Serialize;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{first_mesh_batch, mapped_ifc};
+use tiletopia_ingest::ifc_stations::named_stations;
 
 use crate::dxf_export::{mesh_read_failure, mesh_source};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
@@ -27,6 +28,7 @@ pub fn alignment_routes() -> Router<Arc<AppState>> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AlignmentsBody {
+    length_unit_metres: f64,
     alignments: Vec<AlignmentBody>,
     unreadable: Vec<UnreadableAlignmentBody>,
 }
@@ -38,6 +40,17 @@ struct AlignmentBody {
     name: Option<String>,
     length: f64,
     stations: Vec<StationBody>,
+    named_stations: Vec<NamedStationBody>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedStationBody {
+    express_id: u32,
+    name: Option<String>,
+    distance: Option<f64>,
+    value: Option<f64>,
+    values_decrease: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +117,7 @@ fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, Ing
             reason: diagnostic.message,
         })
         .collect();
+    let mut named = named_stations(&bytes)?;
     let alignments = axes
         .into_iter()
         .map(|axis| AlignmentBody {
@@ -119,9 +133,23 @@ fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, Ing
                     tangent: sample.tangent,
                 })
                 .collect(),
+            named_stations: named
+                .by_alignment
+                .remove(&axis.express_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|station| NamedStationBody {
+                    express_id: station.express_id,
+                    name: station.name,
+                    distance: station.distance_metres,
+                    value: station.value_metres,
+                    values_decrease: station.values_decrease,
+                })
+                .collect(),
         })
         .collect();
     Ok(AlignmentsBody {
+        length_unit_metres: named.length_unit_metres,
         alignments,
         unreadable,
     })

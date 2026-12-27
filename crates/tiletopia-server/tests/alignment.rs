@@ -69,6 +69,20 @@ DATA;
 #240=IFCGRADIENTCURVE((#222,#233),.F.,#217,$);
 #250=IFCALIGNMENT('0Alignment000000000001',$,'Curveless',$,$,$,$,$);
 #260=IFCRELAGGREGATES('0Rel5',$,$,$,#1,(#200,#250));
+#300=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#240);
+#301=IFCAXIS2PLACEMENTLINEAR(#300,$,$);
+#302=IFCLINEARPLACEMENT($,#301,$);
+#303=IFCREFERENT('0Referent0000000000000',$,'Start',$,$,#302,$,.STATION.);
+#310=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(15000.),$,$,$,#240);
+#311=IFCAXIS2PLACEMENTLINEAR(#310,$,$);
+#312=IFCLINEARPLACEMENT($,#311,$);
+#313=IFCREFERENT('0Referent0000000000001',$,'Culvert',$,$,#312,$,.STATION.);
+#320=IFCREFERENT('0Referent0000000000002',$,'Unplaced',$,$,$,$,.STATION.);
+#330=IFCRELNESTS('0Rel6',$,$,$,#200,(#303,#313,#320));
+#340=IFCPROPERTYSINGLEVALUE('Station',$,IFCLENGTHMEASURE(12400000.),$);
+#341=IFCPROPERTYSINGLEVALUE('HasIncreasingStation',$,IFCBOOLEAN(.F.),$);
+#342=IFCPROPERTYSET('0Set1',$,'Pset_Stationing',$,(#340,#341));
+#343=IFCRELDEFINESBYPROPERTIES('0Rel7',$,$,$,(#303),#342);
 ENDSEC;
 END-ISO-10303-21;
 ";
@@ -173,6 +187,26 @@ async fn a_road_in_millimetres_answers_its_placed_stations_at_the_height_of_its_
     let climbing = &stations.last().unwrap()["tangent"];
     let slope = climbing[2].as_f64().unwrap() / climbing[1].as_f64().unwrap();
     assert!((slope - 0.1).abs() < 1.0e-6, "{climbing}");
+}
+
+#[tokio::test]
+async fn referents_nested_in_a_road_answer_their_distance_and_station_value_in_metres() {
+    let state = test_state().await;
+    let ion_id = upload_and_tile(&state, "road.ifc", ROAD_IN_MILLIMETRES_IFC).await;
+
+    let (status, body) = alignments_as(&state, ion_id, OWNER).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(close(&body["lengthUnitMetres"], 0.001), "{body}");
+    let named = body["alignments"][0]["namedStations"].as_array().unwrap();
+    let names: Vec<_> = named.iter().map(|station| &station["name"]).collect();
+    assert_eq!(names, ["Start", "Culvert", "Unplaced"]);
+    assert!(close(&named[0]["distance"], 0.0), "{named:?}");
+    assert!(close(&named[0]["value"], 12_400.0), "{named:?}");
+    assert!(close(&named[1]["distance"], 15.0), "{named:?}");
+    assert!(named[1]["value"].is_null(), "{named:?}");
+    assert_eq!(named[1]["valuesDecrease"], true);
+    assert!(named[2]["distance"].is_null(), "{named:?}");
 }
 
 #[tokio::test]
