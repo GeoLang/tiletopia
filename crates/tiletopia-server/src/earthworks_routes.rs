@@ -7,9 +7,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::{Router, routing::get};
 use serde::Deserialize;
-use tiletopia_ingest::IngestError;
+use tiletopia_core::crs::SourcePoint;
 use tiletopia_ingest::ifc_elements::ModelOrigin;
-use tiletopia_ingest::landxml_reader::TIN_SURFACE_CLASS;
+use tiletopia_ingest::ifc_reader::mapped_ifc;
+use tiletopia_ingest::landxml_reader::{self, TIN_SURFACE_CLASS};
+use tiletopia_ingest::{IngestError, MeshData};
 
 use crate::alignment::placed_alignments;
 use crate::asset_failure::AssetFailure;
@@ -28,12 +30,14 @@ use crate::elements::{
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
-use crate::job_queue::job_with_input_in_asset_dir;
+use crate::job_queue::{job_with_input_in_asset_dir, source_points_of_ifc};
+use crate::landxml_placement::{self, is_landxml};
 use crate::revit::refuse_converted;
 use crate::scratch_files::UploadDir;
 use crate::source_options::SourceOptions;
 use crate::terrain_earthworks::{Survey, earthworks_between, square_metres_not_covered};
 use crate::terrain_mosaic::{MergedDems, bounds_around};
+use crate::vertical_crs_warning::{HeightSource, VerticalCrs, vertical_crs_warning};
 use crate::{AppState, Asset, AssetStatus, AssetType, may_view_asset};
 
 pub fn earthworks_routes() -> Router<Arc<AppState>> {
@@ -161,14 +165,24 @@ impl From<AssetFailure> for Failure {
 
 const MOST_TRIANGLES: usize = JOB_BUDGET_BYTES as usize / 2 / std::mem::size_of::<Triangle>();
 
-fn triangles_of(elements: &ChosenElements) -> Result<Vec<Triangle>, IngestError> {
+struct ChosenTriangles {
+    triangles: Vec<Triangle>,
+    vertical_crs: Option<VerticalCrs>,
+}
+
+fn vertical_crs_of(
+    source_point: Option<&SourcePoint>,
+    source: HeightSource,
+) -> Option<VerticalCrs> {
+    VerticalCrs::of_model(source_point, source).unwrap_or_else(|error| {
+        tracing::warn!("no check for a vertical CRS could be made: {error}");
+        None
+    })
+}
+
+fn triangles_of(elements: &ChosenElements) -> Result<ChosenTriangles, IngestError> {
     let mut triangles: Vec<Triangle> = Vec::new();
-    TilesetMeshes::open(
-        &elements.source.job,
-        &elements.source.extension,
-        JOB_BUDGET_BYTES,
-    )?
-    .for_each_batch(|batch| {
+    let mut add_chosen = |batch: &[MeshData]| {
         let chosen = batch
             .iter()
             .filter(|mesh| (mesh.asset_id.as_ref()).is_some_and(|id| elements.ids.contains(id)));
@@ -184,8 +198,23 @@ fn triangles_of(elements: &ChosenElements) -> Result<Vec<Triangle>, IngestError>
             )));
         }
         Ok(())
-    })?;
-    Ok(triangles)
+    };
+    let MeshSource { job, extension, .. } = &elements.source;
+    let input_path = Path::new(&job.input_path);
+    let vertical_crs = if is_landxml(extension) {
+        let mut land_xml = landxml_reader::read(input_path, JOB_BUDGET_BYTES)?;
+        let placement = landxml_placement::place(&mut land_xml, &job.placement)?;
+        add_chosen(&land_xml.surfaces)?;
+        vertical_crs_of(placement.source_point.as_ref(), HeightSource::LandXml)
+    } else {
+        TilesetMeshes::open(job, extension, JOB_BUDGET_BYTES)?.for_each_batch(add_chosen)?;
+        let source_points = source_points_of_ifc(&job.placement, &mapped_ifc(input_path)?)?;
+        vertical_crs_of(source_points.first(), HeightSource::Ifc)
+    };
+    Ok(ChosenTriangles {
+        triangles,
+        vertical_crs,
+    })
 }
 
 const MOST_INTERVALS: f64 = 10_000.0;
@@ -224,13 +253,13 @@ fn road_of(job: &JobRecord, asked: IntervalsAsked) -> Result<Road, Failure> {
 fn triangles_in(
     frame: &ModelFrame,
     elements: &ChosenElements,
-) -> Result<Vec<Triangle>, IngestError> {
+) -> Result<ChosenTriangles, IngestError> {
     let frame_of_elements = ModelFrame::at(elements.origin);
-    let mut triangles = triangles_of(elements)?;
-    for corner in triangles.iter_mut().flatten() {
+    let mut found = triangles_of(elements)?;
+    for corner in found.triangles.iter_mut().flatten() {
         *corner = frame.local_of_ecef(frame_of_elements.ecef_of(*corner));
     }
-    Ok(triangles)
+    Ok(found)
 }
 
 struct ShapedSurface {
@@ -239,11 +268,15 @@ struct ShapedSurface {
     cells: SurfaceCells,
     places: Vec<[f64; 2]>,
     heights: Vec<f64>,
+    vertical_crs: Option<VerticalCrs>,
 }
 
 impl ShapedSurface {
     fn of(elements: &ChosenElements, side: DesignSide) -> Result<Self, Failure> {
-        let triangles = triangles_of(elements)?;
+        let ChosenTriangles {
+            triangles,
+            vertical_crs,
+        } = triangles_of(elements)?;
         let cells = SurfaceCells::of(&triangles, side);
         let frame = ModelFrame::at(elements.origin);
         let (places, heights): (Vec<[f64; 2]>, Vec<f64>) = cells
@@ -264,6 +297,7 @@ impl ShapedSurface {
             cells,
             places,
             heights,
+            vertical_crs,
         })
     }
 
@@ -311,6 +345,7 @@ impl ShapedSurface {
         Ok(EarthworksAnswer {
             earthworks: earthworks_of(&self.cells, design_above_ground, along),
             ground_square_metres_without_design: None,
+            vertical_crs_warning: None,
             image: cut_and_fill_image(&self.places, design_above_ground, self.cells.cell_metres),
         })
     }
@@ -336,22 +371,39 @@ fn measured(
                 metres: asked.metres,
             });
             let design = ShapedSurface::of(elements, *side)?;
-            let above_ground = match ground {
+            let (above_ground, ground_vertical_crs) = match ground {
                 Ground::Tin(tin) => {
                     let ground = triangles_in(&design.frame, tin)?;
-                    design.cells.metres_above(&ground)
+                    let above_ground = design.cells.metres_above(&ground.triangles);
+                    (above_ground, ground.vertical_crs)
                 }
-                Ground::Terrain(survey) => design.metres_above_terrain(&survey.dems(scratch)?)?,
+                Ground::Terrain(survey) => {
+                    let ground = survey.dems(scratch)?;
+                    (
+                        design.metres_above_terrain(&ground)?,
+                        Some(ground.vertical_crs()?),
+                    )
+                }
             };
-            design.answer(&above_ground, along)
+            Ok(EarthworksAnswer {
+                vertical_crs_warning: vertical_crs_warning(
+                    design.vertical_crs.as_ref(),
+                    ground_vertical_crs.as_ref(),
+                ),
+                ..design.answer(&above_ground, along)?
+            })
         }
         (Design::Tin(design), Ground::Tin(ground)) => {
             let design = ShapedSurface::of(design, DesignSide::Top)?;
             let ground = triangles_in(&design.frame, ground)?;
-            let answer = design.answer(&design.cells.metres_above(&ground), None)?;
+            let answer = design.answer(&design.cells.metres_above(&ground.triangles), None)?;
             Ok(EarthworksAnswer {
+                vertical_crs_warning: vertical_crs_warning(
+                    design.vertical_crs.as_ref(),
+                    ground.vertical_crs.as_ref(),
+                ),
                 ground_square_metres_without_design: Some(
-                    design.square_metres_of_tin_around(&ground),
+                    design.square_metres_of_tin_around(&ground.triangles),
                 ),
                 ..answer
             })
@@ -361,6 +413,10 @@ fn measured(
             let ground = ground.dems(scratch)?;
             let answer = design.answer(&design.metres_above_terrain(&ground)?, None)?;
             Ok(EarthworksAnswer {
+                vertical_crs_warning: vertical_crs_warning(
+                    design.vertical_crs.as_ref(),
+                    Some(&ground.vertical_crs()?),
+                ),
                 ground_square_metres_without_design: Some(
                     design.square_metres_of_terrain_around(&ground)?,
                 ),
@@ -382,6 +438,8 @@ fn measured(
                 ground.square_metres_of_terrain_around(&design)?,
             );
             answer.ground_square_metres_without_design = Some(ground_without_design);
+            answer.vertical_crs_warning =
+                vertical_crs_warning(Some(&design.vertical_crs()?), ground.vertical_crs.as_ref());
             Ok(answer)
         }
         (Design::Terrain(design), Ground::Terrain(ground)) => {

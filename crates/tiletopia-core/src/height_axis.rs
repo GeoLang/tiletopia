@@ -12,6 +12,7 @@ use crate::crs::{Coord3D, CrsDef, ReprojError, SourcePoint, height_axis_unit};
 #[derive(Debug, Clone)]
 pub struct HeightAxis {
     pub metres_per_unit: f64,
+    pub names_a_datum: bool,
     vertical_crs: Option<Crs>,
 }
 
@@ -31,6 +32,7 @@ impl HeightAxis {
         });
         height_axis_unit(crs).map(|metres_per_unit| Self {
             metres_per_unit,
+            names_a_datum: true,
             vertical_crs,
         })
     }
@@ -86,6 +88,7 @@ impl HeightAxis {
             };
             return Ok(Some(Self {
                 metres_per_unit,
+                names_a_datum: crs != 0 || datum != 0,
                 vertical_crs: None,
             }));
         }
@@ -101,6 +104,10 @@ impl HeightAxis {
                 named.name()
             ))),
         }
+    }
+
+    pub fn vertical_crs_name(&self) -> Option<&str> {
+        self.vertical_crs.as_ref().map(Crs::name)
     }
 
     pub fn is_above_ellipsoid(&self) -> bool {

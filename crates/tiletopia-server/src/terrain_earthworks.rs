@@ -11,6 +11,7 @@ use crate::job_queue::main_files;
 use crate::raster_files::readable_dems;
 use crate::source_options::SourceOptions;
 use crate::terrain_mosaic::{DemMeaning, MergedDems};
+use crate::vertical_crs_warning::vertical_crs_warning;
 
 pub(crate) struct Survey {
     pub(crate) job: JobRecord,
@@ -141,6 +142,10 @@ pub(crate) fn earthworks_between(
             past_the_ends: Volumes::default(),
         },
         ground_square_metres_without_design: Some(ground_without_design),
+        vertical_crs_warning: vertical_crs_warning(
+            Some(&design.vertical_crs()?),
+            Some(&ground.vertical_crs()?),
+        ),
     }))
 }
 

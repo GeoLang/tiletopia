@@ -574,6 +574,17 @@ impl StoredDem {
         self.placement.bounds_degrees
     }
 
+    pub fn names_vertical_crs(&self, heights: DemHeights<'_>) -> Result<bool, IngestError> {
+        if heights.ignores_the_files_datum {
+            return Ok(true);
+        }
+        if !is_geotiff(&self.path) {
+            return Ok(false);
+        }
+        let axis = heights.axis_of_geotiff(&self.path, self.epsg)?;
+        Ok(axis.is_some_and(|axis| axis.names_a_datum))
+    }
+
     pub fn measured_samples(
         &self,
         longitudes_and_latitudes: &[[f64; 2]],

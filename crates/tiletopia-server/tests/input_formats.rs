@@ -325,19 +325,9 @@ async fn a_landxml_with_an_unused_vertical_datum_says_so_beside_the_surfaces_lef
     }
 }
 
-// 47 metres everywhere between 6 and 8 degrees east and 44 and 46 degrees north
-fn register_flat_egm2008() {
-    const NODES: i32 = 3;
-    // gtx files start with the south west node, the steps in degrees, and the rows and columns
-    let mut gtx: Vec<u8> = [44.0f64, 6.0, 1.0, 1.0].map(f64::to_be_bytes).concat();
-    gtx.extend([NODES, NODES].map(i32::to_be_bytes).concat());
-    gtx.extend(47f32.to_be_bytes().repeat(9));
-    projicio_core::horizontal_shift_grid::register_bytes("egm08_25.gtx", &gtx).unwrap();
-}
-
 #[tokio::test]
 async fn every_format_in_a_compound_crs_names_the_geoid_grid_this_server_lacks() {
-    register_flat_egm2008();
+    common::register_flat_egm2008();
     let state = test_state().await;
     // easting 300000 and northing 5000000 of zone 32 are at 6.5 degrees east and 45.1 north
     let triangle_obj = "v 300000 3 -5000000\nv 300010 3 -5000000\nv 300000 3 -5000010\nf 1 2 3\n";

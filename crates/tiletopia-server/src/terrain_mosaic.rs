@@ -26,6 +26,7 @@ use crate::terrain_bundle::{
     sample_spacing_degrees, write_bundle_layer, write_bundle_tile,
 };
 use crate::upload::lowercase_extension;
+use crate::vertical_crs_warning::VerticalCrs;
 
 // samples this close to weight 1 are on the outer samples, moved off them by rounding
 const INSIDE_WEIGHT: f64 = 1.0 - 1e-6;
@@ -697,6 +698,13 @@ impl<'a> MergedDems<'a> {
 
     pub(crate) fn reached_bounds(&self) -> [f64; 4] {
         bounds_around(self.outlines.iter().map(DemOutline::reached_bounds))
+    }
+
+    pub(crate) fn vertical_crs(&self) -> Result<VerticalCrs, AssetFailure> {
+        let is_named_in_each_file: Vec<bool> = (self.stored_dems.iter())
+            .map(|dem| dem.names_vertical_crs(self.meaning.heights))
+            .collect::<Result<_, _>>()?;
+        Ok(VerticalCrs::of_terrain(&is_named_in_each_file))
     }
 
     pub(crate) fn measured_elevations(

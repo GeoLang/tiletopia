@@ -366,6 +366,7 @@ pub struct EarthworksAnswer {
     #[serde(flatten)]
     pub earthworks: Earthworks,
     pub ground_square_metres_without_design: Option<f64>,
+    pub vertical_crs_warning: Option<String>,
     pub image: CutAndFillImage,
 }
 

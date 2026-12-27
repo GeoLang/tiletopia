@@ -825,3 +825,17 @@ pub async fn uploaded_ion_id(state: &Arc<AppState>) -> i64 {
     let ion_asset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     ion_asset["id"].as_i64().unwrap()
 }
+
+pub const EGM2008_METRES: f32 = 47.0;
+
+pub fn register_flat_egm2008() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        const NODES: i32 = 3;
+        // gtx files start with the south west node, the steps in degrees, and the rows and columns
+        let mut gtx: Vec<u8> = [44.0f64, 6.0, 1.0, 1.0].map(f64::to_be_bytes).concat();
+        gtx.extend([NODES, NODES].map(i32::to_be_bytes).concat());
+        gtx.extend(EGM2008_METRES.to_be_bytes().repeat(9));
+        projicio_core::horizontal_shift_grid::register_bytes("egm08_25.gtx", &gtx).unwrap();
+    });
+}

@@ -126,6 +126,7 @@ pub mod topojson;
 pub mod upload;
 pub mod users;
 mod vector_files;
+mod vertical_crs_warning;
 mod voxels;
 pub mod webhooks;
 pub mod world_imagery;

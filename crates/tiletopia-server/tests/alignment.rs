@@ -741,3 +741,183 @@ async fn earthworks_refuse_a_surface_that_is_missing_or_asked_for_twice() {
         assert!(body.to_string().contains(named), "{query}: {body}");
     }
 }
+
+const VERTICAL_CRS_KEY: u16 = 4096;
+const EGM2008_HEIGHT: (u16, u16) = (VERTICAL_CRS_KEY, 3855);
+
+fn survey_in_the_alps(height: f32, vertical_keys: &[(u16, u16)]) -> Vec<u8> {
+    let keys = [&[(3072, 32632)], vertical_keys].concat();
+    // easting 300000 and northing 5000100 of zone 32 are at 6.5 degrees east and 45.1 north
+    geotiff(100, [300_000.0, 5_000_100.0], 1.0, &keys, |_, _| height)
+}
+
+async fn answer(state: &Arc<AppState>, query: &str) -> Value {
+    let (status, body) = get(state, &format!("/v1/assets/{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {body}");
+    body
+}
+
+fn assert_warning(body: &Value, expected: Option<[&str; 2]>) {
+    let found = &body["verticalCrsWarning"];
+    let Some(phrases) = expected else {
+        assert!(found.is_null(), "{found}");
+        assert!(body.as_object().unwrap().contains_key("verticalCrsWarning"));
+        return;
+    };
+    let found = found.as_str().unwrap_or_default();
+    for phrase in phrases {
+        assert!(found.contains(phrase), "{phrase:?} is not in {found:?}");
+    }
+}
+
+const ONLY_THE_DESIGN: &str =
+    "The design names a vertical CRS, and the ground names no vertical CRS.";
+const ONLY_THE_GROUND: &str =
+    "The design names no vertical CRS, and the ground names a vertical CRS.";
+
+#[tokio::test]
+async fn two_surveys_get_a_warning_when_only_one_names_a_vertical_crs() {
+    common::register_flat_egm2008();
+    let state = test_state().await;
+    let above_geoid = 105.0 - common::EGM2008_METRES;
+    let ellipsoidal_heights = (VERTICAL_CRS_KEY, 5030);
+    let metres = (4099, 9001);
+    let wgs84 = [("height_reference", "wgs84")];
+    let mut surveys = Vec::new();
+    for (name, height, keys, fields) in [
+        ("geoid.tif", above_geoid, &[EGM2008_HEIGHT][..], &[][..]),
+        ("ellipsoid.tif", 100.0, &[ellipsoidal_heights], &[]),
+        ("none.tif", 100.0, &[], &[]),
+        ("unit.tif", 100.0, &[metres], &[]),
+        ("stated.tif", 100.0, &[], &wgs84),
+    ] {
+        let file = survey_in_the_alps(height, keys);
+        surveys.push(upload_placed(&state, name, file, fields).await);
+    }
+    let [geoid, ellipsoid, none, unit, stated] = surveys[..] else {
+        panic!("{} surveys", surveys.len());
+    };
+
+    for (design, ground, expected) in [
+        (
+            geoid,
+            none,
+            Some([ONLY_THE_DESIGN, "Upload the ground again"]),
+        ),
+        (
+            none,
+            geoid,
+            Some([ONLY_THE_GROUND, "Upload the design again"]),
+        ),
+        (geoid, unit, Some([ONLY_THE_DESIGN, "height_reference"])),
+        (none, ellipsoid, Some([ONLY_THE_GROUND, "height_reference"])),
+        (geoid, ellipsoid, None),
+        (geoid, stated, None),
+        (none, unit, None),
+    ] {
+        let body = answer(&state, &format!("{design}/earthworks?terrain={ground}")).await;
+        assert_warning(&body, expected);
+        assert!(body["total"]["squareMetres"].as_f64().unwrap() > 9_900.0);
+        if design == geoid {
+            // 5 metres on 100 by 100 metres, when the 47 metres of the geoid are added
+            assert_volumes(&body, &[("cutCubicMetres", 0.0)]);
+            let fill = &body["total"]["fillCubicMetres"];
+            assert!(within_a_percent(fill, 50_000.0), "{fill}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_landxml_surface_and_a_survey_get_a_warning_when_one_has_unconverted_heights() {
+    common::register_flat_egm2008();
+    let state = test_state().await;
+    let pad = LandXmlSurface {
+        name: "Pad",
+        east: [300_020.0, 300_080.0],
+        north: [5_000_020.0, 5_000_080.0],
+        height_in_the_south_and_north: [103.0, 103.0],
+    };
+    let file = landxml("foot", 0.3048, &[pad]);
+    let mut surfaces = Vec::new();
+    for fields in [
+        &[][..],
+        &[("crs", "EPSG:32632+3855")],
+        // the grid of EGM96 is missing here
+        &[("crs", "EPSG:32632+5773")],
+    ] {
+        surfaces.push(upload_placed(&state, "pad.xml", &file, fields).await);
+    }
+    let [none, geoid, without_grid] = surfaces[..] else {
+        panic!("{} surfaces", surfaces.len());
+    };
+    let geoid_survey = survey_in_the_alps(100.0, &[EGM2008_HEIGHT]);
+    let geoid_survey = upload_placed(&state, "geoid.tif", geoid_survey, &[]).await;
+    let plain_survey = survey_in_the_alps(100.0, &[]);
+    let plain_survey = upload_placed(&state, "none.tif", plain_survey, &[]).await;
+
+    let named_and_not = Some([ONLY_THE_GROUND, "a crs that has a vertical CRS too"]);
+    let grid = Some(["heights that are not converted", "us_nga_egm96_15.tif"]);
+    for (surface, survey, expected) in [
+        (none, geoid_survey, named_and_not),
+        (geoid, geoid_survey, None),
+        (without_grid, geoid_survey, grid),
+        (none, plain_survey, None),
+        (
+            geoid,
+            plain_survey,
+            Some([ONLY_THE_DESIGN, "height_reference"]),
+        ),
+    ] {
+        let query = format!("{surface}/earthworks?surface=Pad&terrain={survey}");
+        assert_warning(&answer(&state, &query).await, expected);
+    }
+    for (design, ground, expected) in [
+        (
+            none,
+            geoid,
+            Some([ONLY_THE_GROUND, "Upload the design again"]),
+        ),
+        (without_grid, without_grid, None),
+        (without_grid, geoid, grid),
+    ] {
+        let query = format!("{design}/earthworks?surface=Pad&ground={ground}&groundSurface=Pad");
+        assert_warning(&answer(&state, &query).await, expected);
+    }
+    let survey_design = format!("{geoid_survey}/earthworks?ground={none}&groundSurface=Pad");
+    let expected = Some([ONLY_THE_DESIGN, "Upload the ground again with a crs"]);
+    assert_warning(&answer(&state, &survey_design).await, expected);
+}
+
+#[tokio::test]
+async fn an_ifc_gets_a_warning_only_when_its_map_conversion_places_it() {
+    common::register_flat_egm2008();
+    let state = test_state().await;
+    let in_map_crs = |crs: &str, [easting, northing]: [f64; 2]| {
+        road_bed_ifc().replace(
+            "ENDSEC;\nEND-ISO",
+            &format!(
+                "#400=IFCPROJECTEDCRS('{crs}',$,$,$,$,$,#402);\n\
+                 #401=IFCMAPCONVERSION(#10,#400,{easting:.1},{northing:.1},0.,1.,0.,0.001);\n\
+                 #402=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\nENDSEC;\nEND-ISO"
+            ),
+        )
+    };
+    let survey = survey_in_the_alps(100.0, &[EGM2008_HEIGHT]);
+    let survey = upload_placed(&state, "geoid.tif", survey, &[]).await;
+    let in_zone_32 = in_map_crs("EPSG:32632", [300_050.0, 5_000_050.0]);
+    // 6893 is world mercator with EGM2008 heights, and the three places are the same
+    let with_egm2008 = in_map_crs("EPSG:6893", [718_844.7, 5_611_027.2]);
+    let position = [("longitude", "6.457492"), ("latitude", "45.125618")];
+    let missing = Some([ONLY_THE_GROUND, "Export the design again"]);
+    for (ifc, fields, expected) in [
+        (&in_zone_32, &[][..], missing),
+        (&with_egm2008, &[], None),
+        (&in_zone_32, &position, None),
+    ] {
+        let road = upload_placed(&state, "road.ifc", ifc, fields).await;
+        let (status, body) =
+            earthworks(&state, road, &format!("side=bottom&terrain={survey}")).await;
+        assert_eq!(status, StatusCode::OK, "{fields:?}: {body}");
+        assert_warning(&body, expected);
+    }
+}

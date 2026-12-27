@@ -1598,7 +1598,7 @@ fn tile_landxml(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, Asse
     })
 }
 
-fn source_points_of_ifc(
+pub(crate) fn source_points_of_ifc(
     placement: &ModelPlacement,
     ifc_source: &[u8],
 ) -> Result<Vec<SourcePoint>, IngestError> {
