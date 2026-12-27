@@ -38,6 +38,8 @@ pub mod dashboard_files;
 pub mod db;
 pub mod drawing;
 pub mod dxf_export;
+pub mod earthworks;
+mod earthworks_routes;
 pub mod edits;
 pub(crate) mod element_query;
 pub mod element_snap;
@@ -502,6 +504,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(section::section_routes())
         .merge(drawing::drawing_routes())
         .merge(alignment::alignment_routes())
+        .merge(earthworks_routes::earthworks_routes())
         .merge(edits::edit_routes())
         .merge(ids_check::ids_check_routes())
         .merge(model_versions::model_version_routes());

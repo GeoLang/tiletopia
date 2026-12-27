@@ -95,16 +95,20 @@ async fn get_alignments(
     Ok(Json(alignments))
 }
 
-fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, IngestError> {
-    let path = std::path::Path::new(&job.input_path);
-    let bytes = mapped_ifc(path)?;
-    let AlignmentSamplingReport {
-        mut axes,
-        diagnostics,
-        ..
-    } = sample_alignment_axes(&bytes, AlignmentSamplingOptions::default())
+pub(crate) fn placed_alignments(
+    job: &crate::db::JobRecord,
+) -> Result<AlignmentSamplingReport, IngestError> {
+    let bytes = mapped_ifc(std::path::Path::new(&job.input_path))?;
+    let mut report = sample_alignment_axes(&bytes, AlignmentSamplingOptions::default())
         .map_err(|error| IngestError::ParseError(error.to_string()))?;
-    place_axes(job, &bytes, &mut axes, JOB_BUDGET_BYTES)?;
+    place_axes(job, &bytes, &mut report.axes, JOB_BUDGET_BYTES)?;
+    Ok(report)
+}
+
+fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, IngestError> {
+    let AlignmentSamplingReport {
+        axes, diagnostics, ..
+    } = placed_alignments(job)?;
     // ifc-lite also reports the axes it samples coarsely or approximately
     let unreadable = diagnostics
         .into_iter()
@@ -117,7 +121,7 @@ fn alignments_in_frame(job: &crate::db::JobRecord) -> Result<AlignmentsBody, Ing
             reason: diagnostic.message,
         })
         .collect();
-    let mut named = named_stations(&bytes)?;
+    let mut named = named_stations(&mapped_ifc(std::path::Path::new(&job.input_path))?)?;
     let alignments = axes
         .into_iter()
         .map(|axis| AlignmentBody {

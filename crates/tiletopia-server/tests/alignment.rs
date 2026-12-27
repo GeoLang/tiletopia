@@ -89,14 +89,20 @@ END-ISO-10303-21;
 
 const TRIANGLE_OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
 
-async fn upload_and_tile(state: &Arc<AppState>, file_name: &str, contents: &str) -> i64 {
+async fn upload_and_tile(
+    state: &Arc<AppState>,
+    file_name: &str,
+    contents: impl AsRef<[u8]>,
+) -> i64 {
     let boundary = "alignmenttestboundary";
-    let body = format!(
+    let mut body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"longitude\"\r\n\r\n10\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"latitude\"\r\n\r\n20\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\r\n\
-         {contents}\r\n--{boundary}--\r\n"
-    );
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(contents.as_ref());
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/assets")
@@ -235,4 +241,106 @@ async fn another_user_and_a_mesh_get_no_alignments() {
     let (status, body) = alignments_as(&state, mesh, OWNER).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "INVALID_PARAMETER");
+}
+
+// 10 metres across the road and 20 along it, 1 metre thick from 102 metres up
+fn road_bed_ifc() -> String {
+    ROAD_IN_MILLIMETRES_IFC
+        .replace(
+            "IFCCARTESIANPOINT((0.,0.,0.));\n#30",
+            "IFCCARTESIANPOINT((3000.,10000.,102000.));\n#30",
+        )
+        .replace("4000.,300.", "10000.,20000.")
+        .replace("#42,2500.", "#42,1000.")
+}
+
+fn level_ground_hgt(metres: i16) -> Vec<u8> {
+    metres.to_be_bytes().repeat(33 * 33)
+}
+
+async fn earthworks(state: &Arc<AppState>, model: i64, query: &str) -> (StatusCode, Value) {
+    let filter = "%7B%22@classFullName%22%3A%22IfcWall%22%7D";
+    let request = Request::builder()
+        .uri(format!(
+            "/v1/assets/{model}/earthworks?filter={filter}&{query}"
+        ))
+        .header(
+            "authorization",
+            format!("Bearer {}", token(OWNER, "viewer")),
+        )
+        .body(Body::empty())
+        .unwrap();
+    send(state, request).await
+}
+
+fn within_a_percent(actual: &Value, expected: f64) -> bool {
+    (actual.as_f64().unwrap() - expected).abs() <= 0.01 * expected
+}
+
+#[tokio::test]
+async fn a_road_bed_over_level_ground_answers_its_cut_and_fill_per_interval() {
+    let state = test_state().await;
+    let model = upload_and_tile(&state, "road.ifc", road_bed_ifc()).await;
+    let low = upload_and_tile(&state, "N20E010.hgt", level_ground_hgt(100)).await;
+    let high = upload_and_tile(&state, "N20E010.hgt", level_ground_hgt(105)).await;
+
+    let along = "alignment=200&interval=15";
+    let (status, body) =
+        earthworks(&state, model, &format!("side=bottom&terrain={low}&{along}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        within_a_percent(&body["total"]["fillCubicMetres"], 400.0),
+        "{body}"
+    );
+    assert_eq!(body["total"]["cutCubicMetres"], 0.0);
+    assert!(
+        within_a_percent(&body["total"]["netCubicMetres"], 400.0),
+        "{body}"
+    );
+    assert!(
+        within_a_percent(&body["image"]["darkestMetres"], 2.0),
+        "{body}"
+    );
+    let middle = |low: &str, high: &str| {
+        let [low, high] = [low, high].map(|side| body["image"][side].as_f64().unwrap());
+        assert!(low < high);
+        (low + high) / 2.0
+    };
+    assert!((middle("south", "north") - 20.0).abs() < 1.0);
+    assert!((middle("west", "east") - 10.0).abs() < 1.0);
+    assert!(
+        within_a_percent(&body["total"]["squareMetres"], 200.0),
+        "{body}"
+    );
+    let intervals = body["intervals"].as_array().unwrap();
+    assert_eq!(intervals.len(), 2, "{body}");
+    assert!(
+        within_a_percent(&intervals[0]["fillCubicMetres"], 300.0),
+        "{body}"
+    );
+    assert!(
+        within_a_percent(&intervals[1]["fillCubicMetres"], 100.0),
+        "{body}"
+    );
+
+    let (status, body) = earthworks(&state, model, &format!("side=top&terrain={high}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        within_a_percent(&body["total"]["cutCubicMetres"], 400.0),
+        "{body}"
+    );
+    assert_eq!(body["total"]["fillCubicMetres"], 0.0);
+}
+
+#[tokio::test]
+async fn a_design_with_no_ground_in_the_survey_is_refused() {
+    let state = test_state().await;
+    let model = upload_and_tile(&state, "road.ifc", road_bed_ifc()).await;
+    let elsewhere = upload_and_tile(&state, "N40E030.hgt", level_ground_hgt(100)).await;
+
+    let (status, body) =
+        earthworks(&state, model, &format!("side=bottom&terrain={elsewhere}")).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("no ground"), "{body}");
 }

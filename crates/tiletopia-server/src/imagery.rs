@@ -2192,7 +2192,7 @@ fn to_channel(value: f64, low: f64, high: f64) -> u8 {
     (((value - low) / span).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn encode_png(image: &RgbaImage) -> Vec<u8> {
+pub(crate) fn encode_png(image: &RgbaImage) -> Vec<u8> {
     let mut buffer = Cursor::new(Vec::new());
     image
         .write_to(&mut buffer, image::ImageFormat::Png)

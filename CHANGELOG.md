@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-26: `/v1/assets/{id}/clash-tests` finds the elements of an IFC model that overlap or lie too close together, within one model or between two. A pair can be accepted, and stays accepted on the next version.
 - 2026-12-26: `/v1/assets/{id}/schedule` takes a Microsoft Project XML or Primavera XER schedule for all versions of a model. Its tasks are linked to elements by a property that has the task code, or by a filter, and a guest with the model's key can read them.
 - 2026-12-26: `/v1/assets/{id}/alignments` lists the named stations of each alignment, with their distance and station value, and the length unit of the file.
+- 2026-12-26: `/v1/assets/{id}/earthworks` answers the cut, fill and net volume between chosen elements of an IFC model and an uploaded terrain, in total and per interval along an alignment, also as CSV, with an image of both for the map.
 - 2026-12-26: a Revit file (`.rvt`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC, with Revit's GlobalIds, so its issues stay on their elements when Revit's IFC export is uploaded as the next version. Quantities, clash tests, IDS checks, DXF, drawings and edits answer 409 on a converted model, because some of its walls and doors can be tens of centimetres off.
 
 ### Fixed
