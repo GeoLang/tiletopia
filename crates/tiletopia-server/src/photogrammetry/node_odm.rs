@@ -81,9 +81,14 @@ pub(super) fn run_task(
     photo_transfer_slot: OwnedSemaphorePermit,
     report_progress: &dyn Fn(f64),
 ) -> Result<(), String> {
+    // nodeodm closes a connection idle for 5 seconds, and a request sent on it then fails
+    let client = Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|error| format!("could not set up the NodeODM client: {error}"))?;
     let session = Session {
         node,
-        client: Client::new(),
+        client,
         deadline: Cell::new(Instant::now() + node.timeout),
         cancellation,
     };

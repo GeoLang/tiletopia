@@ -17,6 +17,7 @@ use tiletopia_server::db::{JobRecord, JobStatus};
 use tiletopia_server::job_queue::InterruptedJobs;
 use tiletopia_server::photogrammetry::{NODE_ODM_URL_ENV, NodeOdm, TIMEOUT_ENV};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -468,6 +469,55 @@ async fn a_photo_set_is_reconstructed_by_node_odm_and_tiled_at_its_utm_placement
         !gltf_json["images"].as_array().unwrap().is_empty(),
         "{gltf_json}"
     );
+}
+
+async fn drop_reused_connections(node: &NodeOdm) -> NodeOdm {
+    let node_address = node.base_url.trim_start_matches("http://").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(&node_address).await.unwrap();
+            tokio::spawn(async move {
+                let (mut request, mut response) = (vec![0; 65536], vec![0; 65536]);
+                let mut answered = false;
+                loop {
+                    tokio::select! {
+                        read = client.read(&mut request) => match read {
+                            Ok(bytes) if bytes > 0 && !answered => {
+                                server.write_all(&request[..bytes]).await.unwrap();
+                            }
+                            _ => return,
+                        },
+                        read = server.read(&mut response) => match read {
+                            Ok(bytes) if bytes > 0 => {
+                                answered = true;
+                                if client.write_all(&response[..bytes]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        },
+                    }
+                }
+            });
+        }
+    });
+    NodeOdm {
+        base_url: format!("http://{address}"),
+        ..node.clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_drops_reused_connections_still_finishes_the_photo_set() {
+    let (node, _) = start_fake_node(Ending::Complete).await;
+    let state = common::state_with_node_odm(drop_reused_connections(&node).await).await;
+    let asset_id = uploaded_asset(&state, &[]).await;
+    Arc::clone(&state.job_queue).start().await;
+    let job = wait_for_job(&state, asset_id, has_ended).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
 }
 
 #[tokio::test(flavor = "multi_thread")]
