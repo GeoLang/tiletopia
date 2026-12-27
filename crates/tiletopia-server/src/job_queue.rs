@@ -18,6 +18,7 @@ use crate::global_terrain::GlobalGround;
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule};
 use crate::landxml_placement::{self, LandXmlPlacement, is_landxml};
+use crate::photogrammetry::placement::convert_metres_to_units_of;
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
@@ -1199,11 +1200,11 @@ pub(crate) fn map_conversion_of_unplaced_upload(
     if placement.position().is_some() {
         return Ok(None);
     }
-    let upload_crs = ifc_upload_crs(placement)?;
-    tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source, upload_crs.as_ref())
+    let crs = upload_crs(placement)?;
+    tiletopia_ingest::ifc_reader::map_conversion_placement(ifc_source, crs.as_ref())
 }
 
-fn ifc_upload_crs(placement: &ModelPlacement) -> Result<Option<CrsDef>, IngestError> {
+pub(crate) fn upload_crs(placement: &ModelPlacement) -> Result<Option<CrsDef>, IngestError> {
     placement
         .crs
         .as_deref()
@@ -1285,6 +1286,7 @@ pub(crate) struct ModelRead {
 fn read_model_file(
     path: &Path,
     upload_unit: Option<&str>,
+    drawing_crs: Option<&CrsDef>,
     max_bytes_held: u64,
 ) -> Result<ModelRead, IngestError> {
     if tiletopia_capture::takes(path) {
@@ -1308,7 +1310,13 @@ fn read_model_file(
     let upload_unit = upload_unit
         .map(tiletopia_ingest::dxf_reader::DrawingUnit::named)
         .transpose()?;
-    let drawing = tiletopia_ingest::dxf_reader::read_elements(path, max_bytes_held, upload_unit)?;
+    let mut drawing =
+        tiletopia_ingest::dxf_reader::read_elements(path, max_bytes_held, upload_unit)?;
+    if let Some(crs) = drawing_crs
+        && !crs.is_geocentric()?
+    {
+        convert_metres_to_units_of(&mut drawing.meshes, crs)?;
+    }
     Ok(ModelRead {
         meshes: drawing.meshes,
         lost_geometry: drawing.lost_geometry,
@@ -1329,11 +1337,15 @@ fn passes_the_job_budget(model_files: &[PathBuf]) -> Result<bool, AssetFailure> 
     Ok(bytes > JOB_BUDGET_BYTES)
 }
 
-pub(crate) fn read_model(job: &JobRecord, max_bytes_held: u64) -> Result<ModelRead, IngestError> {
+pub(crate) fn read_model(
+    job: &JobRecord,
+    drawing_crs: Option<&CrsDef>,
+    max_bytes_held: u64,
+) -> Result<ModelRead, IngestError> {
     let input_path = Path::new(&job.input_path);
     let upload_unit = job.placement.units.as_deref();
     if lowercase_extension(input_path) != MERGED_FILES_EXTENSION {
-        return read_model_file(input_path, upload_unit, max_bytes_held);
+        return read_model_file(input_path, upload_unit, drawing_crs, max_bytes_held);
     }
 
     let model_files = main_files(input_path)?;
@@ -1346,18 +1358,16 @@ pub(crate) fn read_model(job: &JobRecord, max_bytes_held: u64) -> Result<ModelRe
         let Ok(Tiler::Native { source_is_z_up }) = tiler_for(&lowercase_extension(path)) else {
             return Err(IngestError::UnsupportedFormat(model_file));
         };
-        let read =
-            read_model_file(path, upload_unit, max_bytes_held - bytes_held).map_err(|error| {
-                match error {
-                    IngestError::TooLarge(reason) => {
-                        IngestError::TooLarge(format!("{model_file}: {reason}"))
-                    }
-                    IngestError::Io(error) => IngestError::Io(std::io::Error::new(
-                        error.kind(),
-                        format!("{model_file}: {error}"),
-                    )),
-                    error => IngestError::ParseError(format!("{model_file}: {error}")),
+        let read = read_model_file(path, upload_unit, drawing_crs, max_bytes_held - bytes_held)
+            .map_err(|error| match error {
+                IngestError::TooLarge(reason) => {
+                    IngestError::TooLarge(format!("{model_file}: {reason}"))
                 }
+                IngestError::Io(error) => IngestError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("{model_file}: {error}"),
+                )),
+                error => IngestError::ParseError(format!("{model_file}: {error}")),
             })?;
         lost_geometry.extend(
             read.lost_geometry
@@ -1434,20 +1444,19 @@ fn tile_native(
         });
     }
 
+    let crs = upload_crs(&job.placement)?;
     let ModelRead {
         meshes: mut read,
         lost_geometry,
-    } = read_model(job, run.memory_bytes)?;
+    } = read_model(job, crs.as_ref(), run.memory_bytes)?;
     run.progress.reach(0.3)?;
     if read.is_empty() {
         return Err(AssetFailure::UploadedData(format!(
             "the {extension} holds no geometry"
         )));
     }
-    let (meshes, config) = match job.placement.crs.as_deref() {
+    let (meshes, config) = match crs {
         Some(crs) => {
-            let crs = parse_crs_definition(crs)
-                .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?;
             turn_z_up(&mut read, source_is_z_up);
             let root_transform = crate::photogrammetry::placement::place_in_east_north_up(
                 &mut read,
@@ -2228,7 +2237,7 @@ fn mesh_origin(
     let source =
         ifc_source.ok_or_else(|| AssetFailure::UploadedData(NO_PLACEMENT_ERROR.to_string()))?;
 
-    tiletopia_ingest::ifc_reader::site_placement(source, ifc_upload_crs(placement)?.as_ref())?
+    tiletopia_ingest::ifc_reader::site_placement(source, upload_crs(placement)?.as_ref())?
         .ok_or_else(|| {
             AssetFailure::UploadedData(
                 "the IFC has no site coordinates, upload it with longitude and latitude"
@@ -2851,8 +2860,14 @@ pub(crate) mod tests {
         let job = dxf_job(&list, None);
         let texture_bytes = texture.metadata().unwrap().len();
 
-        assert_eq!(read_model(&job, texture_bytes * 3).unwrap().meshes.len(), 2);
-        let refusal = read_model(&job, texture_bytes * 2 - 1).err().unwrap();
+        assert_eq!(
+            read_model(&job, None, texture_bytes * 3)
+                .unwrap()
+                .meshes
+                .len(),
+            2
+        );
+        let refusal = read_model(&job, None, texture_bytes * 2 - 1).err().unwrap();
         assert!(
             matches!(&refusal, IngestError::TooLarge(reason) if reason.contains("second.obj")),
             "{refusal}"

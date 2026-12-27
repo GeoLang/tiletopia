@@ -1,7 +1,7 @@
 use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
-use tiletopia_ingest::MeshData;
 use tiletopia_ingest::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code, reproject_to_ecef};
+use tiletopia_ingest::{IngestError, MeshData};
 
 pub(crate) const UTM_NORTH_EPSG_BASE: u32 = 32600;
 pub(crate) const UTM_SOUTH_EPSG_BASE: u32 = 32700;
@@ -134,6 +134,32 @@ impl GridFrame {
         }
         Ok(())
     }
+}
+
+pub(crate) fn convert_metres_to_units_of(
+    meshes: &mut [MeshData],
+    crs: &CrsDef,
+) -> Result<(), IngestError> {
+    let metres_per_unit = crs.axis_units()?.metres_per_projected_unit.ok_or_else(|| {
+        IngestError::ParseError(
+            "the crs is not projected, and the file's coordinates are easting, northing and height"
+                .to_string(),
+        )
+    })?;
+    let metres_per_height_unit = crs.metres_per_height_unit()?;
+    for mesh in meshes {
+        for [x, y, z] in &mut mesh.positions {
+            *x /= metres_per_unit;
+            *y /= metres_per_unit;
+            *z /= metres_per_height_unit;
+        }
+        // place_in_east_north_up turns a normal's x and y by one unit of the crs, and its z by one metre
+        for [x, y, _] in &mut mesh.normals {
+            *x /= metres_per_unit as f32;
+            *y /= metres_per_unit as f32;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn place_in_east_north_up(

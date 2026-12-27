@@ -9,7 +9,6 @@ use tiletopia_core::model_glb::{write_model_glb, write_points_glb};
 use tiletopia_core::point_cloud_tiler::{CloudPoint, PointCompression, tile_point_cloud};
 use tiletopia_core::spatial::{GeodeticPosition, enu_to_ecef_matrix, geodetic_to_ecef};
 use tiletopia_core::tiling_progress::TilingProgress;
-use tiletopia_ingest::crs_detect::parse_crs_definition;
 use tiletopia_ingest::ifc_reader::bytes_held_by_mesh;
 use tiletopia_ingest::splat_reader;
 use tiletopia_ingest::{IngestError, Material, MeshData, Texture};
@@ -29,7 +28,7 @@ use crate::imagery::{self, WindowPicture};
 use crate::ion_compat::IonError;
 use crate::job_queue::{
     MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_crs,
-    read_model, turn_z_up,
+    read_model, turn_z_up, upload_crs,
 };
 use crate::landxml_placement::is_landxml;
 use crate::offline_export::tileset_files;
@@ -258,13 +257,12 @@ pub(crate) fn for_each_placed_batch(
         let model = placed_city_model(&source.job, terrain, JOB_BUDGET_BYTES)?;
         return Ok(on_batch(&model.meshes, &model.east_north_up_to_ecef)?);
     }
-    let mut meshes = read_model(&source.job, JOB_BUDGET_BYTES)?.meshes;
+    let crs = upload_crs(&source.job.placement)?;
+    let mut meshes = read_model(&source.job, crs.as_ref(), JOB_BUDGET_BYTES)?.meshes;
     turn_z_up(&mut meshes, source.source_is_z_up);
-    let to_ecef = match source.job.placement.crs.as_deref() {
+    let to_ecef = match crs {
         None => root_transform_of(tileset_dir)?,
         Some(crs) => {
-            let crs = parse_crs_definition(crs)
-                .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?;
             let georeference = Georeference {
                 crs,
                 east_offset: 0.0,

@@ -1,4 +1,3 @@
-use tiletopia_core::crs::CrsDef;
 use tiletopia_core::height_axis::HeightAxis;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::crs_detect::parse_crs_definition;
@@ -6,35 +5,14 @@ use tiletopia_ingest::ifc_elements::{ModelOrigin, ecef_to_geodetic};
 use tiletopia_ingest::landxml_reader::LandXml;
 
 use crate::db::ModelPlacement;
-use crate::photogrammetry::placement::{Georeference, place_in_east_north_up};
+use crate::photogrammetry::placement::{
+    Georeference, convert_metres_to_units_of, place_in_east_north_up,
+};
 
 pub(crate) const LANDXML_EXTENSIONS: [&str; 2] = ["xml", "landxml"];
 
 pub(crate) fn is_landxml(extension: &str) -> bool {
     LANDXML_EXTENSIONS.contains(&extension)
-}
-
-fn convert_metres_to_units_of(land_xml: &mut LandXml, crs: &CrsDef) -> Result<(), IngestError> {
-    let metres_per_unit = crs.axis_units()?.metres_per_projected_unit.ok_or_else(|| {
-        IngestError::ParseError(
-            "the crs is not projected, and LandXML points are northing, easting and elevation"
-                .to_string(),
-        )
-    })?;
-    let metres_per_height_unit = crs.metres_per_height_unit()?;
-    for surface in &mut land_xml.surfaces {
-        for [x, y, z] in &mut surface.positions {
-            *x /= metres_per_unit;
-            *y /= metres_per_unit;
-            *z /= metres_per_height_unit;
-        }
-        // place_in_east_north_up turns a normal's x and y by one unit of the crs, and its z by one metre
-        for [x, y, _] in &mut surface.normals {
-            *x /= metres_per_unit as f32;
-            *y /= metres_per_unit as f32;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) struct LandXmlPlacement {
@@ -78,7 +56,7 @@ pub(crate) fn place(
         )),
         _ => None,
     };
-    convert_metres_to_units_of(land_xml, &crs)?;
+    convert_metres_to_units_of(&mut land_xml.surfaces, &crs)?;
     let east_north_up_to_ecef = place_in_east_north_up(
         &mut land_xml.surfaces,
         &Georeference {

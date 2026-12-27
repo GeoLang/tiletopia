@@ -176,7 +176,7 @@ impl<'a> TilesetMeshes<'a> {
                     landxml_placement::place(&mut land_xml, &self.job.placement)?;
                     land_xml.surfaces
                 } else {
-                    read_model(self.job, self.max_batch_bytes)?.meshes
+                    read_model(self.job, None, self.max_batch_bytes)?.meshes
                 };
                 on_batch(&meshes)?;
                 return Ok(Some(meshes));

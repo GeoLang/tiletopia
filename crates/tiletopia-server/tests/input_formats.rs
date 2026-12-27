@@ -239,6 +239,34 @@ async fn a_mesh_stands_at_the_height_sent_with_its_place() {
 }
 
 #[tokio::test]
+async fn a_drawing_lands_in_one_place_in_a_grid_in_feet_and_the_same_grid_in_metres() {
+    let state = test_state().await;
+    let triangle_in_survey_feet = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n21\n0\nENDSEC\n\
+        0\nSECTION\n2\nENTITIES\n0\n3DFACE\n8\n0\n\
+        10\n987000\n20\n211000\n30\n100\n11\n987300\n21\n211000\n31\n100\n\
+        12\n987000\n22\n211300\n32\n130\n13\n987000\n23\n211300\n33\n130\n0\nENDSEC\n0\nEOF\n";
+    let mut placed = Vec::new();
+    for new_york_long_island in ["EPSG:2263", "EPSG:32118"] {
+        let crs = [("crs", new_york_long_island)];
+        let drawing = triangle_in_survey_feet.as_bytes();
+        let (status, asset) = upload(&state, "site.dxf", drawing, &crs).await;
+        assert_eq!(status, StatusCode::CREATED, "{asset}");
+        let job = settled_job(&state, &asset).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+        let tileset = tileset_dir(&state, &asset).await.join("tileset.json");
+        let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+        let root = &tileset["root"];
+        let transform: Vec<f64> = serde_json::from_value(root["transform"].clone()).unwrap();
+        let bounds: Vec<f64> =
+            serde_json::from_value(root["boundingVolume"]["box"].clone()).unwrap();
+        placed.push([transform[12..15].to_vec(), bounds].concat());
+    }
+    for (in_feet, in_metres) in placed[0].iter().zip(&placed[1]) {
+        assert!((in_feet - in_metres).abs() < 1e-3, "{placed:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_landxml_without_a_coordinate_system_needs_a_crs_or_a_place() {
     let state = test_state().await;
     let file = br#"<LandXML><Units><Metric linearUnit="meter"/></Units><Surfaces>
