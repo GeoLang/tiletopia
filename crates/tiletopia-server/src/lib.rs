@@ -112,6 +112,7 @@ mod story_images;
 mod story_sharing;
 pub mod terrain_api;
 pub mod terrain_bundle;
+mod terrain_earthworks;
 mod terrain_mosaic;
 pub mod terrain_rgb;
 mod tile_cache;

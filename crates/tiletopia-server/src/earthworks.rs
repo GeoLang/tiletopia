@@ -8,6 +8,7 @@ use parry3d_f64::math::Vector;
 use parry3d_f64::query::PointQueryWithLocation;
 use parry3d_f64::shape::{Polyline, SegmentPointLocation};
 use serde::{Deserialize, Serialize};
+use tiletopia_core::spatial::{WGS84_A, WGS84_F};
 
 use crate::elevation::METERS_PER_DEG_LAT;
 use crate::imagery::encode_png;
@@ -30,7 +31,7 @@ pub struct Volumes {
 }
 
 impl Volumes {
-    fn add_cell(&mut self, cell_square_metres: f64, design_above_ground: Option<f64>) {
+    pub(crate) fn add_cell(&mut self, cell_square_metres: f64, design_above_ground: Option<f64>) {
         let Some(metres) = design_above_ground else {
             self.square_metres_without_ground += cell_square_metres;
             return;
@@ -65,12 +66,12 @@ fn height_on(triangle: &Triangle, x: f64, y: f64) -> Option<f64> {
 const MOST_CELLS: f64 = 2_000_000.0;
 const LEAST_CELL_METRES: f64 = 0.1;
 
-pub struct DesignCells {
+pub struct SurfaceCells {
     pub cell_metres: f64,
     height_of_row_and_column: BTreeMap<(i64, i64), f64>,
 }
 
-impl DesignCells {
+impl SurfaceCells {
     pub fn of(triangles: &[Triangle], side: DesignSide) -> Self {
         let plan_square_metres: f64 = triangles
             .iter()
@@ -141,6 +142,11 @@ impl DesignCells {
         }
     }
 
+    pub(crate) fn covers(&self, x: f64, y: f64) -> bool {
+        let [row, column] = [y, x].map(|metres| (metres / self.cell_metres).floor() as i64);
+        self.height_of_row_and_column.contains_key(&(row, column))
+    }
+
     pub fn metres_above(&self, ground: &[Triangle]) -> Vec<Option<f64>> {
         let cells = &self.height_of_row_and_column;
         let (Some((&(first_row, _), _)), Some((&(last_row, _), _))) =
@@ -180,6 +186,56 @@ impl DesignCells {
         self.height_of_row_and_column
             .iter()
             .map(|(&(row, column), &height)| [self.centre(column), self.centre(row), height])
+    }
+}
+
+pub(crate) struct CellsBetweenDegrees {
+    pub(crate) cell_metres: f64,
+    step_degrees: [f64; 2],
+    pub(crate) longitudes_and_latitudes: Vec<[f64; 2]>,
+}
+
+impl CellsBetweenDegrees {
+    pub(crate) fn new([west, south, east, north]: [f64; 4]) -> Self {
+        let sides_degrees = [east - west, north - south];
+        let sides_metres = [
+            sides_degrees[0] * METERS_PER_DEG_LAT * ((south + north) / 2.0).to_radians().cos(),
+            sides_degrees[1] * METERS_PER_DEG_LAT,
+        ];
+        let cell_metres = (sides_metres[0] * sides_metres[1] / MOST_CELLS)
+            .sqrt()
+            .max(sides_metres[0].max(sides_metres[1]) / MOST_CELLS)
+            .max(LEAST_CELL_METRES);
+        let [columns, rows] =
+            sides_metres.map(|metres| (metres / cell_metres).ceil().max(1.0) as u32);
+        let step_degrees = [
+            sides_degrees[0] / f64::from(columns),
+            sides_degrees[1] / f64::from(rows),
+        ];
+        let longitudes_and_latitudes = (0..rows)
+            .flat_map(|row| (0..columns).map(move |column| [column, row]))
+            .map(|[column, row]| {
+                [
+                    west + (f64::from(column) + 0.5) * step_degrees[0],
+                    south + (f64::from(row) + 0.5) * step_degrees[1],
+                ]
+            })
+            .collect();
+        Self {
+            cell_metres,
+            step_degrees,
+            longitudes_and_latitudes,
+        }
+    }
+
+    pub(crate) fn square_metres_at(&self, latitude: f64, height: f64) -> f64 {
+        const ECCENTRICITY_SQUARED: f64 = WGS84_F * (2.0 - WGS84_F);
+        let (sine, cosine) = latitude.to_radians().sin_cos();
+        let under_root = 1.0 - ECCENTRICITY_SQUARED * sine * sine;
+        let east_radius = WGS84_A / under_root.sqrt();
+        let north_radius = east_radius * (1.0 - ECCENTRICITY_SQUARED) / under_root;
+        let [east, north] = self.step_degrees.map(f64::to_radians);
+        (east_radius + height) * cosine * east * (north_radius + height) * north
     }
 }
 
@@ -253,7 +309,7 @@ pub struct Intervals<'a> {
 }
 
 pub fn earthworks_of(
-    design: &DesignCells,
+    design: &SurfaceCells,
     design_above_ground: &[Option<f64>],
     along: Option<Intervals<'_>>,
 ) -> Earthworks {
@@ -302,6 +358,15 @@ pub struct CutAndFillImage {
     pub north: f64,
     pub darkest_metres: f64,
     pub png_base64: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarthworksAnswer {
+    #[serde(flatten)]
+    pub earthworks: Earthworks,
+    pub ground_square_metres_without_design: Option<f64>,
+    pub image: CutAndFillImage,
 }
 
 fn cut_or_fill_color(share_of_darkest: f64) -> Rgba<u8> {
@@ -399,7 +464,7 @@ mod tests {
         [[a, b, c], [a, c, d]]
     }
 
-    fn above_level_ground(design: &DesignCells) -> Vec<Option<f64>> {
+    fn above_level_ground(design: &SurfaceCells) -> Vec<Option<f64>> {
         design.points().map(|[_, _, z]| Some(z)).collect()
     }
 
@@ -421,7 +486,7 @@ mod tests {
     #[test]
     fn a_ramp_through_level_ground_is_half_cut_and_half_fill() {
         let ramp = plate([0.0, 60.0], [-5.0, 5.0], |x| (x - 30.0) / 10.0);
-        let design = DesignCells::of(&ramp, DesignSide::Top);
+        let design = SurfaceCells::of(&ramp, DesignSide::Top);
         let road = straight_road();
         let along = Intervals {
             road: &road,
@@ -462,7 +527,7 @@ mod tests {
             .flat_map(|height| plate([0.0, 10.0], [0.0, 10.0], move |_| height))
             .collect();
         for (side, cubic_metres) in [(DesignSide::Bottom, 100.0), (DesignSide::Top, 300.0)] {
-            let design = DesignCells::of(&slab, side);
+            let design = SurfaceCells::of(&slab, side);
             let found = earthworks_of(&design, &above_level_ground(&design), None);
             near(found.total.fill_cubic_metres, cubic_metres);
         }
@@ -470,7 +535,7 @@ mod tests {
 
     #[test]
     fn design_without_ground_below_adds_area_and_no_volume() {
-        let design = DesignCells::of(
+        let design = SurfaceCells::of(
             &plate([0.0, 10.0], [0.0, 10.0], |_| 2.0),
             DesignSide::Bottom,
         );
@@ -486,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_plate_is_cut_and_filled_against_a_ground_that_is_triangles() {
-        let design = DesignCells::of(&plate([0.0, 60.0], [-5.0, 5.0], |_| 2.0), DesignSide::Top);
+        let design = SurfaceCells::of(&plate([0.0, 60.0], [-5.0, 5.0], |_| 2.0), DesignSide::Top);
         // the ground rises from 0 at x = 0 to 4 at x = 40, and ends there
         let ground = plate([-1000.0, 40.0], [-900.0, 1100.0], |x| x / 10.0);
 
@@ -503,14 +568,14 @@ mod tests {
     #[test]
     fn a_thin_diagonal_triangle_has_the_area_of_its_cells() {
         let sliver: Triangle = [[0.0, 0.0, 1.0], [300.0, 200.0, 1.0], [300.0, 202.0, 1.0]];
-        let design = DesignCells::of(&[sliver], DesignSide::Top);
+        let design = SurfaceCells::of(&[sliver], DesignSide::Top);
         let found = earthworks_of(&design, &above_level_ground(&design), None).total;
         near(found.square_metres, 300.0);
     }
 
     #[test]
     fn design_past_the_end_of_the_road_is_in_no_interval() {
-        let design = DesignCells::of(
+        let design = SurfaceCells::of(
             &plate([50.0, 70.0], [-5.0, 5.0], |_| 1.0),
             DesignSide::Bottom,
         );
@@ -528,7 +593,7 @@ mod tests {
     #[test]
     fn the_image_is_red_in_the_west_where_the_ramp_cuts_and_blue_where_it_fills() {
         let ramp = plate([0.0, 60.0], [-5.0, 5.0], |x| (x - 30.0) / 10.0);
-        let design = DesignCells::of(&ramp, DesignSide::Top);
+        let design = SurfaceCells::of(&ramp, DesignSide::Top);
         let degrees: Vec<[f64; 2]> = design
             .points()
             .map(|[x, y, _]| [10.0 + x / METERS_PER_DEG_LAT, y / METERS_PER_DEG_LAT])

@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::dem_wgs84::{
-    DemHeights, DemSample, Egm96Geoid, PlacedDem, Voids, sample_count,
+    DemHeights, DemSample, Egm96Geoid, PlacedDem, StoredDem, Voids, sample_count,
 };
 use tiletopia_terrain::global_dem::TerrainTileCoord;
 use tiletopia_terrain::vertex_normals::{terrain_tile_from_ring, vertices_and_ring};
@@ -581,8 +581,8 @@ fn read_outlines(
         let dem = read_placement(path, fallback_source_epsg, max_samples)?;
         outlines.push(DemOutline {
             path: path.clone(),
-            bounds: dem.bounds_degrees,
-            spacing: sample_spacing_degrees(dem.bounds_degrees, dem.width(), dem.height()),
+            bounds: dem.bounds_degrees(),
+            spacing: sample_spacing_degrees(dem.bounds_degrees(), dem.width(), dem.height()),
         });
         read_files.finish(1)?;
     }
@@ -594,9 +594,27 @@ fn read_outlines(
     Ok(outlines)
 }
 
+pub(crate) fn bounds_around(all_bounds: impl Iterator<Item = [f64; 4]>) -> [f64; 4] {
+    const NOWHERE: [f64; 4] = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    all_bounds.fold(NOWHERE, |[west, south, east, north], bounds| {
+        [
+            west.min(bounds[0]),
+            south.min(bounds[1]),
+            east.max(bounds[2]),
+            north.max(bounds[3]),
+        ]
+    })
+}
+
 pub(crate) struct MergedDems<'a> {
     meaning: DemMeaning<'a>,
     outlines: Vec<DemOutline>,
+    stored_dems: Vec<StoredDem>,
     fallback_source_epsg: Option<u32>,
     max_samples: u64,
     finest_spacing_degrees: [f64; 2],
@@ -613,9 +631,10 @@ impl<'a> MergedDems<'a> {
         let max_samples = max_bytes_held / DEM_PEAK_BYTES_PER_SAMPLE;
         let mut finest_spacing_degrees = [f64::INFINITY; 2];
         let mut outlines = Vec::with_capacity(paths.len());
+        let mut stored_dems = Vec::with_capacity(paths.len());
         for path in paths {
-            let dem = read_placement(path, fallback_source_epsg, max_samples)?;
-            let [west, south, east, north] = dem.bounds_degrees;
+            let dem = StoredDem::open(path, fallback_source_epsg, max_samples)?;
+            let [west, south, east, north] = dem.bounds_degrees();
             let spacing = [
                 (east - west) / (dem.width() - 1) as f64,
                 (north - south) / (dem.height() - 1) as f64,
@@ -625,13 +644,15 @@ impl<'a> MergedDems<'a> {
             }
             outlines.push(DemOutline {
                 path: path.clone(),
-                bounds: dem.bounds_degrees,
-                spacing: sample_spacing_degrees(dem.bounds_degrees, dem.width(), dem.height()),
+                bounds: dem.bounds_degrees(),
+                spacing: sample_spacing_degrees(dem.bounds_degrees(), dem.width(), dem.height()),
             });
+            stored_dems.push(dem);
         }
         Ok(Self {
             meaning,
             outlines,
+            stored_dems,
             fallback_source_epsg,
             max_samples,
             finest_spacing_degrees,
@@ -671,9 +692,48 @@ impl<'a> MergedDems<'a> {
                 }
             }
         }
+        self.ellipsoid_heights(longitudes_and_latitudes, &samples)
+    }
+
+    pub(crate) fn reached_bounds(&self) -> [f64; 4] {
+        bounds_around(self.outlines.iter().map(DemOutline::reached_bounds))
+    }
+
+    pub(crate) fn measured_elevations(
+        &self,
+        longitudes_and_latitudes: &[[f64; 2]],
+    ) -> Result<Vec<Option<f64>>, AssetFailure> {
+        let mut samples = vec![MergedSample::UNCOVERED; longitudes_and_latitudes.len()];
+        for (dem, outline) in self.stored_dems.iter().zip(&self.outlines) {
+            let [west, south, east, north] = outline.reached_bounds();
+            let (reached, places): (Vec<&mut MergedSample>, Vec<[f64; 2]>) = samples
+                .iter_mut()
+                .zip(longitudes_and_latitudes)
+                .filter(|(_, [longitude, latitude])| {
+                    (west..=east).contains(longitude) && (south..=north).contains(latitude)
+                })
+                .unzip();
+            if places.is_empty() {
+                continue;
+            }
+            let found = dem.measured_samples(&places, self.meaning.heights)?;
+            for (sample, found) in reached.into_iter().zip(found) {
+                if let Some(found) = found {
+                    sample.add(&found, outline.spacing as f32);
+                }
+            }
+        }
+        self.ellipsoid_heights(longitudes_and_latitudes, &samples)
+    }
+
+    fn ellipsoid_heights(
+        &self,
+        longitudes_and_latitudes: &[[f64; 2]],
+        samples: &[MergedSample],
+    ) -> Result<Vec<Option<f64>>, AssetFailure> {
         let heights =
             self.meaning
-                .ellipsoid_heights(longitudes_and_latitudes, &samples, MAX_BUNDLE_LEVEL)?;
+                .ellipsoid_heights(longitudes_and_latitudes, samples, MAX_BUNDLE_LEVEL)?;
         Ok(samples
             .iter()
             .zip(heights)

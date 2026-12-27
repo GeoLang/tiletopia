@@ -65,7 +65,7 @@ impl ModelFrame {
         }
     }
 
-    fn local(&self, point: &GeographicPoint) -> [f64; 3] {
+    pub(crate) fn local(&self, point: &GeographicPoint) -> [f64; 3] {
         self.local_of_ecef(geodetic_to_ecef(
             point.latitude.to_radians(),
             point.longitude.to_radians(),

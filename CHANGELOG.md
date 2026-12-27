@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-26: a Revit file (`.rvt`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC, with Revit's GlobalIds, so its issues stay on their elements when Revit's IFC export is uploaded as the next version. Quantities, clash tests, IDS checks, DXF, drawings and edits answer 409 on a converted model, because some of its walls and doors can be tens of centimetres off.
 - 2026-12-27: LandXML files (`.xml`, `.landxml`) can be uploaded. Each TIN surface is one element, in metres or feet, placed by the CRS in the file or by the upload. A vertical datum that the CRS leaves out is named in the job's `error`.
 - 2026-12-27: `/v1/assets/{id}/earthworks` takes a LandXML surface as the design, with `surface`, and as the existing ground, with `ground` and `groundSurface`.
+- 2026-12-27: `/v1/assets/{id}/earthworks` compares two uploaded terrains, such as two drone surveys, or a terrain with a LandXML surface, when the asset in the path is a terrain. The answer has `groundSquareMetresWithoutDesign`, the ground that the design does not cover.
 
 ### Fixed
 

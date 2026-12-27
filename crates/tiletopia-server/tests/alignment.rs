@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{test_state, token};
+use common::{geotiff, test_state, token};
 use serde_json::Value;
 use tiletopia_server::db::JobStatus;
 use tiletopia_server::{AppState, router};
@@ -524,6 +524,192 @@ async fn a_landxml_surface_is_the_ground_of_an_ifc_and_the_design_on_a_terrain()
         within_a_percent(&body["total"]["fillCubicMetres"], 120_000.0),
         "{body}"
     );
+}
+
+// a metre along the equator and a metre north of it, in degrees of the WGS 84 ellipsoid
+const DEGREES_PER_METRE: [f64; 2] = [1.0 / 111_319.491, 1.0 / 110_574.276];
+
+fn assert_volumes(body: &Value, expected: &[(&str, f64)]) {
+    for (name, expected) in expected {
+        let value = match *name {
+            "groundSquareMetresWithoutDesign" => &body[*name],
+            name => &body["total"][name],
+        };
+        let found = value.as_f64().unwrap_or(f64::NAN);
+        assert!(
+            (found - expected).abs() <= 0.005 * expected.abs().max(1.0),
+            "{name} {found} is not {expected}: {}",
+            body["total"]
+        );
+    }
+}
+
+// 100 by 100 metres north of the equator from easting 500000, in cells of 1 metre
+fn survey_in_utm(height: impl Fn(u32, u32) -> f32) -> Vec<u8> {
+    geotiff(100, [500_000.0, 100.0], 1.0, &[(3072, 32632)], height)
+}
+
+#[tokio::test]
+async fn two_surveys_of_different_cells_crs_and_units_are_compared_where_they_overlap() {
+    let state = test_state().await;
+    let design = upload_placed(&state, "new.tif", survey_in_utm(|_, _| 105.0), &[]).await;
+    // 200 cells of half a metre of longitude, which are 99.33 metres north to south
+    let [longitude, latitude] = DEGREES_PER_METRE;
+    let feet = 0.3048;
+    let ground = geotiff(
+        200,
+        [9.0 + 40.0 * longitude, 100.0 * latitude],
+        0.5 * longitude,
+        // key 4099 is the unit of heights, and code 9002 the foot
+        &[(2048, 4326), (4099, 9002)],
+        |_, column| ((100.0 + 0.1 * (f64::from(column) + 0.5) * 0.5) / feet) as f32,
+    );
+    let ground = upload_placed(&state, "old.tif", ground, &[]).await;
+
+    let (status, body) = get(
+        &state,
+        &format!("/v1/assets/{design}/earthworks?terrain={ground}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // utm makes 0.9996 of a metre on its central meridian, so the design is 100.04 metres wide
+    let design_side: f64 = 100.0 / 0.9996;
+    let north_to_south = 99.33;
+    let shared_width = design_side - 40.0;
+    // the design is 5 metres above the ground in the west of what they share, and level with it after 50
+    let fill = 0.5 * 5.0 * 50.0 * north_to_south;
+    let cut = 0.5 * 0.1 * (shared_width - 50.0).powi(2) * north_to_south;
+    let shared = shared_width * north_to_south;
+    let design_alone = design_side * design_side - shared;
+    let ground_alone = 100.0 * north_to_south - shared;
+    assert_volumes(
+        &body,
+        &[
+            ("fillCubicMetres", fill),
+            ("cutCubicMetres", cut),
+            ("netCubicMetres", fill - cut),
+            ("squareMetres", shared),
+            ("squareMetresWithoutGround", design_alone),
+            ("groundSquareMetresWithoutDesign", ground_alone),
+        ],
+    );
+    assert_eq!(body["intervals"].as_array().unwrap().len(), 0);
+    let west = body["image"]["west"].as_f64().unwrap();
+    assert!((west - 9.0 - 40.0 * longitude).abs() < 2.0 * longitude);
+
+    let (status, body) = get(
+        &state,
+        &format!("/v1/assets/{ground}/earthworks?terrain={design}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_volumes(
+        &body,
+        &[
+            ("cutCubicMetres", fill),
+            ("squareMetresWithoutGround", ground_alone),
+            ("groundSquareMetresWithoutDesign", design_alone),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_void_of_a_survey_is_no_ground() {
+    let state = test_state().await;
+    let whole = upload_placed(&state, "new.tif", survey_in_utm(|_, _| 102.0), &[]).await;
+    let with_void = survey_in_utm(|row, _| if row < 30 { f32::NAN } else { 100.0 });
+    let with_void = upload_placed(&state, "old.tif", with_void, &[]).await;
+
+    let (status, body) = get(
+        &state,
+        &format!("/v1/assets/{whole}/earthworks?terrain={with_void}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_volumes(
+        &body,
+        &[
+            ("fillCubicMetres", 14_000.0),
+            ("squareMetres", 7_000.0),
+            ("squareMetresWithoutGround", 3_000.0),
+            ("groundSquareMetresWithoutDesign", 0.0),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_terrain_and_a_landxml_surface_are_each_the_design_over_the_other() {
+    let state = test_state().await;
+    // 100 metres to the east and 50 to the north, half of it past the east edge of the survey
+    let pad = LandXmlSurface {
+        name: "Pad",
+        east: [500_050.0, 500_150.0],
+        north: [20.0, 70.0],
+        height_in_the_south_and_north: [103.0, 103.0],
+    };
+    let smaller = LandXmlSurface {
+        name: "Smaller",
+        east: [500_060.0, 500_080.0],
+        north: [30.0, 40.0],
+        height_in_the_south_and_north: [104.0, 104.0],
+    };
+    let file = landxml("foot", 0.3048, &[pad, smaller]);
+    let surfaces = upload_placed(&state, "pads.xml", file, &[]).await;
+    let terrain = upload_placed(&state, "site.tif", survey_in_utm(|_, _| 100.0), &[]).await;
+
+    for (query, expected) in [
+        (
+            format!("{surfaces}/earthworks?surface=Pad&terrain={terrain}"),
+            [0.0, 7_500.0, 2_500.0, 2_500.0, 7_500.0],
+        ),
+        (
+            format!("{terrain}/earthworks?ground={surfaces}&groundSurface=Pad"),
+            [7_500.0, 0.0, 2_500.0, 7_500.0, 2_500.0],
+        ),
+        (
+            format!("{surfaces}/earthworks?surface=Smaller&ground={surfaces}&groundSurface=Pad"),
+            [0.0, 200.0, 200.0, 0.0, 4_800.0],
+        ),
+    ] {
+        let (status, body) = get(&state, &format!("/v1/assets/{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let names = [
+            "cutCubicMetres",
+            "fillCubicMetres",
+            "squareMetres",
+            "squareMetresWithoutGround",
+            "groundSquareMetresWithoutDesign",
+        ];
+        let expected: Vec<(&str, f64)> = names.into_iter().zip(expected).collect();
+        assert_volumes(&body, &expected);
+        let net = body["total"]["netCubicMetres"].as_f64().unwrap();
+        assert!(
+            (net - (expected[1].1 - expected[0].1)).abs() < 40.0,
+            "{net}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_terrain_design_without_overlap_or_with_parameters_of_a_model_is_refused() {
+    let state = test_state().await;
+    let terrain = upload_placed(&state, "site.tif", survey_in_utm(|_, _| 100.0), &[]).await;
+    let east_of_it = geotiff(100, [500_150.0, 100.0], 1.0, &[(3072, 32632)], |_, _| 100.0);
+    let east_of_it = upload_placed(&state, "east.tif", east_of_it, &[]).await;
+
+    for (query, named) in [
+        (format!("terrain={east_of_it}"), "no ground"),
+        (format!("surface=Pad&terrain={east_of_it}"), "whole terrain"),
+        (format!("side=top&terrain={east_of_it}"), "whole terrain"),
+        (
+            format!("alignment=200&interval=10&terrain={terrain}"),
+            "alignments are not read",
+        ),
+    ] {
+        let (status, body) = get(&state, &format!("/v1/assets/{terrain}/earthworks?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body.to_string().contains(named), "{query}: {body}");
+    }
 }
 
 #[tokio::test]

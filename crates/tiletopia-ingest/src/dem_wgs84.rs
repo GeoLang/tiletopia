@@ -1,8 +1,8 @@
 use crate::crs_detect::{WGS84_GEODETIC_EPSG, detect_crs_from_geotiff, height_axis_of_geotiff};
-use crate::tiff_reader::{self, GridLayout};
+use crate::tiff_reader::{self, ChunkedGrid, GridLayout};
 use crate::{Heightmap, IngestError, dted_reader, read_heightmap};
 use rayon::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tiletopia_core::crs::{Coord3D, CrsDef, ReprojError, Route, Transformer};
 use tiletopia_core::height_axis::{EllipsoidHeights, HeightAxis};
 
@@ -65,8 +65,8 @@ enum ToEllipsoid<'a> {
 }
 
 impl ToEllipsoid<'_> {
-    fn convert(&self, points: &[Coord3D]) -> Result<Vec<f64>, IngestError> {
-        match self {
+    fn convert(&self, path: &Path, points: &[Coord3D]) -> Result<Vec<f64>, IngestError> {
+        let heights: Result<Vec<f64>, IngestError> = match self {
             Self::Egm96 { geoid, to_wgs84 } => {
                 let places = points
                     .iter()
@@ -85,7 +85,11 @@ impl ToEllipsoid<'_> {
                 .iter()
                 .map(|&point| heights.of(point).map_err(IngestError::from))
                 .collect(),
-        }
+        };
+        heights.map_err(|error| match error {
+            IngestError::Reprojection(error) => cannot_convert_heights(path, error),
+            other => other,
+        })
     }
 }
 
@@ -96,7 +100,40 @@ fn cannot_convert_heights(path: &Path, error: ReprojError) -> IngestError {
     ))
 }
 
-impl DemHeights<'_> {
+impl<'a> DemHeights<'a> {
+    fn metres_per_unit_of(&self, axis: Option<&HeightAxis>) -> f64 {
+        self.metres_per_unit
+            .or(axis.map(|axis| axis.metres_per_unit))
+            .unwrap_or(1.0)
+    }
+
+    fn ellipsoid_conversion(
+        &self,
+        path: &Path,
+        source_epsg: u32,
+        axis: Option<&HeightAxis>,
+    ) -> Result<Option<ToEllipsoid<'a>>, IngestError> {
+        let Some(axis) = axis else {
+            return Ok(None);
+        };
+        if self.ignores_the_files_datum || axis.is_above_ellipsoid() {
+            return Ok(None);
+        }
+        let refuse = |error: ReprojError| cannot_convert_heights(path, error);
+        let source_crs = CrsDef::Epsg(source_epsg);
+        Ok(Some(match self.egm96_geoid {
+            Some(geoid) if axis.is_above_egm96() => ToEllipsoid::Egm96 {
+                geoid,
+                to_wgs84: Transformer::new(source_crs, CrsDef::Epsg(WGS84_GEODETIC_EPSG))
+                    .route()
+                    .map_err(refuse)?,
+            },
+            _ => ToEllipsoid::Projicio(Box::new(
+                EllipsoidHeights::new(&source_crs, axis).map_err(refuse)?,
+            )),
+        }))
+    }
+
     fn axis_of_geotiff(
         &self,
         path: &Path,
@@ -118,24 +155,9 @@ impl SourceDem {
         path: &Path,
         heights: DemHeights<'_>,
     ) -> Result<(), IngestError> {
-        let Some(axis) = &self.height_axis else {
+        let axis = self.height_axis.as_ref();
+        let Some(to_ellipsoid) = heights.ellipsoid_conversion(path, self.epsg, axis)? else {
             return Ok(());
-        };
-        if heights.ignores_the_files_datum || axis.is_above_ellipsoid() {
-            return Ok(());
-        }
-        let refuse = |error: ReprojError| cannot_convert_heights(path, error);
-        let source_crs = CrsDef::Epsg(self.epsg);
-        let to_ellipsoid = match heights.egm96_geoid {
-            Some(geoid) if axis.is_above_egm96() => ToEllipsoid::Egm96 {
-                geoid,
-                to_wgs84: Transformer::new(source_crs, CrsDef::Epsg(WGS84_GEODETIC_EPSG))
-                    .route()
-                    .map_err(refuse)?,
-            },
-            _ => ToEllipsoid::Projicio(Box::new(
-                EllipsoidHeights::new(&source_crs, axis).map_err(refuse)?,
-            )),
         };
         let [west, south, east, north] = self.grid.bounds;
         let (width, height) = (self.grid.width, self.grid.height);
@@ -155,16 +177,31 @@ impl SourceDem {
                         (elevation, Coord3D { x, y, z })
                     })
                     .unzip();
-                let converted = to_ellipsoid.convert(&points).map_err(|error| match error {
-                    IngestError::Reprojection(error) => refuse(error),
-                    other => other,
-                })?;
+                let converted = to_ellipsoid.convert(path, &points)?;
                 for (elevation, converted) in measured.into_iter().zip(converted) {
                     *elevation = converted;
                 }
                 Ok(())
             })
     }
+}
+
+fn check_size(path: &Path, width: usize, height: usize) -> Result<(), IngestError> {
+    if width < 2 || height < 2 {
+        return Err(IngestError::DemRefused(format!(
+            "dem_too_small: {} is {width} x {height} samples, and a grid needs at least 2 x 2",
+            file_name(path)
+        )));
+    }
+    Ok(())
+}
+
+fn check_order(path: &Path, bounds: [f64; 4]) -> Result<(), IngestError> {
+    let [west, south, east, north] = bounds;
+    if !(west < east && south < north) {
+        return Err(bad_bounds(path, bounds));
+    }
+    Ok(())
 }
 
 fn read_source_dem(
@@ -188,14 +225,7 @@ fn read_source_dem(
     };
 
     let mut dem = read_heightmap(path)?;
-    if dem.width < 2 || dem.height < 2 {
-        return Err(IngestError::DemRefused(format!(
-            "dem_too_small: {} is {} x {} samples, and a grid needs at least 2 x 2",
-            file_name(path),
-            dem.width,
-            dem.height
-        )));
-    }
+    check_size(path, dem.width, dem.height)?;
     mark_voids(&mut dem);
     if dem.elevations.iter().all(|elevation| elevation.is_nan()) {
         return Err(IngestError::DemRefused(format!(
@@ -212,18 +242,12 @@ fn read_source_dem(
         // HGT and DTED are geographic by format, with their outer samples on the bounds
         None => (WGS84_GEODETIC_EPSG, None),
     };
-    let metres_per_unit = heights
-        .metres_per_unit
-        .or(height_axis.as_ref().map(|axis| axis.metres_per_unit))
-        .unwrap_or(1.0);
+    let metres_per_unit = heights.metres_per_unit_of(height_axis.as_ref());
     for elevation in &mut dem.elevations {
         *elevation *= metres_per_unit;
     }
 
-    let [west, south, east, north] = dem.bounds;
-    if !(west < east && south < north) {
-        return Err(bad_bounds(path, dem.bounds));
-    }
+    check_order(path, dem.bounds)?;
     Ok(SourceDem {
         grid: dem,
         epsg,
@@ -285,13 +309,127 @@ pub enum Voids {
     Kept,
 }
 
+#[derive(Clone, Copy)]
+struct GridExtent {
+    width: usize,
+    height: usize,
+    bounds_of_outer_samples: [f64; 4],
+}
+
+impl GridExtent {
+    fn of(grid: &Heightmap) -> Self {
+        Self {
+            width: grid.width,
+            height: grid.height,
+            bounds_of_outer_samples: grid.bounds,
+        }
+    }
+
+    fn corners_around(&self, [column, row]: [f64; 2]) -> Option<CornersOfPlace> {
+        let last_column = (self.width - 1) as f64;
+        let last_row = (self.height - 1) as f64;
+        let nearest_column = column.clamp(0.0, last_column);
+        let nearest_row = row.clamp(0.0, last_row);
+        let weight = (1.0 - (column - nearest_column).abs()).max(0.0)
+            * (1.0 - (row - nearest_row).abs()).max(0.0);
+        // projections with no answer for the point give NaN
+        if weight.is_nan() || weight == 0.0 {
+            return None;
+        }
+        let (left, top) = (nearest_column.floor(), nearest_row.floor());
+        let (from_left, from_top) = (nearest_column - left, nearest_row - top);
+        let corner = |along: usize, down: usize| GridCorner {
+            column: left as usize + along,
+            row: top as usize + down,
+            weight: [1.0 - from_left, from_left][along] * [1.0 - from_top, from_top][down],
+        };
+        Some(CornersOfPlace {
+            weight,
+            corners: [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)],
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GridCorner {
+    column: usize,
+    row: usize,
+    weight: f64,
+}
+
+struct CornersOfPlace {
+    weight: f64,
+    corners: [GridCorner; 4],
+}
+
+impl CornersOfPlace {
+    fn weighted(&self) -> impl Iterator<Item = GridCorner> {
+        self.corners
+            .into_iter()
+            .filter(|corner| corner.weight != 0.0)
+    }
+}
+
+struct GridPlacement {
+    extent: GridExtent,
+    to_source: Option<Route>,
+    bounds_degrees: [f64; 4],
+}
+
+impl GridPlacement {
+    fn new(path: &Path, extent: GridExtent, epsg: u32) -> Result<Self, IngestError> {
+        let (bounds_degrees, to_source) = if epsg == WGS84_GEODETIC_EPSG {
+            (extent.bounds_of_outer_samples, None)
+        } else {
+            let to_source = Transformer::new(CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(epsg))
+                .route()
+                .map_err(|error| cannot_reproject(epsg, error))?;
+            (bounds_in_degrees(extent, epsg)?, Some(to_source))
+        };
+        check_degrees(path, bounds_degrees)?;
+        Ok(Self {
+            extent,
+            to_source,
+            bounds_degrees,
+        })
+    }
+
+    fn column_and_row(&self, longitude: f64, latitude: f64) -> Option<[f64; 2]> {
+        let (x, y) = match &self.to_source {
+            None => (longitude, latitude),
+            Some(route) => {
+                let source = route
+                    .apply(Coord3D {
+                        x: longitude,
+                        y: latitude,
+                        z: 0.0,
+                    })
+                    .ok()?;
+                (source.x, source.y)
+            }
+        };
+        let [west, south, east, north] = self.extent.bounds_of_outer_samples;
+        Some([
+            (x - west) / (east - west) * (self.extent.width - 1) as f64,
+            (north - y) / (north - south) * (self.extent.height - 1) as f64,
+        ])
+    }
+
+    fn source_position(&self, [column, row]: [f64; 2]) -> [f64; 2] {
+        let [west, south, east, north] = self.extent.bounds_of_outer_samples;
+        [
+            west + column / (self.extent.width - 1) as f64 * (east - west),
+            north - row / (self.extent.height - 1) as f64 * (north - south),
+        ]
+    }
+}
+
 pub struct PlacedDem {
     grid: Heightmap,
     is_void: Vec<bool>,
     is_at_sea_level: Vec<bool>,
     voids: Voids,
-    to_source: Option<Route>,
-    pub bounds_degrees: [f64; 4],
+    placement: GridPlacement,
 }
 
 // float DEMs written through a reprojection have their sea a rounding step from 0
@@ -321,22 +459,13 @@ impl PlacedDem {
         });
         source.convert_to_ellipsoid_heights(path, heights)?;
         let SourceDem { grid, epsg, .. } = source;
-        let (bounds_degrees, to_source) = if epsg == WGS84_GEODETIC_EPSG {
-            (grid.bounds, None)
-        } else {
-            let to_source = Transformer::new(CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(epsg))
-                .route()
-                .map_err(|error| cannot_reproject(epsg, error))?;
-            (bounds_in_degrees(&grid, epsg)?, Some(to_source))
-        };
-        check_degrees(path, bounds_degrees)?;
+        let placement = GridPlacement::new(path, GridExtent::of(&grid), epsg)?;
         Ok(Self {
             grid,
             is_void,
             is_at_sea_level,
             voids,
-            to_source,
-            bounds_degrees,
+            placement,
         })
     }
 
@@ -348,30 +477,15 @@ impl PlacedDem {
         self.grid.height
     }
 
-    fn column_and_row(&self, longitude: f64, latitude: f64) -> Option<(f64, f64)> {
-        let (x, y) = match &self.to_source {
-            None => (longitude, latitude),
-            Some(route) => {
-                let source = route
-                    .apply(Coord3D {
-                        x: longitude,
-                        y: latitude,
-                        z: 0.0,
-                    })
-                    .ok()?;
-                (source.x, source.y)
-            }
-        };
-        let [west, south, east, north] = self.grid.bounds;
-        Some((
-            (x - west) / (east - west) * (self.grid.width - 1) as f64,
-            (north - y) / (north - south) * (self.grid.height - 1) as f64,
-        ))
+    pub fn bounds_degrees(&self) -> [f64; 4] {
+        self.placement.bounds_degrees
     }
 
     pub fn nearest_is_at_sea_level(&self, longitude: f64, latitude: f64) -> Option<bool> {
-        let (column, row) = self.column_and_row(longitude, latitude)?;
-        let (column, row) = (column.round(), row.round());
+        let [column, row] = self
+            .placement
+            .column_and_row(longitude, latitude)?
+            .map(f64::round);
         let is_on_the_grid = (0.0..self.grid.width as f64).contains(&column)
             && (0.0..self.grid.height as f64).contains(&row);
         if !is_on_the_grid {
@@ -384,46 +498,227 @@ impl PlacedDem {
     }
 
     pub fn sample(&self, longitude: f64, latitude: f64) -> Option<DemSample> {
-        let (column, row) = self.column_and_row(longitude, latitude)?;
-        let last_column = (self.grid.width - 1) as f64;
-        let last_row = (self.grid.height - 1) as f64;
-        let nearest_column = column.clamp(0.0, last_column);
-        let nearest_row = row.clamp(0.0, last_row);
-        let weight = (1.0 - (column - nearest_column).abs()).max(0.0)
-            * (1.0 - (row - nearest_row).abs()).max(0.0);
-        // projections with no answer for the point give NaN
-        if weight.is_nan() || weight == 0.0 {
-            return None;
-        }
-
-        let (left, top) = (nearest_column.floor(), nearest_row.floor());
-        let (from_left, from_top) = (nearest_column - left, nearest_row - top);
+        let cell = self.placement.column_and_row(longitude, latitude)?;
+        let around = self.placement.extent.corners_around(cell)?;
         let mut elevation = 0.0;
         let mut found_weight = 0.0;
         let mut is_measured = true;
-        for (row, row_weight) in [(top, 1.0 - from_top), (top + 1.0, from_top)] {
-            for (column, column_weight) in [(left, 1.0 - from_left), (left + 1.0, from_left)] {
-                let corner_weight = row_weight * column_weight;
-                if corner_weight == 0.0 {
-                    continue;
-                }
-                let index = row as usize * self.grid.width + column as usize;
-                if self.grid.elevations[index].is_nan() {
-                    continue;
-                }
-                is_measured &= !self.is_void[index];
-                elevation += self.grid.elevations[index] * corner_weight;
-                found_weight += corner_weight;
+        for corner in around.weighted() {
+            let index = corner.row * self.grid.width + corner.column;
+            if self.grid.elevations[index].is_nan() {
+                continue;
             }
+            is_measured &= !self.is_void[index];
+            elevation += self.grid.elevations[index] * corner.weight;
+            found_weight += corner.weight;
         }
         if found_weight == 0.0 || (self.voids == Voids::Filled && found_weight < 1.0 - 1e-9) {
             return None;
         }
         Some(DemSample {
             elevation: elevation / found_weight,
-            weight: weight * found_weight,
+            weight: around.weight * found_weight,
             is_measured,
         })
+    }
+}
+
+pub struct StoredDem {
+    path: PathBuf,
+    epsg: u32,
+    nodata: Option<f64>,
+    max_samples: u64,
+    placement: GridPlacement,
+}
+
+impl StoredDem {
+    pub fn open(
+        path: &Path,
+        fallback_source_epsg: Option<u32>,
+        max_samples: u64,
+    ) -> Result<Self, IngestError> {
+        let (placement, epsg, nodata) = if is_geotiff(path) {
+            let (layout, epsg) = checked_geotiff(path, fallback_source_epsg)?;
+            check_size(path, layout.width, layout.height)?;
+            let extent = GridExtent {
+                width: layout.width,
+                height: layout.height,
+                bounds_of_outer_samples: outer_sample_bounds(layout.bounds, &layout),
+            };
+            check_order(path, extent.bounds_of_outer_samples)?;
+            let placement = GridPlacement::new(path, extent, epsg)?;
+            (placement, epsg, layout.nodata)
+        } else {
+            let heights = DemHeights::default();
+            let dem = PlacedDem::read(path, None, max_samples, Voids::Kept, heights)?;
+            (dem.placement, WGS84_GEODETIC_EPSG, None)
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            epsg,
+            nodata,
+            max_samples,
+            placement,
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.placement.extent.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.placement.extent.height
+    }
+
+    pub fn bounds_degrees(&self) -> [f64; 4] {
+        self.placement.bounds_degrees
+    }
+
+    pub fn measured_samples(
+        &self,
+        longitudes_and_latitudes: &[[f64; 2]],
+        heights: DemHeights<'_>,
+    ) -> Result<Vec<Option<DemSample>>, IngestError> {
+        if !is_geotiff(&self.path) {
+            let dem = PlacedDem::read(&self.path, None, self.max_samples, Voids::Kept, heights)?;
+            return Ok(longitudes_and_latitudes
+                .par_iter()
+                .map(|[longitude, latitude]| dem.sample(*longitude, *latitude))
+                .collect());
+        }
+        let cells: Vec<Option<[f64; 2]>> = longitudes_and_latitudes
+            .par_iter()
+            .map(|[longitude, latitude]| self.placement.column_and_row(*longitude, *latitude))
+            .collect();
+        let mut samples = self.blended_samples(&cells)?;
+
+        let axis = heights.axis_of_geotiff(&self.path, self.epsg)?;
+        let metres_per_unit = heights.metres_per_unit_of(axis.as_ref());
+        let to_ellipsoid = heights.ellipsoid_conversion(&self.path, self.epsg, axis.as_ref())?;
+        const PLACES_CONVERTED_AT_ONCE: usize = 4096;
+        samples
+            .par_chunks_mut(PLACES_CONVERTED_AT_ONCE)
+            .zip(cells.par_chunks(PLACES_CONVERTED_AT_ONCE))
+            .try_for_each(|(samples, cells)| -> Result<(), IngestError> {
+                let mut found: Vec<(&mut DemSample, [f64; 2])> = (samples.iter_mut().zip(cells))
+                    .filter_map(|(sample, cell)| Some((sample.as_mut()?, (*cell)?)))
+                    .collect();
+                for (sample, _) in &mut found {
+                    sample.elevation *= metres_per_unit;
+                }
+                let Some(to_ellipsoid) = &to_ellipsoid else {
+                    return Ok(());
+                };
+                let points: Vec<Coord3D> = (found.iter())
+                    .map(|(sample, cell)| {
+                        let [x, y] = self.placement.source_position(*cell);
+                        let z = sample.elevation;
+                        Coord3D { x, y, z }
+                    })
+                    .collect();
+                let converted = to_ellipsoid.convert(&self.path, &points)?;
+                for ((sample, _), height) in found.iter_mut().zip(converted) {
+                    sample.elevation = height;
+                }
+                Ok(())
+            })?;
+        Ok(samples)
+    }
+
+    fn blended_samples(
+        &self,
+        cells: &[Option<[f64; 2]>],
+    ) -> Result<Vec<Option<DemSample>>, IngestError> {
+        let corners_of = |place: u32| {
+            cells[place as usize].and_then(|cell| self.placement.extent.corners_around(cell))
+        };
+        let grid = ChunkedGrid::open(&self.path)?;
+        let samples_per_chunk = grid.samples_per_chunk();
+        if samples_per_chunk > self.max_samples {
+            return Err(IngestError::DemRefused(format!(
+                "dem_too_large: {} is stored in blocks of {samples_per_chunk} samples and the \
+                 limit is {}: write it with gdal_translate -of COG",
+                file_name(&self.path),
+                self.max_samples
+            )));
+        }
+        let mut chunks_and_places: Vec<(u32, u32)> = Vec::new();
+        for place in 0..cells.len() as u32 {
+            let Some(around) = corners_of(place) else {
+                continue;
+            };
+            let first_of_place = chunks_and_places.len();
+            for corner in around.weighted() {
+                let pair = (grid.chunk_with(corner.column, corner.row), place);
+                if !chunks_and_places[first_of_place..].contains(&pair) {
+                    chunks_and_places.push(pair);
+                }
+            }
+        }
+        chunks_and_places.par_sort_unstable();
+        let places_of_chunk: Vec<&[(u32, u32)]> = chunks_and_places
+            .chunk_by(|left, right| left.0 == right.0)
+            .collect();
+
+        #[derive(Clone, Copy, Default)]
+        struct Blend {
+            elevation: f64,
+            weight: f64,
+        }
+        let is_void = |value: f64| {
+            value.is_nan()
+                || self
+                    .nodata
+                    .is_some_and(|nodata| value as f32 == nodata as f32)
+        };
+        let blends_in_chunk = |grid: &mut Option<ChunkedGrid>, places: &[(u32, u32)]| {
+            let grid = match grid {
+                Some(grid) => grid,
+                None => grid.insert(ChunkedGrid::open(&self.path)?),
+            };
+            let chunk_index = places[0].0;
+            let chunk = grid.read(chunk_index)?;
+            Ok(places
+                .iter()
+                .map(|&(_, place)| {
+                    let mut blend = Blend::default();
+                    for corner in corners_of(place).iter().flat_map(CornersOfPlace::weighted) {
+                        if grid.chunk_with(corner.column, corner.row) != chunk_index {
+                            continue;
+                        }
+                        let value = chunk.sample(corner.column, corner.row);
+                        if !is_void(value) {
+                            blend.elevation += value * corner.weight;
+                            blend.weight += corner.weight;
+                        }
+                    }
+                    (place, blend)
+                })
+                .collect())
+        };
+        let mut blends = vec![Blend::default(); cells.len()];
+        let chunks_at_once = (self.max_samples / samples_per_chunk).max(1) as usize;
+        for chunks in places_of_chunk.chunks(chunks_at_once) {
+            let read: Vec<Vec<(u32, Blend)>> = chunks
+                .par_iter()
+                .map_init(|| None, |grid, places| blends_in_chunk(grid, places))
+                .collect::<Result<_, IngestError>>()?;
+            for (place, part) in read.into_iter().flatten() {
+                let blend = &mut blends[place as usize];
+                blend.elevation += part.elevation;
+                blend.weight += part.weight;
+            }
+        }
+        Ok((0..)
+            .zip(blends)
+            .map(|(place, blend)| {
+                (blend.weight > 0.0).then(|| DemSample {
+                    elevation: blend.elevation / blend.weight,
+                    weight: corners_of(place).map_or(0.0, |around| around.weight) * blend.weight,
+                    is_measured: true,
+                })
+            })
+            .collect())
     }
 }
 
@@ -554,11 +849,11 @@ fn cannot_reproject(source_epsg: u32, error: ReprojError) -> IngestError {
     ))
 }
 
-fn bounds_in_degrees(source: &Heightmap, source_epsg: u32) -> Result<[f64; 4], IngestError> {
+fn bounds_in_degrees(source: GridExtent, source_epsg: u32) -> Result<[f64; 4], IngestError> {
     let refuse = |error: ReprojError| cannot_reproject(source_epsg, error);
     let source_crs = CrsDef::Epsg(source_epsg);
     let wgs84 = CrsDef::Epsg(WGS84_GEODETIC_EPSG);
-    let [west, south, east, north] = source.bounds;
+    let [west, south, east, north] = source.bounds_of_outer_samples;
 
     let edge = |x: f64, y: f64| Coord3D { x, y, z: 0.0 };
     let mut perimeter: Vec<Coord3D> = Vec::with_capacity(2 * (source.width + source.height));
@@ -598,7 +893,7 @@ fn bounds_in_degrees(source: &Heightmap, source_epsg: u32) -> Result<[f64; 4], I
 
 fn reproject(source: Heightmap, source_epsg: u32) -> Result<Heightmap, IngestError> {
     let refuse = |error: ReprojError| cannot_reproject(source_epsg, error);
-    let bounds = bounds_in_degrees(&source, source_epsg)?;
+    let bounds = bounds_in_degrees(GridExtent::of(&source), source_epsg)?;
     let edge = |x: f64, y: f64| Coord3D { x, y, z: 0.0 };
     let inverse = Transformer::new(CrsDef::Epsg(WGS84_GEODETIC_EPSG), CrsDef::Epsg(source_epsg))
         .route()
@@ -644,11 +939,23 @@ mod tests {
         raster_type: u16,
         west: f64,
     ) {
+        write_wgs84_geotiff_in_strips(path, elevations, side, raster_type, west, side);
+    }
+
+    fn write_wgs84_geotiff_in_strips(
+        path: &Path,
+        elevations: &[f32],
+        side: u32,
+        raster_type: u16,
+        west: f64,
+        rows_per_strip: u32,
+    ) {
         let file = std::fs::File::create(path).unwrap();
         let mut encoder = TiffEncoder::new(file).unwrap();
         let mut image = encoder
             .new_image::<colortype::Gray32Float>(side, side)
             .unwrap();
+        image.rows_per_strip(rows_per_strip).unwrap();
         let tags = image.encoder();
         tags.write_tag(Tag::ModelPixelScaleTag, &[0.5f64, 0.5, 0.0][..])
             .unwrap();
@@ -711,6 +1018,73 @@ mod tests {
 
         let dem = read_dem_wgs84(&path, None, NO_SAMPLE_LIMIT, DemHeights::default()).unwrap();
         assert_eq!(dem.elevation_at(11.0, 49.75), None);
+    }
+
+    #[test]
+    fn a_stored_dem_larger_than_the_limit_is_sampled_strip_by_strip() {
+        const SIDE: u32 = 40;
+        const ROWS_PER_STRIP: u32 = 7;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        // 100 metres in the north west, 1 more for each column and 10 more for each row
+        let elevations: Vec<f32> = (0..SIDE * SIDE)
+            .map(|index| match [index % SIDE, index / SIDE] {
+                [30, 20] => -9999.0,
+                [column, row] => 100.0 + column as f32 + 10.0 * row as f32,
+            })
+            .collect();
+        write_wgs84_geotiff_in_strips(
+            &path,
+            &elevations,
+            SIDE,
+            PIXEL_IS_POINT,
+            10.0,
+            ROWS_PER_STRIP,
+        );
+        let in_half_metres = DemHeights {
+            metres_per_unit: Some(0.5),
+            ..DemHeights::default()
+        };
+        let strip_samples = u64::from(SIDE * ROWS_PER_STRIP);
+        let dem = StoredDem::open(&path, None, strip_samples).unwrap();
+        let place = |column: f64, row: f64| [10.0 + column * 0.5, 50.0 - row * 0.5];
+
+        // row 6.5 lies between the first strip and the second
+        let found = dem
+            .measured_samples(
+                &[
+                    place(3.25, 6.5),
+                    place(39.0, 39.0),
+                    place(39.25, 0.0),
+                    place(30.0, 20.0),
+                    place(30.0, 20.25),
+                    place(45.0, 0.0),
+                ],
+                in_half_metres,
+            )
+            .unwrap();
+
+        let found: Vec<Option<[f64; 2]>> = found
+            .iter()
+            .map(|sample| sample.as_ref().map(|found| [found.elevation, found.weight]))
+            .collect();
+        let expected = [
+            Some([(100.0 + 3.25 + 65.0) / 2.0, 1.0]),
+            Some([(100.0 + 39.0 + 390.0) / 2.0, 1.0]),
+            Some([139.0 / 2.0, 0.75]),
+            None,
+            Some([340.0 / 2.0, 0.25]),
+            None,
+        ];
+        assert_eq!(found, expected);
+
+        let below_a_strip = StoredDem::open(&path, None, strip_samples - 1).unwrap();
+        let error = below_a_strip
+            .measured_samples(&[place(0.0, 0.0)], in_half_metres)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("blocks of 280 samples"), "{error}");
     }
 
     struct GeoidAt48Metres;

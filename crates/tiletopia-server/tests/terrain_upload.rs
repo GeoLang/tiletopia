@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{DecodedTile, decode_tile};
-use tiff::encoder::{TiffEncoder, colortype};
-use tiff::tags::Tag;
+use common::{DecodedTile, decode_tile, geotiff};
 use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
 use tiletopia_server::db::{JobRecord, JobStatus, ModelPlacement};
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
@@ -396,50 +394,6 @@ async fn a_dted_upload_lands_at_its_header_origin() {
     let tile = fetch_tile(&state, &root, &coord).await;
     let inside = assert_tile_matches(&tile, &coord, [11.0, 47.0, 12.0, 48.0], hgt_ramp_elevation);
     assert!(inside > 1000, "{inside} of {}", tile.u.len());
-}
-
-fn geotiff(
-    side: u32,
-    tiepoint: [f64; 2],
-    pixel_scale: f64,
-    geo_keys: &[(u16, u16)],
-    elevation: impl Fn(u32, u32) -> f32,
-) -> Vec<u8> {
-    let mut samples = Vec::with_capacity((side * side) as usize);
-    for row in 0..side {
-        for column in 0..side {
-            samples.push(elevation(row, column));
-        }
-    }
-
-    let mut bytes = Cursor::new(Vec::new());
-    {
-        let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
-        let mut image = encoder
-            .new_image::<colortype::Gray32Float>(side, side)
-            .unwrap();
-        let tags = image.encoder();
-        tags.write_tag(
-            Tag::ModelPixelScaleTag,
-            &[pixel_scale, pixel_scale, 0.0][..],
-        )
-        .unwrap();
-        tags.write_tag(
-            Tag::ModelTiepointTag,
-            &[0.0, 0.0, 0.0, tiepoint[0], tiepoint[1], 0.0][..],
-        )
-        .unwrap();
-        if !geo_keys.is_empty() {
-            let mut directory = vec![1u16, 1, 0, geo_keys.len() as u16];
-            for (key, code) in geo_keys {
-                directory.extend([*key, 0, 1, *code]);
-            }
-            tags.write_tag(Tag::GeoKeyDirectoryTag, &directory[..])
-                .unwrap();
-        }
-        image.write_data(&samples).unwrap();
-    }
-    bytes.into_inner()
 }
 
 const GEOGRAPHIC_SIDE: u32 = 41;

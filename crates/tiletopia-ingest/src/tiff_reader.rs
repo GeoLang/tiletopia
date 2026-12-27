@@ -65,9 +65,18 @@ fn georeferenced_bounds<R: std::io::Read + std::io::Seek>(
     None
 }
 
+fn parse_nodata<R: std::io::Read + std::io::Seek>(decoder: &mut Decoder<R>) -> Option<f64> {
+    decoder
+        .get_tag_ascii_string(Tag::GdalNodata)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
 pub struct GridLayout {
     pub width: usize,
     pub height: usize,
+    pub bounds: [f64; 4],
+    pub nodata: Option<f64>,
     pub georeferenced: bool,
     pub rotated: bool,
     pub pixel_is_point: bool,
@@ -99,10 +108,103 @@ pub fn grid_layout(path: &Path) -> Result<GridLayout, IngestError> {
     Ok(GridLayout {
         width,
         height,
+        bounds: parse_geo_bounds(&mut decoder, width, height),
+        nodata: parse_nodata(&mut decoder),
         georeferenced: georeferenced_bounds(&mut decoder, width, height).is_some(),
         rotated,
         pixel_is_point,
     })
+}
+
+fn samples_of(image: DecodingResult, count: usize) -> Result<Vec<f64>, IngestError> {
+    let samples: Vec<f64> = match image {
+        DecodingResult::F32(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::F64(data) => data,
+        DecodingResult::U16(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::I16(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::U32(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::I32(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::U8(data) => data.into_iter().map(|v| v as f64).collect(),
+        DecodingResult::I8(data) => data.into_iter().map(|v| v as f64).collect(),
+        _ => {
+            return Err(IngestError::ParseError(
+                "unsupported TIFF sample format".into(),
+            ));
+        }
+    };
+    if samples.len() != count {
+        return Err(IngestError::ParseError(format!(
+            "expected {count} samples, got {}",
+            samples.len()
+        )));
+    }
+    Ok(samples)
+}
+
+pub struct ChunkedGrid {
+    decoder: Decoder<std::io::BufReader<std::fs::File>>,
+    grid_width: usize,
+    chunk_width: usize,
+    chunk_height: usize,
+}
+
+pub struct GridChunk {
+    first_column: usize,
+    first_row: usize,
+    width: usize,
+    samples: Vec<f64>,
+}
+
+impl GridChunk {
+    pub fn sample(&self, column: usize, row: usize) -> f64 {
+        self.samples[(row - self.first_row) * self.width + column - self.first_column]
+    }
+}
+
+impl ChunkedGrid {
+    pub fn open(path: &Path) -> Result<Self, IngestError> {
+        let file = std::fs::File::open(path)?;
+        let mut decoder = Decoder::new(std::io::BufReader::new(file))
+            .map_err(|e| IngestError::ParseError(format!("TIFF decode error: {e}")))?;
+        let (width, height) = decoder
+            .dimensions()
+            .map_err(|e| IngestError::ParseError(format!("TIFF dimensions error: {e}")))?;
+        let (chunk_width, chunk_height) = decoder.chunk_dimensions();
+        Ok(Self {
+            decoder,
+            grid_width: width as usize,
+            chunk_width: chunk_width as usize,
+            // tiff writers may give a single strip more rows than the image has
+            chunk_height: chunk_height.min(height) as usize,
+        })
+    }
+
+    pub fn samples_per_chunk(&self) -> u64 {
+        self.chunk_width as u64 * self.chunk_height as u64
+    }
+
+    fn chunks_across(&self) -> usize {
+        self.grid_width.div_ceil(self.chunk_width)
+    }
+
+    pub fn chunk_with(&self, column: usize, row: usize) -> u32 {
+        (row / self.chunk_height * self.chunks_across() + column / self.chunk_width) as u32
+    }
+
+    pub fn read(&mut self, chunk: u32) -> Result<GridChunk, IngestError> {
+        let (width, height) = self.decoder.chunk_data_dimensions(chunk);
+        let image = self
+            .decoder
+            .read_chunk(chunk)
+            .map_err(|e| IngestError::ParseError(format!("TIFF read error: {e}")))?;
+        let index = chunk as usize;
+        Ok(GridChunk {
+            first_column: index % self.chunks_across() * self.chunk_width,
+            first_row: index / self.chunks_across() * self.chunk_height,
+            width: width as usize,
+            samples: samples_of(image, width as usize * height as usize)?,
+        })
+    }
 }
 
 /// Read a GeoTIFF DEM/DTM into a Heightmap.
@@ -118,38 +220,12 @@ pub fn read(path: &Path) -> Result<Heightmap, IngestError> {
     let height = height as usize;
 
     let bounds = parse_geo_bounds(&mut decoder, width, height);
-    let nodata = decoder
-        .get_tag_ascii_string(Tag::GdalNodata)
-        .ok()
-        .and_then(|text| text.trim().parse().ok());
+    let nodata = parse_nodata(&mut decoder);
 
     let image = decoder
         .read_image()
         .map_err(|e| IngestError::ParseError(format!("TIFF read error: {e}")))?;
-
-    let elevations: Vec<f64> = match image {
-        DecodingResult::F32(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::F64(data) => data,
-        DecodingResult::U16(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::I16(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::U32(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::I32(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::U8(data) => data.into_iter().map(|v| v as f64).collect(),
-        DecodingResult::I8(data) => data.into_iter().map(|v| v as f64).collect(),
-        _ => {
-            return Err(IngestError::ParseError(
-                "unsupported TIFF sample format".into(),
-            ));
-        }
-    };
-
-    if elevations.len() != width * height {
-        return Err(IngestError::ParseError(format!(
-            "expected {} samples, got {}",
-            width * height,
-            elevations.len()
-        )));
-    }
+    let elevations = samples_of(image, width * height)?;
 
     tracing::info!(
         "Read {}×{} heightmap from {} (min={:.1}, max={:.1})",

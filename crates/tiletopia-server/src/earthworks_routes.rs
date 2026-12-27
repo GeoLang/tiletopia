@@ -6,35 +6,34 @@ use axum::extract::{Path as RoutePath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::{Router, routing::get};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_elements::ModelOrigin;
 use tiletopia_ingest::landxml_reader::TIN_SURFACE_CLASS;
 
 use crate::alignment::placed_alignments;
 use crate::asset_failure::AssetFailure;
-use crate::base_terrain::TerrainAccess;
 use crate::db::JobRecord;
 use crate::dxf_export::{MeshSource, TilesetMeshes, mesh_source};
 use crate::earthworks::{
-    CutAndFillImage, DesignCells, DesignSide, Earthworks, Interval, Intervals, Road, Triangle,
+    DesignSide, EarthworksAnswer, Interval, Intervals, Road, SurfaceCells, Triangle,
     cut_and_fill_image, earthworks_of,
 };
 use crate::element_query::{ElementFilter, RootCondition, RootField, parse_filter};
 use crate::element_snap::ModelFrame;
-use crate::element_store::{model_origin, shaped_elements};
+use crate::element_store::{GeographicPoint, model_origin, shaped_elements};
 use crate::elements::{
     element_error, invalid_parameter, open_store_of_asset, permitted_asset, run_past_disconnect,
     server_failure, store_error,
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
-use crate::job_queue::{job_with_input_in_asset_dir, main_files};
-use crate::raster_files::readable_dems;
+use crate::job_queue::job_with_input_in_asset_dir;
 use crate::revit::refuse_converted;
 use crate::scratch_files::UploadDir;
 use crate::source_options::SourceOptions;
-use crate::terrain_mosaic::{DemMeaning, MergedDems};
+use crate::terrain_earthworks::{Survey, earthworks_between, square_metres_not_covered};
+use crate::terrain_mosaic::{MergedDems, bounds_around};
 use crate::{AppState, Asset, AssetStatus, AssetType, may_view_asset};
 
 pub fn earthworks_routes() -> Router<Arc<AppState>> {
@@ -77,19 +76,16 @@ fn intervals_asked(parameters: &EarthworksParameters) -> Result<Option<Intervals
     }
 }
 
-struct Survey {
-    job: JobRecord,
-    options: SourceOptions,
-    access: TerrainAccess,
+fn refuse_global_terrain(state: &AppState, id: &str) -> Result<(), IonError> {
+    if state.global_terrain.is_named_by_ion_id(id) {
+        return Err(invalid_parameter(format!(
+            "terrain {id} is the global terrain, whose cells of 30 metres are too coarse for volumes: upload a survey of the site"
+        )));
+    }
+    Ok(())
 }
 
-async fn survey(state: &AppState, headers: &HeaderMap, terrain: &str) -> Result<Survey, IonError> {
-    if state.global_terrain.is_named_by_ion_id(terrain) {
-        return Err(invalid_parameter(
-            "terrain is the global terrain, whose cells of 30 metres are too coarse for volumes: upload a survey of the site",
-        ));
-    }
-    let (asset, _) = permitted_asset(state, headers, terrain, may_view_asset).await?;
+async fn survey(state: &AppState, asset: &Asset, terrain: &str) -> Result<Survey, IonError> {
     if asset.asset_type != AssetType::Terrain {
         return Err(invalid_parameter(format!("asset {terrain} is no terrain")));
     }
@@ -131,14 +127,18 @@ struct ChosenElements {
     origin: ModelOrigin,
 }
 
-struct Design {
-    elements: ChosenElements,
-    side: DesignSide,
+enum Design {
+    ModelElements {
+        elements: ChosenElements,
+        side: DesignSide,
+    },
+    Tin(ChosenElements),
+    Terrain(Survey),
 }
 
 enum Ground {
+    Tin(ChosenElements),
     Terrain(Survey),
-    Surface(ChosenElements),
 }
 
 enum Failure {
@@ -221,42 +221,103 @@ fn road_of(job: &JobRecord, asked: IntervalsAsked) -> Result<Road, Failure> {
     Ok(road)
 }
 
-#[derive(Serialize)]
-struct EarthworksBody {
-    #[serde(flatten)]
-    earthworks: Earthworks,
-    image: CutAndFillImage,
-}
-
-fn metres_above_terrain(
-    survey: &Survey,
-    places: &[[f64; 2]],
-    heights: &[f64],
-    scratch: &Path,
-) -> Result<Vec<Option<f64>>, AssetFailure> {
-    let files = readable_dems(
-        main_files(Path::new(&survey.job.input_path))?,
-        scratch,
-        JOB_BUDGET_BYTES,
-    )?;
-    let meaning = DemMeaning::of(&survey.options, &survey.access)?;
-    let crs = survey.job.placement.crs.as_deref();
-    let ground = MergedDems::open(&files, crs, meaning, JOB_BUDGET_BYTES)?.elevations(places)?;
-    Ok((heights.iter().zip(ground))
-        .map(|(height, ground)| Some(height - ground?))
-        .collect())
-}
-
-fn ground_triangles_in(
-    design_frame: &ModelFrame,
-    ground: &ChosenElements,
+fn triangles_in(
+    frame: &ModelFrame,
+    elements: &ChosenElements,
 ) -> Result<Vec<Triangle>, IngestError> {
-    let ground_frame = ModelFrame::at(ground.origin);
-    let mut triangles = triangles_of(ground)?;
+    let frame_of_elements = ModelFrame::at(elements.origin);
+    let mut triangles = triangles_of(elements)?;
     for corner in triangles.iter_mut().flatten() {
-        *corner = design_frame.local_of_ecef(ground_frame.ecef_of(*corner));
+        *corner = frame.local_of_ecef(frame_of_elements.ecef_of(*corner));
     }
     Ok(triangles)
+}
+
+struct ShapedSurface {
+    frame: ModelFrame,
+    triangles: Vec<Triangle>,
+    cells: SurfaceCells,
+    places: Vec<[f64; 2]>,
+    heights: Vec<f64>,
+}
+
+impl ShapedSurface {
+    fn of(elements: &ChosenElements, side: DesignSide) -> Result<Self, Failure> {
+        let triangles = triangles_of(elements)?;
+        let cells = SurfaceCells::of(&triangles, side);
+        let frame = ModelFrame::at(elements.origin);
+        let (places, heights): (Vec<[f64; 2]>, Vec<f64>) = cells
+            .points()
+            .map(|point| {
+                let placed = frame.place(point);
+                ([placed.longitude, placed.latitude], placed.height)
+            })
+            .unzip();
+        if places.is_empty() {
+            return Err(Failure::Refused(
+                "the design or the ground has no surface seen from above".to_string(),
+            ));
+        }
+        Ok(Self {
+            frame,
+            triangles,
+            cells,
+            places,
+            heights,
+        })
+    }
+
+    fn metres_above_terrain(
+        &self,
+        dems: &MergedDems<'_>,
+    ) -> Result<Vec<Option<f64>>, AssetFailure> {
+        let ground = dems.measured_elevations(&self.places)?;
+        Ok((self.heights.iter().zip(ground))
+            .map(|(height, ground)| Some(height - ground?))
+            .collect())
+    }
+
+    fn square_metres_of_terrain_around(&self, dems: &MergedDems<'_>) -> Result<f64, AssetFailure> {
+        let bounds = bounds_around(
+            (self.places.iter())
+                .map(|&[longitude, latitude]| [longitude, latitude, longitude, latitude]),
+        );
+        square_metres_not_covered(dems, bounds, |[longitude, latitude], height| {
+            let [x, y, _] = self.frame.local(&GeographicPoint {
+                longitude,
+                latitude,
+                height,
+            });
+            self.cells.covers(x, y)
+        })
+    }
+
+    fn square_metres_of_tin_around(&self, tin: &[Triangle]) -> f64 {
+        let cells = SurfaceCells::of(tin, DesignSide::Top);
+        let above = cells.metres_above(&self.triangles);
+        earthworks_of(&cells, &above, None)
+            .total
+            .square_metres_without_ground
+    }
+
+    fn answer(
+        &self,
+        design_above_ground: &[Option<f64>],
+        along: Option<Intervals<'_>>,
+    ) -> Result<EarthworksAnswer, Failure> {
+        if design_above_ground.iter().all(Option::is_none) {
+            return Err(no_ground());
+        }
+        Ok(EarthworksAnswer {
+            earthworks: earthworks_of(&self.cells, design_above_ground, along),
+            ground_square_metres_without_design: None,
+            image: cut_and_fill_image(&self.places, design_above_ground, self.cells.cell_metres),
+        })
+    }
+}
+
+fn no_ground() -> Failure {
+    Failure::Refused("there is no ground under the design surface".to_string())
 }
 
 fn measured(
@@ -264,42 +325,71 @@ fn measured(
     ground: &Ground,
     asked: Option<IntervalsAsked>,
     scratch: &Path,
-) -> Result<EarthworksBody, Failure> {
-    let road = asked
-        .map(|asked| road_of(&design.elements.source.job, asked))
-        .transpose()?;
-    let cells = DesignCells::of(&triangles_of(&design.elements)?, design.side);
-    let frame = ModelFrame::at(design.elements.origin);
-    let (places, design_heights): (Vec<[f64; 2]>, Vec<f64>) = cells
-        .points()
-        .map(|point| {
-            let placed = frame.place(point);
-            ([placed.longitude, placed.latitude], placed.height)
-        })
-        .unzip();
-    if places.is_empty() {
-        return Err(Failure::Refused(
-            "the design has no surface seen from above".to_string(),
-        ));
+) -> Result<EarthworksAnswer, Failure> {
+    match (design, ground) {
+        (Design::ModelElements { elements, side }, ground) => {
+            let road = asked
+                .map(|asked| road_of(&elements.source.job, asked))
+                .transpose()?;
+            let along = road.as_ref().zip(asked).map(|(road, asked)| Intervals {
+                road,
+                metres: asked.metres,
+            });
+            let design = ShapedSurface::of(elements, *side)?;
+            let above_ground = match ground {
+                Ground::Tin(tin) => {
+                    let ground = triangles_in(&design.frame, tin)?;
+                    design.cells.metres_above(&ground)
+                }
+                Ground::Terrain(survey) => design.metres_above_terrain(&survey.dems(scratch)?)?,
+            };
+            design.answer(&above_ground, along)
+        }
+        (Design::Tin(design), Ground::Tin(ground)) => {
+            let design = ShapedSurface::of(design, DesignSide::Top)?;
+            let ground = triangles_in(&design.frame, ground)?;
+            let answer = design.answer(&design.cells.metres_above(&ground), None)?;
+            Ok(EarthworksAnswer {
+                ground_square_metres_without_design: Some(
+                    design.square_metres_of_tin_around(&ground),
+                ),
+                ..answer
+            })
+        }
+        (Design::Tin(design), Ground::Terrain(ground)) => {
+            let design = ShapedSurface::of(design, DesignSide::Top)?;
+            let ground = ground.dems(scratch)?;
+            let answer = design.answer(&design.metres_above_terrain(&ground)?, None)?;
+            Ok(EarthworksAnswer {
+                ground_square_metres_without_design: Some(
+                    design.square_metres_of_terrain_around(&ground)?,
+                ),
+                ..answer
+            })
+        }
+        (Design::Terrain(design), Ground::Tin(ground)) => {
+            let ground = ShapedSurface::of(ground, DesignSide::Top)?;
+            let design = design.dems(scratch)?;
+            let design_above_ground: Vec<Option<f64>> = ground
+                .metres_above_terrain(&design)?
+                .into_iter()
+                .map(|ground_above_design| Some(-ground_above_design?))
+                .collect();
+            let mut answer = ground.answer(&design_above_ground, None)?;
+            let without_other = &mut answer.earthworks.total.square_metres_without_ground;
+            let ground_without_design = std::mem::replace(
+                without_other,
+                ground.square_metres_of_terrain_around(&design)?,
+            );
+            answer.ground_square_metres_without_design = Some(ground_without_design);
+            Ok(answer)
+        }
+        (Design::Terrain(design), Ground::Terrain(ground)) => {
+            let design = design.dems(&scratch.join("design"))?;
+            let ground = ground.dems(&scratch.join("ground"))?;
+            earthworks_between(&design, &ground)?.ok_or_else(no_ground)
+        }
     }
-
-    let above_ground = match ground {
-        Ground::Terrain(survey) => metres_above_terrain(survey, &places, &design_heights, scratch)?,
-        Ground::Surface(elements) => cells.metres_above(&ground_triangles_in(&frame, elements)?),
-    };
-    if above_ground.iter().all(Option::is_none) {
-        return Err(Failure::Refused(
-            "there is no ground under the design surface".to_string(),
-        ));
-    }
-    let along = road.as_ref().zip(asked).map(|(road, asked)| Intervals {
-        road,
-        metres: asked.metres,
-    });
-    Ok(EarthworksBody {
-        earthworks: earthworks_of(&cells, &above_ground, along),
-        image: cut_and_fill_image(&places, &above_ground, cells.cell_metres),
-    })
 }
 
 async fn chosen_elements(
@@ -354,16 +444,24 @@ async fn design_asked(
     id: &str,
     parameters: &EarthworksParameters,
 ) -> Result<Design, IonError> {
+    if asset.asset_type == AssetType::Terrain {
+        if parameters.filter.is_some() || parameters.side.is_some() || parameters.surface.is_some()
+        {
+            return Err(invalid_parameter(
+                "the whole terrain is the design, so filter, side and surface are not sent with it",
+            ));
+        }
+        return survey(state, asset, id).await.map(Design::Terrain);
+    }
     if let Some(surface) = &parameters.surface {
         if parameters.filter.is_some() || parameters.side.is_some() {
             return Err(invalid_parameter(
                 "surface is the whole design, so filter and side are not sent with it",
             ));
         }
-        return Ok(Design {
-            elements: chosen_surface(state, asset, id, surface).await?,
-            side: DesignSide::Top,
-        });
+        return chosen_surface(state, asset, id, surface)
+            .await
+            .map(Design::Tin);
     }
     let side = (parameters.side)
         .ok_or_else(|| invalid_parameter("side is required, one of top or bottom"))?;
@@ -380,7 +478,7 @@ async fn design_asked(
             "the filter matches no element with a shape",
         ));
     }
-    Ok(Design { elements, side })
+    Ok(Design::ModelElements { elements, side })
 }
 
 async fn ground_asked(
@@ -393,12 +491,16 @@ async fn ground_asked(
         &parameters.ground,
         &parameters.ground_surface,
     ) {
-        (Some(terrain), None, None) => survey(state, headers, terrain).await.map(Ground::Terrain),
+        (Some(terrain), None, None) => {
+            refuse_global_terrain(state, terrain)?;
+            let (asset, _) = permitted_asset(state, headers, terrain, may_view_asset).await?;
+            survey(state, &asset, terrain).await.map(Ground::Terrain)
+        }
         (None, Some(ground), Some(surface)) => {
             let (asset, _) = permitted_asset(state, headers, ground, may_view_asset).await?;
             chosen_surface(state, &asset, ground, surface)
                 .await
-                .map(Ground::Surface)
+                .map(Ground::Tin)
         }
         _ => Err(invalid_parameter(
             "the ground is required, either terrain, the id of a terrain asset, or both ground, \
@@ -412,16 +514,17 @@ async fn earthworks_from(
     headers: &HeaderMap,
     id: &str,
     parameters: EarthworksParameters,
-) -> Result<EarthworksBody, IonError> {
+) -> Result<EarthworksAnswer, IonError> {
+    refuse_global_terrain(state, id)?;
     let (asset, _) = permitted_asset(state, headers, id, may_view_asset).await?;
     refuse_converted(&asset, "earthworks volumes are not computed from it")?;
     let asked = intervals_asked(&parameters)?;
     let design = design_asked(state, &asset, id, &parameters).await?;
     let ground = ground_asked(state, headers, &parameters).await?;
-    if asked.is_some() && design.elements.source.extension != "ifc" {
+    let is_ifc = matches!(&design, Design::ModelElements { elements, .. } if elements.source.extension == "ifc");
+    if asked.is_some() && !is_ifc {
         return Err(invalid_parameter(format!(
-            "asset {id}'s source is a .{}, whose alignments are not read, so alignment and interval do not apply",
-            design.elements.source.extension
+            "asset {id} is no IFC, and alignments are not read from other files, so alignment and interval do not apply"
         )));
     }
 
@@ -459,7 +562,7 @@ async fn earthworks(
     RoutePath(id): RoutePath<String>,
     headers: HeaderMap,
     Query(parameters): Query<EarthworksParameters>,
-) -> Result<Json<EarthworksBody>, IonError> {
+) -> Result<Json<EarthworksAnswer>, IonError> {
     earthworks_from(&state, &headers, &id, parameters)
         .await
         .map(Json)
