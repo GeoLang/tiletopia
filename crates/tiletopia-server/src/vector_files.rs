@@ -653,12 +653,14 @@ pub(crate) fn tile(
                 &progress.part(0.5..1.0),
             )?,
             dropped_elements: None,
+            source_points: Vec::new(),
         }
     } else {
         let tiles = tile_vector_layers(&source.layers, output_dir, &progress.part(0.5..1.0))?;
         TiledAsset {
             tiles_written: tiles as u64,
             dropped_elements: (!source.notes.is_empty()).then(|| source.notes.join(". ")),
+            source_points: Vec::new(),
         }
     };
     std::fs::remove_dir_all(&scratch_dir)

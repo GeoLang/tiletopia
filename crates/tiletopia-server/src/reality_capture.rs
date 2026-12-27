@@ -4,7 +4,7 @@ use tiletopia_capture::{
     CaptureError, CaptureJob, CaptureStats, CaptureWorkers, PlaceModel, PlaceVertices, Placement,
     UpAxis,
 };
-use tiletopia_core::crs::CrsDef;
+use tiletopia_core::crs::{CrsDef, SourcePoint};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_core::spatial::GeodeticPosition;
@@ -13,7 +13,8 @@ use tiletopia_ingest::crs_detect::parse_crs_definition;
 
 use crate::asset_failure::AssetFailure;
 use crate::db::{JobRecord, ModelPlacement};
-use crate::photogrammetry::placement::GridFrame;
+use crate::job_queue::TiledAsset;
+use crate::photogrammetry::placement::{GridFrame, source_point_of};
 
 pub(crate) const CAPTURE_FILE: &str = "models.capture";
 pub(crate) const CAPTURE_EXTENSION: &str = "capture";
@@ -232,13 +233,13 @@ fn tile_placed_by_upload(
     texture_compression: TextureCompression,
     output_dir: &Path,
     progress: &TilingProgress<'_>,
-) -> Result<CaptureStats, AssetFailure> {
+) -> Result<(CaptureStats, Option<SourcePoint>), AssetFailure> {
     let metadata = match upload.model_files.first() {
         Some(model) => read_metadata(model, upload.upload_dir)?,
         None => None,
     };
     let frame = model_frame(upload.placement, metadata).map_err(AssetFailure::UploadedData)?;
-    tile_models(
+    let stats = tile_models(
         &CaptureModels {
             files: upload.model_files,
             obj_up_axis: upload.obj_up_axis,
@@ -250,7 +251,14 @@ fn tile_placed_by_upload(
         texture_compression,
         output_dir,
         progress,
-    )
+    )?;
+    let source_point = match frame {
+        ModelFrame::Projected { crs, offset } => {
+            Some(source_point_of(crs, offset, stats.model_center))
+        }
+        ModelFrame::EastNorthUp { .. } => None,
+    };
+    Ok((stats, source_point))
 }
 
 pub fn tile_folder(
@@ -266,6 +274,7 @@ pub fn tile_folder(
         output_dir,
         &TilingProgress::unreported(),
     )
+    .map(|(stats, _)| stats)
     .map_err(|failure| failure.to_string())
 }
 
@@ -276,7 +285,7 @@ pub(crate) fn tile_job(
     output_dir: &Path,
     memory_bytes: u64,
     progress: &TilingProgress<'_>,
-) -> Result<u64, AssetFailure> {
+) -> Result<TiledAsset, AssetFailure> {
     let input_path = Path::new(&job.input_path);
     let upload = CaptureUpload {
         upload_dir: input_path.parent().unwrap_or(input_path),
@@ -285,14 +294,18 @@ pub(crate) fn tile_job(
         placement: &job.placement,
         workers: CaptureWorkers::that_fit(memory_bytes, job.texture_compression),
     };
-    let stats = tile_placed_by_upload(
+    let (stats, source_point) = tile_placed_by_upload(
         &upload,
         job.mesh_compression,
         job.texture_compression,
         output_dir,
         progress,
     )?;
-    Ok(stats.tile_count)
+    Ok(TiledAsset {
+        tiles_written: stats.tile_count,
+        dropped_elements: None,
+        source_points: source_point.into_iter().collect(),
+    })
 }
 
 #[cfg(test)]

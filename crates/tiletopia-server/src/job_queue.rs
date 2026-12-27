@@ -33,7 +33,7 @@ use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic, tilings};
 use tiletopia_capture::{CaptureError, CaptureWorkers, Ktx2AtlasSide, UpAxis};
-use tiletopia_core::crs::CrsDef;
+use tiletopia_core::crs::{CrsDef, SourcePoint};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{MeshBatchTiles, MeshData as TiledMesh, TextureCompression};
 use tiletopia_core::point_cloud_tiler::PointCompression;
@@ -65,6 +65,26 @@ const QUEUE_READ_RETRY: Duration = Duration::from_secs(2);
 pub(crate) struct TiledAsset {
     pub(crate) tiles_written: u64,
     pub(crate) dropped_elements: Option<String>,
+    pub(crate) source_points: Vec<SourcePoint>,
+}
+
+impl TiledAsset {
+    fn naming_missing_geoids(self) -> Self {
+        let missing = self
+            .source_points
+            .iter()
+            .filter_map(|point| match point.missing_geoid() {
+                Ok(reason) => reason.map(|reason| {
+                    format!("heights are taken as heights above the ellipsoid: {reason}")
+                }),
+                Err(error) => Some(format!("no check for a geoid grid could be made: {error}")),
+            });
+        let notes: Vec<String> = missing.chain(self.dropped_elements).collect();
+        Self {
+            dropped_elements: (!notes.is_empty()).then(|| notes.join(". ")),
+            ..self
+        }
+    }
 }
 
 pub struct JobQueue {
@@ -306,18 +326,14 @@ impl JobQueue {
         let cancellation = place.cancellation.clone();
         self.run_tiler(move || {
             let report = |fraction: f64| progress.report(fraction, &cancellation);
-            let tiles_written = photogrammetry::tile_reconstruction(
+            photogrammetry::tile_reconstruction(
                 &job,
                 &asset_dir,
                 &tiling_dir(&asset_dir),
                 &cancellation,
                 &TilingProgress::new(&report).part(photogrammetry::RECONSTRUCTED_FRACTION..1.0),
             )
-            .map_err(AssetFailure::Server)?;
-            Ok(TiledAsset {
-                tiles_written,
-                dropped_elements: None,
-            })
+            .map_err(AssetFailure::Server)
         })
         .await
     }
@@ -524,7 +540,12 @@ impl JobQueue {
         };
         let job_id = job.id;
         let outcome = self
-            .settled_tiles(&job, asset_dir, outcome, place.cancellation.is_cancelled())
+            .settled_tiles(
+                &job,
+                asset_dir,
+                outcome.map(TiledAsset::naming_missing_geoids),
+                place.cancellation.is_cancelled(),
+            )
             .await;
         self.record_outcome(job, status_follows_job, outcome).await;
         if let Err(error) = tilings::settle(&self.db, job_id).await {
@@ -991,7 +1012,7 @@ fn tile(
         AssetType::PointCloud => {
             let compression = PointCompression::try_from(job.mesh_compression)
                 .map_err(|reason| AssetFailure::UploadedData(reason.into()))?;
-            tile_point_cloud_upload(input_path, placement, compression, run)?
+            return tile_point_cloud_upload(input_path, placement, compression, run);
         }
         AssetType::Model | AssetType::Vector => {
             match tiler_of_input(input_path).map_err(AssetFailure::UploadedData)? {
@@ -1014,14 +1035,14 @@ fn tile(
                     let model_files = main_files(input_path)?;
                     // ion takes an OBJ capture as z up
                     let up_axis = UpAxis::Z;
-                    reality_capture::tile_job(
+                    return reality_capture::tile_job(
                         job,
                         &model_files,
                         up_axis,
                         run.output_dir,
                         run.memory_bytes,
                         &run.progress,
-                    )?
+                    );
                 }
             }
         }
@@ -1079,6 +1100,7 @@ fn tile(
     Ok(TiledAsset {
         tiles_written,
         dropped_elements: None,
+        source_points: Vec::new(),
     })
 }
 
@@ -1087,7 +1109,7 @@ fn tile_point_cloud_upload(
     placement: &ModelPlacement,
     compression: PointCompression,
     run: &TilingRun<'_>,
-) -> Result<u64, AssetFailure> {
+) -> Result<TiledAsset, AssetFailure> {
     let is_merged = lowercase_extension(input_path) == MERGED_FILES_EXTENSION;
     if is_merged || !splat_reader::is_splat_capture(input_path)? {
         return tile_point_cloud(&main_files(input_path)?, placement, compression, run);
@@ -1099,7 +1121,11 @@ fn tile_point_cloud_upload(
         run.output_dir,
         &run.progress,
     )?;
-    Ok(tiles as u64)
+    Ok(TiledAsset {
+        tiles_written: tiles as u64,
+        dropped_elements: None,
+        source_points: Vec::new(),
+    })
 }
 
 pub(crate) fn point_cloud_upload_crs(
@@ -1123,21 +1149,26 @@ fn tile_point_cloud(
     placement: &ModelPlacement,
     compression: PointCompression,
     run: &TilingRun<'_>,
-) -> Result<u64, AssetFailure> {
+) -> Result<TiledAsset, AssetFailure> {
     let upload_crs = point_cloud_upload_crs(placement).map_err(AssetFailure::UploadedData)?;
-    let scan = tiletopia_ingest::read_merged_point_cloud(
+    let mut scan = tiletopia_ingest::read_merged_point_cloud(
         input_files,
         upload_crs.as_ref(),
         run.memory_bytes,
         &run.progress.part(0.0..0.6),
     )?;
+    let source_points = std::mem::take(&mut scan.source_points);
     let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
         scan,
         run.output_dir,
         compression,
         &run.progress.part(0.6..1.0),
     )?;
-    Ok(tiles as u64)
+    Ok(TiledAsset {
+        tiles_written: tiles as u64,
+        dropped_elements: None,
+        source_points,
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1431,17 +1462,14 @@ fn tile_native(
     }
     let model_files = main_files(input_path)?;
     if passes_the_job_budget(&model_files)? {
-        return Ok(TiledAsset {
-            tiles_written: reality_capture::tile_job(
-                job,
-                &model_files,
-                UpAxis::Y,
-                run.output_dir,
-                run.memory_bytes,
-                &run.progress,
-            )?,
-            dropped_elements: None,
-        });
+        return reality_capture::tile_job(
+            job,
+            &model_files,
+            UpAxis::Y,
+            run.output_dir,
+            run.memory_bytes,
+            &run.progress,
+        );
     }
 
     let crs = upload_crs(&job.placement)?;
@@ -1455,10 +1483,10 @@ fn tile_native(
             "the {extension} holds no geometry"
         )));
     }
-    let (meshes, config) = match crs {
+    let (meshes, config, source_points) = match crs {
         Some(crs) => {
             turn_z_up(&mut read, source_is_z_up);
-            let root_transform = crate::photogrammetry::placement::place_in_east_north_up(
+            let frame = crate::photogrammetry::placement::place_in_east_north_up(
                 &mut read,
                 &crate::photogrammetry::placement::Georeference {
                     crs,
@@ -1468,7 +1496,7 @@ fn tile_native(
             )
             .map_err(AssetFailure::UploadedData)?;
             let config = tiletopia_core::mesh_tiler::MeshTilingConfig {
-                root_transform: Some(root_transform),
+                root_transform: Some(frame.east_north_up_to_ecef),
                 content_y_up: true,
                 mesh_compression: job.mesh_compression,
                 texture_compression: job.texture_compression,
@@ -1477,6 +1505,7 @@ fn tile_native(
             (
                 read.into_iter().map(Into::into).collect::<Vec<TiledMesh>>(),
                 config,
+                vec![frame.source_origin],
             )
         }
         None => {
@@ -1485,6 +1514,7 @@ fn tile_native(
             (
                 read.into_iter().map(Into::into).collect::<Vec<TiledMesh>>(),
                 config,
+                Vec::new(),
             )
         }
     };
@@ -1497,6 +1527,7 @@ fn tile_native(
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: lost_geometry,
+        source_points,
     })
 }
 
@@ -1520,6 +1551,7 @@ fn tile_city_model(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, A
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: model.note,
+        source_points: model.source_point.into_iter().collect(),
     })
 }
 
@@ -1532,6 +1564,7 @@ fn tile_landxml(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, Asse
     let LandXmlPlacement {
         origin,
         unused_datum_note,
+        source_point,
     } = landxml_placement::place(&mut land_xml, &job.placement)?;
     run.progress.reach(0.2)?;
     let surfaces: Vec<TiledMesh> = land_xml.surfaces.into_iter().map(Into::into).collect();
@@ -1561,7 +1594,21 @@ fn tile_landxml(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, Asse
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: (!notes.is_empty()).then(|| notes.join(". ")),
+        source_points: source_point.into_iter().collect(),
     })
+}
+
+fn source_points_of_ifc(
+    placement: &ModelPlacement,
+    ifc_source: &[u8],
+) -> Result<Vec<SourcePoint>, IngestError> {
+    if placement.position().is_some() {
+        return Ok(Vec::new());
+    }
+    let crs = upload_crs(placement)?;
+    let point =
+        tiletopia_ingest::ifc_reader::map_conversion_source_point(ifc_source, crs.as_ref())?;
+    Ok(point.into_iter().collect())
 }
 
 fn tile_ifc(
@@ -1574,6 +1621,7 @@ fn tile_ifc(
     let output_dir = run.output_dir;
     let meshing = run.progress.part(0.0..0.6);
     let mut origin = mesh_origin(Some(source), &job.placement)?;
+    let source_points = source_points_of_ifc(&job.placement, source)?;
     let mut complete_batch = None;
     let mut labels = None;
     let mut bounds = HashMap::new();
@@ -1672,6 +1720,7 @@ fn tile_ifc(
         return Ok(TiledAsset {
             tiles_written: stats.tile_count as u64,
             dropped_elements: read.dropped.summary(),
+            source_points,
         });
     }
     let (Some(batch_tiles), Some(mut store)) = (batch_tiles, batch_store) else {
@@ -1692,6 +1741,7 @@ fn tile_ifc(
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: read.dropped.summary(),
+        source_points,
     })
 }
 
@@ -1776,6 +1826,7 @@ fn tile_split_pieces(
     let first = tiletopia_ingest::ifc_reader::mapped_ifc(&pieces[0].path)
         .map_err(|error| format!("could not read {}: {error}", pieces[0].path.display()))?;
     let mut origin = mesh_origin(Some(&first), &job.placement)?;
+    let source_points = source_points_of_ifc(&job.placement, &first)?;
     let map_conversion = map_conversion_of_unplaced_upload(&job.placement, &first)?;
     if let Some(placement) = &map_conversion {
         origin = SitePlacement {
@@ -1880,6 +1931,7 @@ fn tile_split_pieces(
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: join_dropped(&dropped),
+        source_points,
     })
 }
 

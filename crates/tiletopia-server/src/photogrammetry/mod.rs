@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::JobRecord;
 use crate::elevation::JOB_BUDGET_BYTES;
+use crate::job_queue::TiledAsset;
 use crate::reality_capture::{self, CaptureModels};
 use crate::upload::MAX_UPLOAD_BYTES;
 
@@ -148,7 +149,7 @@ pub(crate) fn tile_reconstruction(
     output_dir: &Path,
     cancellation: &CancellationToken,
     progress: &TilingProgress<'_>,
-) -> Result<u64, String> {
+) -> Result<TiledAsset, String> {
     let work_dir = asset_dir.join(RECONSTRUCTION_DIR);
     let outcome = stop_if_cancelled(cancellation)
         .and_then(|()| tile_downloaded_result(job, output_dir, &work_dir, cancellation, progress));
@@ -162,7 +163,7 @@ fn tile_downloaded_result(
     work_dir: &Path,
     cancellation: &CancellationToken,
     progress: &TilingProgress<'_>,
-) -> Result<u64, String> {
+) -> Result<TiledAsset, String> {
     let result_zip = work_dir.join(RESULT_ZIP);
     extract_reconstruction(&result_zip, work_dir, cancellation)?;
     std::fs::remove_file(&result_zip)
@@ -175,12 +176,9 @@ fn tile_downloaded_result(
         .map_err(|e| format!("ODM wrote no {COORDS_FILE}, so the model has no placement: {e}"))?;
     let georeference = placement::parse_coords(&coords)?;
 
+    let offset = [georeference.east_offset, georeference.north_offset, 0.0];
     let place = |center| {
-        let frame = placement::GridFrame::around(
-            georeference.crs.clone(),
-            [georeference.east_offset, georeference.north_offset, 0.0],
-            center,
-        )?;
+        let frame = placement::GridFrame::around(georeference.crs.clone(), offset, center)?;
         Ok(Placement {
             root_transform: frame.east_north_up_to_ecef,
             place_vertices: Some(Box::new(move |positions| frame.place(positions))),
@@ -200,7 +198,15 @@ fn tile_downloaded_result(
         progress,
     )
     .map_err(|e| format!("ODM's textured model: {e}"))?;
-    Ok(stats.tile_count)
+    Ok(TiledAsset {
+        tiles_written: stats.tile_count,
+        dropped_elements: None,
+        source_points: vec![placement::source_point_of(
+            georeference.crs.clone(),
+            offset,
+            stats.model_center,
+        )],
+    })
 }
 
 fn is_kept_result(path: &Path) -> bool {

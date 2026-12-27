@@ -7,7 +7,7 @@ use projicio_core::iso19111::{
 };
 use projicio_core::{Coord3d, Transform};
 
-use crate::crs::{Coord3D, CrsDef, ReprojError, height_axis_unit};
+use crate::crs::{Coord3D, CrsDef, ReprojError, SourcePoint, height_axis_unit};
 
 #[derive(Debug, Clone)]
 pub struct HeightAxis {
@@ -118,6 +118,19 @@ impl HeightAxis {
     }
 }
 
+impl SourcePoint {
+    pub fn missing_geoid(&self) -> Result<Option<String>, ReprojError> {
+        let Some(axis) = HeightAxis::of(&self.crs)? else {
+            return Ok(None);
+        };
+        if axis.is_above_ellipsoid() {
+            return Ok(None);
+        }
+        let Coord3D { x, y, z } = self.position;
+        EllipsoidHeights::new(&self.crs, &axis)?.missing_geoid(Coord3d::new(x, y, z))
+    }
+}
+
 pub struct EllipsoidHeights {
     transform: Transform,
     metres_per_unit: f64,
@@ -157,20 +170,22 @@ impl EllipsoidHeights {
         let point = Coord3d::new(x, y, z / self.metres_per_unit);
         let height = self.transform.convert(point).map_err(projicio_error)?.z;
         // proj passes heights through unchanged where it has no geoid grid
-        if (height.abs() - z.abs()).abs() < UNCHANGED_METRES {
-            self.refuse_without_geoid(point)?;
+        if (height.abs() - z.abs()).abs() < UNCHANGED_METRES
+            && let Some(reason) = self.missing_geoid(point)?
+        {
+            return Err(ReprojError::Heights(reason));
         }
         Ok(height)
     }
 
-    fn refuse_without_geoid(&self, point: Coord3d) -> Result<(), ReprojError> {
+    fn missing_geoid(&self, point: Coord3d) -> Result<Option<String>, ReprojError> {
         let choice = self.transform.explain(point).map_err(projicio_error)?;
         if !choice
             .chosen
             .name
             .contains("ballpark vertical transformation")
         {
-            return Ok(());
+            return Ok(None);
         }
         let place = format!("{} at {}, {}", self.vertical_name, point.x, point.y);
         // projicio has a url for the grids of proj-data, and the others are EPSG's file names
@@ -179,7 +194,7 @@ impl EllipsoidHeights {
             let without_url = grids.iter().filter(|grid| grid.url.is_none()).count();
             (without_url, grids.len())
         });
-        Err(ReprojError::Heights(match easiest_to_supply {
+        Ok(Some(match easiest_to_supply {
             Some(operation) => {
                 let grids: Vec<&str> = operation
                     .missing_grids
@@ -289,6 +304,25 @@ mod tests {
             .unwrap();
         let metres = 1000.0 * in_feet.metres_per_unit;
         assert!((above_ellipsoid(&in_feet, metres) - 350.400_61).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_compound_crs_lacks_its_geoid_only_where_no_grid_covers_the_point() {
+        register_egm2008_over_the_alps();
+        let missing = |crs: &str, [x, y]: [f64; 2]| {
+            let point = SourcePoint {
+                crs: CrsDef::Proj(crs.to_string()),
+                position: Coord3D { x, y, z: 0.0 },
+            };
+            point.missing_geoid().unwrap()
+        };
+        assert_eq!(missing("EPSG:4326+3855", [7.6, 46.4]), None);
+        assert_eq!(missing("EPSG:4326", [7.6, 46.4]), None);
+        assert_eq!(missing("EPSG:4979", [7.6, 46.4]), None);
+        assert!(missing("EPSG:4326+3855", [9.6, 46.4]).is_some());
+        // easting 390000 and northing 5700000 of zone 32 are in Germany
+        let german = missing("EPSG:25832+7837", [390_000.0, 5_700_000.0]).unwrap();
+        assert!(german.contains("de_bkg_gcg2016.tif"), "{german}");
     }
 
     #[test]

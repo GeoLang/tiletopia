@@ -30,7 +30,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use tiletopia_core::bounding_volume::Aabb;
-use tiletopia_core::crs::{Coord3D, CrsDef, Route, Transformer};
+use tiletopia_core::crs::{Coord3D, CrsDef, Route, SourcePoint, Transformer};
 use tiletopia_core::spatial::{enu_to_ecef_matrix, geodetic_to_ecef};
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
 
@@ -1334,6 +1334,26 @@ const LEAST_PLACEMENT_TOLERANCE_METRES: f64 = 0.1;
 const PLACEMENT_TOLERANCE_SHARE_OF_DISTANCE: f64 = 0.001;
 // Earth's curvature alone uses half of the 0.1 percent at 6.4 km from the origin
 const FLAT_FRAME_SHARE_OF_PLACEMENT_TOLERANCE: f64 = 0.5;
+
+pub fn map_conversion_source_point(
+    source: &[u8],
+    upload_crs: Option<&CrsDef>,
+) -> Result<Option<SourcePoint>, IngestError> {
+    let declared = read_declared_georeference(source)?;
+    let Some((georef, details)) = &declared.map_conversion else {
+        return Ok(None);
+    };
+    // site_placement places a model by its IfcSite when its map CRS has no code or WKT
+    let Ok(crs) = map_conversion_crs(georef, details, upload_crs) else {
+        return Ok(None);
+    };
+    let position = map_position(georef, crs.clone(), declared.length_unit_metres)?;
+    let [x, y, z] = position.crs_origin;
+    Ok(Some(SourcePoint {
+        crs,
+        position: Coord3D { x, y, z },
+    }))
+}
 
 pub struct MapConversionPlacement {
     pub origin: SitePlacement,

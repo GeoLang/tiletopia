@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{test_state, token, zip_of};
+use common::{PLY_FIXTURE, test_state, token, zip_of};
 use geoplumb::caps::Crs;
 use geoplumb::chunk::VectorFeature;
 use geoplumb::elements::write_shapefile;
@@ -322,6 +322,111 @@ async fn a_landxml_with_an_unused_vertical_datum_says_so_beside_the_surfaces_lef
             is_unused,
             "{datum} {crs}: {note}"
         );
+    }
+}
+
+// 47 metres everywhere between 6 and 8 degrees east and 44 and 46 degrees north
+fn register_flat_egm2008() {
+    const NODES: i32 = 3;
+    // gtx files start with the south west node, the steps in degrees, and the rows and columns
+    let mut gtx: Vec<u8> = [44.0f64, 6.0, 1.0, 1.0].map(f64::to_be_bytes).concat();
+    gtx.extend([NODES, NODES].map(i32::to_be_bytes).concat());
+    gtx.extend(47f32.to_be_bytes().repeat(9));
+    projicio_core::horizontal_shift_grid::register_bytes("egm08_25.gtx", &gtx).unwrap();
+}
+
+#[tokio::test]
+async fn every_format_in_a_compound_crs_names_the_geoid_grid_this_server_lacks() {
+    register_flat_egm2008();
+    let state = test_state().await;
+    // easting 300000 and northing 5000000 of zone 32 are at 6.5 degrees east and 45.1 north
+    let triangle_obj = "v 300000 3 -5000000\nv 300010 3 -5000000\nv 300000 3 -5000010\nf 1 2 3\n";
+    let triangle_dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n\
+        0\nSECTION\n2\nENTITIES\n0\n3DFACE\n8\n0\n\
+        10\n300000\n20\n5000000\n30\n3\n11\n300010\n21\n5000000\n31\n3\n\
+        12\n300000\n22\n5000010\n32\n3\n13\n300000\n23\n5000010\n33\n3\n0\nENDSEC\n0\nEOF\n";
+    let surface = r#"<LandXML><Units><Metric linearUnit="meter"/></Units><Surfaces>
+<Surface name="Ground"><Definition surfType="TIN"><Pnts><P id="1">5000000 300000 3</P><P id="2">5000000 300010 3</P><P id="3">5000010 300000 3</P></Pnts>
+<Faces><F>1 2 3</F></Faces></Definition></Surface></Surfaces></LandXML>"#;
+    let city = "<CityModel xmlns:gml=\"http://www.opengis.net/gml\"><cityObjectMember><Building><boundedBy><RoofSurface>\
+        <lod2MultiSurface><gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>300000 5000000 3 300010 5000000 3 300000 5000010 3 300000 5000000 3\
+        </gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></lod2MultiSurface></RoofSurface></boundedBy></Building></cityObjectMember></CityModel>";
+    let cloud = PLY_FIXTURE
+        .replace("property float", "property double")
+        .replace("\n0.0 ", "\n300000.0 ")
+        .replace("\n1.0 ", "\n300001.0 ")
+        .replace("0.0 0.0 0.0 255", "0.0 5000000.0 0.0 255")
+        .replace("1.0 0.0 0.0 0 255", "1.0 5000000.0 0.0 0 255")
+        .replace("0.0 1.0 0.0", "0.0 5000001.0 0.0")
+        .replace("1.0 1.0 1.0 255", "1.0 5000001.0 1.0 255");
+
+    for (file_name, contents) in [
+        ("site.obj", triangle_obj),
+        ("site.dxf", triangle_dxf),
+        ("site.xml", surface),
+        ("site.gml", city),
+        ("site.ply", &cloud),
+    ] {
+        // 5773 is EGM96, whose grid is missing here, and 3855 is EGM2008
+        for (crs, missing_grid) in [
+            ("EPSG:32632", None),
+            ("EPSG:32632+3855", None),
+            ("EPSG:32632+5773", Some("us_nga_egm96_15.tif")),
+        ] {
+            let fields = [("crs", crs)];
+            let (status, asset) = upload(&state, file_name, contents.as_bytes(), &fields).await;
+            assert_eq!(status, StatusCode::CREATED, "{file_name}: {asset}");
+            let job = settled_job(&state, &asset).await;
+            assert_eq!(job.status, JobStatus::Done, "{file_name}: {:?}", job.error);
+            match missing_grid {
+                None => assert_eq!(job.error, None, "{file_name} {crs}"),
+                Some(grid) => {
+                    let note = job.error.unwrap_or_default();
+                    assert!(note.contains(grid), "{file_name} {crs}: {note}");
+                    assert!(note.contains("above the ellipsoid"), "{file_name}: {note}");
+                }
+            }
+        }
+    }
+}
+
+const WALL_IN_A_DUTCH_COMPOUND_CRS: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+FILE_NAME('wall.ifc','2026-12-27',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('0001',$,'Project',$,$,$,$,$,$);
+#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#12=IFCLOCALPLACEMENT($,#11);
+#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,#11,2.0,1.0);
+#21=IFCDIRECTION((0.,0.,1.));
+#22=IFCEXTRUDEDAREASOLID(#20,#11,#21,3.0);
+#30=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#22));
+#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
+#40=IFCWALL('0002',$,'Wall',$,$,#12,#31,$,$);
+#60=IFCPROJECTEDCRS('EPSG:7415',$,$,$,$,$,$);
+#61=IFCMAPCONVERSION($,#60,155000.,463000.,10.,1.,0.,1.);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+#[tokio::test]
+async fn an_ifc_placed_by_a_compound_map_crs_names_the_missing_geoid_grid() {
+    let state = test_state().await;
+    let ifc = WALL_IN_A_DUTCH_COMPOUND_CRS.as_bytes();
+    let place = [("longitude", "5.4"), ("latitude", "52.2")];
+    for (fields, has_note) in [(&[][..], true), (&place, false)] {
+        let (status, asset) = upload(&state, "wall.ifc", ifc, fields).await;
+        assert_eq!(status, StatusCode::CREATED, "{asset}");
+        let job = settled_job(&state, &asset).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+        let note = job.error.unwrap_or_default();
+        assert_eq!(note.contains("NAP height"), has_note, "{note}");
+        assert_eq!(note.contains("needs the grid"), has_note, "{note}");
     }
 }
 

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-27: LandXML files (`.xml`, `.landxml`) can be uploaded. Each TIN surface is one element, in metres or feet, placed by the CRS in the file or by the upload. A vertical datum that the CRS leaves out is named in the job's `error`.
 - 2026-12-27: `/v1/assets/{id}/earthworks` takes a LandXML surface as the design, with `surface`, and as the existing ground, with `ground` and `groundSurface`.
 - 2026-12-27: `/v1/assets/{id}/earthworks` compares two uploaded terrains, such as two drone surveys, or a terrain with a LandXML surface, when the asset in the path is a terrain. The answer has `groundSquareMetresWithoutDesign`, the ground that the design does not cover.
+- 2026-12-27: a mesh, drawing, LandXML, CityGML, IFC, capture or point cloud in a compound CRS whose geoid grid the server does not have names that grid in the job's `error`. Its heights were taken as ellipsoidal with no message.
 
 ### Fixed
 

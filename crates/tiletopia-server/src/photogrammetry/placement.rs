@@ -1,4 +1,4 @@
-use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
+use tiletopia_core::crs::{Coord3D, CrsDef, SourcePoint, Transformer};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_ingest::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code, reproject_to_ecef};
 use tiletopia_ingest::{IngestError, MeshData};
@@ -96,8 +96,20 @@ fn difference(to: [f64; 3], from: [f64; 3]) -> [f64; 3] {
     [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
 }
 
-pub(crate) struct GridFrame {
+pub(crate) fn source_point_of(
     crs: CrsDef,
+    offset: [f64; 3],
+    local_center: [f64; 3],
+) -> SourcePoint {
+    let [x, y, z] = std::array::from_fn(|axis| local_center[axis] + offset[axis]);
+    SourcePoint {
+        crs,
+        position: Coord3D { x, y, z },
+    }
+}
+
+pub(crate) struct GridFrame {
+    pub(crate) source_origin: SourcePoint,
     offset: [f64; 3],
     pub(crate) east_north_up_to_ecef: [f64; 16],
 }
@@ -108,12 +120,13 @@ impl GridFrame {
         offset: [f64; 3],
         local_center: [f64; 3],
     ) -> Result<Self, String> {
-        let [x, y, z] = std::array::from_fn(|axis| local_center[axis] + offset[axis]);
+        let source_origin = source_point_of(crs, offset, local_center);
+        let crs = &source_origin.crs;
         let origin = Transformer::new(crs.clone(), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
-            .transform(Coord3D { x, y, z })
+            .transform(source_origin.position)
             .map_err(|e| format!("{crs:?} to WGS84: {e}"))?;
         Ok(Self {
-            crs,
+            source_origin,
             offset,
             east_north_up_to_ecef: enu_to_ecef_matrix(
                 origin.y.to_radians(),
@@ -127,8 +140,8 @@ impl GridFrame {
         for position in positions.iter_mut() {
             *position = std::array::from_fn(|axis| position[axis] + self.offset[axis]);
         }
-        reproject_to_ecef(positions, self.crs.clone())
-            .map_err(|e| format!("{:?} to ECEF: {e}", self.crs))?;
+        let crs = &self.source_origin.crs;
+        reproject_to_ecef(positions, crs.clone()).map_err(|e| format!("{crs:?} to ECEF: {e}"))?;
         for position in positions {
             *position = to_east_north_up(&self.east_north_up_to_ecef, *position);
         }
@@ -165,7 +178,7 @@ pub(crate) fn convert_metres_to_units_of(
 pub(crate) fn place_in_east_north_up(
     meshes: &mut [MeshData],
     georeference: &Georeference,
-) -> Result<[f64; 16], String> {
+) -> Result<GridFrame, String> {
     let origin = local_center(meshes);
     let frame = GridFrame::around(
         georeference.crs.clone(),
@@ -209,7 +222,7 @@ pub(crate) fn place_in_east_north_up(
             }
         }
     }
-    Ok(frame.east_north_up_to_ecef)
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -288,7 +301,9 @@ mod tests {
         };
         let mut meshes = vec![diamond()];
 
-        let frame = place_in_east_north_up(&mut meshes, &georeference).unwrap();
+        let frame = place_in_east_north_up(&mut meshes, &georeference)
+            .unwrap()
+            .east_north_up_to_ecef;
 
         // the centre is 10 grid metres north of the equator on the central meridian
         let longitude = CENTRAL_MERIDIAN_DEGREES.to_radians();

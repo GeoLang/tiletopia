@@ -1,5 +1,5 @@
 use crate::bounding_volume::{Aabb, geometric_error_for};
-use crate::crs::{PointCloudRoute, ReprojError};
+use crate::crs::{PointCloudRoute, ReprojError, SourcePoint};
 use crate::glb_writer::{
     self, AppendedView, COMPONENT_FLOAT, COMPONENT_UNSIGNED_SHORT, KHR_MATERIALS_UNLIT,
     MeshCompression, TARGET_ARRAY_BUFFER, append_accessor, vec3_accessor,
@@ -66,6 +66,7 @@ impl PointCloud {
 pub struct LocatedPointCloud {
     pub cloud: PointCloud,
     pub to_earth: PointCloudRoute,
+    pub source_points: Vec<SourcePoint>,
 }
 
 impl LocatedPointCloud {
@@ -559,7 +560,9 @@ pub fn tile_point_cloud(
     compression: PointCompression,
     progress: &TilingProgress<'_>,
 ) -> io::Result<usize> {
-    let LocatedPointCloud { cloud, to_earth } = located;
+    let LocatedPointCloud {
+        cloud, to_earth, ..
+    } = located;
     if cloud.points.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

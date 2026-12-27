@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tiletopia_core::crs::CrsDef;
+use tiletopia_core::crs::{CrsDef, SourcePoint};
 use tiletopia_core::spatial::geodetic_to_ecef;
 use tiletopia_ingest::MeshData;
 use tiletopia_ingest::citygml_reader::{
@@ -26,6 +26,7 @@ pub(crate) struct PlacedCityModel {
     pub(crate) meshes: Vec<MeshData>,
     pub(crate) east_north_up_to_ecef: [f64; 16],
     pub(crate) note: Option<String>,
+    pub(crate) source_point: Option<SourcePoint>,
 }
 
 pub(crate) fn takes(input_path: &Path) -> Result<bool, AssetFailure> {
@@ -84,21 +85,26 @@ pub(crate) fn placed_city_model(
     max_bytes_held: u64,
 ) -> Result<PlacedCityModel, AssetFailure> {
     let mut model = read_models(job, max_bytes_held)?;
-    let east_north_up_to_ecef = place(&mut model, &job.placement)?;
+    let (east_north_up_to_ecef, source_point) = place(&mut model, &job.placement)?;
     let options = &job.placement.source_options;
     let note = if options.clamps_to_terrain {
         clamp(&mut model, &east_north_up_to_ecef, options, terrain)?
     } else {
         None
     };
+    let keeps_source_heights = !options.clamps_to_terrain || note.is_some();
     Ok(PlacedCityModel {
         meshes: model.meshes,
         east_north_up_to_ecef,
+        source_point: source_point.filter(|_| keeps_source_heights),
         note,
     })
 }
 
-fn place(model: &mut CityModel, placement: &ModelPlacement) -> Result<[f64; 16], AssetFailure> {
+fn place(
+    model: &mut CityModel,
+    placement: &ModelPlacement,
+) -> Result<([f64; 16], Option<SourcePoint>), AssetFailure> {
     let (crs, latitude_comes_first): (CrsDef, bool) =
         match (&placement.crs, placement.position(), &model.srs_name) {
             (Some(crs), _, _) => (
@@ -106,7 +112,7 @@ fn place(model: &mut CityModel, placement: &ModelPlacement) -> Result<[f64; 16],
                     .map_err(|reason| AssetFailure::UploadedData(format!("crs {reason}")))?,
                 false,
             ),
-            (None, Some(position), _) => return Ok(position.east_north_up_to_ecef()),
+            (None, Some(position), _) => return Ok((position.east_north_up_to_ecef(), None)),
             (None, None, Some(srs_name)) => {
                 let named = crs_of_srs_name(srs_name).map_err(|reason| {
                     AssetFailure::UploadedData(format!(
@@ -124,7 +130,7 @@ fn place(model: &mut CityModel, placement: &ModelPlacement) -> Result<[f64; 16],
             position.swap(0, 1);
         }
     }
-    place_in_east_north_up(
+    let frame = place_in_east_north_up(
         &mut model.meshes,
         &Georeference {
             crs,
@@ -132,7 +138,8 @@ fn place(model: &mut CityModel, placement: &ModelPlacement) -> Result<[f64; 16],
             north_offset: 0.0,
         },
     )
-    .map_err(AssetFailure::UploadedData)
+    .map_err(AssetFailure::UploadedData)?;
+    Ok((frame.east_north_up_to_ecef, Some(frame.source_origin)))
 }
 
 #[derive(Debug, Clone, Copy)]

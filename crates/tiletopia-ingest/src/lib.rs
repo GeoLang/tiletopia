@@ -33,7 +33,7 @@ pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
 use thiserror::Error;
-use tiletopia_core::crs::{CrsDef, PointCloudRoute};
+use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, SourcePoint};
 use tiletopia_core::mesh_tiler::DrawingProperties;
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
@@ -414,9 +414,20 @@ pub fn read_merged_point_cloud(
         .try_reserve_exact(point_count as usize)
         .map_err(|error| IngestError::ParseError(format!("{point_count} points: {error}")))?;
     let read_points = progress.steps(point_count.max(1) as usize);
-    for (path, route) in paths.iter().zip(&routes) {
+    let mut source_points: Vec<SourcePoint> = Vec::new();
+    for ((path, route), system) in paths.iter().zip(&routes).zip(&systems) {
+        let mut crs_without_point = system
+            .definition()
+            .filter(|crs| source_points.iter().all(|known| known.crs != *crs));
         let mut points_in_file = 0;
         let mut keep = |mut point: Point3D| -> Result<(), IngestError> {
+            if let Some(crs) = crs_without_point.take() {
+                let Point3D { x, y, z, .. } = point;
+                source_points.push(SourcePoint {
+                    crs,
+                    position: Coord3D { x, y, z },
+                });
+            }
             if !share_a_system {
                 [point.x, point.y, point.z] = route.apply([point.x, point.y, point.z])?;
             }
@@ -447,7 +458,11 @@ pub fn read_merged_point_cloud(
             crs_detect::EARTH_CENTERED_EARTH_FIXED_EPSG,
         ))?
     };
-    Ok(LocatedPointCloud { cloud, to_earth })
+    Ok(LocatedPointCloud {
+        cloud,
+        to_earth,
+        source_points,
+    })
 }
 
 fn source_crs(path: &std::path::Path, upload_crs: Option<&UploadCrs>) -> crs_detect::DetectedCrs {

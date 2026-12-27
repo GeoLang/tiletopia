@@ -1470,6 +1470,32 @@ async fn a_folder_of_capture_blocks_is_placed_by_its_metadata_xml() {
 }
 
 #[tokio::test]
+async fn a_capture_in_a_compound_crs_names_the_geoid_grid_this_server_lacks() {
+    const METADATA: &str = "<ModelMetadata version=\"1\"><SRS>EPSG:28355+5711</SRS>\
+        <SRSOrigin>319000,5813000,40</SRSOrigin></ModelMetadata>";
+    const BLOCK: &str = "mtllib statue.mtl\nusemtl wall\nv 0 0 0\nv 10 0 0\nv 10 0 5\nv 0 0 5\n\
+        vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+    let state = test_state().await;
+    let created = created(&state, "3DTILES", "3D_CAPTURE").await;
+    let texture = texture_png();
+    let zip = zip_of(&[
+        ("statue.obj", BLOCK.as_bytes()),
+        ("statue.mtl", MATERIALS.as_bytes()),
+        ("wall.png", texture.as_slice()),
+        ("metadata.xml", METADATA.as_bytes()),
+    ]);
+    let (status, _) = put_file(&state, &created, "photomesh.zip", &zip).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = upload_complete(&state, &created).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let settled = poll_until_settled(&state, &created).await;
+    assert_eq!(settled["status"], "COMPLETE", "{settled}");
+    let note = only_job(&state, &created).await.error.unwrap_or_default();
+    assert!(note.contains("AHD height at 319005, 5813000"), "{note}");
+    assert!(note.contains("needs the grid"), "{note}");
+}
+
+#[tokio::test]
 async fn a_capture_placed_twice_or_not_at_all_is_refused() {
     let state = test_state().await;
     let (status, refused) = create(

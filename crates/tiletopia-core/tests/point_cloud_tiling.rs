@@ -160,6 +160,7 @@ fn in_earth_coordinates(cloud: PointCloud) -> LocatedPointCloud {
     LocatedPointCloud {
         cloud,
         to_earth: PointCloudRoute::new(geocentric.clone(), geocentric).unwrap(),
+        source_points: Vec::new(),
     }
 }
 

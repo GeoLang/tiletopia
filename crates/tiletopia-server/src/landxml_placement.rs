@@ -1,3 +1,4 @@
+use tiletopia_core::crs::SourcePoint;
 use tiletopia_core::height_axis::HeightAxis;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::crs_detect::parse_crs_definition;
@@ -18,6 +19,7 @@ pub(crate) fn is_landxml(extension: &str) -> bool {
 pub(crate) struct LandXmlPlacement {
     pub(crate) origin: ModelOrigin,
     pub(crate) unused_datum_note: Option<String>,
+    pub(crate) source_point: Option<SourcePoint>,
 }
 
 pub(crate) fn place(
@@ -36,6 +38,7 @@ pub(crate) fn place(
                     model_point: [0.0; 3],
                 },
                 unused_datum_note: None,
+                source_point: None,
             });
         }
         (None, None, None) => {
@@ -52,12 +55,12 @@ pub(crate) fn place(
         Some(datum) if HeightAxis::of(&crs)?.is_none() => Some(format!(
             "the file names the vertical datum {datum} and the crs has none, so its heights are \
              taken as heights above the ellipsoid. A compound crs such as EPSG:25832+7837 in the \
-             upload converts them if this server has the geoid grid of that crs"
+             upload converts them"
         )),
         _ => None,
     };
     convert_metres_to_units_of(&mut land_xml.surfaces, &crs)?;
-    let east_north_up_to_ecef = place_in_east_north_up(
+    let frame = place_in_east_north_up(
         &mut land_xml.surfaces,
         &Georeference {
             crs,
@@ -66,7 +69,7 @@ pub(crate) fn place(
         },
     )
     .map_err(IngestError::ParseError)?;
-    let origin = [12, 13, 14].map(|index| east_north_up_to_ecef[index]);
+    let origin = [12, 13, 14].map(|index| frame.east_north_up_to_ecef[index]);
     let (latitude, longitude, height) = ecef_to_geodetic(origin);
     Ok(LandXmlPlacement {
         origin: ModelOrigin {
@@ -77,5 +80,6 @@ pub(crate) fn place(
             model_point: [0.0; 3],
         },
         unused_datum_note,
+        source_point: Some(frame.source_origin),
     })
 }

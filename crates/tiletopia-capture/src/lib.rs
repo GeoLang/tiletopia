@@ -138,6 +138,7 @@ pub struct CaptureJob<'a> {
 
 #[derive(Debug, Clone)]
 pub struct CaptureStats {
+    pub model_center: [f64; 3],
     pub source_triangles: u64,
     pub tile_count: u64,
     pub leaf_triangles: u64,
@@ -369,7 +370,8 @@ fn tile_in_pool(
             "the model holds no geometry".to_string(),
         ));
     }
-    let placement = (job.place)(source.bounds.center()).map_err(CaptureError::Input)?;
+    let model_center = source.bounds.center();
+    let placement = (job.place)(model_center).map_err(CaptureError::Input)?;
     let placed = placed_positions(
         &source,
         &placement,
@@ -473,6 +475,7 @@ fn tile_in_pool(
     let root = builder.write(all, None, "root")?;
     let bounds = builder.tiles.world_bounds(root.low, root.high);
     let mut stats = CaptureStats {
+        model_center,
         source_triangles,
         tile_count: 0,
         leaf_triangles: builder.leaf_triangles.into_inner(),

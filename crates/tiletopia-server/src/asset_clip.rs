@@ -270,6 +270,7 @@ pub(crate) fn for_each_placed_batch(
             };
             place_in_east_north_up(&mut meshes, &georeference)
                 .map_err(AssetFailure::UploadedData)?
+                .east_north_up_to_ecef
         }
     };
     Ok(on_batch(&meshes, &to_ecef)?)

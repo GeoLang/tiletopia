@@ -191,7 +191,6 @@ fn classify_epsg(code: u32) -> DetectedCrs {
 }
 
 pub fn point_cloud_route_to_ecef(source: CrsDef) -> Result<PointCloudRoute, ReprojError> {
-    // TODO: orthometric heights are off by the geoid undulation, no geoid grid ships to correct them
     PointCloudRoute::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG))
 }
 

@@ -117,6 +117,12 @@ pub struct Coord3D {
     pub z: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SourcePoint {
+    pub crs: CrsDef,
+    pub position: Coord3D,
+}
+
 /// How a source/target pair is transformed.
 pub enum Route {
     Identity,
