@@ -606,6 +606,24 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
     },
     AuditedRoute {
         method: "PUT",
+        template: "/v1/assets/{id}/schedule",
+        action: AuditAction::Update,
+        resource_type: "schedule",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/v1/assets/{id}/schedule",
+        action: AuditAction::Delete,
+        resource_type: "schedule",
+    },
+    AuditedRoute {
+        method: "PUT",
+        template: "/v1/assets/{id}/schedule/links",
+        action: AuditAction::Update,
+        resource_type: "schedule_links",
+    },
+    AuditedRoute {
+        method: "PUT",
         template: "/v1/assets/{id}/clash-tests/{test_id}",
         action: AuditAction::Update,
         resource_type: "clash_test",

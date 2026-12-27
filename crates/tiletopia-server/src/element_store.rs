@@ -1427,6 +1427,32 @@ pub(crate) struct ShapedElement {
     storey: Option<String>,
 }
 
+pub(crate) struct ElementPropertyText {
+    pub(crate) id: String,
+    pub(crate) value: String,
+}
+
+pub(crate) async fn elements_with_property(
+    connection: &mut SqliteConnection,
+    key: &str,
+) -> Result<Vec<ElementPropertyText>, sqlx::Error> {
+    let rows: Vec<(String, Option<String>, Option<f64>)> = sqlx::query_as(
+        "SELECT e.global_id, p.value_text, p.value_number FROM properties p \
+         JOIN elements e ON e.element_row = p.element_row \
+         WHERE p.key = ? AND e.radius IS NOT NULL",
+    )
+    .bind(key.to_string())
+    .fetch_all(connection)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, text, number)| {
+            let value = text.or_else(|| number.map(|number| number.to_string()))?;
+            Some(ElementPropertyText { id, value })
+        })
+        .collect())
+}
+
 pub(crate) async fn shaped_elements(
     connection: &mut SqliteConnection,
     filter: Option<&ElementFilter>,

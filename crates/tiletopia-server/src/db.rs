@@ -718,6 +718,25 @@ impl Database {
         .await?;
 
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schedules (
+                base_asset_id TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                tasks TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schedule_links (
+                base_asset_id TEXT PRIMARY KEY,
+                links TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS clash_tests (
                 base_asset_id TEXT NOT NULL,
                 test_id TEXT NOT NULL,
@@ -1006,6 +1025,8 @@ impl Database {
                 "DELETE FROM bcf_projects WHERE base_asset_id = ?",
                 "DELETE FROM quantity_groupings WHERE base_asset_id = ?",
                 "DELETE FROM carbon_factors WHERE base_asset_id = ?",
+                "DELETE FROM schedules WHERE base_asset_id = ?",
+                "DELETE FROM schedule_links WHERE base_asset_id = ?",
                 "DELETE FROM clash_tests WHERE base_asset_id = ?",
                 "DELETE FROM accepted_clashes WHERE base_asset_id = ?",
             ] {

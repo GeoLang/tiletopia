@@ -93,6 +93,7 @@ pub mod s3_client;
 mod s3_import;
 pub mod schedule_files;
 pub mod scheduler;
+mod schedules;
 pub(crate) mod scratch_files;
 mod section;
 pub(crate) mod sessions;
@@ -494,6 +495,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(element_snap::snap_routes())
         .merge(bcf::bcf_routes())
         .merge(groupings::grouping_routes())
+        .merge(schedules::schedule_routes())
         .merge(clash_tests::clash_test_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())

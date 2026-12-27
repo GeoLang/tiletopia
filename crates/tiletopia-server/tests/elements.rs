@@ -1309,9 +1309,10 @@ async fn tile_key_of(state: &AppState, ion_id: i64) -> String {
     asset.tile_access.tile_key.as_str().to_string()
 }
 
-fn link_reads() -> [String; 12] {
+fn link_reads() -> [String; 13] {
     [
         "clash-tests".to_string(),
+        "schedule".to_string(),
         "groupings".to_string(),
         "elements".to_string(),
         format!("elements/{}", encoded(OUTER_WALL)),
@@ -2395,4 +2396,163 @@ async fn carbon_factors_are_changed_by_the_owner_only_and_checked() {
     let (status, _) = get_as(&state, &format!("{uri}?tile_key={key}"), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(owner_get(&state, &uri).await["factors"], json!([]));
+}
+
+fn primavera_file(tasks: &[(&str, &str)]) -> String {
+    let rows: String = tasks
+        .iter()
+        .map(|(code, name)| {
+            format!("%R\t1\t{code}\t{name}\t2027-03-01 08:00\t2027-03-12 17:00\r\n")
+        })
+        .collect();
+    format!(
+        "ERMHDR\t20.12\r\n%T\tTASK\r\n%F\ttask_id\ttask_code\ttask_name\ttarget_start_date\ttarget_end_date\r\n{rows}%E\r\n"
+    )
+}
+
+async fn put_schedule(
+    state: &Arc<AppState>,
+    ion_id: i64,
+    bearer: &str,
+    file: String,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/assets/{ion_id}/schedule?fileName=house.xer"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::from(file))
+        .unwrap();
+    let response = router(Arc::clone(state)).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, json_body(&bytes))
+}
+
+#[tokio::test]
+async fn a_schedule_links_elements_by_code_and_by_filter_and_a_guest_reads_them() {
+    let state = test_state().await;
+    let (_, ion_id) = measured_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let uri = format!("/v1/assets/{ion_id}/schedule");
+    let tasks = [("SENSOR-17", "Outer wall"), ("W", "Walls"), ("R", "Roof")];
+    let (status, body) = put_schedule(&state, ion_id, &owner, primavera_file(&tasks)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let links = json!({
+        "taskCodeProperty": "Element.Tag",
+        "filters": [
+            { "taskId": "W", "filter": { "@classFullName": "IfcWall" } },
+            { "taskId": "GONE", "filter": { "@classFullName": "IfcDoor" } },
+        ],
+    });
+    let (status, body) =
+        send_grouping(&state, "PUT", &format!("{uri}/links"), &owner, &links).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let stored = owner_get(&state, &uri).await;
+    assert_eq!(stored["links"], links);
+    assert_eq!(stored["schedule"]["fileName"], "house.xer");
+    assert_eq!(stored["schedule"]["tasks"][0]["name"], "Outer wall");
+    assert_eq!(
+        stored["schedule"]["tasks"][0]["plannedStart"],
+        "2027-03-01T08:00:00"
+    );
+
+    let mut walls = [OUTER_WALL, INNER_WALL, INJECTION_WALL];
+    walls.sort_unstable();
+    let key = tile_key_of(&state, ion_id).await;
+    let (status, linked) = get_as(&state, &format!("{uri}/elements?tile_key={key}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(
+        linked,
+        json!({
+            "elementsByTask": { "SENSOR-17": [OUTER_WALL], "W": walls },
+            "tasksWithoutElements": ["R"],
+            "elementsWithoutTask": [DOOR],
+            "missingTaskIds": ["GONE"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_new_schedule_keeps_the_links_and_both_go_with_the_last_version() {
+    let state = test_state().await;
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let (second_id, second_ion_id) = measured_building(&state).await;
+    tiletopia_server::model_versions::add_version(&state.db, second_id, first_id)
+        .await
+        .unwrap();
+    let owner = token(OWNER, "editor");
+    put_schedule(
+        &state,
+        first_ion_id,
+        &owner,
+        primavera_file(&[("A", "Old")]),
+    )
+    .await;
+    let links = json!({
+        "taskCodeProperty": null,
+        "filters": [{ "taskId": "A", "filter": { "@classFullName": "IfcDoor" } }],
+    });
+    let links_uri = format!("/v1/assets/{first_ion_id}/schedule/links");
+    send_grouping(&state, "PUT", &links_uri, &owner, &links).await;
+
+    let file = primavera_file(&[("A", "New")]);
+    let (status, body) = put_schedule(&state, second_ion_id, &owner, file).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let uri = format!("/v1/assets/{first_ion_id}/schedule");
+    let stored = owner_get(&state, &uri).await;
+    assert_eq!(stored["schedule"]["tasks"][0]["name"], "New");
+    let linked = owner_get(&state, &format!("{uri}/elements")).await;
+    assert_eq!(linked["elementsByTask"], json!({ "A": [DOOR] }));
+
+    let stored_rows = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM schedules) + (SELECT COUNT(*) FROM schedule_links)",
+        )
+        .fetch_one(&state.db.pool)
+        .await
+        .unwrap()
+    };
+    for (asset_id, left) in [(first_id, 2), (second_id, 0)] {
+        tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, asset_id)
+            .await
+            .unwrap();
+        assert_eq!(stored_rows().await, left);
+    }
+}
+
+#[tokio::test]
+async fn a_schedule_is_changed_by_the_owner_only_and_checked() {
+    let state = test_state().await;
+    let (_, ion_id) = measured_building(&state).await;
+    let owner = token(OWNER, "editor");
+    let uri = format!("/v1/assets/{ion_id}/schedule");
+    let (status, body) = get_as(&state, &format!("{uri}/elements"), Some(&owner)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "SCHEDULE_NOT_FOUND");
+
+    let file = || primavera_file(&[("A", "Walls")]);
+    for (bearer, expected) in [
+        (token("someone-else", "editor"), StatusCode::NOT_FOUND),
+        (token(OWNER, "viewer"), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = put_schedule(&state, ion_id, &bearer, file()).await;
+        assert_eq!(status, expected);
+    }
+    let (status, body) = put_schedule(&state, ion_id, &owner, "a;b;c".to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "INVALID_SCHEDULE");
+
+    let links_uri = format!("{uri}/links");
+    let bad_filter = json!({ "filters": [{ "taskId": "A", "filter": { "@floor": "1" } }] });
+    let (status, body) = send_grouping(&state, "PUT", &links_uri, &owner, &bad_filter).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "INVALID_SCHEDULE_LINKS");
+    assert_eq!(
+        owner_get(&state, &uri).await,
+        json!({ "schedule": null, "links": { "taskCodeProperty": null, "filters": [] } })
+    );
 }

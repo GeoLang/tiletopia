@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,10 @@ pub fn read_schedule(file: &[u8]) -> Result<Vec<ScheduleTask>, String> {
         .find(|task| task.planned_finish < task.planned_start)
     {
         return Err(format!("task {:?} finishes before it starts", task.code));
+    }
+    let mut ids = HashSet::new();
+    if let Some(task) = tasks.iter().find(|task| !ids.insert(&task.id)) {
+        return Err(format!("two tasks have the id {:?}", task.id));
     }
     Ok(tasks)
 }
@@ -138,7 +142,7 @@ fn primavera_tasks(file: &[u8]) -> Result<Vec<ScheduleTask>, String> {
             let date =
                 |text: &str| date_of(text).map_err(|reason| format!("activity {code:?}: {reason}"));
             Ok(ScheduleTask {
-                id: required("task_id")?.to_string(),
+                id: code.to_string(),
                 code: code.to_string(),
                 name: value("task_name").unwrap_or(code).to_string(),
                 outline: outline_of(row)?,
@@ -243,7 +247,7 @@ mod tests {
              %R\t8\t1\tA1000\tLevel 1\tTT_WBS\t2027-03-01 08:00\t2027-03-12 17:00\t\t"
         ));
         let expected = ScheduleTask {
-            id: "7".to_string(),
+            id: "A1010".to_string(),
             code: "A1010".to_string(),
             name: "Walls".to_string(),
             outline: vec!["House".to_string(), "Level 1".to_string()],
@@ -312,7 +316,10 @@ mod tests {
         let two_projects = primavera(&format!(
             "%T\tPROJECT\n%F\tproj_id\n%R\t1\n%R\t2\n{TASK_COLUMNS}"
         ));
+        let task = "%R\t7\t\tA1\tWalls\tTT_Task\t2027-03-01 08:00\t2027-03-02 17:00\t\t";
+        let same_code = primavera(&format!("{TASK_COLUMNS}{task}\n{task}"));
         for (file, reason) in [
+            (same_code, "two tasks have the id \"A1\""),
             (OLE_MAGIC.to_vec(), "save the schedule as XML"),
             (whole[..whole.len() - 4].to_vec(), "cut off"),
             (no_date, "activity \"A1\" has no target_start_date"),
