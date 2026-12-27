@@ -172,6 +172,13 @@ impl ImageryManifest {
         serde_json::json!({ "west": west, "south": south, "east": east, "north": north })
     }
 
+    pub(crate) fn only_file(&self, asset_dir: &FilePath) -> Option<PathBuf> {
+        match self.cogs.as_slice() {
+            [cog] => Some(asset_dir.join(&cog.cog_file)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn mercator_footprint(&self) -> Bbox {
         mercator_footprint(self.bounds_degrees)
     }
@@ -2066,46 +2073,72 @@ struct ImageryLayer {
     manifest: ImageryManifest,
 }
 
+fn finest(cogs: &[&PlacedCog], of: fn(&PlacedCog) -> f64) -> f64 {
+    cogs.iter()
+        .map(|placed| of(placed))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn cog_source(
+    asset_dir: &FilePath,
+    cogs: &[&PlacedCog],
+    bands: &BandLayout,
+) -> geoplumb::Result<ImageryCogSource> {
+    let open = cogs
+        .iter()
+        .map(|placed| OpenCog::open(asset_dir, placed))
+        .collect::<geoplumb::Result<Vec<_>>>()?;
+    let samples = open[0].reader.levels()[0].samples;
+    let band_count = u16::try_from(samples)
+        .map_err(|_| geoplumb::Error::Source(format!("{samples} bands is too many")))?;
+    let extent = open
+        .iter()
+        .map(OpenCog::extent)
+        .reduce(|left, right| left.union(&right))
+        .expect("every CRS has a file");
+    Ok(ImageryCogSource {
+        cogs: Arc::new(open),
+        bands: bands.clone(),
+        band_count,
+        extent,
+        resolution: finest(cogs, |placed| placed.resolution),
+        crs: Crs::from_epsg(cogs[0].epsg)?,
+    })
+}
+
+pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, String> {
+    let json = std::fs::read(asset_dir.join(MANIFEST_FILE))
+        .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+    let manifest: ImageryManifest =
+        serde_json::from_slice(&json).map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+    let cogs_by_crs = mosaic::cogs_by_crs(&manifest.cogs);
+    let [cogs] = cogs_by_crs.as_slice() else {
+        return Err(format!(
+            "its files are in {} coordinate systems, and a raster op reads one",
+            cogs_by_crs.len()
+        ));
+    };
+    let source = cog_source(asset_dir, cogs, &manifest.bands).map_err(|e| e.to_string())?;
+    Ok(Arc::new(source))
+}
+
 fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Result<ImageryLayer> {
     let mut graph = Graph::new();
     let mut layers = Vec::new();
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
-        let open = cogs
-            .iter()
-            .map(|placed| OpenCog::open(asset_dir, placed))
-            .collect::<geoplumb::Result<Vec<_>>>()?;
-        let samples = open[0].reader.levels()[0].samples;
-        let band_count = u16::try_from(samples)
-            .map_err(|_| geoplumb::Error::Source(format!("{samples} bands is too many")))?;
-        let extent = open
-            .iter()
-            .map(OpenCog::extent)
-            .reduce(|left, right| left.union(&right))
-            .expect("every CRS has a file");
+        let source = cog_source(asset_dir, &cogs, &manifest.bands)?;
         let footprint = cogs
             .iter()
             .map(|placed| mercator_footprint(placed.bounds_degrees))
             .reduce(|left, right| left.union(&right))
             .expect("every CRS has a file");
-        let finest = |of: fn(&PlacedCog) -> f64| {
-            cogs.iter()
-                .map(|placed| of(placed))
-                .fold(f64::INFINITY, f64::min)
-        };
-        let source = graph.add_source(Box::new(ImageryCogSource {
-            cogs: Arc::new(open),
-            bands: manifest.bands.clone(),
-            band_count,
-            extent,
-            resolution: finest(|placed| placed.resolution),
-            crs: Crs::from_epsg(cogs[0].epsg)?,
-        }));
+        let source = graph.add_source(Box::new(source));
         let node = graph.add_transform(
             source,
             Box::new(FootprintReproject {
                 reproject: Reproject::new(Crs::web_mercator()),
                 footprint,
-                mercator_resolution: finest(|placed| placed.mercator_resolution),
+                mercator_resolution: finest(&cogs, |placed| placed.mercator_resolution),
             }),
         );
         layers.push(LayerOfOneCrs { node, footprint });

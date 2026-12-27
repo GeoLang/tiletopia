@@ -88,6 +88,13 @@ enum Commands {
         port: u16,
     },
 
+    #[command(hide = true)]
+    RasterOp {
+        data_dir: PathBuf,
+        request: PathBuf,
+        output: PathBuf,
+    },
+
     /// Set a user's role (viewer/editor/admin). Works offline against the
     /// sqlite database, so the first admin can be promoted before any admin
     /// HTTP route is reachable.
@@ -590,6 +597,21 @@ async fn main() -> anyhow::Result<()> {
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await?;
+        }
+
+        Commands::RasterOp {
+            data_dir,
+            request,
+            output,
+        } => {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            tiletopia_server::job_schedule::return_large_buffers_when_freed();
+            let run = tiletopia_server::raster_ops::run_request(&data_dir, &request, &output);
+            // the server shows this text to the user
+            if let Err(reason) = run.await {
+                eprintln!("{reason}");
+                std::process::exit(1);
+            }
         }
 
         Commands::SetRole {

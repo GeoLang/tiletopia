@@ -295,6 +295,12 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "asset",
     },
     AuditedRoute {
+        method: "POST",
+        template: "/api/v1/raster-ops",
+        action: AuditAction::Create,
+        resource_type: "asset",
+    },
+    AuditedRoute {
         method: "DELETE",
         template: "/api/v1/assets/{id}",
         action: AuditAction::Delete,

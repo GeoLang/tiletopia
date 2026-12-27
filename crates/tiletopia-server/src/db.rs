@@ -977,6 +977,19 @@ impl Database {
         write_asset(&self.pool, asset).await
     }
 
+    pub(crate) async fn set_asset_size(
+        &self,
+        id: Uuid,
+        size_bytes: u64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE assets SET size_bytes = ? WHERE id = ?")
+            .bind(size_bytes as i64)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn record_tiled_asset(
         &self,
         id: Uuid,

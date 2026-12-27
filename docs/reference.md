@@ -240,7 +240,7 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 ### Tiling jobs
 
 - A queued job starts as soon as its memory is free. Set `TILETOPIA_MEMORY_LIMIT_MIB` to the container's memory limit. Two thirds of 1 GiB are kept for requests that build something in memory, and tiling jobs share the rest, which is 341 MiB by default
-- Each job takes its share before it starts, from the point or sample counts in the file headers. An OBJ, glTF or GLB takes 341 MiB, or 548 MiB with KTX2 in the [out-of-core tiler](#reality-capture-meshes). A job in that tiler also takes the memory that is free, up to 96 MiB for each core past the second, or 400 MiB for each past the first with KTX2, and leaves 341 MiB for another job. Any other mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A job that needs more than all of the memory for jobs takes all of it, runs alone, and fails naming its own limit if the file is past it
+- Each job takes its share before it starts, from the point or sample counts in the file headers. An OBJ, glTF or GLB takes 341 MiB, or 548 MiB with KTX2 in the [out-of-core tiler](#reality-capture-meshes). A job in that tiler also takes the memory that is free, up to 96 MiB for each core past the second, or 400 MiB for each past the first with KTX2, and leaves 341 MiB for another job. Any other mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A [raster op](#raster-ops) takes what its columns and bands need. A job that needs more than all of the memory for jobs takes all of it, runs alone, and fails naming its own limit if the file is past it
 - The user with the fewest running jobs goes next, then the one who has waited longest. One user's second job starts only while 341 MiB, or half the memory for jobs if that is less, stays free for someone else
 - `progress` runs from 0 to 1 by points read, triangles, splats, terrain tiles or files done, and is written twice a second. A vector job that goes to mago takes it from the files and tiles mago logs. A photo set reaches 0.9 while NodeODM works
 - `POST /api/v1/jobs/{id}/cancel` cancels a job. It takes the asset's owner or an admin. A queued job answers 200 and is `cancelled`. A running one answers 202 and is `cancelled` once its tiler has stopped and its files are gone. A job that has ended answers 409. Deleting the asset cancels its jobs
@@ -269,6 +269,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
+- `POST /api/v1/raster-ops` runs slope, aspect, hillshade, ruggedness, neighbourhood statistics, band math or reclassify over a raster you uploaded, and gives a map layer and a GeoTIFF (see [Raster ops](#raster-ops))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -305,7 +306,7 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, token create, change and delete, label writes, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create, change, delete and label changes
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, a raster op, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, token create, change and delete, label writes, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create, change, delete and label changes
 - A row for a request made with an access token has the account behind the token as its user, and the token's id in `details`
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
@@ -768,6 +769,48 @@ The bbox only anchors the raster grid on its most recent item. Tiles anywhere re
 
 The `ndvi` op reads Sentinel-2 L2A red and nir over the same STAC API and takes the per-pixel median of the last month's items. Pixels whose scene classification (`scl`) is not vegetation, bare soil or water are left out of each item before the median, so clouds, cloud shadow and snow are dropped. It has no fallback: without the bbox variable, ndvi tiles answer 500. The one-month window is fixed when the op is first used and holds until restart. An uncached tile reads every item behind the median, a few dozen COGs, so it is slow. A tile already in the chunk cache returns at once.
 
+### Raster ops
+
+A raster op reads one raster asset of the caller and writes a new imagery asset, which stays until you delete it.
+
+```sh
+curl -fsS -H "Authorization: Bearer $token" "$api/raster-ops"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/raster-ops" \
+  -d "{\"input\": {\"asset\": \"$asset_id\"}, \"op\": {\"kind\": \"slope\"}, \"name\": \"Slope\"}"
+curl -fsS -H "Authorization: Bearer $token" "$api/jobs/$job_id"
+curl -fsS -H "Authorization: Bearer $token" -o slope.tif "$api/assets/$result_id/raster.tif"
+```
+
+`GET /api/v1/raster-ops` answers `{"ops": [...]}`, each op with its title, what it reads (`x-input`), and the type, limits, unit (`x-unit`) and default of each setting as JSON Schema. A server path, a URL or the name of a layer is in no setting.
+
+| Field | Meaning |
+|---|---|
+| `input` | `{"asset": "<uuid>"}`, an imagery asset, or a terrain asset uploaded as one GeoTIFF. An imagery asset of several files works when they share one CRS |
+| `op` | `kind` and its settings |
+| `region` | optional `[west, south, east, north]` in degrees |
+| `cell_size` | optional, in metres, at least 0.001. The raster's own cells by default |
+| `metres_per_height_unit` | optional, 0.3048 for a DEM in feet. A terrain asset's own unit by default |
+| `name` | optional name of the result |
+
+An op that measures on the ground, and any op with a `cell_size`, runs in the raster's CRS when that is projected and in metres, and otherwise in the UTM zone at the middle of the area. The other ops keep the raster's cells.
+
+The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cell size, columns and rows. The job's `progress` stays 0 until it ends. The result has imagery tiles, and `GET /api/v1/assets/{id}/raster.tif` answers its values as a GeoTIFF, with ranges. That route needs the owner's token and does not open with the tile key, so a shared map does not give away the values. It works for every imagery asset of one file.
+
+| Answer | When |
+|---|---|
+| 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits |
+| 403 | the caller is a viewer, or a tool token has no `tiletopia:write` |
+| 404 | the input is not the caller's |
+| 409 | the input is not ready |
+| 429 | 10 raster ops of the caller are waiting |
+| 507 | the disk is nearly full |
+
+Every refusal has its reason in `error`.
+
+The op runs in a child process of the server, killed when the job is cancelled or after 30 minutes. It gets `PROJ_DATA` and no other variable of the server. Its files end at 4 GiB, and its address space at the job's memory plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past that fails its job.
+
+An op's memory grows with the columns of its result, not with the rows: 112 MiB, 6 MiB for each processor and band, and 20 MiB for each 1024 columns and band. With the default 341 MiB for jobs and 5 processors that is about 10,200 columns of one band. A raster whose file blocks are thousands of pixels a side takes more than that and can fail.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
@@ -1104,6 +1147,9 @@ tiletopia/
 | `WS` | `/api/v1/realtime/{room}` | Presence, cursors, chat and view sync |
 | `GET` | `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | Hillshade, slope or ndvi tile |
 | `GET` | `/api/v1/analysis/export/{op}` | One analysis op over a bbox as a web mercator COG |
+| `GET` | `/api/v1/raster-ops` | The [raster ops](#raster-ops) and their settings |
+| `POST` | `/api/v1/raster-ops` | Run a raster op as a job |
+| `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
 
@@ -1244,6 +1290,9 @@ On top of the role tier:
 |---|---|
 | `DELETE /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile` | editor and owner of the asset, or admin |
 | `PATCH /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile-key` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
+| `POST /api/v1/raster-ops` | editor and owner of the input asset, or admin. Anyone else gets the 404 a missing asset gets |
+| `GET /api/v1/raster-ops` | any platform or tool token |
+| `GET /api/v1/assets/{id}/raster.tif` | owner of the asset, or admin. The asset's key does not open it, and anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/scheduler/jobs` with `retile_asset` | editor and owner of the asset, or admin, otherwise 404. The run checks again when it fires, against the creator's stored role, and fails if the check no longer passes |
 | webhook deliveries | an event goes only to subscriptions whose creator may view the asset, by the asset's owner when the event is emitted and the creator's stored role. An event for an asset whose row is gone goes to admins only |

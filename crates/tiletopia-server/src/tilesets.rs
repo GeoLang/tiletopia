@@ -14,13 +14,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::asset_tiles::TileKey;
 use crate::audit::AuditedResource;
 use crate::db::{Database, TilesetRecord, TilesetStatus};
+use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::map_tiles::martin_backend::MartinTileBackend;
 use crate::past_disconnect::run_past_disconnect;
 use crate::scratch_files::UploadDir;
@@ -49,10 +49,6 @@ const BYTES_PER_MEGABYTE: u64 = 1024 * 1024;
 /// Longest name an upload may give a tileset. It is a label in a list, and the
 /// registry hands it back on every read.
 pub const MAX_NAME_CHARS: usize = 200;
-
-/// manby reports progress and refusals on stderr and nowhere else, so a
-/// failed build keeps this much of it.
-const STDERR_TAIL_BYTES: usize = 8 * 1024;
 
 const MANBY: &str = "manby";
 
@@ -176,14 +172,6 @@ pub fn manby_version() -> Option<String> {
     Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
 }
 
-/// What one build may spend.
-#[derive(Debug, Clone, Copy)]
-pub struct BuildLimits {
-    pub timeout: Duration,
-    pub memory_bytes: u64,
-    pub file_bytes: u64,
-}
-
 /// Bytes in `megabytes`, refusing a value too large to count in bytes rather
 /// than wrapping to a small limit.
 fn megabytes_to_bytes(name: &str, megabytes: u64) -> Result<u64, String> {
@@ -193,102 +181,24 @@ fn megabytes_to_bytes(name: &str, megabytes: u64) -> Result<u64, String> {
     })
 }
 
-impl BuildLimits {
-    /// The limits the environment asks for, each falling back to its default
-    /// when unset or unreadable. `Err` refuses startup.
-    pub fn from_env() -> Result<Self, String> {
-        let number = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .filter(|value| *value > 0)
-                .unwrap_or(default)
-        };
-        Ok(Self {
-            timeout: Duration::from_secs(number(BUILD_TIMEOUT_ENV, DEFAULT_TIMEOUT_SECS)),
-            memory_bytes: megabytes_to_bytes(
-                MEMORY_LIMIT_ENV,
-                number(MEMORY_LIMIT_ENV, DEFAULT_MEMORY_MB),
-            )?,
-            file_bytes: megabytes_to_bytes(
-                DISK_LIMIT_ENV,
-                number(DISK_LIMIT_ENV, DEFAULT_DISK_MB),
-            )?,
-        })
-    }
-}
-
-/// The command for one build. The limits are set between fork and exec, so
-/// manby inherits them and this process keeps its own.
-fn build_command(argv: &[String], limits: &BuildLimits) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    {
-        let limits = *limits;
-        // safety: the hook does nothing but setrlimit syscalls on stack values,
-        // which is all a forked child may do before exec
-        unsafe {
-            command.pre_exec(move || set_limits(&limits));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = limits;
-
-    command
-}
-
-/// The address space is capped, so a large input cannot take all of the memory.
-/// `RLIMIT_FSIZE` is the quota a work directory on a shared volume can be
-/// given: it caps any single file the build writes, the archive included.
-/// `Err` fails the spawn, rather than running the build with no limits at all.
-#[cfg(unix)]
-fn set_limits(limits: &BuildLimits) -> std::io::Result<()> {
-    let apply = |resource, bytes: u64| -> std::io::Result<()> {
-        let limit = libc::rlimit {
-            rlim_cur: bytes as libc::rlim_t,
-            rlim_max: bytes as libc::rlim_t,
-        };
-        // safety: a bare syscall on a stack value, in the forked child
-        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+/// The limits the environment asks for, each falling back to its default
+/// when unset or unreadable. `Err` refuses startup.
+fn limits_from_env() -> Result<ProcessLimits, String> {
+    let number = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
     };
-    // macos rejects RLIMIT_AS with EINVAL, and builds only run in linux images
-    #[cfg(target_os = "linux")]
-    apply(libc::RLIMIT_AS, limits.memory_bytes)?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = limits.memory_bytes;
-    apply(libc::RLIMIT_FSIZE, limits.file_bytes)?;
-    // a build aborted by the address-space cap would otherwise dump a core file
-    // as large as the cap
-    apply(libc::RLIMIT_CORE, 0)
-}
-
-/// Everything manby wrote on stderr, cut to its last [`STDERR_TAIL_BYTES`].
-async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> String {
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    while let Ok(read) = stderr.read(&mut chunk).await {
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.len() > 2 * STDERR_TAIL_BYTES {
-            buffer.drain(..buffer.len() - STDERR_TAIL_BYTES);
-        }
-    }
-    if buffer.len() > STDERR_TAIL_BYTES {
-        buffer.drain(..buffer.len() - STDERR_TAIL_BYTES);
-    }
-    String::from_utf8_lossy(&buffer).trim().to_string()
+    Ok(ProcessLimits {
+        timeout: Duration::from_secs(number(BUILD_TIMEOUT_ENV, DEFAULT_TIMEOUT_SECS)),
+        memory_bytes: megabytes_to_bytes(
+            MEMORY_LIMIT_ENV,
+            number(MEMORY_LIMIT_ENV, DEFAULT_MEMORY_MB),
+        )?,
+        file_bytes: megabytes_to_bytes(DISK_LIMIT_ENV, number(DISK_LIMIT_ENV, DEFAULT_DISK_MB))?,
+    })
 }
 
 /// The tileset the worker is building right now, held by the worker and by the
@@ -331,46 +241,24 @@ impl CurrentBuild {
 /// Run one manby build. `Ok` means the archive is written.
 async fn run_manby(
     argv: &[String],
-    limits: &BuildLimits,
+    limits: ProcessLimits,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
-    let mut child = build_command(argv, limits)
-        .spawn()
-        .map_err(|e| format!("could not run {MANBY}: {e}"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("{MANBY} gave no stderr to read"))?;
-    let collect = tokio::spawn(stderr_tail(stderr));
-
-    // the kill goes before the stderr read is awaited: a live child holds the
-    // write end of the pipe open, so reading to end would wait for it
-    let waited = tokio::select! {
-        waited = tokio::time::timeout(limits.timeout, child.wait()) => Some(waited),
-        () = cancellation.cancelled() => None,
-    };
-    if !matches!(waited, Some(Ok(_))) {
-        let _ = child.kill().await;
-    }
-    let tail = collect.await.unwrap_or_default();
-
-    let Some(waited) = waited else {
-        return Err(format!(
-            "{MANBY} was killed because the tileset was deleted: {tail}"
-        ));
-    };
-    let Ok(status) = waited else {
-        let seconds = limits.timeout.as_secs();
-        return Err(format!(
-            "{MANBY} was killed after {seconds} seconds: {tail}"
-        ));
-    };
-    let status = status.map_err(|e| format!("{MANBY} could not be waited on: {e}"))?;
-
-    if !status.success() {
-        return Err(format!("{MANBY} {status}: {tail}"));
-    }
-    Ok(())
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    run_limited(command, limits, cancellation)
+        .await
+        .map_err(|failure| match failure {
+            ProcessFailure::NotStarted(error) => format!("could not run {MANBY}: {error}"),
+            ProcessFailure::Cancelled { stderr } => {
+                format!("{MANBY} was killed because the tileset was deleted: {stderr}")
+            }
+            ProcessFailure::TimedOut { stderr } => {
+                let seconds = limits.timeout.as_secs();
+                format!("{MANBY} was killed after {seconds} seconds: {stderr}")
+            }
+            ProcessFailure::Exited { status, stderr } => format!("{MANBY} {status}: {stderr}"),
+        })
 }
 
 /// Builds queued archives one at a time and registers each finished one with
@@ -381,7 +269,7 @@ pub struct TilesetBuilder {
     tileset_dir: PathBuf,
     backend: MartinTileBackend,
     current_build: CurrentBuild,
-    limits: BuildLimits,
+    limits: ProcessLimits,
 }
 
 impl TilesetBuilder {
@@ -400,7 +288,7 @@ impl TilesetBuilder {
             tileset_dir,
             backend,
             current_build,
-            limits: BuildLimits::from_env()?,
+            limits: limits_from_env()?,
         })
     }
 
@@ -481,7 +369,7 @@ impl TilesetBuilder {
         // last run was killed in the middle of would never get past this
         let _ = tokio::fs::remove_file(archive).await;
 
-        run_manby(&tileset.argv, &self.limits, cancellation).await?;
+        run_manby(&tileset.argv, self.limits, cancellation).await?;
 
         let size_bytes = tokio::fs::metadata(archive)
             .await
@@ -810,14 +698,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_build_that_outlives_its_timeout_is_killed_and_says_so() {
-        let limits = BuildLimits {
+        let limits = ProcessLimits {
             timeout: Duration::from_millis(200),
             memory_bytes: DEFAULT_MEMORY_MB * 1024 * 1024,
             file_bytes: DEFAULT_DISK_MB * 1024 * 1024,
         };
         let argv = vec!["sleep".to_string(), "30".to_string()];
 
-        let error = run_manby(&argv, &limits, &CancellationToken::new())
+        let error = run_manby(&argv, limits, &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(error.contains("killed after"), "{error}");
@@ -825,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_exits_non_zero_reports_its_stderr() {
-        let limits = BuildLimits {
+        let limits = ProcessLimits {
             timeout: Duration::from_secs(30),
             memory_bytes: DEFAULT_MEMORY_MB * 1024 * 1024,
             file_bytes: DEFAULT_DISK_MB * 1024 * 1024,
@@ -836,7 +724,7 @@ mod tests {
             "echo refused on stderr >&2; exit 3".to_string(),
         ];
 
-        let error = run_manby(&argv, &limits, &CancellationToken::new())
+        let error = run_manby(&argv, limits, &CancellationToken::new())
             .await
             .unwrap_err();
         assert!(error.contains("refused on stderr"), "{error}");

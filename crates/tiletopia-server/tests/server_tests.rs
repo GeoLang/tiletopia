@@ -886,7 +886,7 @@ mod tests {
         let last = BOWL_SIDE - 1;
         let middle = BOWL_SIDE / 2;
         if (row, col) == (last, middle) {
-            return 50.0;
+            return 20.0;
         }
         if row == 0 || col == 0 || row == last || col == last {
             return 100.0;
@@ -896,7 +896,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn analysis_flow_accumulation_crosses_a_filled_bowl_to_its_outlet() {
+    async fn analysis_flow_accumulation_crosses_a_bowl_to_its_outlet() {
         let state = test_state().await;
         let mut staged = Vec::with_capacity(BOWL_SIDE * BOWL_SIDE * 4);
         // staged dem tiles hold their rows south first
@@ -939,7 +939,7 @@ mod tests {
         assert!(
             (bbox_red..=region_red).contains(&outlet_red),
             "outlet red {outlet_red}, expected from {bbox_red} for the bbox's 117 utm cells \
-             to {region_red} for the region's 140, since the filled bowl drains through the outlet"
+             to {region_red} for the region's 140, since the bowl drains through the outlet"
         );
     }
 

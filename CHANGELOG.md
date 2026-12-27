@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-27: `/v1/assets/{id}/earthworks` compares two uploaded terrains, such as two drone surveys, or a terrain with a LandXML surface, when the asset in the path is a terrain. The answer has `groundSquareMetresWithoutDesign`, the ground that the design does not cover.
 - 2026-12-27: `/v1/assets/{id}/earthworks` answers `verticalCrsWarning` when only one of the design and the ground names a vertical CRS, or when the heights of one could not be converted for want of a geoid grid. The volumes could be wrong by the height of the geoid with no message.
 - 2026-12-27: a mesh, drawing, LandXML, CityGML, IFC, capture or point cloud in a compound CRS whose geoid grid the server does not have names that grid in the job's `error`. Its heights were taken as ellipsoidal with no message.
+- 2026-12-27: `POST /api/v1/raster-ops` runs slope, aspect, hillshade, ruggedness, topographic position, roughness, neighbourhood statistics, band math or reclassify over a raster of the caller. The result is an imagery asset with tiles, and `GET /api/v1/assets/{id}/raster.tif` downloads its values as a GeoTIFF. `GET /api/v1/raster-ops` lists the ops with their settings and limits.
+
+### Changed
+
+- 2026-12-27: `flow_direction`, `flow_accumulation`, `watershed` and `stream_order` of `POST /api/v1/analysis/terrain` cut through depressions, so flow goes through dams and road embankments. They filled depressions before, and their output changes.
 
 ### Fixed
 

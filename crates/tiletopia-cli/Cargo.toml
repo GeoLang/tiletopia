@@ -30,3 +30,9 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 opendwg = "0.1.0"
+terrano-core = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "multipart"] }
+jsonwebtoken = { workspace = true }
+jiff = { workspace = true }
+tempfile = "3"
+libc = { workspace = true }

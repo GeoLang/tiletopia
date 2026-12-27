@@ -23,6 +23,7 @@ flate2 = "1"
 topoi-core = { workspace = true }
 terrano-core = { workspace = true }
 geoplumb = { workspace = true }
+geoplumb-server = { workspace = true }
 projicio-core = { workspace = true }
 platform-auth = { workspace = true }
 platform-webhook = { workspace = true }

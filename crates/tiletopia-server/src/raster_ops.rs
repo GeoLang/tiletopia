@@ -1,0 +1,531 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path as RoutePath, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Router, middleware};
+use geoplumb::Source;
+use geoplumb::caps::ValueKind;
+use geoplumb::elements::CogSrc;
+use geoplumb_server::raster_op::{RasterOpRefusal, RasterOpRequest, RasterOpRun, published_ops};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tower_http::services::ServeFile;
+use uuid::Uuid;
+
+use crate::asset_failure::AssetFailure;
+use crate::asset_files::refuse_full_disk;
+use crate::asset_tiles::TileAccess;
+use crate::audit::AuditedResource;
+use crate::auth::Claims;
+use crate::db::Database;
+use crate::imagery::{self, ImageryForm};
+use crate::job_queue::stored_input_path;
+use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
+use crate::past_disconnect::run_past_disconnect;
+use crate::upload::lowercase_extension;
+use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
+
+// uploads can never choose a job's output format, and a file name could
+pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
+const RASTER_OP_TAG: &str = "raster-op";
+const REQUEST_FILE: &str = "request.json";
+const RESULT_FILE: &str = "imagery/result.tif";
+
+const MOST_WAITING_OPS_PER_USER: usize = 10;
+const MOST_NAME_CHARACTERS: usize = 200;
+const LONGEST_RUN: Duration = Duration::from_secs(30 * 60);
+// classic tiff offsets end at 4 GiB
+const LARGEST_RESULT_BYTES: u64 = 4 << 30;
+
+pub fn raster_op_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/raster-ops", get(list_ops))
+        .route("/api/v1/assets/{id}/raster.tif", get(download_raster))
+        .merge(
+            Router::new()
+                .route("/api/v1/raster-ops", post(run_op))
+                .layer(middleware::from_fn(users::require_editor)),
+        )
+}
+
+struct Refusal {
+    status: StatusCode,
+    reason: String,
+    finest_cell_size: Option<f64>,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, reason: impl Into<String>) -> Refusal {
+        Refusal {
+            status,
+            reason: reason.into(),
+            finest_cell_size: None,
+        }
+    }
+
+    fn server(context: &str, error: impl std::fmt::Display) -> Refusal {
+        tracing::error!("{context}: {error}");
+        Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, context)
+    }
+}
+
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Refusal {
+        Refusal::new(status, status.canonical_reason().unwrap_or_default())
+    }
+}
+
+impl From<RasterOpRefusal> for Refusal {
+    fn from(refusal: RasterOpRefusal) -> Refusal {
+        let reason = refusal.to_string();
+        let finest_cell_size = match refusal {
+            RasterOpRefusal::Invalid(_) => None,
+            RasterOpRefusal::TooLarge {
+                finest_cell_size_metres,
+                ..
+            } => finest_cell_size_metres,
+        };
+        Refusal {
+            finest_cell_size,
+            ..Refusal::new(StatusCode::BAD_REQUEST, reason)
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let mut body = json!({ "error": self.reason });
+        if let Some(cell_size) = self.finest_cell_size {
+            body["finest_cell_size"] = json!(cell_size);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
+
+async fn list_ops(headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    users::claims_from_headers(&headers)?;
+    Ok(Json(json!({ "ops": published_ops() })))
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputRaster {
+    asset: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunBody {
+    input: InputRaster,
+    op: Value,
+    region: Option<[f64; 4]>,
+    cell_size: Option<f64>,
+    metres_per_height_unit: Option<f64>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResultGrid {
+    crs: String,
+    cell_size: f64,
+    columns: usize,
+    rows: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct StartedOp {
+    #[serde(flatten)]
+    asset: Asset,
+    job_id: Uuid,
+    grid: ResultGrid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum StoredInput {
+    Imagery(Uuid),
+    Terrain { asset: Uuid, file: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredRequest {
+    input: StoredInput,
+    request: RasterOpRequest,
+    memory_bytes: u64,
+}
+
+impl StoredRequest {
+    fn read(path: &Path) -> Result<StoredRequest, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+fn open_input(data_dir: &Path, input: &StoredInput) -> Result<Arc<dyn Source>, String> {
+    match input {
+        StoredInput::Imagery(asset) => imagery::raster_source(&data_dir.join(asset.to_string())),
+        StoredInput::Terrain { asset, file } => {
+            let path = data_dir.join(asset.to_string()).join(file);
+            CogSrc::open_file_cells(&path, ValueKind::Continuous, None)
+                .and_then(|raster| raster.on_square_grid())
+                .map(Arc::from)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn checked_name(name: String) -> Result<String, Refusal> {
+    let length = name.chars().count();
+    if length == 0 || length > MOST_NAME_CHARACTERS || name.chars().any(char::is_control) {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            format!("name takes 1 to {MOST_NAME_CHARACTERS} characters on one line"),
+        ));
+    }
+    Ok(name)
+}
+
+async fn terrain_input(
+    db: &Database,
+    asset: &Asset,
+    request: &mut RasterOpRequest,
+) -> Result<StoredInput, Refusal> {
+    let job = db
+        .list_jobs_for_asset(asset.id)
+        .await
+        .map_err(|error| Refusal::server("the terrain's source could not be read", error))?
+        .into_iter()
+        .next();
+    let refuse = |reason: &str| {
+        Refusal::new(
+            StatusCode::BAD_REQUEST,
+            format!("{reason}: upload it again with asset_type imagery"),
+        )
+    };
+    let job = job.ok_or_else(|| refuse("the terrain has no source file"))?;
+    if !matches!(
+        lowercase_extension(Path::new(&job.input_path)).as_str(),
+        "tif" | "tiff"
+    ) {
+        return Err(refuse("a raster op reads terrain from one GeoTIFF"));
+    }
+    let options = &job.placement.source_options;
+    if options.crs_overrides_the_files {
+        return Err(refuse("the terrain's crs is not the one in its file"));
+    }
+    request.metres_per_height_unit = request
+        .metres_per_height_unit
+        .or(options.metres_per_height_unit);
+    Ok(StoredInput::Terrain {
+        asset: asset.id,
+        file: job.input_path,
+    })
+}
+
+async fn run_op(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<RunBody>, JsonRejection>,
+) -> Result<(StatusCode, Extension<AuditedResource>, Json<StartedOp>), Refusal> {
+    let claims = users::claims_from_headers(&headers)?;
+    let Json(body) =
+        body.map_err(|rejection| Refusal::new(StatusCode::BAD_REQUEST, rejection.body_text()))?;
+    let input = viewable_asset(&state, body.input.asset, &claims)
+        .await
+        .map_err(|status| match status {
+            StatusCode::NOT_FOUND => Refusal::new(status, format!("no asset {}", body.input.asset)),
+            status => status.into(),
+        })?;
+    if !matches!(input.status, AssetStatus::Ready) {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "the input is not ready yet",
+        ));
+    }
+    let name = body.name.map(checked_name).transpose()?;
+    let mut request = RasterOpRequest {
+        op: body.op,
+        region: body.region,
+        cell_size_metres: body.cell_size,
+        metres_per_height_unit: body.metres_per_height_unit,
+    };
+    let stored_input = match input.asset_type {
+        AssetType::Imagery => StoredInput::Imagery(input.id),
+        AssetType::Terrain => terrain_input(&state.db, &input, &mut request).await?,
+        _ => {
+            return Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                "the input is not a raster",
+            ));
+        }
+    };
+    let started =
+        run_past_disconnect(start_op(state, claims, input, name, stored_input, request)).await?;
+    let audited = AuditedResource(started.asset.id.to_string());
+    Ok((StatusCode::ACCEPTED, Extension(audited), Json(started)))
+}
+
+struct CheckedOp {
+    stored: StoredRequest,
+    grid: ResultGrid,
+}
+
+fn check_op(
+    data_dir: &Path,
+    input: StoredInput,
+    request: RasterOpRequest,
+    most_memory_bytes: u64,
+) -> Result<CheckedOp, Refusal> {
+    refuse_full_disk(data_dir)
+        .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
+    let source = open_input(data_dir, &input).map_err(|reason| {
+        Refusal::new(
+            StatusCode::BAD_REQUEST,
+            format!("the input raster cannot be opened: {reason}"),
+        )
+    })?;
+    let run = RasterOpRun::open(source, &request, most_memory_bytes)?;
+    let crs = run.crs().epsg().ok_or_else(|| {
+        Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "the raster's coordinate system has no EPSG code: upload it again with asset_type imagery and a crs",
+        )
+    })?;
+    let grid = run.grid();
+    Ok(CheckedOp {
+        grid: ResultGrid {
+            crs: format!("EPSG:{crs}"),
+            cell_size: grid.pixel_size,
+            columns: grid.cols,
+            rows: grid.rows,
+        },
+        stored: StoredRequest {
+            input,
+            memory_bytes: run.memory_bytes(),
+            request,
+        },
+    })
+}
+
+// two requests at once both count the jobs before either adds one
+static SUBMITTING: Mutex<()> = Mutex::const_new(());
+
+async fn start_op(
+    state: Arc<AppState>,
+    claims: Claims,
+    input: Asset,
+    name: Option<String>,
+    stored_input: StoredInput,
+    request: RasterOpRequest,
+) -> Result<StartedOp, Refusal> {
+    let data_dir = state.data_dir.clone();
+    let most_memory_bytes = state.job_queue.tiling_memory_bytes();
+    let CheckedOp { stored, grid } = tokio::task::spawn_blocking(move || {
+        check_op(&data_dir, stored_input, request, most_memory_bytes)
+    })
+    .await
+    .map_err(|error| Refusal::server("the op could not be checked", error))??;
+
+    let _submitting = SUBMITTING.lock().await;
+    let waiting = state
+        .db
+        .queued_jobs()
+        .await
+        .map_err(|error| Refusal::server("the job queue could not be read", error))?
+        .iter()
+        .filter(|queued| {
+            queued.job.output_format == RASTER_OP_FORMAT
+                && queued.owner_id.as_ref() == Some(&claims.sub)
+        })
+        .count();
+    if waiting >= MOST_WAITING_OPS_PER_USER {
+        return Err(Refusal::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "{waiting} of your raster ops are waiting already, run this one when some have ended"
+            ),
+        ));
+    }
+
+    let op_name = stored.request.op["kind"].as_str().unwrap_or_default();
+    let asset = Asset {
+        id: Uuid::new_v4(),
+        name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
+        asset_type: AssetType::Imagery,
+        status: AssetStatus::Uploading,
+        created_at: jiff::Timestamp::now(),
+        tile_count: 0,
+        size_bytes: 0,
+        description: format!("{} of asset {}", stored.request.op, input.id),
+        tags: vec![RASTER_OP_TAG.to_string()],
+        owner_id: Some(claims.sub),
+        tile_access: TileAccess::private(),
+        converted_from_revit: false,
+    };
+    let asset_dir = state.data_dir.join(asset.id.to_string());
+    let not_stored =
+        |error: &dyn std::fmt::Display| Refusal::server("the raster op could not be stored", error);
+    let request_json = serde_json::to_vec(&stored).map_err(|error| not_stored(&error))?;
+    let input_dir = asset_dir.join("input");
+    tokio::fs::create_dir_all(&input_dir)
+        .await
+        .map_err(|error| not_stored(&error))?;
+    tokio::fs::write(input_dir.join(REQUEST_FILE), request_json)
+        .await
+        .map_err(|error| not_stored(&error))?;
+    state
+        .db
+        .create_asset(&asset)
+        .await
+        .map_err(|error| not_stored(&error))?;
+    let job = state
+        .job_queue
+        .submit_raster_op(asset.id, stored_input_path(REQUEST_FILE.as_ref()))
+        .await
+        .map_err(|error| not_stored(&error))?;
+    Ok(StartedOp {
+        asset,
+        job_id: job.id,
+        grid,
+    })
+}
+
+pub(crate) fn memory_needed(request_file: &Path) -> Result<u64, String> {
+    StoredRequest::read(request_file).map(|stored| stored.memory_bytes)
+}
+
+fn addresses_without_memory() -> u64 {
+    let processors = std::thread::available_parallelism().map_or(1, |count| count.get()) as u64;
+    // geoplumb resamples a tile on every processor with a thread for every processor, and a thread's stack is 2 MiB
+    let resampling_stacks = 2 * processors * processors;
+    // the program, two malloc arenas and the other stacks took 290 MiB of addresses past the op's memory with 16 processors
+    (256 + 8 * processors + resampling_stacks) << 20
+}
+
+fn run_failure(failure: ProcessFailure, memory_bytes: u64) -> AssetFailure {
+    // the texts of rust's allocator, and of tokio, rayon and std when there is no memory for a thread's stack
+    const OUT_OF_MEMORY_TEXTS: [&str; 4] = [
+        "memory allocation of",
+        "OS can't spawn worker thread",
+        "ThreadPoolBuildError",
+        "failed to spawn thread",
+    ];
+    let ran_out_of_memory =
+        |stderr: &str| OUT_OF_MEMORY_TEXTS.iter().any(|text| stderr.contains(text));
+    AssetFailure::Server(match failure {
+        ProcessFailure::Cancelled { .. } => return AssetFailure::Cancelled,
+        ProcessFailure::NotStarted(error) => format!("the raster op could not be started: {error}"),
+        ProcessFailure::TimedOut { .. } => format!(
+            "the raster op was stopped after {} minutes, choose a larger cell size or a smaller region",
+            LONGEST_RUN.as_secs() / 60
+        ),
+        ProcessFailure::Exited { stderr, .. } if ran_out_of_memory(&stderr) => format!(
+            "the raster op needed more than its {} MiB of memory, choose a larger cell size or a smaller region",
+            memory_bytes >> 20
+        ),
+        ProcessFailure::Exited { status, stderr } if status.code() == Some(1) => stderr,
+        ProcessFailure::Exited { status, stderr } => {
+            tracing::error!("a raster op stopped with {status}: {stderr}");
+            format!("the raster op stopped with {status}")
+        }
+    })
+}
+
+pub(crate) async fn run_job(
+    data_dir: &Path,
+    request_file: &Path,
+    output_dir: &Path,
+    memory_bytes: u64,
+    cancellation: &CancellationToken,
+) -> Result<(), AssetFailure> {
+    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .arg("raster-op")
+        .args([data_dir, request_file, output_dir])
+        // the server's environment has the JWT secret
+        .env_clear()
+        // glibc reserves 64 MiB of addresses for each of up to 8 arenas a processor
+        .env("MALLOC_ARENA_MAX", "2");
+    if let Some(proj_data) = std::env::var_os("PROJ_DATA") {
+        command.env("PROJ_DATA", proj_data);
+    }
+    let limits = ProcessLimits {
+        timeout: LONGEST_RUN,
+        memory_bytes: memory_bytes + addresses_without_memory(),
+        file_bytes: LARGEST_RESULT_BYTES,
+    };
+    run_limited(command, limits, cancellation)
+        .await
+        .map_err(|failure| run_failure(failure, memory_bytes))
+}
+
+pub async fn run_request(
+    data_dir: &Path,
+    request_file: &Path,
+    output_dir: &Path,
+) -> Result<(), String> {
+    let stored = StoredRequest::read(request_file)?;
+    let source = open_input(data_dir, &stored.input)
+        .map_err(|error| format!("the input raster cannot be opened: {error}"))?;
+    let run = RasterOpRun::open(source, &stored.request, u64::MAX)
+        .map_err(|refusal| refusal.to_string())?;
+    let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
+
+    let result = output_dir.join(RESULT_FILE);
+    let not_written = |error: std::io::Error| format!("the result could not be written: {error}");
+    std::fs::create_dir_all(result.parent().expect("the result is in a directory"))
+        .map_err(not_written)?;
+    run.write(std::fs::File::create(&result).map_err(not_written)?)
+        .await?;
+    let form = ImageryForm {
+        crs,
+        asset_type: Some("imagery".to_string()),
+        ..ImageryForm::default()
+    };
+    imagery::prepare_upload(&result, output_dir, AssetType::Imagery, &form)?;
+    Ok(())
+}
+
+async fn raster_file(state: &AppState, asset: &Asset) -> Result<PathBuf, Refusal> {
+    let asset_dir = state.data_dir.join(asset.id.to_string());
+    let manifest = imagery::read_manifest(&state.data_dir, asset.id)
+        .await
+        .map_err(|error| Refusal::server("the raster could not be read", error))?
+        .ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "the asset has no raster file"))?;
+    manifest
+        .only_file(&asset_dir)
+        .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "the asset is made of several files"))
+}
+
+async fn download_raster(
+    State(state): State<Arc<AppState>>,
+    RoutePath(id): RoutePath<Uuid>,
+    request: Request,
+) -> Result<Response, Refusal> {
+    let claims = users::claims_from_headers(request.headers())?;
+    let asset = viewable_asset(&state, id, &claims).await?;
+    let path = raster_file(&state, &asset).await?;
+    // ServeFile answers Range and If-Range requests
+    let served = ServeFile::new(path)
+        .try_call(request)
+        .await
+        .map_err(|error| Refusal::server("the raster could not be read", error))?;
+    let mut response = served.into_response();
+    let disposition = format!("attachment; filename=\"raster-{id}.tif\"");
+    for (name, value) in [
+        (header::CONTENT_TYPE, "image/tiff"),
+        (header::CONTENT_DISPOSITION, disposition.as_str()),
+        (header::CACHE_CONTROL, "private, no-store"),
+    ] {
+        let value = HeaderValue::from_str(value).expect("these header values are ASCII");
+        response.headers_mut().insert(name, value);
+    }
+    Ok(response)
+}

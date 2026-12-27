@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::AssetType;
 use crate::asset_failure::AssetFailure;
+use crate::asset_files::files_below;
 use crate::base_terrain::TerrainAccess;
 use crate::citygml_tiling;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
@@ -22,6 +23,7 @@ use crate::photogrammetry::placement::convert_metres_to_units_of;
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
+use crate::raster_ops::{self, RASTER_OP_FORMAT};
 use crate::reality_capture;
 use crate::revit;
 use crate::source_options::SourceOptions;
@@ -174,6 +176,27 @@ pub enum Cancellation {
     AlreadySettled,
 }
 
+fn new_job(asset_id: Uuid, input_path: String, output_format: &str) -> JobRecord {
+    JobRecord {
+        id: Uuid::new_v4(),
+        asset_id,
+        status: JobStatus::Queued,
+        progress: 0.0,
+        input_path,
+        output_format: output_format.to_string(),
+        created_at: jiff::Timestamp::now(),
+        started_at: None,
+        completed_at: None,
+        error: None,
+        points_processed: 0,
+        tiles_written: 0,
+        placement: ModelPlacement::default(),
+        mesh_compression: MeshCompression::default(),
+        texture_compression: TextureCompression::default(),
+        photogrammetry_preset: PhotogrammetryPreset::default(),
+    }
+}
+
 struct StartedJob {
     job: JobRecord,
     place: JobPlace,
@@ -214,6 +237,10 @@ impl JobQueue {
 
     pub fn reconstructs_photo_sets(&self) -> bool {
         self.node_odm.is_some()
+    }
+
+    pub(crate) fn tiling_memory_bytes(&self) -> u64 {
+        self.schedule.tiling_memory_bytes()
     }
 
     pub fn cancel_jobs_of_asset(&self, asset_id: Uuid) {
@@ -517,7 +544,10 @@ impl JobQueue {
             return;
         }
         let progress = Arc::new(JobProgress::default());
-        let outcome = if is_photo_set_job(&asset_type, &job) {
+        let outcome = if job.output_format == RASTER_OP_FORMAT {
+            self.run_raster_op(&job, &asset_dir, &place, memory_bytes)
+                .await
+        } else if is_photo_set_job(&asset_type, &job) {
             let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
             self.write_progress_during(job.id, &progress, work).await
         } else {
@@ -552,6 +582,36 @@ impl JobQueue {
             tracing::error!("Job {job_id}: settling its tiling failed: {error}");
         }
         tilings::sweep(&self.db, &self.data_dir).await;
+    }
+
+    async fn run_raster_op(
+        &self,
+        job: &JobRecord,
+        asset_dir: &Path,
+        place: &JobPlace,
+        memory_bytes: u64,
+    ) -> Result<TiledAsset, AssetFailure> {
+        let output_dir = tiling_dir(asset_dir);
+        raster_ops::run_job(
+            &self.data_dir,
+            &asset_dir.join(&job.input_path),
+            &output_dir,
+            memory_bytes,
+            &place.cancellation,
+        )
+        .await?;
+        let result_bytes = files_below(&output_dir)?
+            .iter()
+            .map(|file| file.bytes)
+            .sum();
+        self.db
+            .set_asset_size(job.asset_id, result_bytes)
+            .await
+            .map_err(|error| format!("writing the size of the result failed: {error}"))?;
+        Ok(TiledAsset {
+            tiles_written: 0,
+            dropped_elements: None,
+        })
     }
 
     async fn settled_tiles(
@@ -886,24 +946,26 @@ impl JobQueue {
             Some(asset) if asset.asset_type == AssetType::Terrain => "quantized-mesh",
             _ => "3dtiles",
         };
-        let job = JobRecord {
-            id: Uuid::new_v4(),
-            asset_id,
-            status: JobStatus::Queued,
-            progress: 0.0,
-            input_path,
-            output_format: output_format.to_string(),
-            created_at: jiff::Timestamp::now(),
-            started_at: None,
-            completed_at: None,
-            error: None,
-            points_processed: 0,
-            tiles_written: 0,
+        self.queue_job(JobRecord {
             placement,
             mesh_compression,
             texture_compression,
             photogrammetry_preset,
-        };
+            ..new_job(asset_id, input_path, output_format)
+        })
+        .await
+    }
+
+    pub(crate) async fn submit_raster_op(
+        &self,
+        asset_id: Uuid,
+        request_path: String,
+    ) -> Result<JobRecord, sqlx::Error> {
+        self.queue_job(new_job(asset_id, request_path, RASTER_OP_FORMAT))
+            .await
+    }
+
+    async fn queue_job(&self, job: JobRecord) -> Result<JobRecord, sqlx::Error> {
         self.db.create_job(&job).await?;
         self.schedule.changed.notify_one();
         Ok(job)
@@ -937,6 +999,10 @@ fn is_tiled_out_of_core(job: &JobRecord, model_files: &[PathBuf]) -> bool {
 
 // 0 for a file the tiler is about to refuse
 fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
+    if job.output_format == RASTER_OP_FORMAT {
+        let bytes = raster_ops::memory_needed(Path::new(&job.input_path));
+        return JobMemory::fixed(bytes.unwrap_or(0));
+    }
     let Ok(files) = main_files(Path::new(&job.input_path)) else {
         return JobMemory::fixed(0);
     };
