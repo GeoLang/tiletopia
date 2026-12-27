@@ -47,14 +47,17 @@ impl ModelFrame {
         }
     }
 
-    pub(crate) fn place(&self, point: [f64; 3]) -> GeographicPoint {
-        let ecef = std::array::from_fn(|row| {
+    pub(crate) fn ecef_of(&self, point: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|row| {
             self.to_ecef[12 + row]
                 + (0..3)
                     .map(|column| self.to_ecef[4 * column + row] * point[column])
                     .sum::<f64>()
-        });
-        let (latitude, longitude, height) = ecef_to_geodetic(ecef);
+        })
+    }
+
+    pub(crate) fn place(&self, point: [f64; 3]) -> GeographicPoint {
+        let (latitude, longitude, height) = ecef_to_geodetic(self.ecef_of(point));
         GeographicPoint {
             longitude: longitude.to_degrees(),
             latitude: latitude.to_degrees(),
@@ -63,11 +66,14 @@ impl ModelFrame {
     }
 
     fn local(&self, point: &GeographicPoint) -> [f64; 3] {
-        let ecef = geodetic_to_ecef(
+        self.local_of_ecef(geodetic_to_ecef(
             point.latitude.to_radians(),
             point.longitude.to_radians(),
             point.height,
-        );
+        ))
+    }
+
+    pub(crate) fn local_of_ecef(&self, ecef: [f64; 3]) -> [f64; 3] {
         std::array::from_fn(|column| {
             (0..3)
                 .map(|row| self.to_ecef[4 * column + row] * (ecef[row] - self.to_ecef[12 + row]))

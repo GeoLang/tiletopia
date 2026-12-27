@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -50,6 +51,17 @@ fn twice_plan_area([a, b, c]: &Triangle) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
 }
 
+fn height_on(triangle: &Triangle, x: f64, y: f64) -> Option<f64> {
+    // rounding leaves a center on a shared edge outside both triangles
+    const LEAST_WEIGHT: f64 = -1e-9;
+    let [a, b, c] = triangle;
+    let twice_area = twice_plan_area(triangle);
+    let of_b = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / twice_area;
+    let of_c = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / twice_area;
+    let of_a = 1.0 - of_b - of_c;
+    (of_a.min(of_b).min(of_c) >= LEAST_WEIGHT).then(|| of_a * a[2] + of_b * b[2] + of_c * c[2])
+}
+
 const MOST_CELLS: f64 = 2_000_000.0;
 const LEAST_CELL_METRES: f64 = 0.1;
 
@@ -81,32 +93,41 @@ impl DesignCells {
         (index as f64 + 0.5) * self.cell_metres
     }
 
+    fn indices_between(&self, metres: impl Iterator<Item = f64>) -> RangeInclusive<i64> {
+        let [first, last] = metres.fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], at| {
+            [low.min(at), high.max(at)]
+        });
+        let index_of = |metres: f64| metres / self.cell_metres - 0.5;
+        index_of(first).ceil() as i64..=index_of(last).floor() as i64
+    }
+
+    fn rows_of(&self, triangle: &Triangle) -> RangeInclusive<i64> {
+        self.indices_between(triangle.iter().map(|corner| corner[1]))
+    }
+
+    fn columns_of(&self, triangle: &Triangle, y: f64) -> RangeInclusive<i64> {
+        let crossings = (0..3).filter_map(|index| {
+            let [from, to] = [triangle[index], triangle[(index + 1) % 3]];
+            let along = (y - from[1]) / (to[1] - from[1]);
+            (0.0..=1.0)
+                .contains(&along)
+                .then(|| from[0] + along * (to[0] - from[0]))
+        });
+        let columns = self.indices_between(crossings);
+        // rounding of a crossing can move the first or last column by one, and height_on checks each
+        columns.start() - 1..=columns.end() + 1
+    }
+
     fn add(&mut self, triangle: &Triangle, side: DesignSide) {
-        let twice_area = twice_plan_area(triangle);
-        if twice_area == 0.0 {
+        if twice_plan_area(triangle) == 0.0 {
             return;
         }
-        let [a, b, c] = triangle;
-        let indices = |axis: usize| {
-            let along = [a[axis], b[axis], c[axis]];
-            let first = along.into_iter().fold(f64::INFINITY, f64::min);
-            let last = along.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            let index_of = |metres: f64| metres / self.cell_metres - 0.5;
-            index_of(first).ceil() as i64..=index_of(last).floor() as i64
-        };
-        // rounding leaves a center on a shared edge outside both triangles
-        const LEAST_WEIGHT: f64 = -1e-9;
-        for row in indices(1) {
+        for row in self.rows_of(triangle) {
             let y = self.centre(row);
-            for column in indices(0) {
-                let x = self.centre(column);
-                let of_b = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / twice_area;
-                let of_c = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / twice_area;
-                let of_a = 1.0 - of_b - of_c;
-                if of_a.min(of_b).min(of_c) < LEAST_WEIGHT {
+            for column in self.columns_of(triangle, y) {
+                let Some(height) = height_on(triangle, self.centre(column), y) else {
                     continue;
-                }
-                let height = of_a * a[2] + of_b * b[2] + of_c * c[2];
+                };
                 self.height_of_row_and_column
                     .entry((row, column))
                     .and_modify(|kept| {
@@ -118,6 +139,41 @@ impl DesignCells {
                     .or_insert(height);
             }
         }
+    }
+
+    pub fn metres_above(&self, ground: &[Triangle]) -> Vec<Option<f64>> {
+        let cells = &self.height_of_row_and_column;
+        let (Some((&(first_row, _), _)), Some((&(last_row, _), _))) =
+            (cells.first_key_value(), cells.last_key_value())
+        else {
+            return Vec::new();
+        };
+        let mut ground_of_cell: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+        for triangle in ground {
+            if twice_plan_area(triangle) == 0.0 {
+                continue;
+            }
+            let rows = self.rows_of(triangle);
+            for row in first_row.max(*rows.start())..=last_row.min(*rows.end()) {
+                let y = self.centre(row);
+                let columns = self.columns_of(triangle, y);
+                if columns.is_empty() {
+                    continue;
+                }
+                for &(_, column) in cells
+                    .range((row, *columns.start())..=(row, *columns.end()))
+                    .map(|(cell, _)| cell)
+                {
+                    if let Some(height) = height_on(triangle, self.centre(column), y) {
+                        ground_of_cell.insert((row, column), height);
+                    }
+                }
+            }
+        }
+        cells
+            .iter()
+            .map(|(cell, height)| Some(height - ground_of_cell.get(cell)?))
+            .collect()
     }
 
     pub fn points(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
@@ -426,6 +482,30 @@ mod tests {
         near(found.total.fill_cubic_metres, 80.0);
         near(found.total.square_metres, 40.0);
         near(found.total.square_metres_without_ground, 60.0);
+    }
+
+    #[test]
+    fn a_plate_is_cut_and_filled_against_a_ground_that_is_triangles() {
+        let design = DesignCells::of(&plate([0.0, 60.0], [-5.0, 5.0], |_| 2.0), DesignSide::Top);
+        // the ground rises from 0 at x = 0 to 4 at x = 40, and ends there
+        let ground = plate([-1000.0, 40.0], [-900.0, 1100.0], |x| x / 10.0);
+
+        let above_ground = design.metres_above(&ground);
+
+        let found = earthworks_of(&design, &above_ground, None).total;
+        // each wedge is 20 m long, 10 m wide and 2 m high at its end
+        near(found.fill_cubic_metres, 200.0);
+        near(found.cut_cubic_metres, 200.0);
+        near(found.square_metres, 400.0);
+        near(found.square_metres_without_ground, 200.0);
+    }
+
+    #[test]
+    fn a_thin_diagonal_triangle_has_the_area_of_its_cells() {
+        let sliver: Triangle = [[0.0, 0.0, 1.0], [300.0, 200.0, 1.0], [300.0, 202.0, 1.0]];
+        let design = DesignCells::of(&[sliver], DesignSide::Top);
+        let found = earthworks_of(&design, &above_level_ground(&design), None).total;
+        near(found.square_metres, 300.0);
     }
 
     #[test]

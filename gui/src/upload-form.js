@@ -5,10 +5,10 @@ const TILE = '';
 const EXTENSIONS = {
   hosted: { kml: 'kml', kmz: 'kml', geojson: 'geojson', json: 'geojson', topojson: 'geojson' },
   raster: ['tif', 'tiff', 'asc', 'flt', 'img', 'zip'],
-  placed: ['gltf', 'glb', 'obj', 'fbx', 'dae', 'dxf', 'gml', 'ifc', 'ply', 'spz', 'zip'],
+  placed: ['gltf', 'glb', 'obj', 'fbx', 'dae', 'dxf', 'gml', 'ifc', 'xml', 'landxml', 'ply', 'spz', 'zip'],
   accepted: [
     'las', 'laz', 'e57', 'ply', 'spz', 'tif', 'tiff', 'hgt', 'dt0', 'dt1', 'dt2', 'asc', 'flt', 'img', 'jpg', 'jpeg', 'png', 'jp2', 'j2k',
-    'gltf', 'glb', 'obj', 'fbx', 'dae', 'dxf', 'ifc', 'ifczip', 'gml', 'geojson', 'json', 'topojson', 'gpkg', 'kml', 'kmz', 'czml', 'nc', 'nc4',
+    'gltf', 'glb', 'obj', 'fbx', 'dae', 'dxf', 'ifc', 'ifczip', 'xml', 'landxml', 'gml', 'geojson', 'json', 'topojson', 'gpkg', 'kml', 'kmz', 'czml', 'nc', 'nc4',
     'zip',
   ],
 };

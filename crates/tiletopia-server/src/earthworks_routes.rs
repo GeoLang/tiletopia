@@ -9,6 +9,7 @@ use axum::{Router, routing::get};
 use serde::{Deserialize, Serialize};
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_elements::ModelOrigin;
+use tiletopia_ingest::landxml_reader::TIN_SURFACE_CLASS;
 
 use crate::alignment::placed_alignments;
 use crate::asset_failure::AssetFailure;
@@ -19,7 +20,7 @@ use crate::earthworks::{
     CutAndFillImage, DesignCells, DesignSide, Earthworks, Interval, Intervals, Road, Triangle,
     cut_and_fill_image, earthworks_of,
 };
-use crate::element_query::{ElementFilter, parse_filter};
+use crate::element_query::{ElementFilter, RootCondition, RootField, parse_filter};
 use crate::element_snap::ModelFrame;
 use crate::element_store::{model_origin, shaped_elements};
 use crate::elements::{
@@ -34,7 +35,7 @@ use crate::revit::refuse_converted;
 use crate::scratch_files::UploadDir;
 use crate::source_options::SourceOptions;
 use crate::terrain_mosaic::{DemMeaning, MergedDems};
-use crate::{AppState, AssetStatus, AssetType, may_view_asset};
+use crate::{AppState, Asset, AssetStatus, AssetType, may_view_asset};
 
 pub fn earthworks_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -46,7 +47,11 @@ pub fn earthworks_routes() -> Router<Arc<AppState>> {
 struct EarthworksParameters {
     filter: Option<String>,
     side: Option<DesignSide>,
+    surface: Option<String>,
     terrain: Option<String>,
+    ground: Option<String>,
+    #[serde(rename = "groundSurface")]
+    ground_surface: Option<String>,
     alignment: Option<u32>,
     interval: Option<f64>,
 }
@@ -120,11 +125,20 @@ async fn survey(state: &AppState, headers: &HeaderMap, terrain: &str) -> Result<
     })
 }
 
-struct Design {
+struct ChosenElements {
     source: MeshSource,
-    element_ids: HashSet<String>,
+    ids: HashSet<String>,
     origin: ModelOrigin,
+}
+
+struct Design {
+    elements: ChosenElements,
     side: DesignSide,
+}
+
+enum Ground {
+    Terrain(Survey),
+    Surface(ChosenElements),
 }
 
 enum Failure {
@@ -145,29 +159,28 @@ impl From<AssetFailure> for Failure {
     }
 }
 
-const MOST_DESIGN_TRIANGLES: usize =
-    JOB_BUDGET_BYTES as usize / 2 / std::mem::size_of::<Triangle>();
+const MOST_TRIANGLES: usize = JOB_BUDGET_BYTES as usize / 2 / std::mem::size_of::<Triangle>();
 
-fn design_triangles(design: &Design) -> Result<Vec<Triangle>, IngestError> {
+fn triangles_of(elements: &ChosenElements) -> Result<Vec<Triangle>, IngestError> {
     let mut triangles: Vec<Triangle> = Vec::new();
     TilesetMeshes::open(
-        &design.source.job,
-        &design.source.extension,
+        &elements.source.job,
+        &elements.source.extension,
         JOB_BUDGET_BYTES,
     )?
     .for_each_batch(|batch| {
-        let chosen = batch.iter().filter(|mesh| {
-            (mesh.asset_id.as_ref()).is_some_and(|id| design.element_ids.contains(id))
-        });
+        let chosen = batch
+            .iter()
+            .filter(|mesh| (mesh.asset_id.as_ref()).is_some_and(|id| elements.ids.contains(id)));
         for mesh in chosen {
             triangles.extend(
                 (mesh.indices.as_chunks::<3>().0.iter())
                     .map(|corners| corners.map(|index| mesh.positions[index as usize])),
             );
         }
-        if triangles.len() > MOST_DESIGN_TRIANGLES {
+        if triangles.len() > MOST_TRIANGLES {
             return Err(IngestError::TooLarge(format!(
-                "the design surface has more than {MOST_DESIGN_TRIANGLES} triangles"
+                "the design or the ground has more than {MOST_TRIANGLES} triangles"
             )));
         }
         Ok(())
@@ -215,17 +228,48 @@ struct EarthworksBody {
     image: CutAndFillImage,
 }
 
+fn metres_above_terrain(
+    survey: &Survey,
+    places: &[[f64; 2]],
+    heights: &[f64],
+    scratch: &Path,
+) -> Result<Vec<Option<f64>>, AssetFailure> {
+    let files = readable_dems(
+        main_files(Path::new(&survey.job.input_path))?,
+        scratch,
+        JOB_BUDGET_BYTES,
+    )?;
+    let meaning = DemMeaning::of(&survey.options, &survey.access)?;
+    let crs = survey.job.placement.crs.as_deref();
+    let ground = MergedDems::open(&files, crs, meaning, JOB_BUDGET_BYTES)?.elevations(places)?;
+    Ok((heights.iter().zip(ground))
+        .map(|(height, ground)| Some(height - ground?))
+        .collect())
+}
+
+fn ground_triangles_in(
+    design_frame: &ModelFrame,
+    ground: &ChosenElements,
+) -> Result<Vec<Triangle>, IngestError> {
+    let ground_frame = ModelFrame::at(ground.origin);
+    let mut triangles = triangles_of(ground)?;
+    for corner in triangles.iter_mut().flatten() {
+        *corner = design_frame.local_of_ecef(ground_frame.ecef_of(*corner));
+    }
+    Ok(triangles)
+}
+
 fn measured(
     design: &Design,
-    survey: &Survey,
+    ground: &Ground,
     asked: Option<IntervalsAsked>,
     scratch: &Path,
 ) -> Result<EarthworksBody, Failure> {
     let road = asked
-        .map(|asked| road_of(&design.source.job, asked))
+        .map(|asked| road_of(&design.elements.source.job, asked))
         .transpose()?;
-    let cells = DesignCells::of(&design_triangles(design)?, design.side);
-    let frame = ModelFrame::at(design.origin);
+    let cells = DesignCells::of(&triangles_of(&design.elements)?, design.side);
+    let frame = ModelFrame::at(design.elements.origin);
     let (places, design_heights): (Vec<[f64; 2]>, Vec<f64>) = cells
         .points()
         .map(|point| {
@@ -235,24 +279,17 @@ fn measured(
         .unzip();
     if places.is_empty() {
         return Err(Failure::Refused(
-            "the filter's elements have no surface seen from above".to_string(),
+            "the design has no surface seen from above".to_string(),
         ));
     }
 
-    let files = readable_dems(
-        main_files(Path::new(&survey.job.input_path)).map_err(AssetFailure::from)?,
-        scratch,
-        JOB_BUDGET_BYTES,
-    )?;
-    let meaning = DemMeaning::of(&survey.options, &survey.access)?;
-    let crs = survey.job.placement.crs.as_deref();
-    let ground = MergedDems::open(&files, crs, meaning, JOB_BUDGET_BYTES)?.elevations(&places)?;
-    let above_ground: Vec<Option<f64>> = (design_heights.iter().zip(ground))
-        .map(|(design_height, ground)| Some(design_height - ground?))
-        .collect();
+    let above_ground = match ground {
+        Ground::Terrain(survey) => metres_above_terrain(survey, &places, &design_heights, scratch)?,
+        Ground::Surface(elements) => cells.metres_above(&ground_triangles_in(&frame, elements)?),
+    };
     if above_ground.iter().all(Option::is_none) {
         return Err(Failure::Refused(
-            "the terrain has no ground under the design surface".to_string(),
+            "there is no ground under the design surface".to_string(),
         ));
     }
     let along = road.as_ref().zip(asked).map(|(road, asked)| Intervals {
@@ -265,6 +302,111 @@ fn measured(
     })
 }
 
+async fn chosen_elements(
+    state: &AppState,
+    asset: &Asset,
+    id: &str,
+    filter: ElementFilter,
+) -> Result<ChosenElements, IonError> {
+    let source = mesh_source(state, asset, id).await?;
+    let store = open_store_of_asset(state, asset, id).await?;
+    let (elements, origin) = run_past_disconnect(store, move |mut connection| async move {
+        let elements = shaped_elements(&mut connection, Some(&filter))
+            .await
+            .map_err(store_error)?;
+        let origin = model_origin(&mut connection).await.map_err(store_error)?;
+        Ok((elements, origin))
+    })
+    .await?;
+    Ok(ChosenElements {
+        source,
+        ids: elements.into_iter().map(|element| element.id).collect(),
+        origin,
+    })
+}
+
+async fn chosen_surface(
+    state: &AppState,
+    asset: &Asset,
+    id: &str,
+    surface: &str,
+) -> Result<ChosenElements, IonError> {
+    let equals = |field, text: &str| ElementFilter::Root {
+        field,
+        condition: RootCondition::Equal(text.to_string()),
+    };
+    let filter = ElementFilter::All(vec![
+        equals(RootField::ClassFullName, TIN_SURFACE_CLASS),
+        equals(RootField::Id, surface),
+    ]);
+    let chosen = chosen_elements(state, asset, id, filter).await?;
+    if chosen.ids.is_empty() {
+        return Err(invalid_parameter(format!(
+            "asset {id} has no LandXML surface {surface:?}"
+        )));
+    }
+    Ok(chosen)
+}
+
+async fn design_asked(
+    state: &AppState,
+    asset: &Asset,
+    id: &str,
+    parameters: &EarthworksParameters,
+) -> Result<Design, IonError> {
+    if let Some(surface) = &parameters.surface {
+        if parameters.filter.is_some() || parameters.side.is_some() {
+            return Err(invalid_parameter(
+                "surface is the whole design, so filter and side are not sent with it",
+            ));
+        }
+        return Ok(Design {
+            elements: chosen_surface(state, asset, id, surface).await?,
+            side: DesignSide::Top,
+        });
+    }
+    let side = (parameters.side)
+        .ok_or_else(|| invalid_parameter("side is required, one of top or bottom"))?;
+    let filter = (parameters.filter.as_deref()).ok_or_else(|| {
+        invalid_parameter(
+            "filter or surface is required, the elements or the surface of the design",
+        )
+    })?;
+    let filter = parse_filter(filter)
+        .map_err(|message| element_error(StatusCode::BAD_REQUEST, "INVALID_FILTER", message))?;
+    let elements = chosen_elements(state, asset, id, filter).await?;
+    if elements.ids.is_empty() {
+        return Err(invalid_parameter(
+            "the filter matches no element with a shape",
+        ));
+    }
+    Ok(Design { elements, side })
+}
+
+async fn ground_asked(
+    state: &AppState,
+    headers: &HeaderMap,
+    parameters: &EarthworksParameters,
+) -> Result<Ground, IonError> {
+    match (
+        &parameters.terrain,
+        &parameters.ground,
+        &parameters.ground_surface,
+    ) {
+        (Some(terrain), None, None) => survey(state, headers, terrain).await.map(Ground::Terrain),
+        (None, Some(ground), Some(surface)) => {
+            let (asset, _) = permitted_asset(state, headers, ground, may_view_asset).await?;
+            chosen_surface(state, &asset, ground, surface)
+                .await
+                .map(Ground::Surface)
+        }
+        _ => Err(invalid_parameter(
+            "the ground is required, either terrain, the id of a terrain asset, or both ground, \
+             the id of a LandXML asset, and groundSurface, the id of one of its surfaces",
+        )),
+    }
+}
+
 async fn earthworks_from(
     state: &AppState,
     headers: &HeaderMap,
@@ -274,36 +416,14 @@ async fn earthworks_from(
     let (asset, _) = permitted_asset(state, headers, id, may_view_asset).await?;
     refuse_converted(&asset, "earthworks volumes are not computed from it")?;
     let asked = intervals_asked(&parameters)?;
-    let side = (parameters.side)
-        .ok_or_else(|| invalid_parameter("side is required, one of top or bottom"))?;
-    let filter = (parameters.filter.as_deref())
-        .ok_or_else(|| invalid_parameter("filter is required, the elements of the design"))?;
-    let filter: ElementFilter = parse_filter(filter)
-        .map_err(|message| element_error(StatusCode::BAD_REQUEST, "INVALID_FILTER", message))?;
-    let terrain = (parameters.terrain.as_deref())
-        .ok_or_else(|| invalid_parameter("terrain is required, the id of a terrain asset"))?;
-    let survey = survey(state, headers, terrain).await?;
-    let source = mesh_source(state, &asset, id).await?;
-    let store = open_store_of_asset(state, &asset, id).await?;
-    let (elements, origin) = run_past_disconnect(store, move |mut connection| async move {
-        let elements = shaped_elements(&mut connection, Some(&filter))
-            .await
-            .map_err(store_error)?;
-        let origin = model_origin(&mut connection).await.map_err(store_error)?;
-        Ok((elements, origin))
-    })
-    .await?;
-    if elements.is_empty() {
-        return Err(invalid_parameter(
-            "the filter matches no element with a shape",
-        ));
+    let design = design_asked(state, &asset, id, &parameters).await?;
+    let ground = ground_asked(state, headers, &parameters).await?;
+    if asked.is_some() && design.elements.source.extension != "ifc" {
+        return Err(invalid_parameter(format!(
+            "asset {id}'s source is a .{}, whose alignments are not read, so alignment and interval do not apply",
+            design.elements.source.extension
+        )));
     }
-    let design = Design {
-        source,
-        element_ids: elements.into_iter().map(|element| element.id).collect(),
-        origin,
-        side,
-    };
 
     let scratch = UploadDir::new(&state.data_dir)
         .await
@@ -311,14 +431,14 @@ async fn earthworks_from(
     let build_slot = state.elevation_store.build_slot().await;
     tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
-        measured(&design, &survey, asked, scratch.path())
+        measured(&design, &ground, asked, scratch.path())
     })
     .await
     .map_err(|error| server_failure("the earthworks could not be computed", error))?
     .map_err(|failure| match failure {
         Failure::Refused(reason) => invalid_parameter(reason),
         Failure::Model(error) => {
-            crate::dxf_export::mesh_read_failure(id, "the design surface could not be read", error)
+            crate::dxf_export::mesh_read_failure(id, "the surfaces could not be read", error)
         }
         Failure::Terrain(AssetFailure::UploadedData(reason)) => element_error(
             StatusCode::UNPROCESSABLE_ENTITY,

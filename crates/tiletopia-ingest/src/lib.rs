@@ -17,6 +17,7 @@ pub mod ifc_property_write;
 pub mod ifc_reader;
 pub mod ifc_split;
 pub mod ifc_stations;
+pub mod landxml_reader;
 pub mod las_reader;
 pub mod mesh_section;
 pub mod mesh_snap;

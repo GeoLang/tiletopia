@@ -13,6 +13,7 @@ use memmap2::Mmap;
 use serde::Deserialize;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::ifc_reader::{for_each_mesh_batch, mapped_ifc};
+use tiletopia_ingest::landxml_reader;
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
 
@@ -24,6 +25,7 @@ use crate::ion_compat::IonError;
 use crate::job_queue::{
     Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_of_input,
 };
+use crate::landxml_placement::{self, is_landxml};
 use crate::revit::refuse_converted;
 use crate::section::{
     MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
@@ -168,7 +170,14 @@ impl<'a> TilesetMeshes<'a> {
         // ifc-lite-geometry recurses on nested solids and placements, and a stack overflow aborts the server
         self.complete_model = ifc_lite_processing::run_on_geometry_pool(|| {
             let Some(source) = &self.ifc_source else {
-                let meshes = read_model(self.job, self.max_batch_bytes)?.meshes;
+                let input_path = Path::new(&self.job.input_path);
+                let meshes = if is_landxml(&lowercase_extension(input_path)) {
+                    let mut land_xml = landxml_reader::read(input_path, self.max_batch_bytes)?;
+                    landxml_placement::place(&mut land_xml, &self.job.placement)?;
+                    land_xml.surfaces
+                } else {
+                    read_model(self.job, self.max_batch_bytes)?.meshes
+                };
                 on_batch(&meshes)?;
                 return Ok(Some(meshes));
             };

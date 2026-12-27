@@ -21,9 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-26: `/v1/assets/{id}/alignments` lists the named stations of each alignment, with their distance and station value, and the length unit of the file.
 - 2026-12-26: `/v1/assets/{id}/earthworks` answers the cut, fill and net volume between chosen elements of an IFC model and an uploaded terrain, in total and per interval along an alignment, also as CSV, with an image of both for the map.
 - 2026-12-26: a Revit file (`.rvt`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC, with Revit's GlobalIds, so its issues stay on their elements when Revit's IFC export is uploaded as the next version. Quantities, clash tests, IDS checks, DXF, drawings and edits answer 409 on a converted model, because some of its walls and doors can be tens of centimetres off.
+- 2026-12-27: LandXML files (`.xml`, `.landxml`) can be uploaded. Each TIN surface is one element, in metres or feet, placed by the CRS in the file or by the upload. A vertical datum that the CRS leaves out is named in the job's `error`.
+- 2026-12-27: `/v1/assets/{id}/earthworks` takes a LandXML surface as the design, with `surface`, and as the existing ground, with `ground` and `groundSurface`.
 
 ### Fixed
 
+- 2026-12-27: a point cloud with two joined codes as its `crs`, such as `EPSG:25832+7837`, failed with `no +proj= names a CRS`. It is placed now.
 - 2026-12-26: a photo set of more than a few seconds on NodeODM failed with `error sending request`, because NodeODM closed the connection between two status checks. Each request has its own connection now.
 - 2026-12-26: IFC faces that point into their element were missing in the viewer, such as the front of cabinets exported by Revit as `IfcFaceBasedSurfaceModel`. The faces of a closed shape are turned outwards, and an open shape is written with `doubleSided`. Tile an IFC again to get this. A version tiled before it and one tiled after it can compare as changed geometry.
 

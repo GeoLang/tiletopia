@@ -293,7 +293,7 @@ fn no_store(asset: &Asset) -> IonError {
         StatusCode::NOT_FOUND,
         "ASSET_HAS_NO_ELEMENT_STORE",
         format!(
-            "asset {} has no element store: only an IFC model gets one, when its tiling job finishes",
+            "asset {} has no element store: only an IFC model or a LandXML file gets one, when its tiling job finishes",
             asset.id
         ),
     )

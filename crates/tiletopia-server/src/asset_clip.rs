@@ -31,6 +31,7 @@ use crate::job_queue::{
     MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_crs,
     read_model, turn_z_up,
 };
+use crate::landxml_placement::is_landxml;
 use crate::offline_export::tileset_files;
 use crate::photogrammetry::placement::{Georeference, place_in_east_north_up, to_east_north_up};
 use crate::raster_files;
@@ -246,7 +247,7 @@ pub(crate) fn for_each_placed_batch(
     terrain: &TerrainAccess,
     mut on_batch: impl FnMut(&[MeshData], &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
-    if source.extension == "ifc" {
+    if source.extension == "ifc" || is_landxml(&source.extension) {
         let to_ecef = root_transform_of(tileset_dir)?;
         TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?
             .for_each_batch(|batch| on_batch(batch, &to_ecef))?;

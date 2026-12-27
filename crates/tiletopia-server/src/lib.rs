@@ -70,6 +70,7 @@ mod jp2;
 pub mod key_usage;
 mod kml_ground;
 pub(crate) mod labels;
+mod landxml_placement;
 pub(crate) mod link_tokens;
 pub mod mail;
 pub mod map_tiles;

@@ -389,8 +389,15 @@ async fn side_of(
             "the {side} set matches no element with a shape"
         )));
     }
+    let source = mesh_source(state, asset, &id).await?;
+    if source.extension != "ifc" {
+        return Err(test_refusal(format!(
+            "the {side} set is of asset {id}, whose source is a .{}, and clash tests run on IFC models",
+            source.extension
+        )));
+    }
     Ok(ClashSide {
-        job: mesh_source(state, asset, &id).await?.job,
+        job: source.job,
         elements: elements
             .into_iter()
             .map(|element| (element.id.clone(), element))

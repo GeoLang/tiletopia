@@ -89,18 +89,35 @@ END-ISO-10303-21;
 
 const TRIANGLE_OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
 
+const AT_10_EAST_20_NORTH: &[(&str, &str)] = &[("longitude", "10"), ("latitude", "20")];
+
 async fn upload_and_tile(
     state: &Arc<AppState>,
     file_name: &str,
     contents: impl AsRef<[u8]>,
 ) -> i64 {
+    upload_placed(state, file_name, contents, AT_10_EAST_20_NORTH).await
+}
+
+async fn upload_placed(
+    state: &Arc<AppState>,
+    file_name: &str,
+    contents: impl AsRef<[u8]>,
+    fields: &[(&str, &str)],
+) -> i64 {
     let boundary = "alignmenttestboundary";
-    let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"longitude\"\r\n\r\n10\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"latitude\"\r\n\r\n20\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\r\n"
-    )
-    .into_bytes();
+    let mut body: String = fields
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+        })
+        .collect();
+    body.push_str(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\r\n"
+    ));
+    let mut body = body.into_bytes();
     body.extend_from_slice(contents.as_ref());
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let request = Request::builder()
@@ -260,10 +277,16 @@ fn level_ground_hgt(metres: i16) -> Vec<u8> {
 
 async fn earthworks(state: &Arc<AppState>, model: i64, query: &str) -> (StatusCode, Value) {
     let filter = "%7B%22@classFullName%22%3A%22IfcWall%22%7D";
+    get(
+        state,
+        &format!("/v1/assets/{model}/earthworks?filter={filter}&{query}"),
+    )
+    .await
+}
+
+async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, Value) {
     let request = Request::builder()
-        .uri(format!(
-            "/v1/assets/{model}/earthworks?filter={filter}&{query}"
-        ))
+        .uri(uri)
         .header(
             "authorization",
             format!("Bearer {}", token(OWNER, "viewer")),
@@ -343,4 +366,192 @@ async fn a_design_with_no_ground_in_the_survey_is_refused() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("no ground"), "{body}");
+}
+
+struct LandXmlSurface<'a> {
+    name: &'a str,
+    east: [f64; 2],
+    north: [f64; 2],
+    height_in_the_south_and_north: [f64; 2],
+}
+
+fn landxml(linear_unit: &str, metres_per_unit: f64, surfaces: &[LandXmlSurface]) -> String {
+    let surfaces: String = surfaces
+        .iter()
+        .map(|surface| {
+            let [west, east] = surface.east;
+            let [south, north] = surface.north;
+            let [low, high] = surface.height_in_the_south_and_north;
+            let far_north = north + 500.0;
+            let points: String = [
+                [south, west, low],
+                [south, east, low],
+                [north, east, high],
+                [north, west, high],
+                [far_north, east, 900.0],
+            ]
+            .iter()
+            .zip(1..)
+            .map(|(point, id)| {
+                let [northing, easting, elevation] = point.map(|metres| metres / metres_per_unit);
+                format!("<P id=\"{id}\">{northing} {easting} {elevation}</P>")
+            })
+            .collect();
+            format!(
+                "<Surface name=\"{}\"><Definition surfType=\"TIN\"><Pnts>{points}</Pnts>\
+                 <Faces><F>1 2 3</F><F>1 4 3</F><F i=\"1\">4 3 5</F></Faces></Definition></Surface>",
+                surface.name
+            )
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?><LandXML version=\"1.2\">\
+         <Units><Imperial linearUnit=\"{linear_unit}\"/></Units>\
+         <CoordinateSystem epsgCode=\"32632\"/><Surfaces>{surfaces}</Surfaces></LandXML>"
+    )
+}
+
+#[tokio::test]
+async fn a_landxml_design_in_survey_feet_is_cut_and_filled_against_its_existing_ground() {
+    let state = test_state().await;
+    let file = landxml(
+        "USSurveyFoot",
+        1200.0 / 3937.0,
+        &[
+            LandXmlSurface {
+                name: "Existing ground",
+                east: [499_900.0, 500_100.0],
+                north: [4_999_900.0, 5_000_100.0],
+                height_in_the_south_and_north: [100.0, 100.0],
+            },
+            // 10 metres to the east and 20 to the north, 2 metres under the ground in the south and 2 above in the north
+            LandXmlSurface {
+                name: "Platform",
+                east: [499_995.0, 500_005.0],
+                north: [4_999_990.0, 5_000_010.0],
+                height_in_the_south_and_north: [98.0, 102.0],
+            },
+        ],
+    );
+    let asset = upload_placed(&state, "site.xml", file, &[]).await;
+
+    let (status, listed) = get(
+        &state,
+        &format!(
+            "/v1/assets/{asset}/elements?filter=%7B%22@classFullName%22%3A%22TinSurface%22%7D"
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let ids: Vec<_> = (listed["items"].as_array().unwrap().iter())
+        .map(|item| &item["id"])
+        .collect();
+    assert_eq!(ids, ["Existing ground", "Platform"]);
+
+    let (status, body) = get(
+        &state,
+        &format!(
+            "/v1/assets/{asset}/earthworks?surface=Platform&ground={asset}&groundSurface=Existing%20ground"
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (value, expected) in [
+        ("cutCubicMetres", 100.0),
+        ("fillCubicMetres", 100.0),
+        ("squareMetres", 200.0),
+    ] {
+        assert!(within_a_percent(&body["total"][value], expected), "{body}");
+    }
+    assert_eq!(body["total"]["squareMetresWithoutGround"], 0.0);
+    // easting 500000 of zone 32 is 9 degrees east, and the image is of the platform alone
+    let [west, east, south, north] =
+        ["west", "east", "south", "north"].map(|side| body["image"][side].as_f64().unwrap());
+    assert!(((west + east) / 2.0 - 9.0).abs() < 1e-5, "{west} {east}");
+    assert!(
+        ((north - south) * 111_132.0 - 20.0).abs() < 0.5,
+        "{south} {north}"
+    );
+    assert!((south - 45.15).abs() < 0.05, "{south}");
+}
+
+#[tokio::test]
+async fn a_landxml_surface_is_the_ground_of_an_ifc_and_the_design_on_a_terrain() {
+    let state = test_state().await;
+    let level = |name, metres| LandXmlSurface {
+        name,
+        east: [499_900.0, 500_100.0],
+        north: [-100.0, 100.0],
+        height_in_the_south_and_north: [metres, metres],
+    };
+    let file = landxml(
+        "foot",
+        0.3048,
+        &[level("Ground", 100.0), level("Pad", 103.0)],
+    );
+    let surfaces = upload_placed(&state, "ground.landxml", file, &[]).await;
+    // easting 500000 of zone 32 is 9 degrees east, and northing 0 is the equator
+    let same_place = [("longitude", "9"), ("latitude", "0")];
+    let road = upload_placed(&state, "road.ifc", road_bed_ifc(), &same_place).await;
+    let terrain = upload_and_tile(&state, "N00E009.hgt", level_ground_hgt(100)).await;
+
+    let (status, body) = earthworks(
+        &state,
+        road,
+        &format!("side=bottom&ground={surfaces}&groundSurface=Ground&alignment=200&interval=15"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (found, expected) in [
+        (&body["total"], 400.0),
+        (&body["intervals"][0], 300.0),
+        (&body["intervals"][1], 100.0),
+    ] {
+        assert!(
+            within_a_percent(&found["fillCubicMetres"], expected),
+            "{body}"
+        );
+    }
+
+    let (status, body) = get(
+        &state,
+        &format!("/v1/assets/{surfaces}/earthworks?surface=Pad&terrain={terrain}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 3 metres over the terrain on 200 by 200 metres
+    assert!(
+        within_a_percent(&body["total"]["fillCubicMetres"], 120_000.0),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn earthworks_refuse_a_surface_that_is_missing_or_asked_for_twice() {
+    let state = test_state().await;
+    let pad = LandXmlSurface {
+        name: "Pad",
+        east: [0.0, 10.0],
+        north: [0.0, 10.0],
+        height_in_the_south_and_north: [1.0, 1.0],
+    };
+    let asset = upload_and_tile(&state, "pad.xml", landxml("foot", 0.3048, &[pad])).await;
+    let ground = format!("ground={asset}&groundSurface=Pad");
+
+    for (query, named) in [
+        (format!("surface=Bridge&{ground}"), "Bridge"),
+        (format!("surface=Pad&side=top&{ground}"), "side"),
+        (format!("surface=Pad&filter=%7B%7D&{ground}"), "filter"),
+        (format!("surface=Pad&terrain={asset}&{ground}"), "either"),
+        (format!("surface=Pad&ground={asset}"), "groundSurface"),
+        ("surface=Pad".to_string(), "terrain"),
+        (
+            format!("surface=Pad&{ground}&alignment=200&interval=10"),
+            "alignments are not read",
+        ),
+    ] {
+        let (status, body) = get(&state, &format!("/v1/assets/{asset}/earthworks?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(body.to_string().contains(named), "{query}: {body}");
+    }
 }

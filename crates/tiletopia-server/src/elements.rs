@@ -307,7 +307,7 @@ pub(crate) fn no_element_store(id: &str, status: &AssetStatus) -> IonError {
         StatusCode::NOT_FOUND,
         "ASSET_HAS_NO_ELEMENT_STORE",
         format!(
-            "asset {id} has no element store: only an IFC model gets one, when its tiling job finishes, and its status is {:?}",
+            "asset {id} has no element store: only an IFC model or a LandXML file gets one, when its tiling job finishes, and its status is {:?}",
             status
         ),
     )

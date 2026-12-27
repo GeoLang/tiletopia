@@ -63,6 +63,10 @@ impl CrsDef {
     pub(crate) fn parsed(&self) -> Result<Crs, ReprojError> {
         match self {
             Self::Epsg(code) => create_coordinate_reference_system(*code),
+            // Crs::from_proj_string does not read two joined codes such as EPSG:25832+7837
+            Self::Proj(definition) if definition.starts_with("EPSG:") => {
+                Crs::from_user_input(definition)
+            }
             Self::Proj(definition) => Crs::from_proj_string(definition),
             Self::Wkt(definition) => Crs::from_wkt(definition),
         }
@@ -494,6 +498,18 @@ mod tests {
         assert_eq!(metres(CrsDef::Epsg(4979)), 1.0);
         assert_eq!(metres(CrsDef::Epsg(2248)), 1.0);
         assert!(CrsDef::Epsg(99999).metres_per_height_unit().is_err());
+    }
+
+    #[test]
+    fn joined_horizontal_and_vertical_codes_have_the_units_of_both() {
+        let joined = CrsDef::Proj("EPSG:25832+6360".to_string());
+        let units = joined.axis_units().unwrap();
+        assert_eq!(units.metres_per_projected_unit, Some(1.0));
+        assert_eq!(
+            units.metres_per_height_unit,
+            Some(PROJ_DB_US_SURVEY_FOOT_METRES)
+        );
+        assert!(PointCloudRoute::new(joined, CrsDef::Epsg(4978)).is_ok());
     }
 
     #[test]

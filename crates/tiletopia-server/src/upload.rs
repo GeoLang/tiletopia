@@ -24,6 +24,7 @@ use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::job_queue::{Tiler, stored_input_path, tiler_for};
+use crate::landxml_placement::is_landxml;
 use crate::model_versions;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
@@ -40,7 +41,7 @@ use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, xml and landxml of a LandXML file, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
      jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -893,6 +894,7 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
         }
         "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | REVIT_EXTENSION | "dae" | "dxf"
         | "dwg" | "zip" => Some(AssetType::Model),
+        extension if is_landxml(extension) => Some(AssetType::Model),
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "gml" | "shp" | "gdb" => {
             Some(AssetType::Vector)
         }
@@ -1118,7 +1120,8 @@ mod tests {
             );
         }
         for ext in [
-            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "dae", "dxf", "dwg", "zip",
+            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "dae", "dxf", "dwg", "zip", "xml",
+            "landxml",
         ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),

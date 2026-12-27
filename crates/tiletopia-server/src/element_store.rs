@@ -14,9 +14,10 @@ use tiletopia_core::mesh_tiler::MeshData;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_elements::{
     ElementLocation, ElementProperty, ExtractedElement, ExtractionWarnings, IfcScan, ModelOrigin,
-    PropertyValue, element_locations, extract_elements, extract_elements_from_scan,
+    PropertyValue, TreeKind, element_locations, extract_elements, extract_elements_from_scan,
 };
 use tiletopia_ingest::ifc_reader::MapConversionPlacement;
+use tiletopia_ingest::landxml_reader::TIN_SURFACE_CLASS;
 use tiletopia_ingest::mesh_snap::SnapMesh;
 
 const STORE_FILE_NAME: &str = "elements.sqlite";
@@ -275,6 +276,16 @@ impl StoreWriter {
         self.pending.push(element);
     }
 
+    fn add(&mut self, element: ExtractedElement) -> Result<(), String> {
+        self.push(element);
+        if !self.is_full() {
+            return Ok(());
+        }
+        tokio::runtime::Handle::current()
+            .block_on(self.flush())
+            .map_err(write_failure)
+    }
+
     async fn insert_meshes(&mut self, meshes: &[MeshData]) -> Result<(), sqlx::Error> {
         let mut by_element: BTreeMap<&str, Vec<&MeshData>> = BTreeMap::new();
         for mesh in meshes {
@@ -484,13 +495,7 @@ pub fn build_store_and_label_meshes(
                 (element.class.clone(), element.storey.clone()),
             );
         }
-        writer.push(element);
-        if !writer.is_full() {
-            return Ok(());
-        }
-        runtime
-            .block_on(writer.flush())
-            .map_err(|error| IngestError::ElementRefused(write_failure(error)))
+        writer.add(element).map_err(IngestError::ElementRefused)
     };
     let warnings = match scan {
         Some(scan) => extract_elements_from_scan(
@@ -573,7 +578,6 @@ impl ElementStoreBuilder {
         east_north_up_placement: Option<&MapConversionPlacement>,
         scan: &IfcScan,
     ) -> Result<HashMap<String, (String, Option<String>)>, String> {
-        let runtime = tokio::runtime::Handle::current();
         let origin = self.writer.origin;
         let mut labels = HashMap::new();
         let mut on_element = |element: ExtractedElement| {
@@ -586,13 +590,9 @@ impl ElementStoreBuilder {
                     (element.class.clone(), element.storey.clone()),
                 );
             }
-            self.writer.push(element);
-            if !self.writer.is_full() {
-                return Ok(());
-            }
-            runtime
-                .block_on(self.writer.flush())
-                .map_err(|error| IngestError::ElementRefused(write_failure(error)))
+            self.writer
+                .add(element)
+                .map_err(IngestError::ElementRefused)
         };
         let piece_warnings = extract_elements_from_scan(
             source,
@@ -614,6 +614,41 @@ impl ElementStoreBuilder {
             .block_on(self.writer.finish(&self.warnings, self.requested_at))
             .map_err(write_failure)
     }
+}
+
+pub(crate) fn build_store_of_surfaces(
+    asset_dir: &Path,
+    origin: ModelOrigin,
+    surfaces: &[MeshData],
+    hashes: MeshHashes,
+) -> Result<(), String> {
+    let mut store = ElementStoreBuilder::begin(asset_dir, origin)?;
+    store.note_shapes(ElementShapes {
+        hash_by_global_id: hashes.finish(),
+        cubic_metres_by_express_id: HashMap::new(),
+    });
+    store.add_meshes(surfaces)?;
+    let mut locations = element_locations(
+        surfaces
+            .iter()
+            .map(|surface| (surface.name.as_str(), surface.positions.as_slice())),
+        origin,
+    );
+    for (express_id, surface) in (1..).zip(surfaces) {
+        store.writer.add(ExtractedElement {
+            express_id,
+            global_id: surface.name.clone(),
+            class: TIN_SURFACE_CLASS.to_string(),
+            name: Some(surface.name.clone()),
+            tree_kind: TreeKind::Element,
+            parent_express_id: None,
+            storey: None,
+            location: locations.remove(&surface.name),
+            base_height: None,
+            properties: Vec::new(),
+        })?;
+    }
+    store.finish()
 }
 
 pub fn finish_build(asset_dir: &Path, tiling_succeeded: bool) -> Result<(), String> {

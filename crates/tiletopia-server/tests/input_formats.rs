@@ -239,6 +239,65 @@ async fn a_mesh_stands_at_the_height_sent_with_its_place() {
 }
 
 #[tokio::test]
+async fn a_landxml_without_a_coordinate_system_needs_a_crs_or_a_place() {
+    let state = test_state().await;
+    let file = br#"<LandXML><Units><Metric linearUnit="meter"/></Units><Surfaces>
+<Surface name="Ground"><Definition surfType="TIN"><Pnts><P id="1">0 500000 3</P><P id="2">0 500010 3</P><P id="3">10 500000 3</P></Pnts>
+<Faces><F>1 2 3</F></Faces></Definition></Surface><Surface name="Contours"/></Surfaces></LandXML>"#;
+
+    let (_, asset) = upload(&state, "ground.xml", file, &[]).await;
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.unwrap();
+    assert!(error.contains("nothing places this LandXML"), "{error}");
+
+    let place = [("longitude", "9"), ("latitude", "0")];
+    for fields in [&[("crs", "EPSG:32632")][..], &place] {
+        let (status, asset) = upload(&state, "ground.xml", file, fields).await;
+        assert_eq!(status, StatusCode::CREATED, "{asset}");
+        assert_eq!(asset["asset_type"], "model");
+        let job = settled_job(&state, &asset).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+        let left_out = job.error.unwrap();
+        assert!(left_out.contains("Contours"), "{left_out}");
+        let tileset = tileset_dir(&state, &asset).await.join("tileset.json");
+        let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+        // easting 500000 of zone 32 is 9 degrees east, and northing 0 is the equator
+        let expected = tiletopia_core::spatial::geodetic_to_ecef(0.0, 9f64.to_radians(), 0.0);
+        for (index, expected) in (12..15).zip(expected) {
+            let found = tileset["root"]["transform"][index].as_f64().unwrap();
+            assert!((found - expected).abs() < 10.0, "{fields:?}: {found}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_landxml_with_an_unused_vertical_datum_says_so_beside_the_surfaces_left_out() {
+    let state = test_state().await;
+    for (datum, crs, is_unused) in [
+        ("verticalDatum", "EPSG:32632", true),
+        ("verticalCoordinateSystemName", "EPSG:32632", true),
+        ("verticalDatum", "EPSG:32632+5773", false),
+    ] {
+        let file = format!(
+            r#"<LandXML><Units><Metric linearUnit="meter"/></Units><CoordinateSystem {datum}="DHHN2016"/><Surfaces>
+<Surface name="Ground"><Definition surfType="TIN"><Pnts><P id="1">0 500000 3</P><P id="2">0 500010 3</P><P id="3">10 500000 3</P></Pnts>
+<Faces><F>1 2 3</F></Faces></Definition></Surface><Surface name="Contours"/></Surfaces></LandXML>"#
+        );
+        let (_, asset) = upload(&state, "ground.xml", file.as_bytes(), &[("crs", crs)]).await;
+        let job = settled_job(&state, &asset).await;
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+        let note = job.error.unwrap();
+        assert!(note.contains("Contours"), "{note}");
+        assert_eq!(
+            note.contains("DHHN2016"),
+            is_unused,
+            "{datum} {crs}: {note}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn geojson_is_tiled_unless_asset_type_asks_to_host_it() {
     let state = test_state().await;
 

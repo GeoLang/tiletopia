@@ -436,7 +436,7 @@ async fn import_bcf(
             StatusCode::NOT_FOUND,
             "ASSET_HAS_NO_ELEMENT_STORE",
             format!(
-                "asset {id} has no element store to map the file's IFC GUIDs to: only an IFC model gets one, when its tiling job finishes"
+                "asset {id} has no element store to map the file's IFC GUIDs to: only an IFC model or a LandXML file gets one, when its tiling job finishes"
             ),
         ));
     }

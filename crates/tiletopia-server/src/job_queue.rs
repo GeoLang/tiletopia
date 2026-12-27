@@ -17,6 +17,7 @@ use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule};
+use crate::landxml_placement::{self, LandXmlPlacement, is_landxml};
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
@@ -38,6 +39,7 @@ use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_core::tiling_progress::TilingProgress;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
+use tiletopia_ingest::landxml_reader;
 use tiletopia_ingest::splat_reader;
 use tiletopia_ingest::{UploadCrs, crs_detect::DetectedCrs, crs_detect::parse_crs_definition};
 
@@ -1163,6 +1165,7 @@ pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
         // autocad world coordinates are z up
         "dxf" | "dwg" => mesh(true),
         "gml" => mesh(true),
+        extension if is_landxml(extension) => mesh(true),
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "shp" | "gdb" => {
             Ok(Tiler::Vector)
         }
@@ -1413,6 +1416,9 @@ fn tile_native(
     if citygml_tiling::takes(input_path)? {
         return tile_city_model(job, run);
     }
+    if is_landxml(extension) {
+        return tile_landxml(job, run);
+    }
     let model_files = main_files(input_path)?;
     if passes_the_job_budget(&model_files)? {
         return Ok(TiledAsset {
@@ -1505,6 +1511,47 @@ fn tile_city_model(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, A
     Ok(TiledAsset {
         tiles_written: stats.tile_count as u64,
         dropped_elements: model.note,
+    })
+}
+
+fn tile_landxml(job: &JobRecord, run: &TilingRun<'_>) -> Result<TiledAsset, AssetFailure> {
+    let mut land_xml = landxml_reader::read(Path::new(&job.input_path), run.memory_bytes)?;
+    let mut hashes = element_store::MeshHashes::default();
+    hashes
+        .add(&land_xml.surfaces)
+        .map_err(AssetFailure::UploadedData)?;
+    let LandXmlPlacement {
+        origin,
+        unused_datum_note,
+    } = landxml_placement::place(&mut land_xml, &job.placement)?;
+    run.progress.reach(0.2)?;
+    let surfaces: Vec<TiledMesh> = land_xml.surfaces.into_iter().map(Into::into).collect();
+    element_store::build_store_of_surfaces(run.output_dir, origin, &surfaces, hashes)?;
+    run.progress.reach(0.3)?;
+    let config = tiletopia_core::mesh_tiler::MeshTilingConfig {
+        root_transform: Some(model_to_ecef(origin)),
+        content_y_up: true,
+        mesh_compression: job.mesh_compression,
+        texture_compression: job.texture_compression,
+        ..Default::default()
+    };
+    let stats = tiletopia_core::mesh_tiler::tile_meshes_with_progress(
+        &surfaces,
+        run.output_dir,
+        &config,
+        &run.progress.part(0.3..1.0),
+    )?;
+    let left_out = &land_xml.surfaces_left_out;
+    let left_out_note = (!left_out.is_empty()).then(|| {
+        format!(
+            "surfaces with no visible TIN face are left out: {}",
+            left_out.join(", ")
+        )
+    });
+    let notes: Vec<String> = unused_datum_note.into_iter().chain(left_out_note).collect();
+    Ok(TiledAsset {
+        tiles_written: stats.tile_count as u64,
+        dropped_elements: (!notes.is_empty()).then(|| notes.join(". ")),
     })
 }
 
@@ -2444,6 +2491,8 @@ pub(crate) mod tests {
         assert_eq!(tiler_for("dxf").unwrap(), Z_UP);
         assert_eq!(tiler_for("dwg").unwrap(), Z_UP);
         assert_eq!(tiler_for("gml").unwrap(), Z_UP);
+        assert_eq!(tiler_for("xml").unwrap(), Z_UP);
+        assert_eq!(tiler_for("landxml").unwrap(), Z_UP);
         for extension in [
             "geojson", "json", "topojson", "gpkg", "kml", "kmz", "shp", "gdb",
         ] {
