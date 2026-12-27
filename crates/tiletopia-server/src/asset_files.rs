@@ -20,15 +20,19 @@ pub(crate) fn has_hosted_files(asset: &Asset) -> bool {
     matches!(asset.status, AssetStatus::Ready)
 }
 
-pub(crate) fn refuse_full_disk(directory: &Path) -> Result<(), String> {
+pub(crate) fn disk_for_new_files(directory: &Path) -> Result<u64, String> {
     let free_disk_bytes = fs4::available_space(directory)
         .map_err(|error| format!("reading the free disk space failed: {error}"))?;
     if free_disk_bytes < LEAST_FREE_DISK_BYTES {
         return Err(format!(
-            "the server has {free_disk_bytes} bytes of free disk, and copying stops under {LEAST_FREE_DISK_BYTES}"
+            "the server has {free_disk_bytes} bytes of free disk, and it keeps {LEAST_FREE_DISK_BYTES} free"
         ));
     }
-    Ok(())
+    Ok(free_disk_bytes - LEAST_FREE_DISK_BYTES)
+}
+
+pub(crate) fn refuse_full_disk(directory: &Path) -> Result<(), String> {
+    disk_for_new_files(directory).map(drop)
 }
 
 pub(crate) fn files_below(directory: &Path) -> std::io::Result<Vec<AssetFile>> {

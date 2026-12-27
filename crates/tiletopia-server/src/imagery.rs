@@ -17,8 +17,8 @@ use geoplumb::caps::{
     ResRange, SetField, ValueKind,
 };
 use geoplumb::chunk::{Chunk, RasterChunk};
-use geoplumb::element::{InputArea, Source, Transform};
-use geoplumb::elements::Reproject;
+use geoplumb::element::{CellsHeldByRead, InputArea, Source, Transform};
+use geoplumb::elements::{CogSrc, Reproject, StoredRaster};
 use geoplumb::resample::resample_to_grid;
 use geoplumb::tile::{TILE_PX, XyzTile};
 use geoplumb::window::{Bbox, DirtyArea, GridSpec, WindowReq};
@@ -142,6 +142,18 @@ struct PlacedCog {
     resolution: f64,
     bounds_degrees: [f64; 4],
     mercator_resolution: f64,
+    // set when cog_file repeats the upload's cells to make them square
+    uploaded_cells: Option<UploadedCells>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct UploadedCells {
+    width: f64,
+    height: f64,
+    cols: usize,
+    rows: usize,
+    // none when the upload's own tags do not say what cog_file shows
+    file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +425,7 @@ fn prepare_raster_file(
         decoded,
         georeference,
         band_layout(samples, false, format),
+        None,
     )
 }
 
@@ -720,13 +733,14 @@ fn prepare_geotiff(
     let format = tiff_sample_format(tags)?;
     let bands = band_layout(tags.samples, tags.alpha_declared, format);
 
+    let uploaded_file = input_path
+        .strip_prefix(asset_dir)
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .into_owned();
     if serves_as_is(input_path, tags, &georeference) {
-        let cog_file = input_path
-            .strip_prefix(asset_dir)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .into_owned();
-        return write_manifest(asset_dir, cog_file, &georeference, format, bands);
+        let cog_file = uploaded_file;
+        return write_manifest(asset_dir, cog_file, &georeference, format, bands, None);
     }
 
     if has_internal_mask(input_path)? {
@@ -739,14 +753,20 @@ fn prepare_geotiff(
         ));
     }
     let decoded = decode_tiff(input_path, asset_dir, tags, format)?;
-    write_source_cog(asset_dir, decoded, georeference, bands)
+    let is_placed_by_its_tags =
+        form.bounds.is_none() && form.world_file.is_none() && tags.epsg == Some(georeference.epsg);
+    let readable_file = (is_placed_by_its_tags && samples_stand(tags)).then_some(uploaded_file);
+    write_source_cog(asset_dir, decoded, georeference, bands, readable_file)
+}
+
+fn samples_stand(tags: &TiffTags) -> bool {
+    let decodes_to_rgb =
+        tags.photometric == TIFF_YCBCR_PHOTOMETRIC && tags.compression == TIFF_JPEG_COMPRESSION;
+    DIRECT_PHOTOMETRICS.contains(&tags.photometric) || decodes_to_rgb
 }
 
 fn serves_as_is(input_path: &FilePath, tags: &TiffTags, georeference: &Georeference) -> bool {
-    let decodes_to_rgb =
-        tags.photometric == TIFF_YCBCR_PHOTOMETRIC && tags.compression == TIFF_JPEG_COMPRESSION;
-    let samples_stand = DIRECT_PHOTOMETRICS.contains(&tags.photometric) || decodes_to_rgb;
-    if !samples_stand || !georeference.grid.has_square_pixels(tags.cols, tags.rows) {
+    if !samples_stand(tags) || !georeference.grid.has_square_pixels(tags.cols, tags.rows) {
         return false;
     }
     let Ok(file) = File::open(input_path) else {
@@ -1044,7 +1064,7 @@ fn prepare_picture(
         None => decode_whole_picture(open_reader()?, asset_dir, cols, rows)?,
     };
     let bands = band_layout(decoded.samples, alpha_declared, decoded.format);
-    write_source_cog(asset_dir, decoded, georeference, bands)
+    write_source_cog(asset_dir, decoded, georeference, bands, None)
 }
 
 fn non_interlaced_png_rows(
@@ -1172,7 +1192,7 @@ fn prepare_jp2(
         bands.opaque_alpha = f64::from((1u32 << layout.precision) - 1);
     }
     let decoded = decode_jp2(&file, asset_dir, format, declared_nodata)?;
-    write_source_cog(asset_dir, decoded, georeference, bands)
+    write_source_cog(asset_dir, decoded, georeference, bands, None)
 }
 
 fn decode_jp2(
@@ -1344,8 +1364,17 @@ fn write_source_cog(
     decoded: DecodedRaster,
     georeference: Georeference,
     bands: BandLayout,
+    uploaded_file: Option<String>,
 ) -> Result<(), String> {
+    let uploaded_cells = UploadedCells {
+        width: georeference.grid.pixel_width,
+        height: georeference.grid.pixel_height,
+        cols: decoded.scratch.cols,
+        rows: decoded.scratch.rows,
+        file: uploaded_file,
+    };
     let (decoded, grid) = onto_square_pixels(asset_dir, decoded, georeference.grid)?;
+    let repeats_cells = grid != georeference.grid;
     let geo_keys = Crs::from_epsg(georeference.epsg)
         .and_then(|crs| crs.geo_keys())
         .map_err(|e| e.to_string())?
@@ -1425,6 +1454,7 @@ fn write_source_cog(
         },
         format,
         bands,
+        repeats_cells.then_some(uploaded_cells),
     )
 }
 
@@ -1434,6 +1464,7 @@ fn write_manifest(
     georeference: &Georeference,
     format: SampleFormat,
     bands: BandLayout,
+    uploaded_cells: Option<UploadedCells>,
 ) -> Result<(), String> {
     let file = File::open(asset_dir.join(&cog_file)).map_err(|e| e.to_string())?;
     let reader = CogReader::open(file).map_err(|e| e.to_string())?;
@@ -1453,6 +1484,7 @@ fn write_manifest(
             resolution,
             bounds_degrees: extent.bounds_degrees,
             mercator_resolution: extent.resolution,
+            uploaded_cells,
         }],
         sample_format: format!("{format:?}"),
         bands,
@@ -1919,6 +1951,26 @@ impl Source for ImageryCogSource {
         Some(self.extent)
     }
 
+    fn cells_held_by_read(&self, resolution: f64, side_px: f64) -> CellsHeldByRead {
+        let of_cog = |cog: &OpenCog| {
+            let scale = level_for(&cog.levels, resolution);
+            let level = &cog.reader.levels()[scale.index];
+            let side = side_px * resolution / scale.resolution;
+            CellsHeldByRead {
+                window: side.min(level.width as f64) * side.min(level.height as f64),
+                decoded_block: (level.tile_width * level.tile_height) as f64,
+            }
+        };
+        self.cogs
+            .iter()
+            .map(of_cog)
+            .reduce(|held, other| CellsHeldByRead {
+                window: held.window.max(other.window),
+                decoded_block: held.decoded_block.max(other.decoded_block),
+            })
+            .expect("an imagery source has a file")
+    }
+
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
         let cogs = Arc::clone(&self.cogs);
         let bands = self.bands.clone();
@@ -2106,11 +2158,14 @@ fn cog_source(
     })
 }
 
-pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, String> {
+fn stored_manifest(asset_dir: &FilePath) -> Result<ImageryManifest, String> {
     let json = std::fs::read(asset_dir.join(MANIFEST_FILE))
         .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
-    let manifest: ImageryManifest =
-        serde_json::from_slice(&json).map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+    serde_json::from_slice(&json).map_err(|e| format!("{MANIFEST_FILE}: {e}"))
+}
+
+pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, String> {
+    let manifest = stored_manifest(asset_dir)?;
     let cogs_by_crs = mosaic::cogs_by_crs(&manifest.cogs);
     let [cogs] = cogs_by_crs.as_slice() else {
         return Err(format!(
@@ -2120,6 +2175,51 @@ pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, Str
     };
     let source = cog_source(asset_dir, cogs, &manifest.bands).map_err(|e| e.to_string())?;
     Ok(Arc::new(source))
+}
+
+fn advice_for_square_cells(
+    cogs: &[PlacedCog],
+    placed: &PlacedCog,
+    cells: &UploadedCells,
+) -> String {
+    let square_side = cells.width.min(cells.height);
+    let epsg = placed.epsg;
+    let reason = format!(
+        "its cells are {} wide and {} high, and an op that compares a cell with its neighbours reads square ones",
+        cells.width, cells.height
+    );
+    if cogs.len() > 1 {
+        return format!(
+            "{reason}. Convert each file with gdalwarp -r cubic -ot Float32 -tr {square_side} {square_side}, and upload the results"
+        );
+    }
+    let (left, top) = (placed.origin_x, placed.origin_y);
+    let right = left + cells.cols as f64 * cells.width;
+    let bottom = top - cells.rows as f64 * cells.height;
+    format!(
+        "{reason}. Convert it with gdal_translate -a_srs EPSG:{epsg} -a_ullr {left} {top} {right} {bottom} <your file> placed.tif, \
+         then gdalwarp -r cubic -ot Float32 -tr {square_side} {square_side} placed.tif square.tif, and upload square.tif"
+    )
+}
+
+pub(crate) fn raster_source_for_neighbours(
+    asset_dir: &FilePath,
+) -> Result<Arc<dyn Source>, String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let repeated = manifest
+        .cogs
+        .iter()
+        .find_map(|placed| Some((placed, placed.uploaded_cells.as_ref()?)));
+    let Some((placed, cells)) = repeated else {
+        return raster_source(asset_dir);
+    };
+    let Some(file) = &cells.file else {
+        return Err(advice_for_square_cells(&manifest.cogs, placed, cells));
+    };
+    CogSrc::open_file_cells(&asset_dir.join(file), ValueKind::Continuous, None)
+        .and_then(StoredRaster::on_square_grid)
+        .map(Arc::from)
+        .map_err(|e| e.to_string())
 }
 
 fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Result<ImageryLayer> {
@@ -2744,6 +2844,7 @@ mod tests {
                 resolution: 0.001,
                 bounds_degrees: [7.0, 46.488, 7.512, 47.0],
                 mercator_resolution: 100.0,
+                uploaded_cells: None,
             },
         )
         .unwrap();

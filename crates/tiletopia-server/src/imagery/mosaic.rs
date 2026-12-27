@@ -51,6 +51,9 @@ fn prepare_one(input: &Path, asset_dir: &Path, index: usize) -> Result<ImageryMa
     }
     for cog in &mut manifest.cogs {
         cog.cog_file = slash_separated(&directory.join(&cog.cog_file));
+        if let Some(cells) = &mut cog.uploaded_cells {
+            cells.file = None;
+        }
     }
     Ok(manifest)
 }

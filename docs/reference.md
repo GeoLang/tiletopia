@@ -798,18 +798,21 @@ The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cel
 
 | Answer | When |
 |---|---|
-| 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits |
-| 403 | the caller is a viewer, or a tool token has no `tiletopia:write` |
+| 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, may take over 15 minutes, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits, unless none does |
+| 401, 403 | no valid token, or the caller is a viewer, or a tool token has no `tiletopia:write` |
 | 404 | the input is not the caller's |
 | 409 | the input is not ready |
 | 429 | 10 raster ops of the caller are waiting |
+| 501 | the server does not run on Linux. Windows and macOS cannot limit the memory of an op |
 | 507 | the disk is nearly full |
 
-Every refusal has its reason in `error`.
+Every refusal but the 403 has its reason in `error`.
 
-The op runs in a child process of the server, killed when the job is cancelled or after 30 minutes. It gets `PROJ_DATA` and no other variable of the server. Its files end at 4 GiB, and its address space at the job's memory plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past that fails its job.
+The op runs in a child process of the server, killed when the job is cancelled or after 30 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its address space ends at the job's memory and a third, plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past a limit fails its job.
 
-An op's memory grows with the columns of its result, not with the rows: 112 MiB, 6 MiB for each processor and band, and 20 MiB for each 1024 columns and band. With the default 341 MiB for jobs and 5 processors that is about 10,200 columns of one band. A raster whose file blocks are thousands of pixels a side takes more than that and can fail.
+An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath` and `reclassify` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
+
+An op's memory grows with the columns of its result and with the bands, not with the rows. With the default 341 MiB for jobs and 5 processors, about 12,500 columns of one band fit, and with 16 processors about 7,000. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. `focal` reads `(2 * radius + 1)²` cells for each cell. With 5 processors a median of radius 50 is accepted up to about 2600 x 2600 cells, and a mean up to 5900 x 5900.
 
 ### STAC search and collections
 

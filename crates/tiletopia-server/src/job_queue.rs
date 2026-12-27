@@ -611,6 +611,7 @@ impl JobQueue {
         Ok(TiledAsset {
             tiles_written: 0,
             dropped_elements: None,
+            source_points: Vec::new(),
         })
     }
 

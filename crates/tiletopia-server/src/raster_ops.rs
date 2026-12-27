@@ -1,4 +1,8 @@
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +15,12 @@ use axum::{Extension, Router, middleware};
 use geoplumb::Source;
 use geoplumb::caps::ValueKind;
 use geoplumb::elements::CogSrc;
-use geoplumb_server::raster_op::{RasterOpRefusal, RasterOpRequest, RasterOpRun, published_ops};
+use geoplumb_server::raster_op::{
+    RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpRun, published_ops,
+    works_on_single_cells,
+};
+#[cfg(unix)]
+use libc::{SIGABRT, SIGXFSZ};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -20,7 +29,7 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::asset_failure::AssetFailure;
-use crate::asset_files::refuse_full_disk;
+use crate::asset_files::{disk_for_new_files, refuse_full_disk};
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
@@ -43,6 +52,7 @@ const MOST_NAME_CHARACTERS: usize = 200;
 const LONGEST_RUN: Duration = Duration::from_secs(30 * 60);
 // classic tiff offsets end at 4 GiB
 const LARGEST_RESULT_BYTES: u64 = 4 << 30;
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn raster_op_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -167,9 +177,19 @@ impl StoredRequest {
     }
 }
 
-fn open_input(data_dir: &Path, input: &StoredInput) -> Result<Arc<dyn Source>, String> {
+fn open_input(
+    data_dir: &Path,
+    input: &StoredInput,
+    request: &RasterOpRequest,
+) -> Result<Arc<dyn Source>, String> {
     match input {
-        StoredInput::Imagery(asset) => imagery::raster_source(&data_dir.join(asset.to_string())),
+        StoredInput::Imagery(asset) => {
+            let asset_dir = data_dir.join(asset.to_string());
+            match works_on_single_cells(&request.op) {
+                true => imagery::raster_source(&asset_dir),
+                false => imagery::raster_source_for_neighbours(&asset_dir),
+            }
+        }
         StoredInput::Terrain { asset, file } => {
             let path = data_dir.join(asset.to_string()).join(file);
             CogSrc::open_file_cells(&path, ValueKind::Continuous, None)
@@ -234,6 +254,13 @@ async fn run_op(
     body: Result<Json<RunBody>, JsonRejection>,
 ) -> Result<(StatusCode, Extension<AuditedResource>, Json<StartedOp>), Refusal> {
     let claims = users::claims_from_headers(&headers)?;
+    // other systems have no RLIMIT_AS, so an op there could take all of the server's memory
+    if cfg!(not(target_os = "linux")) {
+        return Err(Refusal::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "raster ops run on a Linux server only, where their memory can be limited",
+        ));
+    }
     let Json(body) =
         body.map_err(|rejection| Refusal::new(StatusCode::BAD_REQUEST, rejection.body_text()))?;
     let input = viewable_asset(&state, body.input.asset, &claims)
@@ -284,13 +311,18 @@ fn check_op(
 ) -> Result<CheckedOp, Refusal> {
     refuse_full_disk(data_dir)
         .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
-    let source = open_input(data_dir, &input).map_err(|reason| {
+    let source = open_input(data_dir, &input, &request).map_err(|reason| {
         Refusal::new(
             StatusCode::BAD_REQUEST,
-            format!("the input raster cannot be opened: {reason}"),
+            format!("the input raster cannot be used: {reason}"),
         )
     })?;
-    let run = RasterOpRun::open(source, &request, most_memory_bytes)?;
+    let limits = RasterOpLimits {
+        memory_bytes: most_memory_bytes,
+        // the estimate is for a server with nothing else to do
+        time: LONGEST_RUN / 2,
+    };
+    let run = RasterOpRun::open(source, &request, limits)?;
     let crs = run.crs().epsg().ok_or_else(|| {
         Refusal::new(
             StatusCode::BAD_REQUEST,
@@ -408,10 +440,26 @@ fn addresses_without_memory() -> u64 {
     (256 + 8 * processors + resampling_stacks) << 20
 }
 
-fn run_failure(failure: ProcessFailure, memory_bytes: u64) -> AssetFailure {
+#[cfg(not(unix))]
+const SIGABRT: i32 = 6;
+#[cfg(not(unix))]
+const SIGXFSZ: i32 = 25;
+
+#[cfg(unix)]
+fn signal_of(status: &ExitStatus) -> Option<i32> {
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &ExitStatus) -> Option<i32> {
+    None
+}
+
+fn run_failure(failure: ProcessFailure, limits: ProcessLimits, memory_bytes: u64) -> AssetFailure {
     // the texts of rust's allocator, and of tokio, rayon and std when there is no memory for a thread's stack
-    const OUT_OF_MEMORY_TEXTS: [&str; 4] = [
+    const OUT_OF_MEMORY_TEXTS: [&str; 5] = [
         "memory allocation of",
+        "Cannot allocate memory",
         "OS can't spawn worker thread",
         "ThreadPoolBuildError",
         "failed to spawn thread",
@@ -425,16 +473,37 @@ fn run_failure(failure: ProcessFailure, memory_bytes: u64) -> AssetFailure {
             "the raster op was stopped after {} minutes, choose a larger cell size or a smaller region",
             LONGEST_RUN.as_secs() / 60
         ),
+        ProcessFailure::Exited { status, .. } if signal_of(&status) == Some(SIGXFSZ) => format!(
+            "the result did not fit in the {} MiB of disk that the server has for it, choose a larger cell size or a smaller region, or delete results you no longer need",
+            limits.file_bytes >> 20
+        ),
         ProcessFailure::Exited { stderr, .. } if ran_out_of_memory(&stderr) => format!(
             "the raster op needed more than its {} MiB of memory, choose a larger cell size or a smaller region",
             memory_bytes >> 20
         ),
         ProcessFailure::Exited { status, stderr } if status.code() == Some(1) => stderr,
+        // rust aborts when a panic finds no memory to unwind with, and stderr can lack the first cause
+        ProcessFailure::Exited { status, stderr } if signal_of(&status) == Some(SIGABRT) => {
+            tracing::error!("a raster op was aborted: {stderr}");
+            format!(
+                "the raster op was aborted, most likely because it needed more than its {} MiB of memory, choose a larger cell size or a smaller region",
+                memory_bytes >> 20
+            )
+        }
         ProcessFailure::Exited { status, stderr } => {
             tracing::error!("a raster op stopped with {status}: {stderr}");
             format!("the raster op stopped with {status}")
         }
     })
+}
+
+async fn disk_filled_up(data_dir: &Path) -> String {
+    loop {
+        tokio::time::sleep(DISK_CHECK_INTERVAL).await;
+        if let Err(reason) = refuse_full_disk(data_dir) {
+            return reason;
+        }
+    }
 }
 
 pub(crate) async fn run_job(
@@ -444,6 +513,7 @@ pub(crate) async fn run_job(
     memory_bytes: u64,
     cancellation: &CancellationToken,
 ) -> Result<(), AssetFailure> {
+    let disk_bytes = disk_for_new_files(data_dir)?;
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = tokio::process::Command::new(program);
     command
@@ -458,12 +528,22 @@ pub(crate) async fn run_job(
     }
     let limits = ProcessLimits {
         timeout: LONGEST_RUN,
-        memory_bytes: memory_bytes + addresses_without_memory(),
-        file_bytes: LARGEST_RESULT_BYTES,
+        // 40 bands and blocks of 4096 x 4096 cells took a third more addresses than memory
+        memory_bytes: memory_bytes + memory_bytes / 3 + addresses_without_memory(),
+        file_bytes: LARGEST_RESULT_BYTES.min(disk_bytes),
     };
-    run_limited(command, limits, cancellation)
-        .await
-        .map_err(|failure| run_failure(failure, memory_bytes))
+    let stop = cancellation.child_token();
+    let mut run = pin!(run_limited(command, limits, &stop));
+    let disk_is_full = tokio::select! {
+        ended = &mut run => {
+            return ended.map_err(|failure| run_failure(failure, limits, memory_bytes));
+        }
+        reason = disk_filled_up(data_dir) => reason,
+    };
+    stop.cancel();
+    // the job's files are deleted next, and the process still writes them until it has ended
+    let _ = run.await;
+    Err(AssetFailure::Server(disk_is_full))
 }
 
 pub async fn run_request(
@@ -472,9 +552,9 @@ pub async fn run_request(
     output_dir: &Path,
 ) -> Result<(), String> {
     let stored = StoredRequest::read(request_file)?;
-    let source = open_input(data_dir, &stored.input)
-        .map_err(|error| format!("the input raster cannot be opened: {error}"))?;
-    let run = RasterOpRun::open(source, &stored.request, u64::MAX)
+    let source = open_input(data_dir, &stored.input, &stored.request)
+        .map_err(|error| format!("the input raster cannot be used: {error}"))?;
+    let run = RasterOpRun::open(source, &stored.request, RasterOpLimits::NONE)
         .map_err(|refusal| refusal.to_string())?;
     let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
 
@@ -489,7 +569,8 @@ pub async fn run_request(
         asset_type: Some("imagery".to_string()),
         ..ImageryForm::default()
     };
-    imagery::prepare_upload(&result, output_dir, AssetType::Imagery, &form)?;
+    imagery::prepare_upload(&result, output_dir, AssetType::Imagery, &form)
+        .map_err(|error| format!("the result cannot be drawn: {error}"))?;
     Ok(())
 }
 
@@ -528,4 +609,34 @@ async fn download_raster(
         response.headers_mut().insert(name, value);
     }
     Ok(response)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    async fn shown_failure(script: &str, limits: ProcessLimits) -> String {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        let failure = run_limited(command, limits, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        run_failure(failure, limits, 300 << 20).to_string()
+    }
+
+    #[tokio::test]
+    async fn a_run_past_a_limit_names_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("result");
+        let limits = ProcessLimits {
+            timeout: Duration::from_secs(60),
+            memory_bytes: 1 << 30,
+            file_bytes: 2 << 20,
+        };
+        let write = format!("exec head -c 9000000 /dev/zero > {}", file.display());
+        let shown = shown_failure(&write, limits).await;
+        assert!(shown.contains("fit in the 2 MiB of disk"), "{shown}");
+        let shown = shown_failure("kill -ABRT $$", limits).await;
+        assert!(shown.contains("needed more than its 300 MiB"), "{shown}");
+    }
 }

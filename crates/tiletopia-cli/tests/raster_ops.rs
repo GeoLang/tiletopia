@@ -148,13 +148,14 @@ impl Server {
     }
 
     fn upload_dem(&self, bearer: &str, side: usize) -> String {
-        let form = multipart::Form::new()
+        self.upload(bearer, dem(side), multipart::Form::new())
+    }
+
+    fn upload(&self, bearer: &str, tiff: Vec<u8>, placement: multipart::Form) -> String {
+        let form = placement
             .text("name", "dem.tif")
             .text("asset_type", "imagery")
-            .part(
-                "file",
-                multipart::Part::bytes(dem(side)).file_name("dem.tif"),
-            );
+            .part("file", multipart::Part::bytes(tiff).file_name("dem.tif"));
         let response = self
             .http
             .post(format!("{}/api/v1/assets", self.address))
@@ -216,8 +217,13 @@ struct StartedOp {
 }
 
 fn dem(side: usize) -> Vec<u8> {
+    let height = |row_and_column: (usize, usize)| row_and_column.1 as f64 * RISE_PER_CELL;
+    tiff(side, CELL_METRES, height)
+}
+
+fn tiff(side: usize, cell_width: f64, height: impl Fn((usize, usize)) -> f64) -> Vec<u8> {
     let heights = (0..side * side)
-        .map(|index| (index % side) as f64 * RISE_PER_CELL)
+        .map(|index| height((index / side, index % side)))
         .collect();
     let raster = Raster::from_vec(side, side, heights, CELL_METRES, f64::NAN).unwrap();
     let params = CogParams {
@@ -227,7 +233,7 @@ fn dem(side: usize) -> Vec<u8> {
         geo_keys: GeoKeyDirectory::projected(32632),
         origin_x: 400_000.0,
         origin_y: 5_200_000.0,
-        pixel_width: CELL_METRES,
+        pixel_width: cell_width,
         pixel_height: CELL_METRES,
         compression: Compression::Deflate,
         format: SampleFormat::F32,
@@ -425,10 +431,10 @@ fn an_op_that_does_not_fit_and_an_eleventh_waiting_op_are_refused() {
         });
         server.post("/api/v1/raster-ops", &owner, &request)
     };
-    // 12500 cells a side are few enough for one GeoTIFF and too many for the default memory
-    let refused = body(slope_at(1.2), StatusCode::BAD_REQUEST);
+    // 15000 cells a side are few enough for one GeoTIFF and too many for the default memory
+    let refused = body(slope_at(1.0), StatusCode::BAD_REQUEST);
     let finest = refused["finest_cell_size"].as_f64().unwrap();
-    assert!((1.2..10.0).contains(&finest), "{refused}");
+    assert!((1.0..10.0).contains(&finest), "{refused}");
 
     server.started(&owner, &dem, slow_op());
     wait_until("the first op", || {
@@ -445,4 +451,99 @@ fn an_op_that_does_not_fit_and_an_eleventh_waiting_op_are_refused() {
     let other = editor("other");
     let other_dem = server.upload_dem(&other, 64);
     server.started(&other, &other_dem, json!({ "kind": "slope" }));
+}
+
+#[test]
+fn neighbour_ops_on_cells_that_are_not_square_read_the_uploaded_cells() {
+    const CELL_WIDTH: f64 = 15.0;
+    const RISE_EAST: f64 = 0.3;
+    const RISE_SOUTH: f64 = 0.2;
+    const SIDE: usize = 300;
+    let server = Server::start();
+    let owner = editor("owner");
+    let plane = || {
+        tiff(SIDE, CELL_WIDTH, |(row, column)| {
+            column as f64 * CELL_WIDTH * RISE_EAST + row as f64 * CELL_METRES * RISE_SOUTH
+        })
+    };
+    let result_of = |asset: &str, op: Value| {
+        let started = server.started(&owner, asset, op);
+        let job = server.ended_job(&owner, &started.job);
+        assert_eq!(job["status"], "done", "{job}");
+        let download = format!("/api/v1/assets/{}/raster.tif", started.asset);
+        let answer = server.get(&download, &owner);
+        first_band(answer.bytes().unwrap().to_vec(), server.data_dir.path())
+    };
+
+    let dem = server.upload(&owner, plane(), multipart::Form::new());
+    let slope = result_of(&dem, json!({ "kind": "slope" }));
+    let expected = RISE_EAST.hypot(RISE_SOUTH).atan().to_degrees();
+    for row in 20..slope.height() - 20 {
+        for column in 20..slope.width() - 20 {
+            let found = slope.get(row, column).unwrap();
+            assert!((found - expected).abs() < 1e-3, "{row} {column}: {found}");
+        }
+    }
+    let classes = json!([{ "min": 0.0, "max": 1e9, "value": 7.0 }]);
+    let classified = result_of(&dem, json!({ "kind": "reclassify", "classes": classes }));
+    assert_eq!(classified.get(100, 100), Some(7.0));
+
+    let (west, north) = (400_000.0, 5_200_000.0);
+    let east = west + SIDE as f64 * CELL_WIDTH;
+    let south = north - SIDE as f64 * CELL_METRES;
+    let placement = multipart::Form::new()
+        .text("bounds", format!("{west},{south},{east},{north}"))
+        .text("crs", "EPSG:32632");
+    let placed_by_the_form = server.upload(&owner, plane(), placement);
+    for kind in [
+        "slope",
+        "aspect",
+        "hillshade",
+        "tri",
+        "tpi",
+        "roughness",
+        "focal",
+    ] {
+        let answer = server.run(&owner, &placed_by_the_form, json!({ "kind": kind }));
+        let refused = body(answer, StatusCode::BAD_REQUEST);
+        let advice = "gdal_translate -a_srs EPSG:32632 -a_ullr 400000 5200000 404500 5197000";
+        assert!(
+            refused["error"].as_str().unwrap().contains(advice),
+            "{refused}"
+        );
+    }
+    let doubled = json!({ "kind": "bandmath", "expr": "b0 * 2" });
+    server.started(&owner, &placed_by_the_form, doubled);
+}
+
+#[test]
+fn a_killed_server_leaves_no_op_process() {
+    let mut server = Server::start();
+    let owner = editor("owner");
+    let dem = server.upload_dem(&owner, 1500);
+    server.started(&owner, &dem, slow_op());
+    wait_until("the op's process", || {
+        (!server.op_processes().is_empty()).then_some(())
+    });
+    server.process.kill().unwrap();
+    server.process.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.op_processes().is_empty() {
+        assert!(Instant::now() < deadline, "the op outlived its server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_focal_op_of_more_than_its_time_is_refused_before_it_is_queued() {
+    let server = Server::start();
+    let owner = editor("owner");
+    let dem = server.upload_dem(&owner, 7000);
+    let refused = body(server.run(&owner, &dem, slow_op()), StatusCode::BAD_REQUEST);
+    let reason = refused["error"].as_str().unwrap();
+    assert!(
+        reason.contains("minutes") && reason.contains("radius"),
+        "{refused}"
+    );
+    assert!(refused["finest_cell_size"].is_number());
 }

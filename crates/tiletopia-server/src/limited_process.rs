@@ -22,6 +22,20 @@ pub(crate) enum ProcessFailure {
     Exited { status: ExitStatus, stderr: String },
 }
 
+#[cfg(target_os = "linux")]
+fn end_with_the_server(server_process_id: u32) -> std::io::Result<()> {
+    // linux sends the signal when the thread that forked ends, and tokio's workers live as long as the runtime
+    // safety: a bare syscall, in the forked child
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // no signal comes for a parent that ended before prctl
+    if std::os::unix::process::parent_id() != server_process_id {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_limits(limits: &ProcessLimits) -> std::io::Result<()> {
     let apply = |resource, bytes: u64| -> std::io::Result<()> {
@@ -74,11 +88,17 @@ pub(crate) async fn run_limited(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    let server_process_id = std::process::id();
     #[cfg(unix)]
-    // safety: the hook does nothing but setrlimit syscalls on stack values,
+    // safety: the hook does nothing but syscalls on stack values,
     // which is all a forked child may do before exec
     unsafe {
-        command.pre_exec(move || set_limits(&limits));
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            end_with_the_server(server_process_id)?;
+            set_limits(&limits)
+        });
     }
     #[cfg(not(unix))]
     let _ = (limits.memory_bytes, limits.file_bytes);
@@ -107,6 +127,8 @@ pub(crate) async fn run_limited(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
 
     async fn failure(script: &str, limits: ProcessLimits) -> ProcessFailure {
@@ -115,6 +137,21 @@ mod tests {
         run_limited(command, limits, &CancellationToken::new())
             .await
             .unwrap_err()
+    }
+
+    #[test]
+    fn a_process_whose_server_is_gone_does_not_start() {
+        let started_for = |server_process_id: u32| {
+            let mut command = std::process::Command::new("true");
+            // safety: the hook does nothing but syscalls
+            unsafe {
+                command.pre_exec(move || end_with_the_server(server_process_id));
+            }
+            command.status()
+        };
+        assert!(started_for(std::process::id()).unwrap().success());
+        let refused = started_for(std::process::id() + 1).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::ESRCH));
     }
 
     #[tokio::test]
