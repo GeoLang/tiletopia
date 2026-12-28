@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub const TILETOPIA_READ_SCOPE: &str = "tiletopia:read";
 pub const TILETOPIA_WRITE_SCOPE: &str = "tiletopia:write";
+pub const TILETOPIA_RASTER_OPS_SCOPE: &str = "tiletopia:raster-ops";
 
 /// JWT claims.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,9 +53,20 @@ impl AuthenticatedClaims {
     pub fn can_write(&self) -> bool {
         match &self.authority {
             TokenAuthority::Platform => self.claims.can_write(),
-            TokenAuthority::Tool(scopes) => {
-                scopes.iter().any(|scope| scope == TILETOPIA_WRITE_SCOPE)
+            TokenAuthority::Tool(_) => {
+                self.allows_scope(TILETOPIA_WRITE_SCOPE)
+                    || self.allows_scope(TILETOPIA_RASTER_OPS_SCOPE)
             }
+        }
+    }
+
+    pub(crate) fn can_use_editor_route(&self, method: &Method, path: &str) -> bool {
+        match &self.authority {
+            TokenAuthority::Platform => self.claims.can_write(),
+            TokenAuthority::Tool(_) => self.allows_scope(match required_tool_scope(method, path) {
+                TILETOPIA_READ_SCOPE => TILETOPIA_WRITE_SCOPE,
+                scope => scope,
+            }),
         }
     }
 
@@ -105,6 +117,9 @@ fn required_tool_scope(method: &Method, path: &str) -> &'static str {
     // each MCP tool call passes this check again as the REST request it makes
     if path_segments(path) == ["mcp"] {
         return TILETOPIA_READ_SCOPE;
+    }
+    if *method == Method::POST && path_segments(path) == ["api", "v1", "raster-ops"] {
+        return TILETOPIA_RASTER_OPS_SCOPE;
     }
     if path.starts_with(REALTIME_PREFIX)
         || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -815,6 +830,32 @@ mod tests {
             authorize_request(&wrong_service, SECRET, &Method::GET, "/api/v1/assets").unwrap_err(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[test]
+    fn the_raster_ops_scope_opens_one_route_and_the_write_scope_does_not_open_it() {
+        let tool = |scope: &str| {
+            let token = signed(serde_json::json!({
+                "sub": "user-1", "exp": live_expiry(), "token_use": "tool",
+                "scope": [TILETOPIA_READ_SCOPE, scope]
+            }));
+            verify_token_with_secret(&token, SECRET).unwrap()
+        };
+        let (raster_ops, write) = (
+            tool(TILETOPIA_RASTER_OPS_SCOPE),
+            tool(TILETOPIA_WRITE_SCOPE),
+        );
+        let run = (Method::POST, "/api/v1/raster-ops");
+        assert!(raster_ops.can_use_editor_route(&run.0, run.1));
+        assert!(!write.can_use_editor_route(&run.0, run.1));
+        for (method, path) in [
+            (Method::POST, "/api/v1/assets"),
+            (Method::GET, "/api/v1/webhooks"),
+            (Method::DELETE, "/api/v1/raster-ops"),
+        ] {
+            assert!(!raster_ops.can_use_editor_route(&method, path), "{path}");
+            assert!(write.can_use_editor_route(&method, path), "{path}");
+        }
     }
 
     #[test]

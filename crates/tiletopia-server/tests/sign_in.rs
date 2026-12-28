@@ -662,21 +662,32 @@ async fn a_demotion_and_a_removal_take_effect_on_the_next_request() {
     assert!(!is_signed_in(&state, &editor.token).await);
 
     let viewer = token_of(&login(&state, &editor.email, PASSWORD).await);
-    let uri = format!("/api/v1/admin/users/{}", editor.id);
-    let removed = call(&state, Method::DELETE, &uri, Some(&root.token), Value::Null).await;
-    assert_eq!(removed.status, StatusCode::NO_CONTENT);
-    assert!(!is_signed_in(&state, &viewer).await);
     // geolang exchanges a user's token for one with no session id
-    let tool_token = {
+    let tool_token = |scopes: Value| {
         let claims = json!({
             "sub": editor.id, "exp": jiff::Timestamp::now().as_second() + 300,
-            "token_use": "tool", "scope": ["tiletopia:read"],
+            "token_use": "tool", "scope": scopes,
         });
         let secret = common::signing_secret().as_bytes();
         let key = jsonwebtoken::EncodingKey::from_secret(secret).unwrap();
         jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &key).unwrap()
     };
-    for token in [&tool_token, &common::token(&editor.id.to_string(), "admin")] {
+    let reader = tool_token(json!(["tiletopia:read"]));
+    assert_eq!(
+        get(&state, "/api/v1/assets", &reader).await.status,
+        StatusCode::OK
+    );
+    for scope in ["tiletopia:write", "tiletopia:raster-ops"] {
+        let writer = tool_token(json!(["tiletopia:read", scope]));
+        let assets = get(&state, "/api/v1/assets", &writer).await;
+        assert_eq!(assets.status, StatusCode::UNAUTHORIZED, "{scope}");
+    }
+
+    let uri = format!("/api/v1/admin/users/{}", editor.id);
+    let removed = call(&state, Method::DELETE, &uri, Some(&root.token), Value::Null).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert!(!is_signed_in(&state, &viewer).await);
+    for token in [&reader, &common::token(&editor.id.to_string(), "admin")] {
         let assets = get(&state, "/api/v1/assets", token).await;
         assert_eq!(assets.status, StatusCode::UNAUTHORIZED);
     }

@@ -409,15 +409,18 @@ fn an_owner_gets_tiles_and_a_geotiff_and_nobody_else_does() {
 }
 
 #[test]
-fn a_viewer_and_a_token_without_the_write_scope_cannot_run_an_op() {
+fn a_viewer_and_a_token_without_the_raster_ops_scope_cannot_run_an_op() {
     let server = Server::start();
     let owner = editor("owner");
     let dem = server.upload_dem(&owner, 64);
-    let tool = |scope: &str| token("owner", json!({ "token_use": "tool", "scope": [scope] }));
+    let tool = |scope: &str| {
+        let scopes = ["tiletopia:read", scope];
+        token("owner", json!({ "token_use": "tool", "scope": scopes }))
+    };
     let slope = json!({ "kind": "slope" });
     for refused in [
         token("owner", json!({ "role": "viewer" })),
-        tool("tiletopia:read"),
+        tool("tiletopia:write"),
     ] {
         let answer = server.run(&refused, &dem, slope.clone());
         assert_eq!(answer.status(), StatusCode::FORBIDDEN);
@@ -426,8 +429,17 @@ fn a_viewer_and_a_token_without_the_write_scope_cannot_run_an_op() {
             StatusCode::OK
         );
     }
-    let started = server.started(&tool("tiletopia:write"), &dem, slope);
-    assert_eq!(server.ended_job(&owner, &started.job)["status"], "done");
+    let of_the_chat = tool("tiletopia:raster-ops");
+    let started = server.started(&of_the_chat, &dem, slope);
+    assert_eq!(
+        server.ended_job(&of_the_chat, &started.job)["status"],
+        "done"
+    );
+    let delete = server
+        .http
+        .delete(format!("{}/api/v1/assets/{dem}", server.address))
+        .bearer_auth(&of_the_chat);
+    assert_eq!(delete.send().unwrap().status(), StatusCode::FORBIDDEN);
 
     let answer = server.run(
         &owner,

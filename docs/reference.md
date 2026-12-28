@@ -820,7 +820,7 @@ An op with `x-input` `classes` reads codes that are not averaged at any cell siz
 | Answer | When |
 |---|---|
 | 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, may take over 1 minute, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits, unless none does |
-| 401, 403 | no valid token, or the caller is a viewer, or a tool token has no `tiletopia:write` |
+| 401, 403 | no valid token, or the caller is a viewer, or a tool token has no `tiletopia:raster-ops`. `tiletopia:write` does not open this route |
 | 404 | the input is not the caller's |
 | 409 | the input is not ready |
 | 429 | 10 raster ops of the caller are waiting, a stopped one included. Or terrain is being downloaded for another op of the caller |

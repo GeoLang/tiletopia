@@ -440,7 +440,7 @@ pub async fn require_editor(request: Request, next: Next) -> Result<Response, St
     let token = crate::auth::request_token(request.headers(), request.uri())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let authenticated = crate::auth::verify_token_with_secret(token, &jwt_secret())?;
-    if !authenticated.can_write() {
+    if !authenticated.can_use_editor_route(request.method(), request.uri().path()) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
