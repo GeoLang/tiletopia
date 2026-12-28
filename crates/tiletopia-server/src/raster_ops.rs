@@ -15,8 +15,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
 use geoplumb::caps::ValueKind;
 use geoplumb::elements::{CogSrc, projected_envelope};
-use geoplumb::export::{COG_TILE_PX, overview_levels};
-use geoplumb::{Crs, Source};
+use geoplumb::{Bbox, Crs, Source};
 use geoplumb_server::raster_op::{
     RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpResult, RasterOpRun, published_ops,
     value_kind_of_input, works_on_single_cells,
@@ -389,26 +388,26 @@ async fn run_op(
 
 // an op reads the ground around its area for the cells at the edge
 const TERRAIN_MARGIN_CELLS: f64 = 100.0;
+// geoplumb's RasterOpRun reads a source over the whole earth no further than this from the region
+const TERRAIN_MARGIN_DEGREES: f64 = 1.0;
 // SRTM tiles are about 10 MB to download and 25 MB on the disk
 const MOST_DOWNLOADED_TILES: usize = 16;
 
-fn terrain_files(elevation: &ElevationSources, run: &RasterOpRun) -> Result<Vec<DemFile>, Refusal> {
+fn terrain_files(
+    elevation: &ElevationSources,
+    run: &RasterOpRun,
+    [west, south, east, north]: [f64; 4],
+) -> Result<Vec<DemFile>, Refusal> {
     let grid = run.grid();
-    let degrees_around = |cells: f64| {
-        let area = grid.bbox().expand(cells * grid.pixel_size);
-        projected_envelope(run.crs(), &Crs::wgs84(), &area)
-            .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))
-    };
-    let cells_of_coarsest_block = COG_TILE_PX << overview_levels(grid.cols, grid.rows);
-    // geoplumb reads a block that crosses 180 degrees all the way around the earth, and a block starts up to its own size before the edge
-    let most_past_the_edge = 2.0 * cells_of_coarsest_block as f64 + TERRAIN_MARGIN_CELLS;
-    if degrees_around(most_past_the_edge)?.width() > 180.0 {
-        return Err(Refusal::new(
-            StatusCode::BAD_REQUEST,
-            "the region is too close to 180 degrees of longitude, choose one further away or a smaller one",
-        ));
-    }
-    let files = elevation.dem_files(&degrees_around(TERRAIN_MARGIN_CELLS)?);
+    let margin = TERRAIN_MARGIN_CELLS * grid.pixel_size;
+    let around = projected_envelope(run.crs(), &Crs::wgs84(), &grid.bbox().expand(margin))
+        .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    // envelopes that cross 180 degrees go all the way around the earth
+    let near_the_region = Bbox::new(west, south, east, north).expand(TERRAIN_MARGIN_DEGREES);
+    let read = around
+        .intersection(&near_the_region)
+        .expect("the grid covers the region");
+    let files = elevation.dem_files(&read);
     check_heights_can_be_read(elevation, &files)?;
     Ok(files)
 }
@@ -477,9 +476,12 @@ fn check_op(
         )
     })?;
     let input = match input {
-        StoredInput::Terrain { .. } => StoredInput::Terrain {
-            files: terrain_files(elevation, &run)?,
-        },
+        StoredInput::Terrain { .. } => {
+            let region = request.region.expect("terrain is refused without a region");
+            StoredInput::Terrain {
+                files: terrain_files(elevation, &run, region)?,
+            }
+        }
         asset => asset,
     };
     let grid = run.grid();
@@ -836,7 +838,7 @@ pub async fn run_request(
             let file = output_dir.join(RASTER_FILE);
             create_directory_of(&file)?;
             let summary = surface.write(&file)?;
-            describe_raster(&file, output_dir, Some(surface.crs()), false, summary)
+            describe_raster(&file, output_dir, Some(surface.crs()), false, None, summary)
         }
     }
 }
@@ -855,6 +857,7 @@ fn describe_raster(
     output_dir: &Path,
     crs: Option<String>,
     is_categorical: bool,
+    transparent_class: Option<f64>,
     summary: Value,
 ) -> Result<(), String> {
     let form = ImageryForm {
@@ -863,7 +866,9 @@ fn describe_raster(
         ..ImageryForm::default()
     };
     imagery::prepare_upload(file, output_dir, AssetType::Imagery, &form)
-        .and_then(|_| imagery::describe_op_result(output_dir, is_categorical, summary))
+        .and_then(|_| {
+            imagery::describe_op_result(output_dir, is_categorical, transparent_class, summary)
+        })
         .map_err(|error| format!("the result cannot be drawn: {error}"))
 }
 
@@ -885,12 +890,20 @@ async fn run_stored_op(
         RasterOpResult::Features => format!("{DOCUMENT_DIRECTORY}/{GEOJSON_DOCUMENT}"),
     });
     create_directory_of(&file)?;
+    let transparent_class = run.transparent_class();
     let summary = serde_json::to_value(run.write(&file).await?).map_err(not_written)?;
     let RasterOpResult::Raster { is_categorical, .. } = result else {
         return std::fs::write(file.with_file_name(SUMMARY_DOCUMENT), summary.to_string())
             .map_err(not_written);
     };
-    describe_raster(&file, output_dir, crs, is_categorical, summary)
+    describe_raster(
+        &file,
+        output_dir,
+        crs,
+        is_categorical,
+        transparent_class,
+        summary,
+    )
 }
 
 async fn raster_file(state: &AppState, asset: &Asset) -> Result<PathBuf, Refusal> {

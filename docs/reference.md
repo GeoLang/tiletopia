@@ -806,14 +806,14 @@ The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cel
 The numbers of a result are the `summary` in `imagery/tilejson.json` of a raster, and `documents/summary.json` of features. Both open with the token or the tile key. A summary is one of:
 
 ```json
-{"kind": "classes", "areas": [{"value": 1.0, "square_metres": 12000.0}], "other_square_metres": 0.0}
+{"kind": "classes", "areas": [{"value": 1.0, "name": "visible", "square_metres": 12000.0}], "other_square_metres": 0.0}
 {"kind": "values", "bands": [{"lowest": 0.0, "highest": 61.2, "mean": 14.8}]}
 {"kind": "features", "count": 1, "length_metres": 2031.4, "cost": 4100.2, "walking_seconds": null}
 ```
 
-`areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
+`areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `name` is there for `viewshed`, `geomorphon` and `flow_direction`. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
 
-`"input": "terrain"` reads the heights that `/api/v1/elevation/point` answers: the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A cell of the result has the same height as a click on its centre, before a change of CRS. Files that are not on the server are downloaded before the POST answers and before the op takes a place in the queue, for 30 seconds at most and 16 files at most. A download that fails or takes longer answers 503, no job is made, and the files that did arrive are kept for the next try. A server with an empty `TILETOPIA_SRTM_BASE_URL` downloads nothing: cells with no DEM file are without a value then, and a region with no DEM file at all answers 400. An op reads the files within 100 cells of its region. Heights further out in another one-degree cell count as missing, as past the edge of a raster. That matters only for `geomorphon`, `mean_shift` and `fill_nodata`, which can look further. A region near 180 degrees of longitude is refused: a small one within about 35 km at 30 m cells, and a larger one within up to four times its longer side.
+`"input": "terrain"` reads the heights that `/api/v1/elevation/point` answers: the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A cell of the result has the same height as a click on its centre, before a change of CRS. Files that are not on the server are downloaded before the POST answers and before the op takes a place in the queue, for 30 seconds at most and 16 files at most. A download that fails or takes longer answers 503, no job is made, and the files that did arrive are kept for the next try. A server with an empty `TILETOPIA_SRTM_BASE_URL` downloads nothing: cells with no DEM file are without a value then, and a region with no DEM file at all answers 400. An op reads the files within 100 cells of its region. Heights further out in another one-degree cell count as missing, as past the edge of a raster. That matters only for `geomorphon`, `mean_shift` and `fill_nodata`, which can look further.
 
 An op with `x-input` `classes` reads codes that are not averaged at any cell size, whatever the overviews of the file have. Terrain has no classes, so such an op refuses it.
 

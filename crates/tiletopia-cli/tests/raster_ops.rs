@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -837,10 +838,7 @@ fn an_op_of_more_than_its_time_is_refused_before_it_is_queued() {
     let answer = server.post("/api/v1/raster-ops", &owner, &request);
     let refused = body(answer, StatusCode::BAD_REQUEST);
     let reason = refused["error"].as_str().unwrap();
-    assert!(
-        reason.contains("an op here may take 1 minute."),
-        "{refused}"
-    );
+    assert!(reason.contains("and 1 minute is the most."), "{refused}");
     assert!(refused["finest_cell_size"].is_number());
 }
 
@@ -889,6 +887,62 @@ fn a_region_op_gives_classes_with_their_areas() {
         StatusCode::OK,
     );
     assert!(upload.get("summary").is_none());
+}
+
+#[test]
+fn ground_hidden_behind_a_wall_is_transparent_and_named() {
+    const SIDE: usize = 600;
+    let server = Server::start();
+    let owner = editor("owner");
+    let wall = tiff(SIDE, CELL_METRES, |(_, column)| match column {
+        200 => 500.0,
+        _ => 0.0,
+    });
+    let dem = server.upload(&owner, wall, multipart::Form::new());
+    let tilejson = body(
+        server.get(
+            &format!("/api/v1/assets/{dem}/imagery/tilejson.json"),
+            &owner,
+        ),
+        StatusCode::OK,
+    );
+    let [west, south, east, north] = [0, 1, 2, 3].map(|i| tilejson["bounds"][i].as_f64().unwrap());
+    let latitude = (south + north) / 2.0;
+    let longitude = |part: f64| west + part * (east - west);
+    let started = server.started(
+        &owner,
+        &dem,
+        json!({ "kind": "viewshed", "observer": [longitude(0.1), latitude], "radius": 20_000 }),
+    );
+    server.done(&owner, &started);
+
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    let areas = summary["areas"].as_array().unwrap();
+    let names: Vec<_> = areas
+        .iter()
+        .map(|area| (&area["value"], &area["name"]))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (&json!(0.0), &json!("hidden")),
+            (&json!(1.0), &json!("visible"))
+        ]
+    );
+    let tile = |longitude: f64| {
+        const ZOOM: u32 = 15;
+        let tiles = f64::from(1 << ZOOM);
+        let column = (longitude + 180.0) / 360.0 * tiles;
+        let row = (1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * tiles;
+        let path = format!(
+            "/api/v1/assets/{}/imagery/{ZOOM}/{}/{}.png",
+            started.asset, column as u32, row as u32
+        );
+        server.get(&path, &owner).bytes().unwrap()
+    };
+    let blank = tile(longitude(-10.0));
+    assert_eq!(tile(longitude(0.8)), blank);
+    assert_ne!(tile(longitude(0.1)), blank);
 }
 
 #[test]
@@ -1054,15 +1108,11 @@ fn users_run_ops_on_the_heights_that_a_click_shows() {
     });
     let classes = json!({ "input": "terrain", "op": { "kind": "polygonize" }, "region": region });
     let not_staged = json!({ "input": "terrain", "op": slope, "region": [2.1, 48.1, 2.2, 48.2] });
-    let at_the_date_line = json!({
-        "input": "terrain", "op": slope, "region": [179.8, -16.6, 179.99, -16.5],
-    });
     for (request, reason) in [
         (without_region, "set region"),
         (in_feet, "leave metres_per_height_unit out"),
         (classes, "reads a raster of classes"),
         (not_staged, "no elevation data staged"),
-        (at_the_date_line, "180 degrees"),
     ] {
         let answer = server.post("/api/v1/raster-ops", owner, &request);
         let refused = body(answer, StatusCode::BAD_REQUEST);
@@ -1149,6 +1199,27 @@ fn gzipped_tile() -> Vec<u8> {
         encoder.write_all(&metres.to_be_bytes()).unwrap();
     }
     encoder.finish().unwrap()
+}
+
+#[test]
+fn an_op_beside_180_degrees_reads_no_heights_around_the_earth() {
+    let bucket = SrtmBucket::start();
+    bucket.becomes(Bucket::Working);
+    let server = Server::with_heights_from(&bucket.url);
+    let owner = editor("owner");
+    let region = [179.8, -16.6, 179.99, -16.5];
+    let answer = server.run_on_terrain(&owner, json!({ "kind": "slope" }), region);
+    let started = StartedOp::of(answer);
+    server.done(&owner, &started);
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    assert!(summary["bands"][0]["mean"].as_f64().unwrap() > 0.0);
+    let cache = server.data_dir.path().join("dem_cache");
+    let files: BTreeSet<_> = std::fs::read_dir(cache)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let beside_the_region = ["S17E178.hgt", "S17E179.hgt"].map(String::from);
+    assert_eq!(files, beside_the_region.into());
 }
 
 #[test]

@@ -169,6 +169,7 @@ pub(crate) struct ImageryManifest {
     value_low: f64,
     value_high: f64,
     colors: BandColors,
+    transparent_class: Option<f64>,
     // of a raster op's result
     summary: Option<serde_json::Value>,
     pub(crate) bounds_degrees: [f64; 4],
@@ -1530,6 +1531,7 @@ fn write_manifest(
         value_low,
         value_high,
         colors: band_colors(base.palette()),
+        transparent_class: None,
         summary: None,
         bounds_degrees: extent.bounds_degrees,
         max_zoom: max_zoom(extent.resolution),
@@ -1548,6 +1550,7 @@ fn store_manifest(asset_dir: &FilePath, manifest: &ImageryManifest) -> Result<()
 pub(crate) fn describe_op_result(
     asset_dir: &FilePath,
     is_categorical: bool,
+    transparent_class: Option<f64>,
     summary: serde_json::Value,
 ) -> Result<(), String> {
     let manifest = stored_manifest(asset_dir)?;
@@ -1559,6 +1562,7 @@ pub(crate) fn describe_op_result(
     };
     let described = ImageryManifest {
         colors,
+        transparent_class,
         summary: Some(summary),
         ..manifest
     };
@@ -2480,7 +2484,9 @@ fn paint(
     let mut image = RgbaImage::new(cols, rows);
     for (index, pixel) in image.pixels_mut().enumerate() {
         // gdal nodata applies per band
-        if color.iter().all(|band| band[index].is_nan()) {
+        if color.iter().all(|band| band[index].is_nan())
+            || manifest.transparent_class == Some(color[0][index])
+        {
             continue;
         }
         let opacity = alpha.map_or(255, |band| to_channel(band[index], 0.0, bands.opaque_alpha));
@@ -3050,6 +3056,7 @@ mod tests {
         asset_dir: &FilePath,
         format: SampleFormat,
         is_categorical: bool,
+        transparent_class: Option<f64>,
         value: impl Fn(usize, usize) -> f64,
     ) -> ImageryLayer {
         const SIDE: usize = 512;
@@ -3077,7 +3084,7 @@ mod tests {
         };
         prepare_upload(&path, asset_dir, AssetType::Imagery, &form).unwrap();
         let summary = serde_json::json!({ "kind": "values" });
-        describe_op_result(asset_dir, is_categorical, summary).unwrap();
+        describe_op_result(asset_dir, is_categorical, transparent_class, summary).unwrap();
         open_layer(asset_dir, stored_manifest(asset_dir).unwrap()).unwrap()
     }
 
@@ -3102,18 +3109,20 @@ mod tests {
     async fn classes_are_drawn_in_their_hues_and_values_on_a_ramp_or_in_grey() {
         let stripes = |_: usize, column: usize| if column / 37 % 2 == 0 { 3.0 } else { 8.0 };
         let classes = tempfile::tempdir().unwrap();
-        let layer = result_layer(classes.path(), SampleFormat::U8, true, stripes);
+        let layer = result_layer(classes.path(), SampleFormat::U8, true, None, stripes);
         let drawn = colors_drawn(&layer).await;
         let expected = [3.0, 8.0].map(category_color).into_iter().collect();
         assert_eq!(drawn, expected);
+        let layer = result_layer(classes.path(), SampleFormat::U8, true, Some(3.0), stripes);
+        assert_eq!(colors_drawn(&layer).await, [category_color(8.0)].into());
 
         let is_grey = |color: &[u8; 4]| color[0] == color[1] && color[1] == color[2];
         let climb = |_: usize, column: usize| column as f64 / 4.0;
         let shades = tempfile::tempdir().unwrap();
-        let layer = result_layer(shades.path(), SampleFormat::U8, false, climb);
+        let layer = result_layer(shades.path(), SampleFormat::U8, false, None, climb);
         assert!(colors_drawn(&layer).await.iter().all(is_grey));
         let values = tempfile::tempdir().unwrap();
-        let layer = result_layer(values.path(), SampleFormat::F32, false, climb);
+        let layer = result_layer(values.path(), SampleFormat::F32, false, None, climb);
         let drawn = colors_drawn(&layer).await;
         assert!(drawn.iter().any(|[red, _, blue, _]| red > blue));
         assert!(drawn.iter().any(|[red, _, blue, _]| blue > red));

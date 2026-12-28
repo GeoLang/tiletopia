@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-27: one job no longer takes all of the memory for jobs. 341 MiB stay free for a job of another user, also beside a job that was interrupted by a restart. `TILETOPIA_MEMORY_LIMIT_MIB` is 2048 by default, was 1024, and a server with less than 1600 does not start.
 - 2026-12-27: `POST /api/v1/raster-ops` runs 42 ops, where it ran nine: streams, watersheds, floods and runoff, visible ground, sunlight, landforms, contours, walking time, cheapest paths, filters, and classes with their outlines and distances. `"input": "terrain"` runs one on the heights of the elevation routes. Ops that end in lines or areas give a private GeoJSON asset.
 - 2026-12-27: `POST /api/v1/raster-ops` takes a tool token with the scope `tiletopia:raster-ops`, which opens no other write route, and no longer one with `tiletopia:write`.
-- 2026-12-27: a raster op's result has a summary: the area of each class, the lowest, highest and mean value, or the count and length of its features. It is in `imagery/tilejson.json` of a raster and in `documents/summary.json` of features. Classes are drawn in hues and values on a ramp.
+- 2026-12-27: a raster op's result has a summary: the area of each class, the lowest, highest and mean value, or the count and length of its features. It is in `imagery/tilejson.json` of a raster and in `documents/summary.json` of features. Classes are drawn in hues and values on a ramp. Landforms, flow directions and visible ground have names for their classes, and hidden ground is transparent.
 
 ### Changed
 

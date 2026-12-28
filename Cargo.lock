@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "excalibur"
 version = "0.1.5"
-source = "git+https://github.com/GeoLang/excalibur.git?branch=master#bf637e8220aff3f2b811922c6bc7026419c4aed0"
+source = "git+https://github.com/GeoLang/excalibur.git?branch=master#e5aff54c07ec207f943566780da810c6d3469059"
 dependencies = [
  "libc",
  "memmap2 0.9.12",
@@ -2434,7 +2434,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#688507f4583be33fa6821347e7ad0cc00724dae0"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#787ec24c8324c0e82e92ece4d62e8ca40a0c4ac8"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2487,7 +2487,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#688507f4583be33fa6821347e7ad0cc00724dae0"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#787ec24c8324c0e82e92ece4d62e8ca40a0c4ac8"
 dependencies = [
  "axum",
  "clap",
@@ -7421,7 +7421,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#613d056f07bab5f7ad1d6e2de8e8ceb712c63b4d"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#2931b99af40e123dc357e2c9440d2b10609fd3df"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
@@ -8052,7 +8052,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#07854f8a5fac02d43e85b4f7075dff9c7e9c5cda"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#279325dad5d7d080fcdb326d7795e10602b30fa7"
 dependencies = [
  "i_overlay 9.3.0",
  "serde",
