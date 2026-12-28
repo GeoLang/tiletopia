@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-28: a GeoTIFF with a colour table is accepted, such as a land cover tile of ESA WorldCover. It becomes an imagery asset in the colours of its table, and its values stay class numbers.
 - 2026-12-28: `POST /api/v1/surfaces` makes a raster from measured points by kriging, its variance, inverse distance or a spline, as a job, with a leave-one-out error and the variogram. `/api/v1/geostatistics/*` is deleted.
 - 2026-12-28: `POST /api/v1/raster-values` answers the cells of a raster at up to 10,000 points, and `/raster-statistics` the count, mean, minimum, maximum, sum, standard deviation, median and most common value of up to 1,000 polygons. Both read the owner's rasters or the terrain at full resolution and store nothing. A viewer account and a tool token with `tiletopia:read` are enough.
 - 2026-12-25: files can be attached to the issues of a model. BCF import and export carry them, where an import dropped them.

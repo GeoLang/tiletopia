@@ -65,6 +65,12 @@ fn merge(mosaic: &mut ImageryManifest, raster: ImageryManifest) -> Result<(), St
             raster.bands, raster.sample_format, mosaic.bands, mosaic.sample_format
         ));
     }
+    if raster.colors != mosaic.colors {
+        return Err(
+            "its colour table is not that of the files before it: rasters of one asset share one"
+                .to_string(),
+        );
+    }
     let [west, south, east, north] = raster.bounds_degrees;
     let bounds = &mut mosaic.bounds_degrees;
     *bounds = [

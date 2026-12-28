@@ -991,6 +991,93 @@ async fn a_float_cog_with_nan_nodata_is_served_as_is() {
     assert_eq!(pixel_at(&state, &id, 7.1, 46.6, 12).await[3], 0);
 }
 
+const CROPS: usize = 40;
+const WATER: usize = 80;
+
+// class 0 in the north-west quarter is nodata, the rest has crops and water in turns
+fn land_cover_cog(tile_side: u32, [crops, water, unused]: [[u16; 3]; 3]) -> Vec<u8> {
+    const SIDE: usize = 512;
+    let classes = (0..SIDE * SIDE)
+        .map(|index| {
+            let (row, col) = (index / SIDE, index % SIDE);
+            let class = match (row < SIDE / 2 && col < SIDE / 2, (row + col) % 2) {
+                (true, _) => 0,
+                (false, 0) => CROPS,
+                (false, _) => WATER,
+            };
+            class as f64
+        })
+        .collect();
+    let raster = Raster::from_vec(SIDE, SIDE, classes, 0.001, f64::NAN).unwrap();
+    let mut palette = vec![unused; 256];
+    palette[CROPS] = crops;
+    palette[WATER] = water;
+    let params = CogParams {
+        tile_width: tile_side,
+        tile_height: tile_side,
+        geo_keys: GeoKeyDirectory::geographic(4326),
+        origin_x: 7.0,
+        origin_y: 47.0,
+        pixel_width: 0.001,
+        pixel_height: 0.001,
+        compression: Compression::Deflate,
+        nodata: Some(0.0.into()),
+        format: SampleFormat::U8,
+        overview_levels: 0,
+        palette: Some(palette),
+        ..CogParams::default()
+    };
+    let mut file = Cursor::new(Vec::new());
+    write_cog_bands(
+        &BandedRaster::new(vec![raster]).unwrap(),
+        &params,
+        &mut file,
+    )
+    .unwrap();
+    file.into_inner()
+}
+
+#[tokio::test]
+async fn a_tiff_with_a_colour_table_is_imagery_in_its_own_colours() {
+    // the second table has entries up to 255, as some programs write them
+    for table in [
+        [
+            [0xf0f0, 0x9696, 0xffff],
+            [0x0000, 0x6464, 0xc8c8],
+            [0x8080; 3],
+        ],
+        [[0xf0, 0x96, 0xff], [0x00, 0x64, 0xc8], [0x80; 3]],
+    ] {
+        let state = test_state().await;
+        let file = land_cover_cog(128, table);
+        let asset = upload_created(&state, &[("file", Some("cover.tif"), file)]).await;
+        assert_eq!(asset["asset_type"], "imagery");
+        let id = asset_id(&asset);
+        let mut painted = std::collections::BTreeSet::new();
+        for zoom in [6, 8, 10, 14] {
+            for step in 0..12 {
+                let longitude = 7.27 + 0.0187 * f64::from(step);
+                painted.insert(pixel_at(&state, &id, longitude, 46.6, zoom).await);
+            }
+        }
+        let classes = [[0x00, 0x64, 0xc8, 255], [0xf0, 0x96, 0xff, 255]];
+        assert_eq!(painted.into_iter().collect::<Vec<_>>(), classes);
+        assert_eq!(pixel_at(&state, &id, 7.1, 46.9, 12).await[3], 0);
+    }
+}
+
+#[tokio::test]
+async fn a_colour_table_that_cannot_be_served_as_it_is_names_the_conversion() {
+    let state = test_state().await;
+    let file = land_cover_cog(8192, [[0xffff, 0, 0], [0, 0, 0xffff], [0x8080; 3]]);
+    let reason = upload_refused(&state, &[("file", Some("cover.tif"), file)]).await;
+    assert!(reason.contains("colour table"), "{reason}");
+    assert!(
+        reason.contains("gdalwarp -r near -tr 0.001 0.001"),
+        "{reason}"
+    );
+}
+
 fn picture_bytes(format: image::ImageFormat) -> Vec<u8> {
     let data = quadrants(64, [RED, GREEN, BLUE, WHITE]);
     let picture = image::RgbImage::from_raw(64, 64, data).unwrap();

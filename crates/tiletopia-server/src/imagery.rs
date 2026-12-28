@@ -73,8 +73,10 @@ const ALPHA_EXTRA_SAMPLES: [u16; 2] = [1, 2];
 
 const TIFF_JPEG_COMPRESSION: u16 = 7;
 
-// TIFF Photometric values terrano's samples mean as they stand: min-is-black and rgb
-const DIRECT_PHOTOMETRICS: [u16; 2] = [1, 2];
+const TIFF_PALETTE_PHOTOMETRIC: u16 = 3;
+
+// TIFF Photometric values terrano's samples mean as they stand: min-is-black, rgb and the indexes of a palette
+const DIRECT_PHOTOMETRICS: [u16; 3] = [1, 2, TIFF_PALETTE_PHOTOMETRIC];
 
 // terrano's CogReader decodes YCbCr JPEG blocks to rgb, and leaves raw YCbCr samples as they are
 const TIFF_YCBCR_PHOTOMETRIC: u16 = 6;
@@ -173,12 +175,14 @@ pub(crate) struct ImageryManifest {
     pub(crate) max_zoom: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum BandColors {
     Grey,
     Ramp,
     Hues,
+    // red, green and blue of each sample value
+    Table(Vec<[u8; 3]>),
 }
 
 fn mercator_footprint(bounds_degrees: [f64; 4]) -> Bbox {
@@ -353,7 +357,8 @@ fn prepare_tiff_upload(
         }
         Err(_) => return terrain_upload(form),
     };
-    let asset_type = requested.unwrap_or(if tags.samples >= 2 {
+    let is_picture = tags.samples >= 2 || tags.photometric == TIFF_PALETTE_PHOTOMETRIC;
+    let asset_type = requested.unwrap_or(if is_picture {
         AssetType::Imagery
     } else {
         AssetType::Terrain
@@ -756,6 +761,18 @@ fn prepare_geotiff(
         return write_manifest(asset_dir, cog_file, &georeference, format, bands, None);
     }
 
+    if tags.photometric == TIFF_PALETTE_PHOTOMETRIC {
+        let side = georeference
+            .grid
+            .pixel_width
+            .min(georeference.grid.pixel_height);
+        return Err(format!(
+            "a TIFF with a colour table is served only as it is, with square cells and with tiles \
+             or strips and some overview of at most {MAX_DIRECT_READ_SIDE} pixels a side: make it \
+             one with gdalwarp -r near -tr {side} {side} -of COG -co COMPRESS=DEFLATE \
+             -co OVERVIEW_RESAMPLING=NEAREST"
+        ));
+    }
     if has_internal_mask(input_path)? {
         return Err(format!(
             "this TIFF has an internal transparency mask, which is applied only to a file served \
@@ -1471,6 +1488,17 @@ fn write_source_cog(
     )
 }
 
+fn band_colors(palette: Option<&[[u16; 3]]>) -> BandColors {
+    let Some(palette) = palette else {
+        return BandColors::Grey;
+    };
+    // tiff ColorMap entries go up to 65535, and some programs write them up to 255
+    let is_8_bit = palette.iter().flatten().all(|&channel| channel <= 255);
+    let shift = if is_8_bit { 0 } else { 8 };
+    let to_bytes = |color: &[u16; 3]| color.map(|channel| (channel >> shift) as u8);
+    BandColors::Table(palette.iter().map(to_bytes).collect())
+}
+
 fn write_manifest(
     asset_dir: &FilePath,
     cog_file: String,
@@ -1481,10 +1509,8 @@ fn write_manifest(
 ) -> Result<(), String> {
     let file = File::open(asset_dir.join(&cog_file)).map_err(|e| e.to_string())?;
     let reader = CogReader::open(file).map_err(|e| e.to_string())?;
-    let (cols, rows) = {
-        let base = &reader.levels()[0];
-        (base.width, base.height)
-    };
+    let base = &reader.levels()[0];
+    let (cols, rows) = (base.width, base.height);
     let resolution = georeference.grid.pixel_width;
     let (value_low, value_high) = value_range(&reader, format, &bands.color_bands)?;
     let extent = mercator_extent(georeference, cols, rows)?;
@@ -1503,7 +1529,7 @@ fn write_manifest(
         bands,
         value_low,
         value_high,
-        colors: BandColors::Grey,
+        colors: band_colors(base.palette()),
         summary: None,
         bounds_degrees: extent.bounds_degrees,
         max_zoom: max_zoom(extent.resolution),
@@ -2321,7 +2347,7 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
     let mut graph = Graph::new();
     let mut layers = Vec::new();
     let value_kind = match manifest.colors {
-        BandColors::Hues => ValueKind::Categorical,
+        BandColors::Hues | BandColors::Table(_) => ValueKind::Categorical,
         BandColors::Grey | BandColors::Ramp => ValueKind::Continuous,
     };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
@@ -2462,13 +2488,14 @@ fn paint(
         *pixel = match color.as_slice() {
             [_, green, blue] => Rgba([first, channel(green[index]), channel(blue[index]), opacity]),
             _ => {
-                let [red, green, blue] = match manifest.colors {
+                let [red, green, blue] = match &manifest.colors {
                     BandColors::Grey => [first; 3],
                     BandColors::Ramp => ramp(f64::from(first) / 255.0),
                     BandColors::Hues => {
                         let [red, green, blue, _] = category_color(color[0][index]);
                         [red, green, blue]
                     }
+                    BandColors::Table(colors) => colors[color[0][index] as usize],
                 };
                 Rgba([red, green, blue, opacity])
             }

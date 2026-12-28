@@ -10,6 +10,9 @@ use common::{PLY_FIXTURE, test_state, texture_png, token, zip_of};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use terrano_core::{
+    BandedRaster, CogParams, GeoKeyDirectory, Raster, SampleFormat, write_cog_bands,
+};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_server::audit::{AuditAction, AuditQuery};
@@ -2492,6 +2495,61 @@ async fn rasters_with_different_bands_are_refused_naming_the_odd_one() {
     assert_eq!(settled["status"], "DATA_ERROR", "{settled}");
     let error = only_job(&state, &created).await.error.unwrap();
     assert!(error.contains("deep.tif"), "{error}");
+}
+
+fn water_with_a_colour_table(west: f64, water: [u16; 3]) -> Vec<u8> {
+    const SIDE: usize = 128;
+    const WATER: usize = 80;
+    let classes = vec![WATER as f64; SIDE * SIDE];
+    let raster = Raster::from_vec(SIDE, SIDE, classes, 0.001, f64::NAN).unwrap();
+    let mut palette = vec![[0; 3]; 256];
+    palette[WATER] = water;
+    let params = CogParams {
+        tile_width: SIDE as u32,
+        tile_height: SIDE as u32,
+        overview_levels: 0,
+        geo_keys: GeoKeyDirectory::geographic(4326),
+        origin_x: west,
+        origin_y: 47.0,
+        pixel_width: 0.001,
+        pixel_height: 0.001,
+        nodata: Some(0.0.into()),
+        format: SampleFormat::U8,
+        palette: Some(palette),
+        ..CogParams::default()
+    };
+    let mut file = Vec::new();
+    let raster = BandedRaster::new(vec![raster]).unwrap();
+    write_cog_bands(&raster, &params, &mut file).unwrap();
+    file
+}
+
+#[tokio::test]
+async fn class_rasters_merge_only_with_the_same_colour_table() {
+    const BLUE: [u16; 3] = [0, 0x6464, 0xc8c8];
+    const GREEN: [u16; 3] = [0, 0xc8c8, 0];
+    let state = test_state().await;
+    for (east_water, status) in [(BLUE, "COMPLETE"), (GREEN, "DATA_ERROR")] {
+        let created = created(&state, "IMAGERY", "RASTER_IMAGERY").await;
+        for (name, west, water) in [("a.tif", 7.0, BLUE), ("east.tif", 7.128, east_water)] {
+            let contents = water_with_a_colour_table(west, water);
+            assert_eq!(
+                put_file(&state, &created, name, &contents).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            upload_complete(&state, &created).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let settled = poll_until_settled(&state, &created).await;
+        let error = only_job(&state, &created).await.error;
+        assert_eq!(settled["status"], status, "{error:?}");
+        if status == "DATA_ERROR" {
+            let error = error.unwrap();
+            assert!(error.contains("east.tif: its colour table"), "{error}");
+        }
+    }
 }
 
 #[tokio::test]
