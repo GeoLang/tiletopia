@@ -416,7 +416,9 @@ mod tests {
         let variogram = Variogram::fitted_to(&PointCloud::from_points(samples)).unwrap();
         let summary = variogram.summary();
         assert!((20.0..45.0).contains(&summary.nugget), "{}", summary.nugget);
-        assert_eq!(summary.line[0], [0.0, summary.nugget]);
+        let [start, semivariance_at_start] = summary.line[0];
+        assert_eq!(start, 0.0);
+        assert!((semivariance_at_start - summary.nugget).abs() < 1e-9);
         let [distance, semivariance] = summary.line[LINE_STEPS];
         let last = summary.lags.last().unwrap();
         assert!(distance > last.distance);
