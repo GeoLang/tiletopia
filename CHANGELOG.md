@@ -42,10 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-28: clips and clipping polygons run one at a time, with one turn per account, and stop after 10 minutes. A clip of a mesh stops at 7,000,000 corners. An outline of over 1,000,000 cell edges gets a coarser grid.
 - 2026-12-27: `flow_direction`, `flow_accumulation`, `watershed` and `stream_order` of `POST /api/v1/analysis/terrain` cut through depressions, so flow goes through dams and road embankments. They filled depressions before, and their output changes.
 
 ### Fixed
 
+- 2026-12-28: an elevation profile over more than four cells of one degree answered that there is no elevation data. It takes up to 16 cells now, and more answer 400.
+- 2026-12-28: reading DEM files for terrain and heights no longer holds up the requests of other users.
+- 2026-12-28: a clipping polygon asset is stored as `doc.geojson`, the name that its endpoint gives.
 - 2026-12-28: requests failed with 500 `could not read its database` when the disk was busy, because a lock on the database was waited for only 5 seconds. It is 30 now.
 - 2026-12-28: small raster ops failed on x86 with `needed more than its 102 MiB of memory`, because the size of the program counted as memory of the op. Only private memory counts now, for the builds of vector tilesets too.
 - 2026-12-27: a DXF or DWG uploaded with a `crs` in feet was placed as if its coordinates were metres in that CRS, far from its site. It is converted to the unit of the CRS now. Tile such a drawing again to move it.
