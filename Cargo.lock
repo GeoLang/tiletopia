@@ -41,7 +41,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2435,7 +2434,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#787ec24c8324c0e82e92ece4d62e8ca40a0c4ac8"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#7c224d3e3e1886a95c4bd91d9c987b7c4408eae8"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2488,7 +2487,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#787ec24c8324c0e82e92ece4d62e8ca40a0c4ac8"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#7c224d3e3e1886a95c4bd91d9c987b7c4408eae8"
 dependencies = [
  "axum",
  "clap",
@@ -7405,7 +7404,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7424,7 +7423,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#2931b99af40e123dc357e2c9440d2b10609fd3df"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#501dfe85e0ca9ef11ddf3f651342e230a6c0adf6"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
@@ -8055,7 +8054,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#279325dad5d7d080fcdb326d7795e10602b30fa7"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#15315b5bf2e71b812552a840bf99de48f45c3ac0"
 dependencies = [
  "i_overlay 9.3.0",
  "serde",
