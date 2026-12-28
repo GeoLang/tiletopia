@@ -427,7 +427,7 @@ const TERRAIN_MARGIN_CELLS: f64 = 100.0;
 // geoplumb's RasterOpRun reads a source over the whole earth no further than this from the region
 const TERRAIN_MARGIN_DEGREES: f64 = 1.0;
 // SRTM tiles are about 10 MB to download and 25 MB on the disk
-const MOST_DOWNLOADED_TILES: usize = 16;
+pub(crate) const MOST_DOWNLOADED_TILES: usize = 16;
 
 fn terrain_files(
     elevation: &ElevationSources,
@@ -450,13 +450,14 @@ fn terrain_files(
         None => around,
     };
     let files = elevation.dem_files(&read);
-    check_heights_can_be_read(elevation, &files)?;
+    check_heights_can_be_read(elevation, &files, MOST_DOWNLOADED_TILES)?;
     Ok(files)
 }
 
 pub(crate) fn check_heights_can_be_read(
     elevation: &ElevationSources,
     files: &[DemFile],
+    most_downloaded: usize,
 ) -> Result<(), Refusal> {
     if files.is_empty() {
         return Err(Refusal::new(
@@ -465,11 +466,11 @@ pub(crate) fn check_heights_can_be_read(
         ));
     }
     let not_here = missing_files(elevation, files).count();
-    if not_here > MOST_DOWNLOADED_TILES {
+    if not_here > most_downloaded {
         return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "the heights of {not_here} square degrees would have to be downloaded, and the most at once is {MOST_DOWNLOADED_TILES}: choose a smaller region"
+                "the heights of {not_here} square degrees would have to be downloaded, and the most at once is {most_downloaded}: choose a smaller region"
             ),
         ));
     }

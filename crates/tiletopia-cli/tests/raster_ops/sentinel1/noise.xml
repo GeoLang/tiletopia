@@ -1,0 +1,27 @@
+<noise>
+<noiseRangeVectorList count="2">
+<noiseRangeVector>
+<azimuthTime>2025-10-25T17:23:40.368618</azimuthTime>
+<line>0</line>
+<pixel count="13">0 40 80 8800 8840 8852 8853 8893 17649 17650 25770 25810 26269</pixel>
+<noiseRangeLut count="13">2.598827e+03 2.564492e+03 2.531433e+03 2.061740e+03 2.090319e+03 2.099232e+03 1.517177e+03 1.496415e+03 1.728616e+03 1.165872e+03 2.512945e+03 0.000000e+00 0.000000e+00</noiseRangeLut>
+</noiseRangeVector>
+<noiseRangeVector>
+<azimuthTime>2025-10-25T17:23:41.368144</azimuthTime>
+<line>667</line>
+<pixel count="13">0 40 80 8800 8840 8852 8853 8893 17649 17650 25770 25810 26269</pixel>
+<noiseRangeLut count="13">2.618733e+03 2.584094e+03 2.550699e+03 2.069555e+03 2.098155e+03 2.106984e+03 1.506228e+03 1.485814e+03 1.739428e+03 1.132435e+03 2.496979e+03 0.000000e+00 0.000000e+00</noiseRangeLut>
+</noiseRangeVector>
+</noiseRangeVectorList>
+<noiseAzimuthVectorList count="1">
+<noiseAzimuthVector>
+<swath>IW1</swath>
+<firstAzimuthLine>0</firstAzimuthLine>
+<firstRangeSample>0</firstRangeSample>
+<lastAzimuthLine>16681</lastAzimuthLine>
+<lastRangeSample>8852</lastRangeSample>
+<line count="7">0 10 660 670 1330 1340 16681</line>
+<noiseAzimuthLut count="7">1.113550e+00 1.110733e+00 1.005769e+00 1.005165e+00 1.033352e+00 1.034740e+00 1.083919e+00</noiseAzimuthLut>
+</noiseAzimuthVector>
+</noiseAzimuthVectorList>
+</noise>

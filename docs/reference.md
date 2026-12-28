@@ -272,7 +272,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
 - `POST /api/v1/raster-ops` runs one of 61 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
-- `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery, or a GeoTIFF with RPC numbers, and `POST /api/v1/scenes/{id}/orthorectify` sets one of its images onto the terrain as a map layer and a GeoTIFF (see [Raw satellite scenes](#raw-satellite-scenes))
+- `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery, a GeoTIFF with RPC numbers or a Sentinel-1 GRD product, and `POST /api/v1/scenes/{id}/orthorectify` sets one of its images onto the terrain as a map layer and a GeoTIFF (see [Raw satellite scenes](#raw-satellite-scenes))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -1077,6 +1077,7 @@ The upload is one zip of the whole delivery, or the files of one scene in severa
 - Pleiades, Pleiades Neo and SPOT 6 and 7 in DIMAP 2, by their `DIM_*.XML`, with GeoTIFF or JPEG 2000 tiles. Only sensor products are raw. An `ORTHO` product is on the ground already, so upload its GeoTIFF as an asset.
 - WorldView, GeoEye and QuickBird, by their `.TIL` with its `.IMD` and `.RPB` and GeoTIFF tiles. NITF tiles are not read.
 - Any GeoTIFF with RPC numbers in its tag, or in an `.RPB`, `_RPC.TXT` or `<isd>` `.XML` beside it.
+- Sentinel-1 GRD radar products, by their `manifest.safe`, see [Sentinel-1 radar](#sentinel-1-radar).
 
 The answer has `id`, `deleted_at`, `images`, each with `name`, `columns`, `rows`, `bands`, `cell_size` in metres and `bounds` in degrees, and `unusable`, the images that cannot be used with the reason. An upload with no usable image answers 400. The files are deleted 48 hours after their last use, and results stay. A user has at most 4 uploads and sends one at a time. `GET /api/v1/scenes` lists them and `DELETE /api/v1/scenes/{id}` deletes one. Nobody else sees them, admins neither.
 
@@ -1091,10 +1092,26 @@ The answer has `id`, `deleted_at`, `images`, each with `name`, `columns`, `rows`
 
 RPC numbers take heights above the ellipsoid, and most terrain is above sea level. The difference is up to 100 m, and it moves the scene by up to half of that. `"terrain"` is taken as above the EGM96 geoid. Your own terrain is taken as its vertical CRS says, then as the `height_reference` of its upload says. When neither is there the request answers 400 until it has `heights_above`. The geoid is added from the grids in `PROJ_DATA`, see [Geoid grids](#geoid-grids), and without the grid no scene is made.
 
-The result is in the UTM zone of the middle of the scene, has the bands and the sample type of the image, and is resampled with a cubic kernel. It covers the ground the image shows at every height its RPC numbers are valid for, so it has an edge without values. Terrain that covers a part of the scene gives that part. A pixel is without a value where every band is 0, unless the file declares another nodata value. `summary` in `imagery/tilejson.json` is `{"kind": "scene", "image", "cell_size", "columns", "rows", "share_of_scene"}`, the last the part of the scene's area that the terrain covers. The map shows red, green and blue where the `.IMD` or the DIMAP order has them, each from its 2nd to its 98th percentile.
+The result is in the UTM zone of the middle of the scene, has the bands and the sample type of the image, and is resampled with a cubic kernel. Radar differs, see below. It covers the ground the image shows at every height its RPC numbers are valid for, so it has an edge without values. Terrain that covers a part of the scene gives that part. A pixel is without a value where every band is 0, unless the file declares another nodata value. `summary` in `imagery/tilejson.json` is `{"kind": "scene", "image", "cell_size", "columns", "rows", "share_of_scene", "polarisations"}`, where `share_of_scene` is the part of the scene's area that the terrain covers and `polarisations` is null without radar. The map shows red, green and blue where the `.IMD` or the DIMAP order has them, each from its 2nd to its 98th percentile.
 
-It runs as a [raster op](#raster-ops) does, with the same answers and limits, except for these:
+#### Sentinel-1 radar
 
+The upload is the zip of a `.SAFE` folder, with ESA's file names. IW, EW and stripmap GRD products made by IPF 2.90, of March 2018, or later are read. SLC, raw and ocean products and other satellites answer 400 with the reason. The images are kept in tiles, since ESA stores them in strips of a whole line, which are slow to read in parts.
+
+Each product gives an image of both polarisations and one of each, with `polarisations` in the answer, such as `["VV", "VH"]`, one for each band. `cell_size` is the size of a pixel, 10 m for IW, doubled until the GeoTIFF fits in 4 GiB. Both polarisations of an IW product start at 20 m.
+
+The values are gamma nought in decibels as float32, for ground without slopes, with the thermal noise removed. The ready `sentinel-1-rtc` images are gamma nought too, so the two compare on level ground. Power is resampled with a bilinear kernel, and averaged in the overviews, before the logarithm is taken. A power that the noise removal leaves at 0 or less has no logarithm, so nothing is below -40 dB. Pixels that ESA marks as having no value or no noise estimate are nodata.
+
+- Slopes are not corrected. A slope that faces the radar is bright, a steep one folds over, and one that faces away can lie in shadow. These cells have a value and no mark.
+- The orbit is the one in the product, which is within some centimetres of the precise one. The atmosphere and the processor leave an error of about 5 m. The ready images lie 5 m to the west and 12 m to the north of it.
+- `"terrain"` has the sea floor under the sea, so a height below sea level is taken as sea level. When the ground points in the product are lower, as at the Dead Sea, the lowest of them is the limit. Land below sea level that they miss, such as a polder, is up to its depth in the wrong place. Your own terrain is used as it is, and there is no value where it has none.
+- The map shows VV, VH and VV as red, green and blue, and one polarisation in grey.
+
+#### Limits
+
+A scene runs as a [raster op](#raster-ops) does, with the same answers and limits, except for these:
+
+- The heights of up to 60 square degrees are downloaded for a scene, where an op may have 16.
 - One scene is computed at a time on the server, at a lower processor priority. It takes one of the three places of raster ops.
 - An estimate over 15 minutes, a side over 65,535 cells or a GeoTIFF that could pass 4 GiB is refused with `finest_cell_size`. One band of 16 bits fits up to 40,000 cells a side, and four up to 20,000. A run is stopped after 45 minutes.
 

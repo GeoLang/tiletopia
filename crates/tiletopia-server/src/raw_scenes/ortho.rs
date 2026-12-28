@@ -9,11 +9,11 @@ use axum::extract::{Path as RoutePath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
 use geoplumb::caps::ValueKind;
+use geoplumb::elements::raw_scene::RawScene;
 use geoplumb::elements::sensor_heights::{Dem, DemGrid, DemInterpolation, DemOptions};
 use geoplumb::elements::sensor_ortho::{SceneGrid, SensorOrtho, SensorSceneOptions};
-use geoplumb::elements::{CogSrc, projected_envelope};
+use geoplumb::elements::{CogSrc, Decibels, projected_envelope};
 use geoplumb::export::{ExportGrid, TiffOptions, overview_levels, write_geotiff};
-use geoplumb::resample::Kernel;
 use geoplumb::{Bbox, Caps, CapsSet, Crs, Engine, Graph, Source};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,11 @@ fn bad_request(reason: impl Into<String>) -> Refusal {
     Refusal::new(StatusCode::BAD_REQUEST, reason)
 }
 
-fn open_terrain(data_dir: &Path, terrain: &StoredInput) -> Result<Arc<dyn Source>, String> {
+fn open_terrain(
+    data_dir: &Path,
+    terrain: &StoredInput,
+    lowest_metres: Option<f64>,
+) -> Result<Arc<dyn Source>, String> {
     match terrain {
         StoredInput::Imagery(asset) => imagery::raster_source_for_neighbours(
             &data_dir.join(asset.to_string()),
@@ -136,6 +140,7 @@ fn open_terrain(data_dir: &Path, terrain: &StoredInput) -> Result<Arc<dyn Source
         StoredInput::Terrain { files } => Ok(Arc::new(DemSource::on_srtm_samples(
             data_dir.to_path_buf(),
             files.clone(),
+            lowest_metres,
         ))),
     }
 }
@@ -164,7 +169,7 @@ fn own_terrain(
     terrain: &StoredInput,
     stated: &StatedHeights,
 ) -> Result<OwnTerrain, String> {
-    let source = open_terrain(data_dir, terrain)?;
+    let source = open_terrain(data_dir, terrain, None)?;
     let caps = source.constraint().output_set(&CapsSet::any()).fixate();
     let (Some(Caps::Raster(caps)), Some(extent)) = (caps, source.extent()) else {
         return Err("it is not a raster with an extent".to_string());
@@ -257,6 +262,8 @@ struct PlacedTerrain {
 }
 
 const TERRAIN_MARGIN_DEGREES: f64 = 0.01;
+// a sentinel-1 iw product is 250 km wide, 13 degrees of longitude at 80 degrees north
+const MOST_DOWNLOADED_TILES_OF_A_SCENE: usize = 60;
 
 fn place_on_platform_terrain(
     elevation: &ElevationSources,
@@ -270,12 +277,12 @@ fn place_on_platform_terrain(
     }
     let files =
         elevation.dem_files(&Bbox::new(west, south, east, north).expand(TERRAIN_MARGIN_DEGREES));
-    check_heights_can_be_read(elevation, &files)?;
+    check_heights_can_be_read(elevation, &files, MOST_DOWNLOADED_TILES_OF_A_SCENE)?;
     let heights = Heights {
         crs: PLATFORM_TERRAIN_CRS.to_string(),
         metres_per_unit: 1.0,
     };
-    let terrain = DemSource::on_srtm_samples(elevation.data_dir().to_path_buf(), Vec::new());
+    let terrain = DemSource::on_srtm_samples(elevation.data_dir().to_path_buf(), Vec::new(), None);
     check_geoid(&terrain, &heights)
         .map_err(|error| Refusal::server("the terrain of this server cannot be used", error))?;
     Ok(PlacedTerrain {
@@ -399,7 +406,7 @@ struct SceneLimits {
 
 impl SceneLimits {
     fn problem(self, cost: &SceneCost<'_>, grid: &ExportGrid) -> Option<String> {
-        let bytes = cost.values(grid) * cost.image.bytes_per_sample as f64;
+        let bytes = result_bytes(cost.image, grid);
         let seconds = cost.seconds(grid);
         let memory = cost.memory_bytes(grid);
         if grid.cols.max(grid.rows) > LONGEST_SIDE {
@@ -453,6 +460,19 @@ fn grid_over(extent: &Bbox, cell_size: f64) -> ExportGrid {
         cols: cells((extent.max_x / cell_size).ceil() - first_column),
         rows: cells(first_row - (extent.min_y / cell_size).floor()),
     }
+}
+
+fn result_bytes(image: &SceneImage, grid: &ExportGrid) -> f64 {
+    let cells = grid.cols as f64 * grid.rows as f64;
+    cells * f64::from(image.bands) * CELLS_WITH_OVERVIEWS * image.bytes_per_sample as f64
+}
+
+pub(super) fn cell_size_that_fits(image: &SceneImage, pixel_metres: f64) -> f64 {
+    let mut cell_size = pixel_metres;
+    while result_bytes(image, &grid_over(&extent_of(image), cell_size)) > LARGEST_RESULT_BYTES {
+        cell_size *= 2.0;
+    }
+    cell_size
 }
 
 fn checked_grid(
@@ -641,6 +661,8 @@ async fn height_reference_of_upload(
 }
 
 const CACHE_BYTES: usize = 64 << 20;
+// noise removal leaves calm water at powers around 0, and sentinel-1's noise is above -30
+const DARKEST_DECIBELS: f64 = -40.0;
 
 impl SceneWork {
     pub(crate) fn crs(&self) -> String {
@@ -671,12 +693,24 @@ impl SceneWork {
     ) -> Result<Value, String> {
         let [west, south, east, north] = self.extent;
         let extent = Bbox::new(west, south, east, north);
-        let terrain = open_terrain(data_dir, &self.terrain)?;
+        let product = self.format.product(files, &self.image);
+        let is_radar = self.format.polarisations().is_some();
+        let heights_crs = Crs::parse_projicio(&self.heights.crs).map_err(reason_of)?;
+        // skadi's SRTM tiles have the sea floor under the sea, which moves a radar image by more than its depth
+        let lowest_metres = match is_radar {
+            true => {
+                let scene = RawScene::open(&product).map_err(reason_of)?;
+                let lowest = scene.lowest_listed_height();
+                Some(lowest.map_or(0.0, |lowest| lowest.min(0.0)))
+            }
+            false => None,
+        };
+        let terrain = open_terrain(data_dir, &self.terrain, lowest_metres)?;
         let options = SensorSceneOptions {
-            product: self.format.product(files.join(&self.image)),
+            product,
             value_kinds: ValueKind::Continuous.into(),
             nodata: self.nodata,
-            continuous_kernel: Kernel::Cubic,
+            continuous_kernel: self.format.kernel(),
             toa_reflectance: false,
             crs: Crs::from_epsg(self.epsg).map_err(reason_of)?,
             grid: SceneGrid::Within {
@@ -684,7 +718,6 @@ impl SceneWork {
                 resolution: self.cell_size,
             },
         };
-        let heights_crs = Crs::parse_projicio(&self.heights.crs).map_err(reason_of)?;
         // opening reads the terrain, which blocks
         let opened = {
             let (terrain, heights) = (Arc::clone(&terrain), dem_options(&self.heights));
@@ -699,6 +732,10 @@ impl SceneWork {
         let mut graph = Graph::new();
         let node = graph.add_shared_source(terrain);
         let node = graph.add_transform(node, Box::new(ortho));
+        let node = match is_radar {
+            true => graph.add_transform(node, Box::new(Decibels::not_below(DARKEST_DECIBELS))),
+            false => node,
+        };
         let engine = Engine::new(graph, CACHE_BYTES).map_err(reason_of)?;
         let grid = grid_over(&extent, self.cell_size);
         let created = File::create(file).map_err(|error| error.to_string())?;
@@ -719,6 +756,7 @@ impl SceneWork {
             "columns": grid.cols,
             "rows": grid.rows,
             "share_of_scene": self.share_of_scene,
+            "polarisations": self.format.polarisations(),
         }))
     }
 }
@@ -791,6 +829,17 @@ mod tests {
                 assert!(checked(scene, finest).is_ok(), "{finest:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_radar_image_starts_at_its_pixels_or_at_cells_twice_as_large_until_it_fits() {
+        // 28 000 x 28 000 cells of 4 bytes and their overviews have 3.9 GiB for each band
+        let radar = |bands: u16| SceneImage {
+            bytes_per_sample: 4,
+            ..image(28_000, bands, [512, 512])
+        };
+        assert_eq!(cell_size_that_fits(&radar(1), 0.5), 0.5);
+        assert_eq!(cell_size_that_fits(&radar(2), 0.5), 1.0);
     }
 
     #[test]

@@ -9,6 +9,9 @@ use terrano_core::{
 
 use super::{GEOID_GRIDS, Server, StartedOp, body, editor, token};
 
+#[path = "raw_radar.rs"]
+mod raw_radar;
+
 // sample = 200 + 200 ((longitude - 7.5) / 0.01 + 0.4 (height - 500) / 500), line = 200 - 200 (latitude - 46.5) / 0.007
 const RPB: &str = include_str!("level.RPB");
 const SIDE: usize = 400;
@@ -76,19 +79,19 @@ fn level_terrain(height: f64, columns_to_the_east: f64) -> Vec<u8> {
 
 fn write_level_geoid(directory: &Path) {
     // gtx files start with the south west node, the steps in degrees, and the rows and columns
-    let mut gtx: Vec<u8> = [46.0, 7.0, 0.5, 0.5].map(f64::to_be_bytes).concat();
-    gtx.extend([3i32, 3].map(i32::to_be_bytes).concat());
-    gtx.extend([GEOID_METRES as f32; 9].map(f32::to_be_bytes).concat());
+    let mut gtx: Vec<u8> = [45.0, 5.0, 1.0, 1.0].map(f64::to_be_bytes).concat();
+    gtx.extend([3i32, 4].map(i32::to_be_bytes).concat());
+    gtx.extend([GEOID_METRES as f32; 12].map(f32::to_be_bytes).concat());
     std::fs::write(directory.join("egm96_15.gtx"), gtx).unwrap();
 }
 
-fn stage_level_terrain(server: &Server, height: f32) {
+fn stage_level_terrain(server: &Server, tile: &str, height: f32) {
     let directory = server.data_dir.path().join("dem");
     std::fs::create_dir_all(&directory).unwrap();
     let heights: Vec<u8> = std::iter::repeat_n(height.to_le_bytes(), 101 * 101)
         .flatten()
         .collect();
-    std::fs::write(directory.join("46_7.bin"), heights).unwrap();
+    std::fs::write(directory.join(tile), heights).unwrap();
 }
 
 fn server_with_a_geoid() -> Server {
@@ -132,12 +135,16 @@ fn run_scene(server: &Server, bearer: &str, scene: &str, settings: Value) -> Res
     )
 }
 
-fn values_at(server: &Server, bearer: &str, asset: &str, places: &[[f64; 2]]) -> Vec<Value> {
+fn bands_at(server: &Server, bearer: &str, asset: &str, places: &[[f64; 2]]) -> Vec<Value> {
     let request = json!({ "raster": { "asset": asset }, "points": places });
     let answer = server.post("/api/v1/raster-values", bearer, &request);
     let answer = body(answer, StatusCode::OK);
-    let values = answer["values"].as_array().unwrap();
-    values.iter().map(|bands| bands[0].clone()).collect()
+    answer["values"].as_array().unwrap().clone()
+}
+
+fn values_at(server: &Server, bearer: &str, asset: &str, places: &[[f64; 2]]) -> Vec<Value> {
+    let bands = bands_at(server, bearer, asset, places);
+    bands.iter().map(|bands| bands[0].clone()).collect()
 }
 
 fn assert_roof_stands_at(server: &Server, bearer: &str, asset: &str, ellipsoid_height: f64) {
@@ -158,7 +165,7 @@ fn assert_roof_stands_at(server: &Server, bearer: &str, asset: &str, ellipsoid_h
 #[test]
 fn a_scene_is_set_onto_the_terrain_above_the_geoid_and_nobody_else_reads_it() {
     let server = server_with_a_geoid();
-    stage_level_terrain(&server, 800.0);
+    stage_level_terrain(&server, "46_7.bin", 800.0);
     let (owner, stranger) = (editor("owner"), editor("stranger"));
     let without_rpc = [("photo.tif", photo())];
     let refused = upload_scene(&server, &owner, &without_rpc);
@@ -284,7 +291,7 @@ fn a_terrain_of_the_user_needs_to_say_what_its_heights_are_above() {
 #[test]
 fn a_server_without_the_geoid_makes_no_shifted_scene() {
     let server = Server::start();
-    stage_level_terrain(&server, 800.0);
+    stage_level_terrain(&server, "46_7.bin", 800.0);
     let owner = editor("owner");
     let scene = uploaded_photo(&server, &owner);
     let answer = run_scene(&server, &owner, &scene, json!({}));

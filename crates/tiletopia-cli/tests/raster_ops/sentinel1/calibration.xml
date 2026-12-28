@@ -1,0 +1,14 @@
+<calibration>
+<calibrationVectorList count="2">
+<calibrationVector>
+<line>0</line>
+<pixel count="7">0 40 80 8840 8880 26240 26269</pixel>
+<gamma count="7">6.135789e+02 6.132369e+02 6.128954e+02 5.488546e+02 5.508829e+02 4.633160e+02 4.631664e+02</gamma>
+</calibrationVector>
+<calibrationVector>
+<line>667</line>
+<pixel count="7">0 40 80 8840 8880 26240 26269</pixel>
+<gamma count="7">6.135789e+02 6.132369e+02 6.128954e+02 5.488546e+02 5.508829e+02 4.633160e+02 4.631664e+02</gamma>
+</calibrationVector>
+</calibrationVectorList>
+</calibration>

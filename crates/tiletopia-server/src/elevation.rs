@@ -828,6 +828,7 @@ enum Heights {
     OfFiles {
         data_dir: PathBuf,
         files: Vec<DemFile>,
+        lowest_metres: Option<f64>,
     },
 }
 
@@ -856,7 +857,11 @@ impl DemSource {
 
     pub(crate) fn of_files(data_dir: PathBuf, files: Vec<DemFile>) -> DemSource {
         DemSource {
-            heights: Heights::OfFiles { data_dir, files },
+            heights: Heights::OfFiles {
+                data_dir,
+                files,
+                lowest_metres: None,
+            },
             origin_x: -180.0,
             origin_y: 90.0,
             base_resolution: SRTM_RESOLUTION_DEG,
@@ -865,13 +870,22 @@ impl DemSource {
     }
 
     // SRTM samples are on whole arc-seconds, and cells centred there read them without smoothing
-    pub(crate) fn on_srtm_samples(data_dir: PathBuf, files: Vec<DemFile>) -> DemSource {
+    pub(crate) fn on_srtm_samples(
+        data_dir: PathBuf,
+        files: Vec<DemFile>,
+        lowest_metres: Option<f64>,
+    ) -> DemSource {
         let to_the_corner = SRTM_RESOLUTION_DEG / 2.0;
         DemSource {
             origin_x: WHOLE_EARTH.min_x - to_the_corner,
             origin_y: WHOLE_EARTH.max_y + to_the_corner,
             extent: WHOLE_EARTH.expand(to_the_corner),
-            ..DemSource::of_files(data_dir, files)
+            heights: Heights::OfFiles {
+                data_dir,
+                files,
+                lowest_metres,
+            },
+            base_resolution: SRTM_RESOLUTION_DEG,
         }
     }
 }
@@ -880,8 +894,14 @@ impl Source for DemSource {
     fn identity(&self) -> String {
         let elevation = match &self.heights {
             Heights::OfEveryStore(elevation) => elevation,
-            Heights::OfFiles { data_dir, files } => {
-                return format!("DemSource data_dir={data_dir:?} files={files:?}");
+            Heights::OfFiles {
+                data_dir,
+                files,
+                lowest_metres,
+            } => {
+                return format!(
+                    "DemSource data_dir={data_dir:?} files={files:?} lowest_metres={lowest_metres:?}"
+                );
             }
         };
         // the loaded grids never change after startup, so their cells stand
@@ -949,11 +969,21 @@ impl Source for DemSource {
             let centres = CellCentres::of(req);
             let elevation = match &self.heights {
                 Heights::OfEveryStore(elevation) => elevation,
-                Heights::OfFiles { data_dir, files } => {
+                Heights::OfFiles {
+                    data_dir,
+                    files,
+                    lowest_metres,
+                } => {
                     let (data_dir, files) = (data_dir.clone(), files.clone());
+                    let lowest = lowest_metres.map(|metres| metres as f32);
                     return tokio::task::spawn_blocking(move || {
-                        heights_of_files(&data_dir, &files, &centres)
-                            .map(|heights| Chunk::Raster(centres.chunk(heights)))
+                        let mut heights = heights_of_files(&data_dir, &files, &centres)?;
+                        if let Some(lowest) = lowest {
+                            for height in heights.iter_mut().filter(|height| **height < lowest) {
+                                *height = lowest;
+                            }
+                        }
+                        Ok(Chunk::Raster(centres.chunk(heights)))
                     })
                     .await
                     .expect("reading DEM files panicked")
@@ -1115,10 +1145,14 @@ mod tests {
         let dir = StagedDir::new("samples");
         let cache = dir.path.join(SRTM_DIRECTORY);
         std::fs::create_dir_all(&cache).unwrap();
-        // the north row first, a spike of 1000 m on the sample at row 3 and column 2
-        let spike = |index: usize| if index == 3 * 3601 + 2 { 1000 } else { 0 };
+        // the north row first, a spike of 1000 m on the sample at row 3 and column 2, and a sea floor
+        let height = |index: usize| match index {
+            3 => -5000,
+            10_805 => 1000,
+            _ => 0,
+        };
         let samples: Vec<u8> = (0..3601 * 3601)
-            .map(spike)
+            .map(height)
             .flat_map(i16::to_be_bytes)
             .collect();
         std::fs::write(cache.join("N43E008.hgt"), samples).unwrap();
@@ -1126,7 +1160,7 @@ mod tests {
         let sources =
             ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
         let files = sources.dem_files(&Bbox::new(8.1, 43.1, 8.2, 43.2));
-        let terrain = DemSource::on_srtm_samples(dir.path.clone(), files);
+        let terrain = DemSource::on_srtm_samples(dir.path.clone(), files, Some(-3.0));
         let grid = geoplumb::elements::sensor_heights::DemGrid::of_source(&terrain).unwrap();
         assert_eq!((grid.columns, grid.rows), (360 * 3600 + 1, 180 * 3600 + 1));
         let step = SRTM_RESOLUTION_DEG;
@@ -1148,6 +1182,7 @@ mod tests {
             .unwrap();
         assert_eq!((highest / 4, highest % 4), (3, 2));
         assert!((heights.data()[highest] - 1000.0).abs() < 0.01);
+        assert_eq!(heights.data()[3], -3.0);
     }
 
     #[test]

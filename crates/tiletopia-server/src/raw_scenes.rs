@@ -11,9 +11,14 @@ use geoplumb::Crs;
 use geoplumb::elements::projected_envelope;
 use geoplumb::elements::raw_scene::RawScene;
 use geoplumb::elements::sensor_ortho::SceneProduct;
+use geoplumb::elements::sentinel1::{
+    Backscatter, Polarisation, ProductLocation, Sentinel1Bands, Sentinel1Product, Sentinel1Scene,
+};
+use geoplumb::resample::Kernel;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use terrano_core::SampleFormat;
 use uuid::Uuid;
 
 use crate::asset_files::{files_below, refuse_full_disk};
@@ -27,6 +32,7 @@ use crate::upload::{
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, users};
 
+mod image_tiles;
 mod ortho;
 
 pub(crate) use ortho::{SceneWork, longest_run, run_behind_other_work};
@@ -41,6 +47,7 @@ const MOST_IMAGES: usize = 24;
 // geoplumb reads a DIM, an IMD or an RPC file into memory, and the largest real ones have 1 MiB
 const MOST_METADATA_BYTES: u64 = 16 << 20;
 const PIXEL_EXTENSIONS: [&str; 3] = ["tif", "tiff", "jp2"];
+const SAFE_MANIFEST: &str = "manifest.safe";
 
 pub fn raw_scene_routes() -> Router<Arc<AppState>> {
     let write_routes = Router::new()
@@ -60,22 +67,24 @@ pub fn raw_scene_routes() -> Router<Arc<AppState>> {
         .merge(write_routes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum ProductFormat {
     GeoTiff,
     Dimap,
     Til,
+    Sentinel1 { polarisations: Vec<Polarisation> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SceneImage {
-    // the path of the file that describes the image, inside the upload
+    // the path of the file that describes the image, inside the upload, and for radar its directory and polarisations
     name: String,
     format: ProductFormat,
     columns: usize,
     rows: usize,
     bands: u16,
     is_whole_numbers: bool,
+    // of a value of the result
     bytes_per_sample: u64,
     declares_nodata: bool,
     colour_bands: Option<[usize; 3]>,
@@ -91,11 +100,45 @@ struct SceneImage {
 }
 
 impl ProductFormat {
-    fn product(self, path: PathBuf) -> SceneProduct {
+    fn product(&self, files: &Path, image: &str) -> SceneProduct {
+        let path = files.join(image);
         match self {
             ProductFormat::GeoTiff => SceneProduct::GeoTiff(path),
             ProductFormat::Dimap => SceneProduct::Dimap(path),
             ProductFormat::Til => SceneProduct::Til(path),
+            ProductFormat::Sentinel1 { polarisations } => SceneProduct::Sentinel1(Sentinel1Scene {
+                location: ProductLocation::Directory(path.with_file_name("")),
+                bands: Sentinel1Bands {
+                    polarisations: polarisations.clone(),
+                    // the ready images of the same satellites are gamma nought too
+                    backscatter: Backscatter::Gamma0,
+                    remove_noise: true,
+                },
+                orbit: None,
+            }),
+        }
+    }
+
+    fn polarisations(&self) -> Option<&[Polarisation]> {
+        match self {
+            ProductFormat::Sentinel1 { polarisations } => Some(polarisations),
+            _ => None,
+        }
+    }
+
+    fn kernel(&self) -> Kernel {
+        match self {
+            // cubic weights below 0 give powers below 0 beside a bright roof
+            ProductFormat::Sentinel1 { .. } => Kernel::Bilinear,
+            _ => Kernel::Cubic,
+        }
+    }
+
+    fn widest_scene_metres(&self) -> f64 {
+        match self {
+            ProductFormat::Sentinel1 { .. } => 1_000_000.0,
+            // some tens of km, and a wrong RPC can put it over a continent
+            _ => 200_000.0,
         }
     }
 }
@@ -122,6 +165,7 @@ impl StoredScene {
                     "columns": image.columns,
                     "rows": image.rows,
                     "bands": image.bands,
+                    "polarisations": image.format.polarisations(),
                     "cell_size": image.cell_size,
                     "bounds": image.bounds_degrees,
                 })
@@ -388,6 +432,9 @@ fn candidates(names: &[String]) -> Vec<Candidate> {
         .filter_map(|name| {
             let file_name = Path::new(name).file_name()?.to_str()?.to_lowercase();
             let format = match lowercase_extension(Path::new(name)).as_str() {
+                "safe" if file_name == SAFE_MANIFEST => ProductFormat::Sentinel1 {
+                    polarisations: Vec::new(),
+                },
                 "xml" if file_name.starts_with("dim_") => ProductFormat::Dimap,
                 "til" => ProductFormat::Til,
                 _ => return None,
@@ -429,7 +476,7 @@ fn nothing_found(names: &[String]) -> String {
     if has("ntf") || has("nitf") {
         return "The images are NITF files, which are not read: order GeoTIFF, or convert each with gdal_translate -of GTiff -co TILED=YES -co COMPRESS=DEFLATE and upload the GeoTIFF alone.".to_string();
     }
-    "The upload has no scene: a Pleiades or SPOT delivery has a DIM_*.XML, a WorldView delivery a .TIL, and any other scene is a GeoTIFF with RPC numbers, in the file or in an .RPB or _RPC.TXT beside it. Upload the whole delivery as one zip.".to_string()
+    "The upload has no scene: a Pleiades or SPOT delivery has a DIM_*.XML, a WorldView delivery a .TIL, a Sentinel-1 product a manifest.safe, and any other scene is a GeoTIFF with RPC numbers, in the file or in an .RPB or _RPC.TXT beside it. Upload the whole delivery as one zip.".to_string()
 }
 
 fn images_in(files: &Path) -> Result<FoundImages, Refusal> {
@@ -438,7 +485,7 @@ fn images_in(files: &Path) -> Result<FoundImages, Refusal> {
     let refuse = |reason: String| Refusal::new(StatusCode::BAD_REQUEST, reason);
     let too_long = listed.iter().find(|file| {
         let extension = lowercase_extension(Path::new(&file.name));
-        ["xml", "til", "imd", "rpb", "txt"].contains(&extension.as_str())
+        ["xml", "til", "imd", "rpb", "txt", "safe"].contains(&extension.as_str())
             && file.bytes > MOST_METADATA_BYTES
     });
     if let Some(file) = too_long {
@@ -465,8 +512,8 @@ fn images_in(files: &Path) -> Result<FoundImages, Refusal> {
         unusable: Vec::new(),
     };
     for candidate in &candidates {
-        match described_image(files, candidate) {
-            Ok(image) => found.images.push(image),
+        match described_images(files, candidate) {
+            Ok(images) => found.images.extend(images),
             Err(reason) => found
                 .unusable
                 .push(shown_reason(files, &candidate.name, &reason)),
@@ -491,9 +538,6 @@ fn shown_reason(files: &Path, image: &str, reason: &str) -> String {
     }
 }
 
-// a scene is at most some tens of km wide, and a wrong RPC can put it over a continent
-const WIDEST_SCENE_METRES: f64 = 200_000.0;
-
 fn reason_of(error: geoplumb::Error) -> String {
     match error {
         geoplumb::Error::Source(reason) => reason,
@@ -501,11 +545,48 @@ fn reason_of(error: geoplumb::Error) -> String {
     }
 }
 
+fn described_images(files: &Path, candidate: &Candidate) -> Result<Vec<SceneImage>, String> {
+    if candidate.format.polarisations().is_none() {
+        return Ok(vec![described_image(files, candidate)?]);
+    }
+    let directory = Path::new(&candidate.name).with_file_name("");
+    let location = ProductLocation::Directory(files.join(&directory));
+    let product = Sentinel1Product::open(&location).map_err(reason_of)?;
+    let whole = ProductFormat::Sentinel1 {
+        polarisations: product.polarisations.clone(),
+    };
+    let whole = RawScene::open(&whole.product(files, &candidate.name)).map_err(reason_of)?;
+    for file in whole.image().tiles() {
+        image_tiles::store_in_tiles(Path::new(file.location()))?;
+    }
+    let one_by_one = product.polarisations.iter().map(|&one| vec![one]);
+    let together = (product.polarisations.len() > 1).then(|| product.polarisations.clone());
+    together
+        .into_iter()
+        .chain(one_by_one)
+        .map(|polarisations| {
+            let names: Vec<&str> = polarisations.iter().map(|one| one.name()).collect();
+            let image = Candidate {
+                name: directory.join(names.join("+")).display().to_string(),
+                format: ProductFormat::Sentinel1 { polarisations },
+            };
+            let described = described_image(files, &image)?;
+            Ok(SceneImage {
+                cell_size: ortho::cell_size_that_fits(&described, product.pixel_metres),
+                ..described
+            })
+        })
+        .collect()
+}
+
 fn described_image(files: &Path, candidate: &Candidate) -> Result<SceneImage, String> {
-    let scene = RawScene::open(&candidate.format.product(files.join(&candidate.name)))
-        .map_err(reason_of)?;
+    let scene =
+        RawScene::open(&candidate.format.product(files, &candidate.name)).map_err(reason_of)?;
     let size = scene.image().levels()[0];
-    let format = scene.sample_format();
+    let result_format = match candidate.format {
+        ProductFormat::Sentinel1 { .. } => SampleFormat::F32,
+        _ => scene.sample_format(),
+    };
     let block = scene.image().largest_block();
     let (longitude, latitude) = scene.middle_longitude_latitude();
     if !(-180.0..=180.0).contains(&longitude) || !(-80.0..=84.0).contains(&latitude) {
@@ -519,22 +600,23 @@ fn described_image(files: &Path, candidate: &Candidate) -> Result<SceneImage, St
     let footprint = scene.footprint(&crs).map_err(reason_of)?;
     let extent = footprint.extent;
     let widest = extent.width().max(extent.height());
-    if !(widest > 0.0 && widest <= WIDEST_SCENE_METRES) {
+    let most = candidate.format.widest_scene_metres();
+    if !(widest > 0.0 && widest <= most) {
         return Err(format!(
-            "its RPC numbers spread it over {:.0} km, and a scene has at most {:.0}",
+            "its geometry spreads it over {:.0} km, and a scene has at most {:.0}",
             widest / 1000.0,
-            WIDEST_SCENE_METRES / 1000.0
+            most / 1000.0
         ));
     }
     let degrees = projected_envelope(&crs, &Crs::wgs84(), &extent).map_err(reason_of)?;
     Ok(SceneImage {
         name: candidate.name.clone(),
-        format: candidate.format,
+        format: candidate.format.clone(),
         columns: size.width,
         rows: size.height,
         bands: scene.image().bands(),
-        is_whole_numbers: format.integer_range().is_some(),
-        bytes_per_sample: u64::from(format.bytes()),
+        is_whole_numbers: result_format.integer_range().is_some(),
+        bytes_per_sample: u64::from(result_format.bytes()),
         declares_nodata: scene.declares_nodata().map_err(reason_of)?,
         colour_bands: scene.colour_bands(),
         block_columns: block.width,
@@ -569,16 +651,24 @@ mod tests {
             "wv/scene_R1C1.TIF",
             "alone/drone.tiff",
             "order/IMG_MS_2/other.tif",
+            "S1A.SAFE/manifest.safe",
+            "S1A.SAFE/measurement/s1a-iw-grd-vv.tiff",
         ]));
         let found: Vec<(&str, ProductFormat)> = found
             .iter()
-            .map(|candidate| (candidate.name.as_str(), candidate.format))
+            .map(|candidate| (candidate.name.as_str(), candidate.format.clone()))
             .collect();
         assert_eq!(
             found,
             [
                 ("order/IMG_MS/DIM_PHR1B_MS.XML", ProductFormat::Dimap),
                 ("wv/scene.TIL", ProductFormat::Til),
+                (
+                    "S1A.SAFE/manifest.safe",
+                    ProductFormat::Sentinel1 {
+                        polarisations: Vec::new()
+                    }
+                ),
                 ("alone/drone.tiff", ProductFormat::GeoTiff),
                 ("order/IMG_MS_2/other.tif", ProductFormat::GeoTiff),
             ]

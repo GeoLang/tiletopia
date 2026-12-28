@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::Claims;
 use crate::elevation::{DemFile, ElevationSources};
 use crate::raster_ops::{
-    BusyUsers, InputRaster, OnlyTurnOfUser, Refusal, StoredInput, asset_input,
-    check_heights_can_be_read, download_missing_heights,
+    BusyUsers, InputRaster, MOST_DOWNLOADED_TILES, OnlyTurnOfUser, Refusal, StoredInput,
+    asset_input, check_heights_can_be_read, download_missing_heights,
 };
 use crate::{AppState, users};
 use cells::{BlockCache, CellRaster, LonLat};
@@ -155,7 +155,7 @@ fn height_files(
             elevation.dem_files(&Bbox::new(west, south, west + 1.0, south + 1.0))
         })
         .collect();
-    check_heights_can_be_read(elevation, &files)?;
+    check_heights_can_be_read(elevation, &files, MOST_DOWNLOADED_TILES)?;
     Ok(files)
 }
 
