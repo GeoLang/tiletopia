@@ -888,11 +888,6 @@ impl Source for DemSource {
         Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
     }
 
-    fn data_bounds(&self) -> Option<Bbox> {
-        // geoplumb blanks every cell of a utm reproject when these bounds are the whole globe
-        None
-    }
-
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
         Box::pin(async move {
             let unreadable = |gap: ElevationGap| geoplumb::Error::Source(gap.message().to_string());

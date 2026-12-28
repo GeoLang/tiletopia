@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-28: `POST /api/v1/scan-ops` makes terrain models, surface models, height statistics and cleaned scans from an uploaded LAS or LAZ file, as a job. `GET /api/v1/assets/{id}/scan` and `/scan.laz` describe and download the scan.
+- 2026-12-28: `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the change between two periods, as a job. `TILETOPIA_IMAGE_COLLECTIONS` sets the archives.
+- 2026-12-28: raster ops read a second raster, an outline or shapes with a number, each checked for its owner. New: the change between two surveys with cut, fill and net volume, two rasters combined, cut to an outline, map sheets joined, bands of several files in one raster, shapes to raster, statistics for each class, a sharpened colour image, even mountain light, another coordinate system, a DEM without depressions and the most common class nearby.
+- 2026-12-28: raster ops for the basin above a point, and for runoff and roughness from land cover.
 - 2026-12-28: a GeoTIFF with a colour table is accepted, such as a land cover tile of ESA WorldCover. It becomes an imagery asset in the colours of its table, and its values stay class numbers.
 - 2026-12-28: `POST /api/v1/surfaces` makes a raster from measured points by kriging, its variance, inverse distance or a spline, as a job, with a leave-one-out error and the variogram. `/api/v1/geostatistics/*` is deleted.
 - 2026-12-28: `POST /api/v1/raster-values` answers the cells of a raster at up to 10,000 points, and `/raster-statistics` the count, mean, minimum, maximum, sum, standard deviation, median and most common value of up to 1,000 polygons. Both read the owner's rasters or the terrain at full resolution and store nothing. A viewer account and a tool token with `tiletopia:read` are enough.

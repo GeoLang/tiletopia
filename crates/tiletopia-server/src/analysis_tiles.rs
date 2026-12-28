@@ -834,7 +834,9 @@ mod tests {
     fn the_dem_spans_the_globe_and_a_mercator_engine_builds_over_it() {
         let globe = Bbox::new(-180.0, -90.0, 180.0, 90.0);
         for sources in [empty_sources(), grid_sources(0.5, 0.25)] {
-            assert_eq!(DemSource::new(sources.clone()).extent(), Some(globe));
+            let dem = DemSource::new(sources.clone());
+            assert_eq!(dem.extent(), Some(globe));
+            assert_eq!(dem.data_bounds(), Some(globe));
             // geoplumb's Engine::new fails a raster reproject whose input reports no extent
             let key = EngineKey::new(Op::Slope, &TileParams::default()).expect("key");
             if let Err(error) = build_engine(key, &SourceConfig::Staged, sources) {
