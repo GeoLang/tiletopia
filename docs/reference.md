@@ -723,7 +723,7 @@ cargo install --locked manby@0.2.20
 
 - `TILETOPIA_TILESET_DIR`: where the built archives go, `<data-dir>/tilesets` when unset. Kept apart from `TILETOPIA_PMTILES_DIR` because these archives re-register from the database at startup, not from a directory scan.
 - `TILETOPIA_TILESET_TIMEOUT_SECS`: how long one build may run before it is killed, 3600 by default.
-- `TILETOPIA_TILESET_MEMORY_MB`: address space the build may map, 8192 by default. A 2 GB GeoJSON of 15 million points takes 4750.
+- `TILETOPIA_TILESET_MEMORY_MB`: private memory the build may take, 8192 by default. A 2 GB GeoJSON of 15 million points takes 4750.
 - `TILETOPIA_TILESET_DISK_MB`: largest single file the build may write, the archive included, 20480 by default.
 
 ### Imagery tiles
@@ -830,7 +830,7 @@ An op with `x-input` `classes` reads codes that are not averaged at any cell siz
 
 Every refusal but the 403 has its reason in `error`.
 
-The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its address space ends at the job's memory and a third, plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past a limit fails its job.
+The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its private memory (`RLIMIT_DATA`) ends at the job's memory and a third, plus 64 MiB, 8 MiB for each processor and 2 MiB for each processor squared, for the thread stacks. A run past a limit fails its job.
 
 An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca` and `kmeans` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 

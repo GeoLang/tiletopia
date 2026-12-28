@@ -49,9 +49,9 @@ fn set_limits(limits: &ProcessLimits) -> std::io::Result<()> {
         }
         Ok(())
     };
-    // macos rejects RLIMIT_AS with EINVAL, and these processes only run in linux images
+    // RLIMIT_AS also counts the program file and the addresses that malloc reserves, which differ by build and processor type
     #[cfg(target_os = "linux")]
-    apply(libc::RLIMIT_AS, limits.memory_bytes)?;
+    apply(libc::RLIMIT_DATA, limits.memory_bytes)?;
     #[cfg(not(target_os = "linux"))]
     let _ = limits.memory_bytes;
     // RLIMIT_FSIZE caps each file, not their sum

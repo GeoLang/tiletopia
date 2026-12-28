@@ -34,7 +34,7 @@ pub const TILESET_DIR_ENV: &str = "TILETOPIA_TILESET_DIR";
 /// How long one manby run may take before it is killed.
 pub const BUILD_TIMEOUT_ENV: &str = "TILETOPIA_TILESET_TIMEOUT_SECS";
 
-/// Address space the build may map.
+/// Private memory the build may take.
 pub const MEMORY_LIMIT_ENV: &str = "TILETOPIA_TILESET_MEMORY_MB";
 
 /// Largest single file the build may write, the archive included.

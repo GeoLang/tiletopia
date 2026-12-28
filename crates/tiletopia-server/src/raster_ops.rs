@@ -336,7 +336,7 @@ async fn run_op(
     body: Result<Json<RunBody>, JsonRejection>,
 ) -> Result<(StatusCode, Extension<AuditedResource>, Json<StartedOp>), Refusal> {
     let claims = users::claims_from_headers(&headers)?;
-    // other systems have no RLIMIT_AS, so an op there could take all of the server's memory
+    // other systems do not count mapped memory in RLIMIT_DATA, so an op there could take all of the server's memory
     if cfg!(not(target_os = "linux")) {
         return Err(Refusal::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -635,12 +635,12 @@ pub(crate) fn memory_needed(request_file: &Path) -> Result<u64, String> {
     StoredRequest::read(request_file).map(|stored| stored.memory_bytes)
 }
 
-fn addresses_without_memory() -> u64 {
+fn memory_beside_the_op() -> u64 {
     let processors = std::thread::available_parallelism().map_or(1, |count| count.get()) as u64;
     // geoplumb resamples a tile on every processor with a thread for every processor, and a thread's stack is 2 MiB
     let resampling_stacks = 2 * processors * processors;
-    // the program, two malloc arenas and the other stacks took 290 MiB of addresses past the op's memory with 16 processors
-    (256 + 8 * processors + resampling_stacks) << 20
+    // an op estimated at 102 MiB took 75 MiB of private memory on one processor and 152 MiB on 12
+    (64 + 8 * processors + resampling_stacks) << 20
 }
 
 #[cfg(not(unix))]
@@ -727,7 +727,7 @@ pub(crate) async fn run_job(
         .args([data_dir, request_file, output_dir])
         // the server's environment has the JWT secret
         .env_clear()
-        // glibc reserves 64 MiB of addresses for each of up to 8 arenas a processor
+        // glibc keeps freed memory in up to 8 arenas a processor
         .env("MALLOC_ARENA_MAX", "2");
     if let Some(proj_data) = std::env::var_os("PROJ_DATA") {
         command.env("PROJ_DATA", proj_data);
@@ -735,7 +735,7 @@ pub(crate) async fn run_job(
     let limits = ProcessLimits {
         timeout: LONGEST_RUN,
         // 40 bands and blocks of 4096 x 4096 cells took a third more addresses than memory
-        memory_bytes: memory_bytes + memory_bytes / 3 + addresses_without_memory(),
+        memory_bytes: memory_bytes + memory_bytes / 3 + memory_beside_the_op(),
         file_bytes: LARGEST_RESULT_BYTES.min(disk_bytes),
     };
     let stop = cancellation.child_token();
