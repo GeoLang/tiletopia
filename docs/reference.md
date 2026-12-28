@@ -270,7 +270,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
-- `POST /api/v1/raster-ops` runs slope, aspect, hillshade, ruggedness, neighbourhood statistics, band math or reclassify over a raster you uploaded, and gives a map layer and a GeoTIFF (see [Raster ops](#raster-ops))
+- `POST /api/v1/raster-ops` runs one of 42 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -772,7 +772,7 @@ The `ndvi` op reads Sentinel-2 L2A red and nir over the same STAC API and takes 
 
 ### Raster ops
 
-A raster op reads one raster asset of the caller and writes a new imagery asset, which stays until you delete it.
+A raster op reads one raster asset of the caller, or the terrain of the elevation routes, and writes a new asset, which stays until you delete it. The new asset is private, with a tile key of its own.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $token" "$api/raster-ops"
@@ -780,22 +780,42 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
   -d "{\"input\": {\"asset\": \"$asset_id\"}, \"op\": {\"kind\": \"slope\"}, \"name\": \"Slope\"}"
 curl -fsS -H "Authorization: Bearer $token" "$api/jobs/$job_id"
 curl -fsS -H "Authorization: Bearer $token" -o slope.tif "$api/assets/$result_id/raster.tif"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/raster-ops" \
+  -d "{\"input\": \"terrain\", \"region\": [7.6, 46.6, 7.7, 46.7], \"op\": {\"kind\": \"contours\", \"interval\": 50}}"
+curl -fsS -H "Authorization: Bearer $token" -o contours.geojson "$api/assets/$contours_id/documents/doc.geojson"
 ```
 
-`GET /api/v1/raster-ops` answers `{"ops": [...]}`, each op with its title, what it reads (`x-input`), and the type, limits, unit (`x-unit`) and default of each setting as JSON Schema. A server path, a URL or the name of a layer is in no setting.
+`GET /api/v1/raster-ops` answers `{"ops": [...]}`, each op with its title, what it reads (`x-input`: `elevation`, `cost`, `raster` or `classes`), what it gives (`x-output`: `raster` or `features`), and the type, limits, unit (`x-unit`) and default of each setting as JSON Schema. A setting with `x-pick` is a `[longitude, latitude]` place. A server path, a URL or the name of a layer is in no setting.
 
 | Field | Meaning |
 |---|---|
-| `input` | `{"asset": "<uuid>"}`, an imagery asset, or a terrain asset uploaded as one GeoTIFF. An imagery asset of several files works when they share one CRS |
+| `input` | `{"asset": "<uuid>"}`, an imagery asset, or a terrain asset uploaded as one GeoTIFF. An imagery asset of several files works when they share one CRS. Or `"terrain"`, see below |
 | `op` | `kind` and its settings |
-| `region` | optional `[west, south, east, north]` in degrees |
+| `region` | `[west, south, east, north]` in degrees. Optional for an asset, required for `"terrain"` |
 | `cell_size` | optional, in metres, at least 0.001. The raster's own cells by default |
-| `metres_per_height_unit` | optional, 0.3048 for a DEM in feet. A terrain asset's own unit by default |
+| `metres_per_height_unit` | optional, 0.3048 for a DEM in feet. A terrain asset's own unit by default. Refused with `"terrain"`, whose heights are in metres |
 | `name` | optional name of the result |
 
 An op that measures on the ground, and any op with a `cell_size`, runs in the raster's CRS when that is projected and in metres, and otherwise in the UTM zone at the middle of the area. The other ops keep the raster's cells.
 
-The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cell size, columns and rows. The job's `progress` stays 0 until it ends. The result has imagery tiles, and `GET /api/v1/assets/{id}/raster.tif` answers its values as a GeoTIFF, with ranges. That route needs the owner's token and does not open with the tile key, so a shared map does not give away the values. It works for every imagery asset of one file.
+The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cell size, columns and rows. The job's `progress` stays 0 until it ends.
+
+- An op with `x-output` `raster` gives an asset of type `imagery`. It has imagery tiles, and `GET /api/v1/assets/{id}/raster.tif` answers its values as a GeoTIFF, with ranges. That route needs the owner's token and does not open with the tile key, so a shared map does not give away every value. It works for every imagery asset of one file. The tiles of classes have one hue for each value, those of an 8 bit result are grey, and one band of any other result runs from blue at its lowest value to red at its highest.
+- An op with `x-output` `features` gives an asset of type `geojson`, at `GET /api/v1/assets/{id}/documents/doc.geojson` in longitude and latitude. The owner's token and the tile key open it.
+
+The numbers of a result are the `summary` in `imagery/tilejson.json` of a raster, and `documents/summary.json` of features. Both open with the token or the tile key. A summary is one of:
+
+```json
+{"kind": "classes", "areas": [{"value": 1.0, "square_metres": 12000.0}], "other_square_metres": 0.0}
+{"kind": "values", "bands": [{"lowest": 0.0, "highest": 61.2, "mean": 14.8}]}
+{"kind": "features", "count": 1, "length_metres": 2031.4, "cost": 4100.2, "walking_seconds": null}
+```
+
+`areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
+
+`"input": "terrain"` reads the heights that `/api/v1/elevation/point` answers: the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A cell of the result has the same height as a click on its centre, before a change of CRS. Files that are not on the server are downloaded before the POST answers and before the op takes a place in the queue, for 30 seconds at most and 16 files at most. A download that fails or takes longer answers 503, no job is made, and the files that did arrive are kept for the next try. A server with an empty `TILETOPIA_SRTM_BASE_URL` downloads nothing: cells with no DEM file are without a value then, and a region with no DEM file at all answers 400. An op reads the files within 100 cells of its region. Heights further out in another one-degree cell count as missing, as past the edge of a raster. That matters only for `geomorphon`, `mean_shift` and `fill_nodata`, which can look further. A region near 180 degrees of longitude is refused: a small one within about 35 km at 30 m cells, and a larger one within up to four times its longer side.
+
+An op with `x-input` `classes` reads codes that are not averaged at any cell size, whatever the overviews of the file have. Terrain has no classes, so such an op refuses it.
 
 | Answer | When |
 |---|---|
@@ -803,17 +823,33 @@ The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cel
 | 401, 403 | no valid token, or the caller is a viewer, or a tool token has no `tiletopia:write` |
 | 404 | the input is not the caller's |
 | 409 | the input is not ready |
-| 429 | 10 raster ops of the caller are waiting, a stopped one included |
+| 429 | 10 raster ops of the caller are waiting, a stopped one included. Or terrain is being downloaded for another op of the caller |
 | 501 | the server does not run on Linux. Windows and macOS cannot limit the memory of an op |
+| 503 | the heights of the region could not be downloaded, or not in 30 seconds |
 | 507 | the disk is nearly full |
 
 Every refusal but the 403 has its reason in `error`.
 
 The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its address space ends at the job's memory and a third, plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past a limit fails its job.
 
-An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath` and `reclassify` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
+An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca` and `kmeans` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 
-An op's memory grows with the columns of its result and with the bands, not with the rows. With the 1024 MiB one job gets by default, one band always fits, up to the 16384 columns of a square result. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. With 5 processors every op on 10,000 x 10,000 cells of one band is accepted for its time. With blocks of 4096 cells a side the limit for `slope` is about 7,700 x 7,700, or 5,100 x 5,100 without overviews, and `gdal_translate -of COG` converts such a file.
+Most ops compute one strip after the other, so their memory grows with the columns of the result and with the bands, not with the rows. With the 1024 MiB one job gets by default, one band always fits, up to the 16384 columns of a square result. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. With 5 processors most of them are accepted for their time on 10,000 x 10,000 cells of one band. With blocks of 4096 cells a side the limit for `slope` is about 7,700 x 7,700, or 5,100 x 5,100 without overviews, and `gdal_translate -of COG` converts such a file.
+
+These ops hold their whole area, so their memory grows with the cells. The sizes are those one job accepts by default with 5 processors:
+
+| Op | Largest square |
+|---|---|
+| `flow_direction`, `flow_accumulation`, `watershed`, `stream_order`, `height_above_drainage`, `ls_factor` | about 3,500 cells a side |
+| `walking_time`, `walking_path`, `cumulative_cost`, `least_cost_path` | about 4,500 |
+| `flood_depth` | about 4,000 |
+| `sieve` | about 3,300 |
+| `proximity` | about 4,900 |
+| `viewshed` over the whole square | about 3,000, for its time |
+| `solar_energy` | about 1,700, for its time |
+| `runoff` | about 450 for a storm of 10 minutes and 240 for one of an hour, for its time |
+
+`contours` ends with an error when its lines have more than 500,000 points, and `polygonize` past 300,000, since that depends on the ground.
 
 ### STAC search and collections
 
@@ -1296,6 +1332,7 @@ On top of the role tier:
 | `PATCH /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile-key` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/raster-ops` | editor and owner of the input asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/raster-ops` | any platform or tool token |
+| `GET /api/v1/assets/{id}/documents/{path}` of a raster op's result | owner of the asset, or admin, or the asset's key. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/assets/{id}/raster.tif` | owner of the asset, or admin. The asset's key does not open it, and anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/scheduler/jobs` with `retile_asset` | editor and owner of the asset, or admin, otherwise 404. The run checks again when it fires, against the creator's stored role, and fails if the check no longer passes |
