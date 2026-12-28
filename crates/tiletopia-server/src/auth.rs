@@ -464,12 +464,7 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
 
         ["api", "v1", "elevation", ..] if computes => AnyOf(&[Scope::ElevationRead]),
 
-        [
-            "api",
-            "v1",
-            "analysis" | "geostatistics" | "geoprocessing",
-            ..,
-        ] if computes => AnyOf(&[Scope::AnalysisRun]),
+        ["api", "v1", "analysis" | "geoprocessing", ..] if computes => AnyOf(&[Scope::AnalysisRun]),
 
         _ => RouteAccess::None,
     }
@@ -1327,11 +1322,6 @@ mod tests {
             (
                 Method::POST,
                 "/api/v1/analysis/viewshed",
-                Scope::AnalysisRun,
-            ),
-            (
-                Method::POST,
-                "/api/v1/geostatistics/interpolate",
                 Scope::AnalysisRun,
             ),
             (

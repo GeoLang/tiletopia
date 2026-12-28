@@ -409,6 +409,70 @@ fn an_owner_gets_tiles_and_a_geotiff_and_nobody_else_does() {
 }
 
 #[test]
+fn a_surface_from_points_is_private_and_an_input_for_the_raster_ops() {
+    let server = Server::start();
+    let (owner, stranger) = (editor("owner"), editor("stranger"));
+    // 10 more for every 0.001 degrees to the east
+    let points: Vec<[f64; 3]> = (0..60)
+        .map(|index| [index * 37 % 60, index * 23 % 59])
+        .map(|[east, north]| {
+            let (east, north) = (east as f64 / 1000.0, north as f64 / 1000.0);
+            [9.0 + east, 47.0 + north, 100.0 + 10_000.0 * east]
+        })
+        .collect();
+    let request = json!({ "points": points, "method": "kriging", "name": "Lead" });
+    let viewer = token("owner", json!({ "role": "viewer" }));
+    let refused = server.post("/api/v1/surfaces", &viewer, &request);
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    let started = StartedOp::of(server.post("/api/v1/surfaces", &owner, &request));
+    assert_eq!(started.grid["crs"], "EPSG:32632");
+    server.done(&owner, &started);
+    let surface = started.asset;
+    let summary = server.summary_of_raster(&owner, &surface);
+    let band = &summary["bands"][0];
+    assert!(
+        (band["lowest"].as_f64().unwrap() - 100.0).abs() < 15.0,
+        "{band}"
+    );
+    assert!(
+        (band["highest"].as_f64().unwrap() - 690.0).abs() < 15.0,
+        "{band}"
+    );
+    assert_eq!(summary["surface"]["points"], 60);
+    assert_eq!(summary["surface"]["leave_one_out"]["points"], 60);
+    assert!(
+        summary["surface"]["variogram"]["lags"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 3
+    );
+    let raster = server.downloaded_raster(&owner, &surface);
+    let columns = started.grid["columns"].as_u64().unwrap() as usize;
+    assert_eq!(raster.width(), columns);
+    let middle = raster.get(raster.height() / 2, columns / 2).unwrap();
+    assert!((middle - 395.0).abs() < 15.0, "{middle}");
+
+    server.assert_hidden_from(
+        &stranger,
+        &[
+            format!("/api/v1/assets/{surface}/raster.tif"),
+            format!("/api/v1/assets/{surface}/imagery/tilejson.json"),
+            format!("/api/v1/jobs/{}", started.job),
+        ],
+    );
+    let refused = server.run(&stranger, &surface, json!({ "kind": "slope" }));
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    let slope = server.started(&owner, &surface, json!({ "kind": "slope" }));
+    server.done(&owner, &slope);
+    // 10 up in 76 metres
+    let slope = server.downloaded_raster(&owner, &slope.asset);
+    let middle = slope.get(slope.height() / 2, slope.width() / 2).unwrap();
+    assert!((middle - 7.5).abs() < 3.0, "{middle}");
+}
+
+#[test]
 fn a_viewer_and_a_token_without_the_raster_ops_scope_cannot_run_an_op() {
     let server = Server::start();
     let owner = editor("owner");
@@ -626,7 +690,7 @@ fn an_op_over_its_memory_fails_and_the_server_answers() {
     let request_file = server.stored_request(&waiting.asset);
     let mut request: Value =
         serde_json::from_slice(&std::fs::read(&request_file).unwrap()).unwrap();
-    request["request"]["cell_size_metres"] = json!(1.0);
+    request["work"]["Op"]["request"]["cell_size_metres"] = json!(1.0);
     request["memory_bytes"] = json!(0);
     std::fs::write(&request_file, request.to_string()).unwrap();
     for op in &blocking {

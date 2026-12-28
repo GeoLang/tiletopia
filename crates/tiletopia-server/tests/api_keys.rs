@@ -20,7 +20,7 @@ use tower::ServiceExt;
 const READ_ROUTE: &str = "/api/v1/catalog";
 
 /// A route in the Analytics class, so a read-only key is refused there.
-const ANALYTICS_ROUTE: &str = "/api/v1/geostatistics/methods";
+const ANALYTICS_ROUTE: &str = "/api/v1/geoprocessing/operations";
 
 struct Answer {
     status: StatusCode,

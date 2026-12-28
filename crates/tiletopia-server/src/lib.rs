@@ -52,7 +52,6 @@ pub mod export;
 mod external_tiler;
 mod footprint;
 pub mod geoprocessing;
-pub mod geostatistics;
 pub mod global_terrain;
 pub mod groupings;
 mod horizon_occlusion;
@@ -71,6 +70,7 @@ pub mod job_schedule;
 mod jp2;
 pub mod key_usage;
 mod kml_ground;
+mod kriging;
 pub(crate) mod labels;
 mod landxml_placement;
 mod limited_process;
@@ -115,6 +115,7 @@ pub mod stories_api;
 pub mod story_content;
 mod story_images;
 mod story_sharing;
+mod surfaces;
 pub mod terrain_api;
 pub mod terrain_bundle;
 mod terrain_earthworks;
@@ -496,7 +497,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(analysis_tiles::analysis_tile_routes())
         .merge(raster_ops::raster_op_routes())
         .merge(raster_values::raster_value_routes())
-        .merge(premium_routes::geostatistics_routes())
+        .merge(surfaces::surface_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())

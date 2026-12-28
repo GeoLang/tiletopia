@@ -7707,6 +7707,7 @@ dependencies = [
  "memmap2 0.9.12",
  "netcdf-reader",
  "netcdf-writer",
+ "nubis-core",
  "object_store",
  "opendwg",
  "osmpbf",

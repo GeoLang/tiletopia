@@ -884,6 +884,40 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
 
 Past a limit the answer is 413, or 503 for the time, with the reason in `error`: send fewer places. A second request with over 20 points or with polygons answers 429 while another of the same user runs. Four requests with polygons are read at once and the next ones wait for them, inside the 50 seconds. Tables are read in turns of 50 ms on a quarter of the processors. Requests of up to 20 points have another quarter, so a click does not wait for a table.
 
+### Surfaces from points
+
+`POST /api/v1/surfaces` turns measured points into a raster of the values in between. The answer, the job, its limits and the result are those of a raster op with `x-output` `raster`, so the result is an input for the raster ops.
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/surfaces" \
+  -d '{"points": [[7.61, 46.62, 12.5], [7.63, 46.61, 80.1], [7.62, 46.64, 31.0]], "method": "inverse_distance", "name": "Lead"}'
+```
+
+| Field | Meaning |
+|---|---|
+| `points` | `[longitude, latitude, value]` of each point. Points at the same place are averaged |
+| `method` | `kriging`, `kriging_variance`, `inverse_distance` or `spline` |
+| `cell_size` | optional, in metres. About 500 cells along the longer side by default, more metres when that takes too long |
+| `name` | optional name of the result |
+
+- `kriging` is ordinary kriging from all points. The variogram has 15 lags up to a third of the diagonal of the area, and the spherical or the exponential model that fits them better, by least squares with the pairs over the squared distance as weight. `kriging_variance` is the variance of that estimate, in the square of the value's unit. Both take 10 to 2,000 points.
+- `inverse_distance` is the mean of all points with one over the squared distance as weight. `spline` is a regularized spline with tension 40 and smoothing 0.1, as in `v.surf.rst`, and does not pass through the points exactly. Between them it can go below the lowest value or above the highest, so a concentration can come out negative. Both take 3 to 10,000 points.
+
+The surface is computed in the UTM zone at the middle of the points and covers the box around them. In the corners of the box, outside the outermost points, the values are extrapolated.
+
+`summary` in `imagery/tilejson.json` has the band's values and `surface`:
+
+```json
+{"method": "kriging", "points": 155, "averaged_points": 0,
+ "leave_one_out": {"points": 155, "root_mean_square_error": 0.39, "mean_error": 0.002},
+ "variogram": {"model": "spherical", "nugget": 0.05, "sill": 0.64, "range": 900.0,
+  "lags": [{"distance": 53.0, "semivariance": 0.12, "pairs": 57}], "line": [[0.0, 0.05]]}}
+```
+
+`leave_one_out` estimates each point from the others and compares, in the unit of the values. Kriging keeps the variogram of all points for it. The spline does it for at most 200 points, each from its 300 nearest. `variogram` is `null` for the other methods.
+
+A 400 names the reason: too few or too many points, all values equal, points on one line, on both sides of 180 degrees of longitude, beyond 84 degrees north or 80 south, or over 1000 km apart, or a cell size that would take over a minute, with `finest_cell_size`.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
@@ -1222,11 +1256,12 @@ tiletopia/
 | `GET` | `/api/v1/analysis/export/{op}` | One analysis op over a bbox as a web mercator COG |
 | `GET` | `/api/v1/raster-ops` | The [raster ops](#raster-ops) and their settings |
 | `POST` | `/api/v1/raster-ops` | Run a raster op as a job |
+| `POST` | `/api/v1/surfaces` | Make a [surface from points](#surfaces-from-points) as a job |
 | `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
 
-Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geostatistics/interpolate` runs IDW or kriging over posted samples (kriging is refused when samples squared times grid cells is over 10 billion), `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
+Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
 
 ### Accounts
 
@@ -1365,6 +1400,7 @@ On top of the role tier:
 | `PATCH /api/v1/assets/{id}`, `POST /api/v1/assets/{id}/tile-key` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/raster-ops` | editor and owner of the input asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/raster-ops` | any platform or tool token |
+| `POST /api/v1/surfaces` | editor |
 | `GET /api/v1/assets/{id}/documents/{path}` of a raster op's result | owner of the asset, or admin, or the asset's key. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/assets/{id}/raster.tif` | owner of the asset, or admin. The asset's key does not open it, and anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
@@ -1424,7 +1460,7 @@ curl -X POST https://tiles.example.com/v2/tokens \
 | `geocode` | `/v1/geocode/...` and `/v1/coordinate-reference-system` |
 | `catalog:read` | `/api/v1/catalog`, `/stac` and `/cog` |
 | `elevation:read` | `/api/v1/elevation` |
-| `analysis:run` | `/api/v1/analysis`, `/geostatistics` and `/geoprocessing` |
+| `analysis:run` | `/api/v1/analysis` and `/geoprocessing` |
 | `renders:read` | `/api/v1/static-map` and `/api/v1/analysis/export` |
 
 The last four are this server's and not Ion's. No scope opens an admin route.

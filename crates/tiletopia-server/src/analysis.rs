@@ -412,7 +412,8 @@ fn lonlat_window(bbox: [f64; 4], side: usize) -> WindowReq {
     }
 }
 
-struct Utm {
+pub(crate) struct Utm {
+    pub(crate) epsg: u32,
     crs: Crs,
     projection: Route,
 }
@@ -424,7 +425,7 @@ struct UtmGrid {
 }
 
 impl Utm {
-    fn at_centre_of(bbox: [f64; 4]) -> Result<Utm, Refusal> {
+    pub(crate) fn at_centre_of(bbox: [f64; 4]) -> Result<Utm, Refusal> {
         let [west, south, east, north] = bbox;
         let (lon, lat) = ((west + east) / 2.0, (south + north) / 2.0);
         let zone = (((lon + 180.0) / UTM_ZONE_WIDTH_DEG).floor() as u32 + 1).min(*UTM_ZONES.end());
@@ -438,10 +439,14 @@ impl Utm {
         let projection = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(code))
             .route()
             .map_err(|e| bad_request(format!("no projection from lon/lat into {crs}: {e}")))?;
-        Ok(Utm { crs, projection })
+        Ok(Utm {
+            epsg: code,
+            crs,
+            projection,
+        })
     }
 
-    fn project(&self, lon: f64, lat: f64) -> Result<(f64, f64), Refusal> {
+    pub(crate) fn project(&self, lon: f64, lat: f64) -> Result<(f64, f64), Refusal> {
         let projected = self
             .projection
             .apply(Coord3D {

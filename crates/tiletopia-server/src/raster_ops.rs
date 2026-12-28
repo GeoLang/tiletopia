@@ -43,6 +43,7 @@ use crate::imagery::{self, ImageryForm};
 use crate::job_queue::stored_input_path;
 use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::past_disconnect::run_past_disconnect;
+use crate::surfaces::Surface;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
 
@@ -57,7 +58,7 @@ const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
 // ops at once share the processors, and the estimate is for a server with nothing else to do
 pub(crate) const MOST_OPS_AT_ONCE: usize = 3;
-const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);
+pub(crate) const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);
 const LONGEST_RUN: Duration =
     Duration::from_secs(MOST_OPS_AT_ONCE as u64 * LONGEST_ESTIMATED_RUN.as_secs());
 // classic tiff offsets end at 4 GiB
@@ -75,10 +76,11 @@ pub fn raster_op_routes() -> Router<Arc<AppState>> {
         )
 }
 
+#[derive(Debug)]
 pub(crate) struct Refusal {
     pub(crate) status: StatusCode,
     pub(crate) reason: String,
-    finest_cell_size: Option<f64>,
+    pub(crate) finest_cell_size: Option<f64>,
 }
 
 impl Refusal {
@@ -153,17 +155,17 @@ struct RunBody {
 }
 
 #[derive(Debug, Serialize)]
-struct ResultGrid {
-    crs: String,
-    cell_size: f64,
-    columns: usize,
-    rows: usize,
+pub(crate) struct ResultGrid {
+    pub(crate) crs: String,
+    pub(crate) cell_size: f64,
+    pub(crate) columns: usize,
+    pub(crate) rows: usize,
 }
 
 #[derive(Debug, Serialize)]
-struct StartedOp {
+pub(crate) struct StartedOp {
     #[serde(flatten)]
-    asset: Asset,
+    pub(crate) asset: Asset,
     job_id: Uuid,
     grid: ResultGrid,
 }
@@ -176,14 +178,22 @@ pub(crate) enum StoredInput {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct StoredRequest {
-    input: StoredInput,
-    request: RasterOpRequest,
-    memory_bytes: u64,
+pub(crate) enum StoredWork {
+    Op {
+        input: StoredInput,
+        request: RasterOpRequest,
+    },
+    Surface(Surface),
 }
 
-impl StoredRequest {
-    fn read(path: &Path) -> Result<StoredRequest, String> {
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct StoredJob {
+    pub(crate) work: StoredWork,
+    pub(crate) memory_bytes: u64,
+}
+
+impl StoredJob {
+    fn read(path: &Path) -> Result<StoredJob, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -222,7 +232,7 @@ fn open_input(
     }
 }
 
-fn checked_name(name: String) -> Result<String, Refusal> {
+pub(crate) fn checked_name(name: String) -> Result<String, Refusal> {
     let length = name.chars().count();
     if length == 0 || length > MOST_NAME_CHARACTERS || name.chars().any(char::is_control) {
         return Err(Refusal::new(
@@ -336,12 +346,7 @@ fn platform_terrain(request: &RasterOpRequest) -> Result<NamedInput, Refusal> {
     })
 }
 
-async fn run_op(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Result<Json<RunBody>, JsonRejection>,
-) -> Result<(StatusCode, Extension<AuditedResource>, Json<StartedOp>), Refusal> {
-    let claims = users::claims_from_headers(&headers)?;
+pub(crate) fn refuse_other_systems() -> Result<(), Refusal> {
     // other systems do not count mapped memory in RLIMIT_DATA, so an op there could take all of the server's memory
     if cfg!(not(target_os = "linux")) {
         return Err(Refusal::new(
@@ -349,6 +354,16 @@ async fn run_op(
             "raster ops run on a Linux server only, where their memory can be limited",
         ));
     }
+    Ok(())
+}
+
+async fn run_op(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<RunBody>, JsonRejection>,
+) -> Result<(StatusCode, Extension<AuditedResource>, Json<StartedOp>), Refusal> {
+    let claims = users::claims_from_headers(&headers)?;
+    refuse_other_systems()?;
     let Json(body) =
         body.map_err(|rejection| Refusal::new(StatusCode::BAD_REQUEST, rejection.body_text()))?;
     let name = body.name.map(checked_name).transpose()?;
@@ -430,7 +445,9 @@ fn missing_files<'a>(
 }
 
 struct CheckedOp {
-    stored: StoredRequest,
+    input: StoredInput,
+    request: RasterOpRequest,
+    memory_bytes: u64,
     asset_type: AssetType,
     grid: ResultGrid,
 }
@@ -442,8 +459,6 @@ fn check_op(
     most_memory_bytes: u64,
 ) -> Result<CheckedOp, Refusal> {
     let data_dir = elevation.data_dir();
-    refuse_full_disk(data_dir)
-        .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
     let source = open_input(data_dir, &input, &request).map_err(|reason| {
         Refusal::new(
             StatusCode::BAD_REQUEST,
@@ -479,11 +494,9 @@ fn check_op(
             columns: grid.cols,
             rows: grid.rows,
         },
-        stored: StoredRequest {
-            input,
-            memory_bytes: run.memory_bytes(),
-            request,
-        },
+        memory_bytes: run.memory_bytes(),
+        input,
+        request,
     })
 }
 
@@ -561,9 +574,6 @@ pub(crate) async fn download_missing_heights(
     }
 }
 
-// two requests at once both count the jobs before either adds one
-static SUBMITTING: Mutex<()> = Mutex::const_new(());
-
 async fn start_op(
     state: Arc<AppState>,
     claims: Claims,
@@ -574,7 +584,9 @@ async fn start_op(
     let elevation = state.elevation_sources();
     let most_memory_bytes = state.job_queue.most_bytes_of_a_job();
     let CheckedOp {
-        stored,
+        input: stored_input,
+        request,
+        memory_bytes,
         asset_type,
         grid,
     } = tokio::task::spawn_blocking(move || {
@@ -582,10 +594,45 @@ async fn start_op(
     })
     .await
     .map_err(|error| Refusal::server("the op could not be checked", error))??;
-    if let StoredInput::Terrain { files } = &stored.input {
+    if let StoredInput::Terrain { files } = &stored_input {
         download_missing_heights(&state.elevation_sources(), files, &claims.sub).await?;
     }
 
+    let op_name = request.op["kind"].as_str().unwrap_or_default();
+    let result = NewResult {
+        name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
+        description: format!("{} of {}", request.op, input.description),
+        asset_type,
+        grid,
+        stored: StoredJob {
+            work: StoredWork::Op {
+                input: stored_input,
+                request,
+            },
+            memory_bytes,
+        },
+    };
+    submit(state, claims.sub, result).await
+}
+
+pub(crate) struct NewResult {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) asset_type: AssetType,
+    pub(crate) grid: ResultGrid,
+    pub(crate) stored: StoredJob,
+}
+
+// two requests at once both count the jobs before either adds one
+static SUBMITTING: Mutex<()> = Mutex::const_new(());
+
+pub(crate) async fn submit(
+    state: Arc<AppState>,
+    owner: String,
+    result: NewResult,
+) -> Result<StartedOp, Refusal> {
+    refuse_full_disk(&state.data_dir)
+        .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
     let _submitting = SUBMITTING.lock().await;
     let waiting = state
         .db
@@ -594,8 +641,7 @@ async fn start_op(
         .map_err(|error| Refusal::server("the job queue could not be read", error))?
         .iter()
         .filter(|queued| {
-            queued.job.output_format == RASTER_OP_FORMAT
-                && queued.owner_id.as_ref() == Some(&claims.sub)
+            queued.job.output_format == RASTER_OP_FORMAT && queued.owner_id.as_ref() == Some(&owner)
         })
         .count();
     if waiting >= MOST_WAITING_OPS_PER_USER {
@@ -607,18 +653,24 @@ async fn start_op(
         ));
     }
 
-    let op_name = stored.request.op["kind"].as_str().unwrap_or_default();
+    let NewResult {
+        name,
+        description,
+        asset_type,
+        grid,
+        stored,
+    } = result;
     let asset = Asset {
         id: Uuid::new_v4(),
-        name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
+        name,
         asset_type,
         status: AssetStatus::Uploading,
         created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
-        description: format!("{} of {}", stored.request.op, input.description),
+        description,
         tags: vec![RASTER_OP_TAG.to_string()],
-        owner_id: Some(claims.sub),
+        owner_id: Some(owner),
         tile_access: TileAccess::private(),
         converted_from_revit: false,
     };
@@ -651,7 +703,7 @@ async fn start_op(
 }
 
 pub(crate) fn memory_needed(request_file: &Path) -> Result<u64, String> {
-    StoredRequest::read(request_file).map(|stored| stored.memory_bytes)
+    StoredJob::read(request_file).map(|stored| stored.memory_bytes)
 }
 
 fn memory_beside_the_op() -> u64 {
@@ -776,36 +828,69 @@ pub async fn run_request(
     request_file: &Path,
     output_dir: &Path,
 ) -> Result<(), String> {
-    let stored = StoredRequest::read(request_file)?;
-    let source = open_input(data_dir, &stored.input, &stored.request)
-        .map_err(|error| format!("the input raster cannot be used: {error}"))?;
-    let run = RasterOpRun::open(source, &stored.request, RasterOpLimits::NONE)
-        .map_err(|refusal| refusal.to_string())?;
-    let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
+    match StoredJob::read(request_file)?.work {
+        StoredWork::Op { input, request } => {
+            run_stored_op(data_dir, &input, &request, output_dir).await
+        }
+        StoredWork::Surface(surface) => {
+            let file = output_dir.join(RASTER_FILE);
+            create_directory_of(&file)?;
+            let summary = surface.write(&file)?;
+            describe_raster(&file, output_dir, Some(surface.crs()), false, summary)
+        }
+    }
+}
 
-    let not_written =
-        |error: &dyn std::fmt::Display| format!("the result could not be written: {error}");
-    let result = run.result();
-    let file = output_dir.join(match result {
-        RasterOpResult::Raster { .. } => RASTER_FILE.to_string(),
-        RasterOpResult::Features => format!("{DOCUMENT_DIRECTORY}/{GEOJSON_DOCUMENT}"),
-    });
+fn not_written(error: impl std::fmt::Display) -> String {
+    format!("the result could not be written: {error}")
+}
+
+fn create_directory_of(file: &Path) -> Result<(), String> {
     std::fs::create_dir_all(file.parent().expect("the result is in a directory"))
-        .map_err(|error| not_written(&error))?;
-    let summary =
-        serde_json::to_value(run.write(&file).await?).map_err(|error| not_written(&error))?;
-    let RasterOpResult::Raster { is_categorical, .. } = result else {
-        return std::fs::write(file.with_file_name(SUMMARY_DOCUMENT), summary.to_string())
-            .map_err(|error| not_written(&error));
-    };
+        .map_err(not_written)
+}
+
+fn describe_raster(
+    file: &Path,
+    output_dir: &Path,
+    crs: Option<String>,
+    is_categorical: bool,
+    summary: Value,
+) -> Result<(), String> {
     let form = ImageryForm {
         crs,
         asset_type: Some("imagery".to_string()),
         ..ImageryForm::default()
     };
-    imagery::prepare_upload(&file, output_dir, AssetType::Imagery, &form)
+    imagery::prepare_upload(file, output_dir, AssetType::Imagery, &form)
         .and_then(|_| imagery::describe_op_result(output_dir, is_categorical, summary))
         .map_err(|error| format!("the result cannot be drawn: {error}"))
+}
+
+async fn run_stored_op(
+    data_dir: &Path,
+    input: &StoredInput,
+    request: &RasterOpRequest,
+    output_dir: &Path,
+) -> Result<(), String> {
+    let source = open_input(data_dir, input, request)
+        .map_err(|error| format!("the input raster cannot be used: {error}"))?;
+    let run = RasterOpRun::open(source, request, RasterOpLimits::NONE)
+        .map_err(|refusal| refusal.to_string())?;
+    let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
+
+    let result = run.result();
+    let file = output_dir.join(match result {
+        RasterOpResult::Raster { .. } => RASTER_FILE.to_string(),
+        RasterOpResult::Features => format!("{DOCUMENT_DIRECTORY}/{GEOJSON_DOCUMENT}"),
+    });
+    create_directory_of(&file)?;
+    let summary = serde_json::to_value(run.write(&file).await?).map_err(not_written)?;
+    let RasterOpResult::Raster { is_categorical, .. } = result else {
+        return std::fs::write(file.with_file_name(SUMMARY_DOCUMENT), summary.to_string())
+            .map_err(not_written);
+    };
+    describe_raster(&file, output_dir, crs, is_categorical, summary)
 }
 
 async fn raster_file(state: &AppState, asset: &Asset) -> Result<PathBuf, Refusal> {
