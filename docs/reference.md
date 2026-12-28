@@ -270,8 +270,8 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
-- `POST /api/v1/raster-ops` runs one of 57 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
-- `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the difference of two periods (see [Satellite images of a period](#satellite-images-of-a-period))
+- `POST /api/v1/raster-ops` runs one of 58 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
+- `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -953,12 +953,28 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
 | `measure` | an index or a band, see below |
 | `statistic` | `median` by default, `mean`, `lowest`, `highest`, `latest`, `standard_deviation`, `count`, or `percentile` with `percent` from 0 to 100. The index is computed for each image, then the statistic of each cell. `count` is the number of clear images |
 | `period` | first and last day, both included |
-| `compare_with` | an earlier period. The result is `period` minus `compare_with`, so a burn is below 0 for `nbr` |
+| `result` | `period` by default, `trend`, `unusual`, `filled` or `season`, see below |
+| `first_year` | for `trend` and `unusual`: the same days of each year from this one on are used |
+| `day` | for `filled`: the day to fill, inside `period`, whose other images fill the gaps |
+| `compare_with` | with the result `period`: an earlier period. The result is `period` minus `compare_with`, so a burn is below 0 for `nbr` |
 | `least_change` | with `compare_with`: the summary has the areas that fell and rose by at least this much. 0.27 for `nbr` by default, none for the others |
 | `region` | `[west, south, east, north]` in degrees |
 | `cell_size` | in metres, that of the images by default and at least that |
 | `most_cloud_percent` | images with more cloud are left out, 60 by default |
 | `name` | optional name of the result |
+
+| `result` | Bands | Method |
+|---|---|---|
+| `period` | the statistic, or its difference | |
+| `trend` | 1 change per year where it is significant, 2 change per year, 3 chance of a trend as strong without a real one | One statistic a year. The change is the median of the changes between all pairs of years (Sen 1968). The chance is that of the Mann-Kendall test (Mann 1945, Kendall 1975), exact without equal values, and significant is 0.05 or less. A cell needs a value in 5 years, `first_year` is 4 to 59 years before `period` |
+| `unusual` | 1 standard deviations from the mean of the earlier years, 2 difference from it | Peters et al. 2002, with the standard deviation of a sample. A cell needs a value in 5 earlier years |
+| `filled` | 1 value on `day`, 2 days to the nearest clear image | Under a cloud the values of the nearest clear image before and after are weighted by days. Without one of them the cell stays empty |
+| `season` | 1 start, 2 peak, 3 end, as days of the year of the first day of `period`. They go on after 365 past New Year | For an index, in 90 to 400 days. A median of three images takes out single clouds, then the start and end are at half of the rise and of the fall (White et al. 1997). No date where the index rises by less than 0.1 or the images around it are more than 45 days apart |
+
+- `summary` then has `band_names` and an entry named after the result: the area that fell, rose and has no significant trend, the area more than 2 standard deviations below or above, the area filled, or the area without a season
+- Of 100 cells without a real trend about 5 are significant by chance. With 5 earlier years about 14 of 100 ordinary cells are more than 2 standard deviations off, with 10 about 9
+- Trends and unusual years are drawn from brown for a fall to green for a rise. The other results are drawn as values. Only the first band is drawn
+- Landsat 4 to 7 and Landsat 8 and 9 record slightly different colours, and nothing corrects it. A small trend across 2013 can come from that
 
 | `measure` | Formula | Source |
 |---|---|---|
@@ -969,6 +985,7 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
 | `ndmi`, moisture of vegetation | (nir - swir1) / (nir + swir1) | Wilson and Sader 2002, Remote Sensing of Environment 80, 385-396 |
 | `ndbi`, built-up land | (swir1 - nir) / (swir1 + nir), the negative of `ndmi` | Zha, Gao and Ni 2003, International Journal of Remote Sensing 24, 583-594 |
 | `ground_temperature`, °C | thermal - 273.15 | USGS Landsat Collection 2 Level-2 surface temperature |
+| `vv`, `vh`, radar echo in dB | 10 log10(power) | gamma nought corrected for terrain, Small 2011, IEEE Transactions on Geoscience and Remote Sensing 49, 3081-3093 |
 | `blue`, `green`, `red`, `nir`, `swir1`, `swir2` | the band, reflectance 0 to 1 | |
 
 | Band | Sentinel-2 | Landsat 8 and 9 | Landsat 4 to 7 |
@@ -986,7 +1003,9 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
 
 The POST searches the archive and reads the start of one image's files, for 30 seconds at most. The answer is that of a raster op with `download_bytes`, an estimate. The job then downloads the parts of the files that the region needs. While it does, its `progress` goes from 0 to 1, and it takes no memory and no place of another job. At most 3 downloads run at once and one per user, and one ends after 15 minutes. Then the job is `queued` again and is computed as a raster op. The downloaded files are deleted when the job ends, and a restarted server goes on with the files that are missing.
 
-A run has at most 4096 x 4096 cells, 60 images per period, about 1 GiB to download and an estimated minute to compute. On 4 processors that is 14 images of an index of two bands over 4096 x 4096 cells. The refusal of a larger one has `finest_cell_size` when a coarser one fits.
+An archive with `filters_by_cql2` is searched once for all years. The others are searched once a year, 3 searches at a time.
+
+A run has at most 4096 x 4096 cells, 60 images per period, 120 for a season, 600 in all, about 1 GiB to download and an estimated minute to compute. On 4 processors that is 14 images of an index of two bands over 4096 x 4096 cells. The refusal of a larger one has `finest_cell_size` when a coarser one fits.
 
 | Answer | When |
 |---|---|
@@ -995,7 +1014,7 @@ A run has at most 4096 x 4096 cells, 60 images per period, about 1 GiB to downlo
 | 429 | the archive is being searched for another request of the caller, or 10 of the caller's ops are waiting |
 | 503 | the archive could not be used |
 
-`TILETOPIA_IMAGE_COLLECTIONS` names a JSON file that replaces the two built-in collections, and an empty value turns the feature off. The built-in list is [image_collections.json](https://github.com/GeoLang/geoplumb/blob/master/crates/geoplumb-server/src/image_periods/image_collections.json): Sentinel-2 from `earth-search.aws.element84.com` and Landsat from `planetarycomputer.microsoft.com`, both without an account. The server sends them the region and the days of a request. An entry needs a STAC API with item search, one COG per band with `raster:bands` scale and offset, and a file that marks clear cells by `values` or by `bits_not_set`. File URLs have to be https unless the API itself is http, redirects are not followed, and `token` names the service and storage host of an archive that signs its URLs as Planetary Computer does.
+`TILETOPIA_IMAGE_COLLECTIONS` names a JSON file that replaces the three built-in collections, and an empty value turns the feature off. The built-in list is [image_collections.json](https://github.com/GeoLang/geoplumb/blob/master/crates/geoplumb-server/src/image_periods/image_collections.json): Sentinel-2 from `earth-search.aws.element84.com` and Landsat and Sentinel-1 radar (`sentinel-1-rtc`, calibrated and set onto the terrain) from `planetarycomputer.microsoft.com`, all without an account. The server sends them the region and the days of a request. An entry needs a STAC API with item search, one COG per band with `raster:bands` scale and offset, and a file that marks clear cells by `values` or by `bits_not_set`. An entry without `clear_cells` has no clouds, and one with `cells_are_values` needs no scale and offset. File URLs have to be https unless the API itself is http, redirects are not followed, and `token` names the service and storage host of an archive that signs its URLs as Planetary Computer does.
 
 ### Lidar scans
 
@@ -1372,7 +1391,7 @@ tiletopia/
 | `POST` | `/api/v1/raster-ops` | Run a raster op as a job |
 | `POST` | `/api/v1/surfaces` | Make a [surface from points](#surfaces-from-points) as a job |
 | `GET` | `/api/v1/image-periods` | The satellite image collections, [measures](#satellite-images-of-a-period) and statistics |
-| `POST` | `/api/v1/image-periods` | Compute a statistic of the satellite images of a period, or the difference of two |
+| `POST` | `/api/v1/image-periods` | Compute a statistic of the satellite images of a period, the difference of two, a trend, an unusual year, a filled day or a season |
 | `POST` | `/api/v1/scan-ops` | Make a raster or a cleaned scan from a [lidar scan](#lidar-scans) as a job |
 | `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
 | `GET` | `/api/v1/assets/{id}/scan.laz` | The scan as LAZ, for its owner |

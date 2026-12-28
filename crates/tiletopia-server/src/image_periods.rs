@@ -11,8 +11,8 @@ use axum::response::Json;
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
 use geoplumb_server::image_periods::{
-    DownloadToken, FoundPeriods, ImageCollection, ImagePeriodLimits, ImagePeriodRequest,
-    ImageSearch, PeriodStatistic, PlannedFile, image_measures, write_result,
+    DownloadToken, FoundImage, FoundPeriods, ImageCollection, ImagePeriodLimits,
+    ImagePeriodRequest, ImageSearch, PeriodStatistic, PlannedFile, image_measures, write_result,
 };
 pub use geoplumb_server::image_periods::{ImageCollections, PeriodPlan};
 use reqwest::{Client, Url};
@@ -80,6 +80,8 @@ async fn list_choices(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "credit": collection.credit,
                 "cell_size": collection.cell_size_metres,
                 "measures": measures,
+                "has_clouds": collection.clear_cells.is_some(),
+                "note_for_trends": collection.note_for_trends,
             })
         })
         .collect();
@@ -230,10 +232,13 @@ async fn start_of_file(url: &Url) -> Result<Vec<u8>, String> {
             Ok(start)
         })
     };
-    let start = read(START_BYTES).await?;
-    match geoplumb_server::image_periods::has_whole_header(&start) {
-        true => Ok(start),
-        false => read(LONG_START_BYTES).await,
+    let mut length = START_BYTES;
+    loop {
+        let start = read(length).await?;
+        if geoplumb_server::image_periods::has_whole_header(&start) || length >= LONG_START_BYTES {
+            return Ok(start);
+        }
+        length *= 2;
     }
 }
 
@@ -242,33 +247,47 @@ const MOST_SEARCHES_AT_ONCE: usize = 4;
 static SEARCHES: Semaphore = Semaphore::const_new(MOST_SEARCHES_AT_ONCE);
 static SEARCHING_USERS: BusyUsers = BusyUsers::new(BTreeSet::new());
 
-async fn search_images(search: ImageSearch) -> Result<FoundPeriods, Refusal> {
-    const MOST_PAGES: usize = 4;
-    let mut found = Vec::new();
-    for period in search.periods() {
-        let mut images = Vec::new();
-        let mut next = Some(search.first_url(&period));
-        let mut pages = 0;
-        while let Some(url) = next {
-            if pages == MOST_PAGES {
-                let [first, last] = &period.0;
-                return Err(Refusal::new(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "there are too many images from {first} to {last}: choose a shorter period or a smaller region"
-                    ),
-                ));
-            }
-            let answer = read_json(&url).await.map_err(no_answer)?;
-            let page = search.read_page(&answer).map_err(no_answer)?;
-            images.extend(page.images);
-            next = page.next;
-            pages += 1;
-        }
-        found.push(images);
+async fn images_of_search(
+    search: &ImageSearch,
+    first_page: String,
+    most_pages: usize,
+) -> Result<Vec<FoundImage>, Refusal> {
+    let mut images = Vec::new();
+    let mut next = Some(first_page);
+    for _ in 0..most_pages {
+        let Some(url) = next else { return Ok(images) };
+        let answer = read_json(&url).await.map_err(no_answer)?;
+        let page = search.read_page(&answer).map_err(no_answer)?;
+        images.extend(page.images);
+        next = page.next;
     }
+    match next {
+        None => Ok(images),
+        Some(_) => Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "there are too many images of this place in these days: choose fewer days or a smaller region",
+        )),
+    }
+}
+
+async fn search_images(search: ImageSearch) -> Result<FoundPeriods, Refusal> {
+    use futures::{StreamExt, TryStreamExt};
+    const MOST_PAGES_OF_A_PERIOD: usize = 4;
+    const MOST_PAGES_OF_A_SEARCH: usize = 20;
+    const SEARCHES_OF_A_RUN_AT_ONCE: usize = 3;
+    let urls = search.urls();
+    let periods_in_a_search = search.periods().len() / urls.len();
+    let most_pages = (MOST_PAGES_OF_A_PERIOD * periods_in_a_search).min(MOST_PAGES_OF_A_SEARCH);
+    let searches: Vec<_> = urls
+        .into_iter()
+        .map(|url| images_of_search(&search, url, most_pages))
+        .collect();
+    let images = futures::stream::iter(searches)
+        .buffer_unordered(SEARCHES_OF_A_RUN_AT_ONCE)
+        .try_concat()
+        .await?;
     search
-        .found(found)
+        .found(images)
         .map_err(|reason| Refusal::new(StatusCode::BAD_REQUEST, reason))
 }
 

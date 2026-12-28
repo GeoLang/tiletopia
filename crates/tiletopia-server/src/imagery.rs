@@ -27,7 +27,8 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImag
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use terrano_core::{
-    CogParams, CogReader, Compression, Nodata, Predictor, Raster, SampleFormat, write_cog_tiles,
+    BandedRaster, CogParams, CogReader, Compression, Nodata, Predictor, Raster, SampleFormat,
+    write_cog_tiles,
 };
 use tiff::ColorType;
 use tiff::decoder::{ChunkType, Decoder, DecodingResult, Limits};
@@ -183,6 +184,8 @@ enum BandColors {
     Grey,
     Ramp,
     Hues,
+    // brown for a fall and green for a rise
+    FallAndRise,
     // red, green and blue of each sample value
     Table(Vec<[u8; 3]>),
     CutAndFill,
@@ -1549,6 +1552,34 @@ fn store_manifest(asset_dir: &FilePath, manifest: &ImageryManifest) -> Result<()
     std::fs::write(asset_dir.join(MANIFEST_FILE), json).map_err(|e| e.to_string())
 }
 
+// around 0 for falls and rises, so that no change is pale
+fn first_band_range(
+    asset_dir: &FilePath,
+    manifest: &ImageryManifest,
+    falls_and_rises: bool,
+) -> Result<(f64, f64), String> {
+    let path = manifest.only_file(asset_dir).expect("a result is one file");
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let cells = coarsest_cells(&CogReader::open(file).map_err(|e| e.to_string())?)?;
+    let mut values: Vec<f64> = cells.bands()[0].data().to_vec();
+    values.retain(|value| value.is_finite());
+    if falls_and_rises {
+        values.iter_mut().for_each(|value| *value = value.abs());
+    }
+    values.sort_by(f64::total_cmp);
+    let (Some(lowest), Some(highest)) = (values.first(), values.last()) else {
+        // a trend that is significant nowhere draws nothing
+        return Ok((0.0, 1.0));
+    };
+    // a few wild cells make all others pale
+    const SHARE_BELOW_THE_DARKEST: f64 = 0.98;
+    let darkest = values[((values.len() - 1) as f64 * SHARE_BELOW_THE_DARKEST) as usize];
+    Ok(match falls_and_rises {
+        true => (-darkest, darkest),
+        false => (*lowest, *highest),
+    })
+}
+
 pub(crate) fn describe_op_result(
     asset_dir: &FilePath,
     is_categorical: bool,
@@ -1563,6 +1594,26 @@ pub(crate) fn describe_op_result(
             colors: BandColors::CutAndFill,
             value_low: -largest,
             value_high: largest,
+            summary: Some(summary),
+            ..manifest
+        };
+        return store_manifest(asset_dir, &described);
+    }
+    if let Some(drawn_as) = summary["first_band_drawn_as"].as_str() {
+        let falls_and_rises = drawn_as == "fall_and_rise";
+        let range = first_band_range(asset_dir, &manifest, falls_and_rises)?;
+        let described = ImageryManifest {
+            colors: match falls_and_rises {
+                true => BandColors::FallAndRise,
+                false => BandColors::Ramp,
+            },
+            bands: BandLayout {
+                color_bands: vec![0],
+                alpha_band: None,
+                ..manifest.bands
+            },
+            value_low: range.0,
+            value_high: range.1,
             summary: Some(summary),
             ..manifest
         };
@@ -1583,6 +1634,15 @@ pub(crate) fn describe_op_result(
     store_manifest(asset_dir, &described)
 }
 
+fn coarsest_cells(reader: &CogReader<File>) -> Result<BandedRaster, String> {
+    let levels = level_scales(reader, 1.0);
+    let coarsest = levels.last().expect("the first level always qualifies");
+    let level = &reader.levels()[coarsest.index];
+    reader
+        .read_window_bands(coarsest.index, 0, 0, level.width, level.height)
+        .map_err(|e| e.to_string())
+}
+
 fn value_range(
     reader: &CogReader<File>,
     format: SampleFormat,
@@ -1591,12 +1651,7 @@ fn value_range(
     if format == SampleFormat::U8 {
         return Ok((0.0, 255.0));
     }
-    let levels = level_scales(reader, 1.0);
-    let coarsest = levels.last().expect("the first level always qualifies");
-    let level = &reader.levels()[coarsest.index];
-    let window = reader
-        .read_window_bands(coarsest.index, 0, 0, level.width, level.height)
-        .map_err(|e| e.to_string())?;
+    let window = coarsest_cells(reader)?;
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
     for &band in color_bands {
@@ -2366,7 +2421,9 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
     let mut layers = Vec::new();
     let value_kind = match manifest.colors {
         BandColors::Hues | BandColors::Table(_) => ValueKind::Categorical,
-        BandColors::Grey | BandColors::Ramp | BandColors::CutAndFill => ValueKind::Continuous,
+        BandColors::Grey | BandColors::Ramp | BandColors::FallAndRise | BandColors::CutAndFill => {
+            ValueKind::Continuous
+        }
     };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
         let source = cog_source(asset_dir, &cogs, &manifest.bands, value_kind)?;
@@ -2463,6 +2520,17 @@ impl ImageryLayers {
     }
 }
 
+fn fall_or_rise_color(share_of_darkest: f64) -> [u8; 3] {
+    const NO_CHANGE: [f64; 3] = [245.0, 245.0, 235.0];
+    const FALL: [f64; 3] = [140.0, 81.0, 10.0];
+    const RISE: [f64; 3] = [0.0, 104.0, 55.0];
+    let darkest = if share_of_darkest < 0.0 { FALL } else { RISE };
+    std::array::from_fn(|channel| {
+        let change = darkest[channel] - NO_CHANGE[channel];
+        (NO_CHANGE[channel] + change * share_of_darkest.abs()).round() as u8
+    })
+}
+
 fn to_channel(value: f64, low: f64, high: f64) -> u8 {
     let span = (high - low).max(f64::EPSILON);
     (((value - low) / span).clamp(0.0, 1.0) * 255.0).round() as u8
@@ -2515,6 +2583,9 @@ fn paint(
                 let [red, green, blue] = match &manifest.colors {
                     BandColors::Grey => [first; 3],
                     BandColors::Ramp => ramp(f64::from(first) / 255.0),
+                    BandColors::FallAndRise => {
+                        fall_or_rise_color(f64::from(first) / 255.0 * 2.0 - 1.0)
+                    }
                     BandColors::Hues => {
                         let [red, green, blue, _] = category_color(color[0][index]);
                         [red, green, blue]
@@ -3083,11 +3154,37 @@ mod tests {
         transparent_class: Option<f64>,
         value: impl Fn(usize, usize) -> f64,
     ) -> ImageryLayer {
+        write_result(asset_dir, format, &[&value]);
+        let summary = serde_json::json!({ "kind": "values" });
+        described_layer(asset_dir, is_categorical, transparent_class, summary)
+    }
+
+    fn described_layer(
+        asset_dir: &FilePath,
+        is_categorical: bool,
+        transparent_class: Option<f64>,
+        summary: serde_json::Value,
+    ) -> ImageryLayer {
+        describe_op_result(asset_dir, is_categorical, transparent_class, summary).unwrap();
+        open_layer(asset_dir, stored_manifest(asset_dir).unwrap()).unwrap()
+    }
+
+    fn write_result(
+        asset_dir: &FilePath,
+        format: SampleFormat,
+        bands: &[&dyn Fn(usize, usize) -> f64],
+    ) {
         const SIDE: usize = 512;
-        let values = (0..SIDE * SIDE)
-            .map(|index| value(index / SIDE, index % SIDE))
+        let bands = bands
+            .iter()
+            .map(|value| {
+                let values = (0..SIDE * SIDE)
+                    .map(|index| value(index / SIDE, index % SIDE))
+                    .collect();
+                Raster::from_vec(SIDE, SIDE, values, 10.0, f64::NAN).unwrap()
+            })
             .collect();
-        let raster = Raster::from_vec(SIDE, SIDE, values, 10.0, f64::NAN).unwrap();
+        let bands = BandedRaster::new(bands).unwrap();
         let params = CogParams {
             overview_levels: 0,
             geo_keys: terrano_core::GeoKeyDirectory::projected(32632),
@@ -3101,15 +3198,12 @@ mod tests {
         };
         let path = asset_dir.join("result.tif");
         let mut file = File::create(&path).unwrap();
-        terrano_core::write_cog(&raster, &params, &mut file).unwrap();
+        terrano_core::write_cog_bands(&bands, &params, &mut file).unwrap();
         let form = ImageryForm {
             asset_type: Some("imagery".to_string()),
             ..ImageryForm::default()
         };
         prepare_upload(&path, asset_dir, AssetType::Imagery, &form).unwrap();
-        let summary = serde_json::json!({ "kind": "values" });
-        describe_op_result(asset_dir, is_categorical, transparent_class, summary).unwrap();
-        open_layer(asset_dir, stored_manifest(asset_dir).unwrap()).unwrap()
     }
 
     async fn colors_drawn(layer: &ImageryLayer) -> std::collections::BTreeSet<[u8; 4]> {
@@ -3150,6 +3244,32 @@ mod tests {
         let drawn = colors_drawn(&layer).await;
         assert!(drawn.iter().any(|[red, _, blue, _]| red > blue));
         assert!(drawn.iter().any(|[red, _, blue, _]| blue > red));
+    }
+
+    #[tokio::test]
+    async fn only_the_first_band_of_named_bands_is_drawn_brown_and_green_around_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let asset_dir = directory.path();
+        // the first band falls by 1 in the west and rises by 1 in the east, with one wild cell
+        let first = |row: usize, column: usize| match (row, column) {
+            (0, 0) => 500.0,
+            (_, column) if column < 128 => -1.0,
+            _ => 1.0,
+        };
+        let bands: [&dyn Fn(usize, usize) -> f64; 3] = [&first, &|_, _| 900.0, &|_, _| 0.5];
+        write_result(asset_dir, SampleFormat::F32, &bands);
+        let summary =
+            serde_json::json!({ "kind": "values", "first_band_drawn_as": "fall_and_rise" });
+        let layer = described_layer(asset_dir, false, None, summary.clone());
+        let drawn = colors_drawn(&layer).await;
+        assert!(drawn.contains(&[140, 81, 10, 255]), "{drawn:?}");
+        assert!(drawn.contains(&[0, 104, 55, 255]), "{drawn:?}");
+
+        let nowhere = tempfile::tempdir().unwrap();
+        let bands: [&dyn Fn(usize, usize) -> f64; 3] = [&|_, _| f64::NAN, &first, &first];
+        write_result(nowhere.path(), SampleFormat::F32, &bands);
+        let layer = described_layer(nowhere.path(), false, None, summary);
+        assert!(colors_drawn(&layer).await.is_empty());
     }
 
     #[test]

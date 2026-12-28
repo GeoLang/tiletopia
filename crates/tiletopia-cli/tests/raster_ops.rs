@@ -1351,6 +1351,11 @@ fn image_file(name: &str) -> Vec<u8> {
         _ if name.ends_with("scl.tif") => 4.0,
         _ if name.ends_with("nir.tif") => 5000.0,
         _ if name.contains("september") && column < IMAGE_CELLS / 2 => 5000.0,
+        // shortwave infrared falls by 0.02 a year in the west until 2026
+        _ if name.contains("june-") && column < IMAGE_CELLS / 2 => {
+            let year = &name[name.find("june-").unwrap() + 5..][..4];
+            2000.0 + 200.0 * (2026.0 - year.parse::<f64>().unwrap())
+        }
         _ => 2000.0,
     };
     let params = CogParams {
@@ -1429,17 +1434,18 @@ impl ImageArchive {
     }
 
     fn search_answer(url: &str, path: &str) -> Vec<u8> {
-        let month = match path.contains("2026-09") {
-            true => ("september", "2026-09-10"),
-            false => ("june", "2026-06-10"),
+        let year = &path[path.find("datetime=").unwrap() + 9..][..4];
+        let (name, day) = match path.contains("2026-09") {
+            true => ("september".to_string(), "2026-09-10".to_string()),
+            false => (format!("june-{year}"), format!("{year}-06-10")),
         };
-        let asset = |name: &str| {
-            json!({ "href": format!("{url}/{}/{name}.tif", month.0),
+        let asset = |asset: &str| {
+            json!({ "href": format!("{url}/{name}/{asset}.tif"),
                 "raster:bands": [{ "scale": 0.0001, "offset": -0.1 }] })
         };
         let item = json!({
-            "id": month.0, "bbox": [7.0, 46.0, 8.0, 47.0],
-            "properties": { "datetime": format!("{}T10:30:00Z", month.1), "eo:cloud_cover": 3.5, "platform": "a" },
+            "id": name, "bbox": [7.0, 46.0, 8.0, 47.0],
+            "properties": { "datetime": format!("{day}T10:30:00Z"), "eo:cloud_cover": 3.5, "platform": "a" },
             "assets": { "nir": asset("nir"), "swir": asset("swir"), "scl": asset("scl") },
         });
         json!({ "features": [item] }).to_string().into_bytes()
@@ -1570,6 +1576,40 @@ fn the_difference_of_two_periods_is_a_private_raster_for_the_raster_ops() {
         .join(&started.asset)
         .join("input/images");
     assert!(!images.exists());
+}
+
+#[test]
+fn a_trend_of_five_years_is_a_raster_with_named_bands_drawn_in_two_colours() {
+    let archive = ImageArchive::start();
+    let server = Server::with_sources("", &archive.collections());
+    let owner = editor("owner");
+    let mut asked = burn_from_june_to_september();
+    let fields = asked.as_object_mut().unwrap();
+    fields.remove("compare_with");
+    fields.insert("result".into(), json!("trend"));
+    fields.insert("first_year".into(), json!(2022));
+    fields.insert("period".into(), json!(["2026-06-01", "2026-06-30"]));
+    let started = StartedOp::of(server.post(IMAGE_PERIODS, &owner, &asked));
+    server.done(&owner, &started);
+
+    // west of the middle nbr is (0.4 - swir) / (0.4 + swir) with swir from 0.18 to 0.1, and east of it 0.6
+    let raster = server.downloaded_raster(&owner, &started.asset);
+    let (first, last) = (
+        raster.get(0, 0).unwrap(),
+        raster.get(0, raster.width() - 1).unwrap(),
+    );
+    assert!((0.04..0.07).contains(&first), "{first}");
+    assert!(last.is_nan(), "{last}");
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    assert_eq!(summary["band_names"].as_array().unwrap().len(), 3);
+    assert_eq!(summary["images"].as_array().unwrap().len(), 5);
+    assert_eq!(summary["trend"]["fell_square_metres"], 0.0);
+    let rising = raster.data().iter().filter(|value| **value > 0.0).count();
+    assert!(rising > 0);
+    assert_eq!(
+        summary["trend"]["rose_square_metres"],
+        rising as f64 * 100.0
+    );
 }
 
 #[test]
