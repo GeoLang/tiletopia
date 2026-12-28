@@ -49,9 +49,11 @@ const RESULT_FILE: &str = "imagery/result.tif";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
-// the estimate is for a server with nothing else to do
+// ops at once share the processors, and the estimate is for a server with nothing else to do
+pub(crate) const MOST_OPS_AT_ONCE: usize = 3;
 const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);
-const LONGEST_RUN: Duration = Duration::from_secs(3 * 60);
+const LONGEST_RUN: Duration =
+    Duration::from_secs(MOST_OPS_AT_ONCE as u64 * LONGEST_ESTIMATED_RUN.as_secs());
 // classic tiff offsets end at 4 GiB
 const LARGEST_RESULT_BYTES: u64 = 4 << 30;
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);

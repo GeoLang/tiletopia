@@ -11,7 +11,7 @@ use crate::db::QueuedJob;
 use crate::elevation::{
     BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES, TASK_MEMORY_BYTES,
 };
-use crate::raster_ops::RASTER_OP_FORMAT;
+use crate::raster_ops::{MOST_OPS_AT_ONCE, RASTER_OP_FORMAT};
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
@@ -58,7 +58,8 @@ struct RunningJob {
     owner: Owner,
     memory_bytes: u64,
     started_at: Timestamp,
-    can_give_way: bool,
+    is_raster_op: bool,
+    has_given_way: bool,
     cancellation: CancellationToken,
     stop: CancellationToken,
 }
@@ -83,6 +84,10 @@ impl ScheduleState {
             .count()
     }
 
+    fn raster_ops(&self) -> usize {
+        self.running.values().filter(|job| job.is_raster_op).count()
+    }
+
     fn tiling_jobs_of(&self, owner: &Owner) -> usize {
         self.running
             .values()
@@ -100,6 +105,7 @@ struct WaitingJob {
     owner: Owner,
     since: Timestamp,
     memory_bytes: u64,
+    is_raster_op: bool,
 }
 
 pub(crate) struct JobSchedule {
@@ -127,8 +133,7 @@ impl JobMemory {
 
 pub(crate) enum Admission {
     Started { place: JobPlace, memory_bytes: u64 },
-    // the other owners' jobs are still worth a look
-    KeepsMemoryForOtherOwners,
+    OtherOwnersMayStart,
     WaitsForMemory,
 }
 
@@ -197,17 +202,21 @@ impl JobSchedule {
 
     pub(crate) fn admit(self: &Arc<Self>, queued: &QueuedJob, memory: JobMemory) -> Admission {
         let mut state = self.lock();
+        let is_raster_op = queued.job.output_format == RASTER_OP_FORMAT;
         let free = self.tiling_memory_bytes - state.memory_in_use();
         let left_for_others = JOB_BUDGET_BYTES.min(self.tiling_memory_bytes / 2);
         if memory.least_bytes > 0 {
             let has_no_room = memory.least_bytes > free
                 || state.tiling_jobs() >= self.most_tiling_jobs
                 || state.jobs_waiting_for_memory > 0;
+            let has_no_op_slot = is_raster_op && state.raster_ops() >= MOST_OPS_AT_ONCE;
             let owner_is_tiling = state.tiling_jobs_of(&queued.owner_id) > 0;
-            if owner_is_tiling && (has_no_room || free - memory.least_bytes < left_for_others) {
-                return Admission::KeepsMemoryForOtherOwners;
+            if owner_is_tiling
+                && (has_no_room || has_no_op_slot || free - memory.least_bytes < left_for_others)
+            {
+                return Admission::OtherOwnersMayStart;
             }
-            if has_no_room {
+            if has_no_room || has_no_op_slot {
                 if state.jobs_waiting_for_memory == 0 {
                     self.stop_ops_for(
                         &mut state,
@@ -215,10 +224,14 @@ impl JobSchedule {
                             owner: queued.owner_id.clone(),
                             since: queued.job.created_at,
                             memory_bytes: memory.least_bytes,
+                            is_raster_op,
                         },
                     );
                 }
-                return Admission::WaitsForMemory;
+                return match has_no_room {
+                    true => Admission::WaitsForMemory,
+                    false => Admission::OtherOwnersMayStart,
+                };
             }
         }
         let memory_bytes = free
@@ -234,7 +247,8 @@ impl JobSchedule {
                 owner: queued.owner_id.clone(),
                 memory_bytes,
                 started_at: Timestamp::now(),
-                can_give_way: queued.job.output_format == RASTER_OP_FORMAT && !queued.has_given_way,
+                is_raster_op,
+                has_given_way: queued.has_given_way,
                 cancellation: cancellation.clone(),
                 stop: stop.clone(),
             },
@@ -258,7 +272,8 @@ impl JobSchedule {
         let mut ops: Vec<&RunningJob> = state
             .running
             .values()
-            .filter(|job| job.can_give_way && (job.stop.is_cancelled() || must_give_way(job)))
+            .filter(|job| job.is_raster_op && !job.has_given_way)
+            .filter(|op| op.stop.is_cancelled() || must_give_way(op))
             .collect();
         ops.sort_by_key(|op| {
             (
@@ -269,16 +284,23 @@ impl JobSchedule {
         });
         let mut free = self.tiling_memory_bytes - state.memory_in_use();
         let mut tiling_jobs = state.tiling_jobs();
+        let mut raster_ops = state.raster_ops();
+        let has_room = |free: u64, tiling_jobs: usize, raster_ops: usize| {
+            free >= waiting.memory_bytes
+                && tiling_jobs < self.most_tiling_jobs
+                && (!waiting.is_raster_op || raster_ops < MOST_OPS_AT_ONCE)
+        };
         let mut stopped = Vec::new();
         for op in ops {
-            if free >= waiting.memory_bytes && tiling_jobs < self.most_tiling_jobs {
+            if has_room(free, tiling_jobs, raster_ops) {
                 break;
             }
             free += op.memory_bytes;
             tiling_jobs -= 1;
+            raster_ops -= 1;
             stopped.push((op.owner.clone(), op.stop.clone()));
         }
-        if free < waiting.memory_bytes || tiling_jobs >= self.most_tiling_jobs {
+        if !has_room(free, tiling_jobs, raster_ops) {
             return;
         }
         for (owner, stop) in stopped {
@@ -296,6 +318,7 @@ impl JobSchedule {
                 owner: state.running[&place.job_id].owner.clone(),
                 since: Timestamp::now(),
                 memory_bytes,
+                is_raster_op: false,
             }
         };
         loop {
@@ -401,7 +424,7 @@ mod tests {
     fn started(admission: Admission) -> JobPlace {
         match admission {
             Admission::Started { place, .. } => place,
-            Admission::KeepsMemoryForOtherOwners | Admission::WaitsForMemory => {
+            Admission::OtherOwnersMayStart | Admission::WaitsForMemory => {
                 panic!("the job did not start")
             }
         }
@@ -450,7 +473,7 @@ mod tests {
         let _second = started(schedule.admit(&queued("many", 1), JobMemory::fixed(20 * MEBIBYTE)));
         assert!(matches!(
             schedule.admit(&queued("many", 2), JobMemory::fixed(10 * MEBIBYTE)),
-            Admission::KeepsMemoryForOtherOwners
+            Admission::OtherOwnersMayStart
         ));
         let _other = started(schedule.admit(&queued("one", 3), JobMemory::fixed(50 * MEBIBYTE)));
         assert!(matches!(
@@ -590,6 +613,38 @@ mod tests {
         started(schedule.admit(&slope, mebibytes(1)));
     }
 
+    #[test]
+    fn a_fourth_op_waits_for_an_op_slot_and_an_upload_does_not() {
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(1000 * MEBIBYTE)).unwrap()
+        });
+        let mut running: Vec<JobPlace> = ["a", "b", "c"]
+            .map(|owner| started(schedule.admit(&raster_op(owner, 0), mebibytes(1))))
+            .into();
+        let stopped = |running: &[JobPlace]| {
+            let stopped = running.iter().filter(|op| op.stop.is_cancelled());
+            stopped.count()
+        };
+        let waits_for_a_slot = |op: &QueuedJob| {
+            matches!(
+                schedule.admit(op, mebibytes(1)),
+                Admission::OtherOwnersMayStart
+            )
+        };
+
+        assert!(waits_for_a_slot(&arriving_now(raster_op("a", 0))));
+        assert_eq!(stopped(&running), 0);
+        let _upload = started(schedule.admit(&arriving_now(queued("d", 0)), mebibytes(1)));
+        let fourth = arriving_now(raster_op("e", 0));
+        assert!(waits_for_a_slot(&fourth));
+        assert!(waits_for_a_slot(&fourth));
+        assert_eq!(stopped(&running), 1);
+
+        running.retain(|op| !op.stop.is_cancelled());
+        started(schedule.admit(&fourth, mebibytes(1)));
+    }
+
     #[tokio::test]
     async fn an_op_gives_way_to_a_photo_set_that_waits_for_memory() {
         for owner_of_the_op in ["many", "one"] {
@@ -635,7 +690,7 @@ mod tests {
                         waiting.retain(|other| other.job.id != job.job.id);
                         running.push((job, place));
                     }
-                    Admission::KeepsMemoryForOtherOwners => continue,
+                    Admission::OtherOwnersMayStart => continue,
                     Admission::WaitsForMemory => break,
                 }
             }

@@ -438,7 +438,7 @@ impl JobQueue {
                     place,
                     memory_bytes,
                 } => (place, memory_bytes),
-                Admission::KeepsMemoryForOtherOwners => continue,
+                Admission::OtherOwnersMayStart => continue,
                 Admission::WaitsForMemory => return Ok(None),
             };
             let started = self

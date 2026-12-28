@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-27: `/v1/assets/{id}/earthworks` answers `verticalCrsWarning` when only one of the design and the ground names a vertical CRS, or when the heights of one could not be converted for want of a geoid grid. The volumes could be wrong by the height of the geoid with no message.
 - 2026-12-27: a mesh, drawing, LandXML, CityGML, IFC, capture or point cloud in a compound CRS whose geoid grid the server does not have names that grid in the job's `error`. Its heights were taken as ellipsoidal with no message.
 - 2026-12-27: `POST /api/v1/raster-ops` runs slope, aspect, hillshade, ruggedness, topographic position, roughness, neighbourhood statistics, band math or reclassify over a raster of the caller. The result is an imagery asset with tiles, and `GET /api/v1/assets/{id}/raster.tif` downloads its values as a GeoTIFF. `GET /api/v1/raster-ops` lists the ops with their settings and limits.
-- 2026-12-27: a running raster op is stopped and queued again when a job of a user with no running job has no room. An op is stopped once at most, is refused when it may take over a minute, and ends after 3 minutes.
+- 2026-12-27: a running raster op is stopped and queued again when a job of a user with no running job has no room. At most 3 ops run at once. An op is stopped once at most, is refused when it may take over a minute, and ends after 3 minutes.
 
 ### Changed
 
