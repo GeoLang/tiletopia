@@ -1,3 +1,4 @@
+mod classes;
 mod other_rasters;
 
 use std::collections::BTreeSet;
@@ -906,8 +907,11 @@ pub(crate) fn describe_raster(
     crs: Option<String>,
     is_categorical: bool,
     transparent_class: Option<f64>,
-    summary: Value,
+    mut summary: Value,
 ) -> Result<(), String> {
+    if is_categorical {
+        classes::add_colors(&mut summary);
+    }
     let form = ImageryForm {
         crs,
         asset_type: Some("imagery".to_string()),

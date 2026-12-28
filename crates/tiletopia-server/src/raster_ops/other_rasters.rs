@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Refusal, StoredInput, asset_input, open_raster};
+use super::{Refusal, StoredInput, asset_input, classes, open_raster};
 use crate::AppState;
 use crate::auth::Claims;
 use crate::elevation::DemFile;
@@ -28,7 +28,7 @@ struct StoredOther {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredRasters {
-    input: StoredInput,
+    pub(super) input: StoredInput,
     others: Vec<StoredOther>,
 }
 
@@ -130,7 +130,8 @@ impl StoredRasters {
             value_kind_of_input(op)?,
             on_single_cells,
         )?;
-        Ok(OpRasters::new(input, others))
+        let known = classes::known_classes(data_dir, &self.input);
+        Ok(OpRasters::new(input, others).with_known_classes(known))
     }
 }
 

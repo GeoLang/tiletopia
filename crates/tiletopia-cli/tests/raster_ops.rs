@@ -1765,3 +1765,98 @@ fn a_dem_is_compared_with_the_terrain_and_cut_to_an_outline() {
     // 0.01 degrees are 761 m and 1112 m there
     assert!((8_200..8_700).contains(&kept), "{kept}");
 }
+
+// sides a hair inside the cells named, so rounding on the way through degrees adds none
+fn classed_area(class: &str, columns: [usize; 2], rows: [usize; 2]) -> Value {
+    const INSIDE: f64 = 0.01;
+    let to_degrees = projicio_core::Transform::new("EPSG:32632", "EPSG:4326").unwrap();
+    let (west, east) = (columns[0] as f64 + INSIDE, columns[1] as f64 - INSIDE);
+    let (north, south) = (rows[0] as f64 + INSIDE, rows[1] as f64 - INSIDE);
+    let ring = [
+        (west, north),
+        (west, south),
+        (east, south),
+        (east, north),
+        (west, north),
+    ];
+    let ring = ring.map(|(column, row)| {
+        let (x, y) = (
+            400_000.0 + column * CELL_METRES,
+            5_200_000.0 - row * CELL_METRES,
+        );
+        let place = projicio_core::Coord3d::new(x, y, 0.0);
+        let place = to_degrees.convert(place).unwrap();
+        [place.x, place.y]
+    });
+    json!({ "class": class, "geometry": { "type": "Polygon", "coordinates": [ring] } })
+}
+
+#[test]
+fn a_land_cover_map_keeps_its_names_and_its_examples_are_no_checks() {
+    let server = Server::start();
+    let (owner, stranger) = (editor("owner"), editor("stranger"));
+    // heights rise to the east
+    let image = server.upload_dem(&owner, 300);
+    let examples = json!([
+        classed_area("water", [10, 20], [10, 20]),
+        classed_area("water", [50, 60], [200, 210]),
+        classed_area("forest", [200, 210], [10, 20]),
+        classed_area("forest", [280, 290], [200, 210]),
+    ]);
+    let map = server.started(
+        &owner,
+        &image,
+        json!({ "kind": "land_cover", "examples": examples }),
+    );
+    server.done(&owner, &map);
+    let summary = server.summary_of_raster(&owner, &map.asset);
+    let classes = summary["areas"].as_array().unwrap();
+    let names: Vec<&Value> = classes.iter().map(|class| &class["name"]).collect();
+    assert_eq!(names, ["forest", "water"]);
+    let colors: BTreeSet<&str> = classes
+        .iter()
+        .map(|class| class["color"].as_str().unwrap())
+        .collect();
+    assert!(colors.len() == 2 && colors.iter().all(|color| color.len() == 7));
+    assert_eq!(summary["training"]["classes"][0]["examples"], 2);
+
+    let clean = json!({ "kind": "sieve", "threshold": 5 });
+    let cleaned = server.started(&owner, &map.asset, clean);
+    server.done(&owner, &cleaned);
+    let areas = &server.summary_of_raster(&owner, &cleaned.asset)["areas"];
+    assert_eq!(areas[1]["name"], "water");
+
+    // half of the first place is an example
+    let checks = json!([
+        classed_area("water", [15, 25], [10, 20]),
+        classed_area("forest", [240, 250], [100, 110]),
+    ]);
+    let accuracy = json!({ "kind": "class_accuracy", "checks": checks });
+    let checked = server.started(&owner, &cleaned.asset, accuracy.clone());
+    server.done(&owner, &checked);
+    assert_eq!(checked.asset_type, "geojson");
+    let documents = format!("/api/v1/assets/{}/documents", checked.asset);
+    let summary = server.get(&format!("{documents}/summary.json"), &owner);
+    let summary = body(summary, StatusCode::OK);
+    assert_eq!(summary["table"], json!([[100, 0], [0, 50]]));
+    let note = summary["notes"][0].as_str().unwrap();
+    assert!(note.starts_with("50 cells of the check places"), "{note}");
+
+    // without the map in between nothing says what the examples were
+    let deleted = server
+        .http
+        .delete(format!("{}/api/v1/assets/{}", server.address, map.asset))
+        .bearer_auth(&owner)
+        .send()
+        .unwrap();
+    assert!(deleted.status().is_success());
+    let checked = server.started(&owner, &cleaned.asset, accuracy.clone());
+    server.done(&owner, &checked);
+    let summary = format!("/api/v1/assets/{}/documents/summary.json", checked.asset);
+    let summary = body(server.get(&summary, &owner), StatusCode::OK);
+    let notes = summary["notes"].to_string();
+    assert!(notes.contains("not known which examples"), "{notes}");
+
+    let refused = server.run(&stranger, &cleaned.asset, accuracy);
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+}

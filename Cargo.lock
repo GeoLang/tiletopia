@@ -7572,6 +7572,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "opendwg",
+ "projicio-core",
  "reqwest",
  "serde_json",
  "tempfile",

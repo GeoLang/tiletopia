@@ -2316,6 +2316,11 @@ fn stored_manifest(asset_dir: &FilePath) -> Result<ImageryManifest, String> {
     serde_json::from_slice(&json).map_err(|e| format!("{MANIFEST_FILE}: {e}"))
 }
 
+// none for an upload
+pub(crate) fn op_summary(asset_dir: &FilePath) -> Option<serde_json::Value> {
+    stored_manifest(asset_dir).ok()?.summary
+}
+
 pub(crate) fn raster_source(
     asset_dir: &FilePath,
     value_kind: ValueKind,

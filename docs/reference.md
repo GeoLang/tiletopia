@@ -270,7 +270,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
-- `POST /api/v1/raster-ops` runs one of 58 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
+- `POST /api/v1/raster-ops` runs one of 61 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
@@ -794,6 +794,7 @@ curl -fsS -H "Authorization: Bearer $token" -o contours.geojson "$api/assets/$co
 | `raster` | another raster: the id of an imagery or terrain asset of the caller, or `"terrain"` when `x-values` is not `classes` |
 | `polygons` | the coordinates of a GeoJSON MultiPolygon in longitude and latitude |
 | `features` | `[{"value": 3.5, "geometry": {...}}]`, GeoJSON geometries in longitude and latitude |
+| `class_features` | `[{"class": "forest", "geometry": {...}}]`, points and areas in longitude and latitude, the class as text |
 
 A request takes at most 8 MiB, 16 other rasters and 100,000 corners. Another raster is checked like the input: one of another user answers 404. The result has the cells of the input. A server path, a URL or the name of a layer is in no setting.
 
@@ -823,11 +824,18 @@ The numbers of a result are the `summary` in `imagery/tilejson.json` of a raster
 {"kind": "height_change", "cut_cubic_metres": 1763.3, "fill_cubic_metres": 1822.6, "net_cubic_metres": 59.3,
  "lowered_square_metres": 5100.0, "raised_square_metres": 4900.0, "unchanged_square_metres": 210.0, "lowest": -2.1, "highest": 3.4}
 {"kind": "class_statistics", "classes": [{"value": 10.0, "square_metres": 12000.0, "mean": 21.4, "lowest": 0.0, "highest": 61.2, "standard_deviation": 8.1, "sum": 256800.0}]}
+{"kind": "objects", "count": 4762, "areas": [{"value": 1.0, "name": "field", "square_metres": 12000.0}], "training": {"classes": [], "right_share": 0.78, "notes": []}}
+{"kind": "accuracy", "right_share": 0.75, "kappa": 0.71, "cells": 9825, "places": 393, "table": [[60, 40], [0, 50]],
+ "classes": [{"name": "forest", "checked": 100, "mapped": 60, "precision": 1.0, "recall": 0.6}], "notes": []}
 ```
+
+`land_cover` maps an image from places whose class is known, with a random forest of 100 trees over all bands. A class that is a whole number from 0 to 254 is the code in the raster when all are, and otherwise the names get 1, 2 and so on in alphabetical order. Its `classes` summary has a `training` with the examples and cells of each class, and `right_share`: every example is classified by a forest that has not seen it, so the share is not raised by cells beside each other. It is `null` for a class with one example. At most 5,000 cells of a class and 30,000 in all are used, drawn by a hash of the cell, so the same request gives the same map. `objects` cuts an image into polygons with `cells`, `square_metres`, `mean_b1` and `standard_deviation_b1` for each band, the segments of Orfeo ToolBox's `LargeScaleMeanShift`, and with `examples` each has a `class`.
+
+`class_accuracy` reads a raster of classes and check places. A row of `table` is a class of the check places and a column one of the map, both in the order of `classes`. Precision is the share of the cells mapped as a class that are that class, and recall the share of a class that is mapped as it. Classes are matched by name when the raster came from `land_cover`, and by number otherwise. Cells that were examples of the map are left out and counted in `notes`, as long as the assets between the map and its image are there. Otherwise a note says that it is not known. Its GeoJSON has the check places with `class`, `on_the_map` and `result`.
 
 `height_change` compares two surveys, the later one as `input` and the older one as `earlier`. Net is fill minus cut, as in `/v1/assets/{id}/earthworks`. Both measure on the ellipsoid. That route reads heights with their vertical CRS, and this op takes both heights as they are, so upload both surveys with heights above the same level. Its tiles are red for cut and blue for fill, darkest at the largest change, and clear where nothing changed.
 
-`report` is that of `basin_report` and `curve_number_runoff`, with sentences in `notes` on what the numbers leave out. `areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `name` is there for `viewshed`, `geomorphon` and `flow_direction`. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
+`report` is that of `basin_report` and `curve_number_runoff`, with sentences in `notes` on what the numbers leave out. `areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `color` is that of the tiles. `name` is there for `viewshed`, `geomorphon` and `flow_direction`, for `land_cover` with named examples, and for `sieve`, `most_common_class` and `reproject` of such a map, and `polygonize` gives it to each polygon. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
 
 `"input": "terrain"` reads the heights that `/api/v1/elevation/point` answers: the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A cell of the result has the same height as a click on its centre, before a change of CRS. Files that are not on the server are downloaded before the POST answers and before the op takes a place in the queue, for 30 seconds at most and 16 files at most. A download that fails or takes longer answers 503, no job is made, and the files that did arrive are kept for the next try. A server with an empty `TILETOPIA_SRTM_BASE_URL` downloads nothing: cells with no DEM file are without a value then, and a region with no DEM file at all answers 400. An op reads the files within 100 cells of its region. Heights further out in another one-degree cell count as missing, as past the edge of a raster. That matters only for `geomorphon`, `mean_shift` and `fill_nodata`, which can look further.
 
@@ -848,7 +856,7 @@ Every refusal but the 403 has its reason in `error`.
 
 The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its private memory (`RLIMIT_DATA`) ends at the job's memory and a third, plus 64 MiB, 8 MiB for each processor and 2 MiB for each processor squared, for the thread stacks. A run past a limit fails its job.
 
-An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca`, `kmeans` and the ops that join rasters or shapes read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
+An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca`, `kmeans`, `land_cover`, `class_accuracy` and the ops that join rasters or shapes read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 
 Most ops compute one strip after the other, so their memory grows with the columns of the result and with the bands, not with the rows. With the 1024 MiB one job gets by default, one band always fits, up to the 16384 columns of a square result. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. With 5 processors most of them are accepted for their time on 10,000 x 10,000 cells of one band. With blocks of 4096 cells a side the limit for `slope` is about 7,700 x 7,700, or 5,100 x 5,100 without overviews, and `gdal_translate -of COG` converts such a file.
 
@@ -865,7 +873,9 @@ These ops hold their whole area, so their memory grows with the cells. The sizes
 | `solar_energy` | about 1,700, for its time |
 | `runoff` | about 450 for a storm of 10 minutes and 240 for one of an hour, for its time |
 
-`contours` ends with an error when its lines have more than 500,000 points, and `polygonize` past 300,000, since that depends on the ground.
+`contours` ends with an error when its lines have more than 500,000 points, `polygonize` past 300,000 and `objects` past 1,000,000, since that depends on the ground. `objects` also ends when the image falls into too many pieces before small ones are joined, 1.7 million with 5 bands.
+
+With 5 processors `land_cover` is accepted up to about 4,100 x 4,100 cells of 5 bands, and `objects` with a radius of 5 up to about 3,000 x 3,000, both for their time.
 
 ### Raster values
 
