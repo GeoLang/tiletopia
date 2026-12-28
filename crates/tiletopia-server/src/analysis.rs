@@ -882,7 +882,7 @@ fn solar_png(irr: &Raster) -> Vec<u8> {
 }
 
 /// blue -> cyan -> green -> yellow -> red ramp over t in 0..1.
-fn ramp(t: f64) -> [u8; 3] {
+pub(crate) fn ramp(t: f64) -> [u8; 3] {
     let stops = [
         [0.0, 0.0, 0.5],
         [0.0, 0.6, 1.0],

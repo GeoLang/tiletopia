@@ -35,4 +35,5 @@ reqwest = { workspace = true, features = ["blocking", "multipart"] }
 jsonwebtoken = { workspace = true }
 jiff = { workspace = true }
 tempfile = "3"
+flate2 = "1"
 libc = { workspace = true }

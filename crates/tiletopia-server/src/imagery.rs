@@ -39,11 +39,13 @@ use uuid::Uuid;
 mod mosaic;
 pub(crate) use mosaic::{MOST_MERGED_RASTERS, merge_rasters};
 
+use crate::analysis::{category_color, ramp};
 use crate::analysis_tiles::{
     CHUNK_BUDGET_BYTES, MAX_ZOOM, MERCATOR_MAX_LAT, WEB_MERCATOR_EXTENT, mercator_x, mercator_y,
 };
 use crate::asset_files::refuse_full_disk;
 use crate::asset_tiles::LinkKey;
+use crate::cell_types::{as_cell_type, cell_type};
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::http_cache::CachePolicy;
@@ -164,8 +166,19 @@ pub(crate) struct ImageryManifest {
     bands: BandLayout,
     value_low: f64,
     value_high: f64,
+    colors: BandColors,
+    // of a raster op's result
+    summary: Option<serde_json::Value>,
     pub(crate) bounds_degrees: [f64; 4],
     pub(crate) max_zoom: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BandColors {
+    Grey,
+    Ramp,
+    Hues,
 }
 
 fn mercator_footprint(bounds_degrees: [f64; 4]) -> Bbox {
@@ -1490,6 +1503,8 @@ fn write_manifest(
         bands,
         value_low,
         value_high,
+        colors: BandColors::Grey,
+        summary: None,
         bounds_degrees: extent.bounds_degrees,
         max_zoom: max_zoom(extent.resolution),
     };
@@ -1502,6 +1517,26 @@ fn store_manifest(asset_dir: &FilePath, manifest: &ImageryManifest) -> Result<()
     std::fs::create_dir_all(asset_dir.join("imagery")).map_err(|e| e.to_string())?;
     let json = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
     std::fs::write(asset_dir.join(MANIFEST_FILE), json).map_err(|e| e.to_string())
+}
+
+pub(crate) fn describe_op_result(
+    asset_dir: &FilePath,
+    is_categorical: bool,
+    summary: serde_json::Value,
+) -> Result<(), String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let is_u8 = manifest.sample_format == format!("{:?}", SampleFormat::U8);
+    let colors = match (is_categorical, is_u8) {
+        (true, _) => BandColors::Hues,
+        (false, true) => BandColors::Grey,
+        (false, false) => BandColors::Ramp,
+    };
+    let described = ImageryManifest {
+        colors,
+        summary: Some(summary),
+        ..manifest
+    };
+    store_manifest(asset_dir, &described)
 }
 
 fn value_range(
@@ -1752,6 +1787,8 @@ struct ImageryCogSource {
     extent: Bbox,
     resolution: f64,
     crs: Crs,
+    value_kind: ValueKind,
+    cell_type: Dtype,
 }
 
 fn read_first_cover(
@@ -1759,6 +1796,7 @@ fn read_first_cover(
     bands: &BandLayout,
     req: &WindowReq,
     crs: &Crs,
+    value_kind: ValueKind,
 ) -> geoplumb::Result<RasterChunk> {
     let mut covering = cogs
         .iter()
@@ -1769,7 +1807,7 @@ fn read_first_cover(
     let read = |cog: &OpenCog| {
         let level = level_for(&cog.levels, req.resolution);
         let origin = (cog.origin_x, cog.origin_y);
-        read_cog_chunk(&cog.reader, level, origin, req, crs.clone())
+        read_cog_chunk(&cog.reader, level, origin, req, crs.clone(), value_kind)
     };
     let merged = read(first)?;
     if covering.peek().is_none() {
@@ -1831,6 +1869,7 @@ fn read_cog_chunk(
     origin: (f64, f64),
     req: &WindowReq,
     crs: Crs,
+    value_kind: ValueKind,
 ) -> geoplumb::Result<RasterChunk> {
     let cols = (req.bbox.width() / req.resolution).round() as usize;
     let rows = (req.bbox.height() / req.resolution).round() as usize;
@@ -1856,7 +1895,10 @@ fn read_cog_chunk(
         )?;
         let span = |start: f64, index: usize| -> (i64, i64) {
             let first = (start + index as f64 * step).round() as i64;
-            let last = (start + (index + 1) as f64 * step).round() as i64;
+            let last = match value_kind {
+                ValueKind::Categorical => first + 1,
+                _ => (start + (index + 1) as f64 * step).round() as i64,
+            };
             (first, last.max(first + 1))
         };
         let window_cols = (col_end - col_start) as i64;
@@ -1917,8 +1959,9 @@ impl Source for ImageryCogSource {
             );
         }
         format!(
-            "ImageryCogSource crs={} extent={:?} resolution={:?} layout={}",
+            "ImageryCogSource crs={} value_kind={:?} extent={:?} resolution={:?} layout={}",
             self.crs,
+            self.value_kind,
             self.extent,
             self.resolution,
             to_hex(&digest.finalize())
@@ -1927,12 +1970,12 @@ impl Source for ImageryCogSource {
 
     fn constraint(&self) -> Constraint {
         Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
-            dtypes: SetField::one(BandDtypes::from(Dtype::F64)),
+            dtypes: SetField::one(BandDtypes::from(self.cell_type)),
             bands: SetField::one(self.band_count),
             crs: SetField::one(self.crs.clone()),
             resolution: ResRange::at_least(self.resolution),
             chunk_px: SetField::Any,
-            value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
+            value_kinds: SetField::one(BandKinds::from(self.value_kind)),
             masked: SetField::one(false),
         })))
     }
@@ -1975,10 +2018,15 @@ impl Source for ImageryCogSource {
         let cogs = Arc::clone(&self.cogs);
         let bands = self.bands.clone();
         let crs = self.crs.clone();
+        let (value_kind, cell_type) = (self.value_kind, self.cell_type);
         let req = *req;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                read_first_cover(&cogs, &bands, &req, &crs).map(Chunk::Raster)
+                let chunk = read_first_cover(&cogs, &bands, &req, &crs, value_kind)?;
+                Ok(Chunk::Raster(RasterChunk {
+                    bands: as_cell_type(chunk.bands, cell_type)?,
+                    ..chunk
+                }))
             })
             .await
             .expect("imagery read task panicked")
@@ -2135,6 +2183,7 @@ fn cog_source(
     asset_dir: &FilePath,
     cogs: &[&PlacedCog],
     bands: &BandLayout,
+    value_kind: ValueKind,
 ) -> geoplumb::Result<ImageryCogSource> {
     let open = cogs
         .iter()
@@ -2143,6 +2192,8 @@ fn cog_source(
     let samples = open[0].reader.levels()[0].samples;
     let band_count = u16::try_from(samples)
         .map_err(|_| geoplumb::Error::Source(format!("{samples} bands is too many")))?;
+    // the files of one asset share their sample format
+    let cell_type = cell_type(open[0].reader.levels()[0].sample_format(), value_kind);
     let extent = open
         .iter()
         .map(OpenCog::extent)
@@ -2155,6 +2206,8 @@ fn cog_source(
         extent,
         resolution: finest(cogs, |placed| placed.resolution),
         crs: Crs::from_epsg(cogs[0].epsg)?,
+        value_kind,
+        cell_type,
     })
 }
 
@@ -2164,7 +2217,10 @@ fn stored_manifest(asset_dir: &FilePath) -> Result<ImageryManifest, String> {
     serde_json::from_slice(&json).map_err(|e| format!("{MANIFEST_FILE}: {e}"))
 }
 
-pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, String> {
+pub(crate) fn raster_source(
+    asset_dir: &FilePath,
+    value_kind: ValueKind,
+) -> Result<Arc<dyn Source>, String> {
     let manifest = stored_manifest(asset_dir)?;
     let cogs_by_crs = mosaic::cogs_by_crs(&manifest.cogs);
     let [cogs] = cogs_by_crs.as_slice() else {
@@ -2173,7 +2229,8 @@ pub(crate) fn raster_source(asset_dir: &FilePath) -> Result<Arc<dyn Source>, Str
             cogs_by_crs.len()
         ));
     };
-    let source = cog_source(asset_dir, cogs, &manifest.bands).map_err(|e| e.to_string())?;
+    let source =
+        cog_source(asset_dir, cogs, &manifest.bands, value_kind).map_err(|e| e.to_string())?;
     Ok(Arc::new(source))
 }
 
@@ -2204,6 +2261,7 @@ fn advice_for_square_cells(
 
 pub(crate) fn raster_source_for_neighbours(
     asset_dir: &FilePath,
+    value_kind: ValueKind,
 ) -> Result<Arc<dyn Source>, String> {
     let manifest = stored_manifest(asset_dir)?;
     let repeated = manifest
@@ -2211,12 +2269,12 @@ pub(crate) fn raster_source_for_neighbours(
         .iter()
         .find_map(|placed| Some((placed, placed.uploaded_cells.as_ref()?)));
     let Some((placed, cells)) = repeated else {
-        return raster_source(asset_dir);
+        return raster_source(asset_dir, value_kind);
     };
     let Some(file) = &cells.file else {
         return Err(advice_for_square_cells(&manifest.cogs, placed, cells));
     };
-    CogSrc::open_file_cells(&asset_dir.join(file), ValueKind::Continuous, None)
+    CogSrc::open_file_cells(&asset_dir.join(file), value_kind, None)
         .and_then(StoredRaster::on_square_grid)
         .map(Arc::from)
         .map_err(|e| e.to_string())
@@ -2225,8 +2283,12 @@ pub(crate) fn raster_source_for_neighbours(
 fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Result<ImageryLayer> {
     let mut graph = Graph::new();
     let mut layers = Vec::new();
+    let value_kind = match manifest.colors {
+        BandColors::Hues => ValueKind::Categorical,
+        BandColors::Grey | BandColors::Ramp => ValueKind::Continuous,
+    };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
-        let source = cog_source(asset_dir, &cogs, &manifest.bands)?;
+        let source = cog_source(asset_dir, &cogs, &manifest.bands, value_kind)?;
         let footprint = cogs
             .iter()
             .map(|placed| mercator_footprint(placed.bounds_degrees))
@@ -2362,7 +2424,17 @@ fn paint(
         let first = channel(color[0][index]);
         *pixel = match color.as_slice() {
             [_, green, blue] => Rgba([first, channel(green[index]), channel(blue[index]), opacity]),
-            _ => Rgba([first, first, first, opacity]),
+            _ => {
+                let [red, green, blue] = match manifest.colors {
+                    BandColors::Grey => [first; 3],
+                    BandColors::Ramp => ramp(f64::from(first) / 255.0),
+                    BandColors::Hues => {
+                        let [red, green, blue, _] = category_color(color[0][index]);
+                        [red, green, blue]
+                    }
+                };
+                Rgba([red, green, blue, opacity])
+            }
         };
     }
     Ok(image)
@@ -2638,7 +2710,7 @@ async fn imagery_tilejson(
         .await
         .map_err(|e| server_error("imagery manifest read failed", e))?
         .ok_or_else(|| no_imagery(id))?;
-    let tilejson = serde_json::json!({
+    let mut tilejson = serde_json::json!({
         "tilejson": "3.0.0",
         "name": asset.name,
         "scheme": "xyz",
@@ -2648,6 +2720,9 @@ async fn imagery_tilejson(
         "maxzoom": manifest.max_zoom,
         "bounds": manifest.bounds_degrees,
     });
+    if let Some(summary) = manifest.summary {
+        tilejson["summary"] = summary;
+    }
     Ok(Json(tilejson).into_response())
 }
 
@@ -2905,6 +2980,79 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(error, geoplumb::Error::Projection(_)), "{error}");
+    }
+
+    fn result_layer(
+        asset_dir: &FilePath,
+        format: SampleFormat,
+        is_categorical: bool,
+        value: impl Fn(usize, usize) -> f64,
+    ) -> ImageryLayer {
+        const SIDE: usize = 512;
+        let values = (0..SIDE * SIDE)
+            .map(|index| value(index / SIDE, index % SIDE))
+            .collect();
+        let raster = Raster::from_vec(SIDE, SIDE, values, 10.0, f64::NAN).unwrap();
+        let params = CogParams {
+            overview_levels: 0,
+            geo_keys: terrano_core::GeoKeyDirectory::projected(32632),
+            origin_x: 400_000.0,
+            origin_y: 5_200_000.0,
+            pixel_width: 10.0,
+            pixel_height: 10.0,
+            format,
+            nodata: None,
+            ..CogParams::default()
+        };
+        let path = asset_dir.join("result.tif");
+        let mut file = File::create(&path).unwrap();
+        terrano_core::write_cog(&raster, &params, &mut file).unwrap();
+        let form = ImageryForm {
+            asset_type: Some("imagery".to_string()),
+            ..ImageryForm::default()
+        };
+        prepare_upload(&path, asset_dir, AssetType::Imagery, &form).unwrap();
+        let summary = serde_json::json!({ "kind": "values" });
+        describe_op_result(asset_dir, is_categorical, summary).unwrap();
+        open_layer(asset_dir, stored_manifest(asset_dir).unwrap()).unwrap()
+    }
+
+    async fn colors_drawn(layer: &ImageryLayer) -> std::collections::BTreeSet<[u8; 4]> {
+        let bounds = layer.manifest.mercator_footprint();
+        let window = PixelWindow {
+            bounds,
+            resolution: bounds.width() / 60.0,
+            cols: 60,
+            rows: (bounds.height() / bounds.width() * 60.0) as u32,
+        };
+        let png = render_window_png(layer, &window).await.unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        image
+            .pixels()
+            .map(|pixel| pixel.0)
+            .filter(|color| color[3] > 0)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn classes_are_drawn_in_their_hues_and_values_on_a_ramp_or_in_grey() {
+        let stripes = |_: usize, column: usize| if column / 37 % 2 == 0 { 3.0 } else { 8.0 };
+        let classes = tempfile::tempdir().unwrap();
+        let layer = result_layer(classes.path(), SampleFormat::U8, true, stripes);
+        let drawn = colors_drawn(&layer).await;
+        let expected = [3.0, 8.0].map(category_color).into_iter().collect();
+        assert_eq!(drawn, expected);
+
+        let is_grey = |color: &[u8; 4]| color[0] == color[1] && color[1] == color[2];
+        let climb = |_: usize, column: usize| column as f64 / 4.0;
+        let shades = tempfile::tempdir().unwrap();
+        let layer = result_layer(shades.path(), SampleFormat::U8, false, climb);
+        assert!(colors_drawn(&layer).await.iter().all(is_grey));
+        let values = tempfile::tempdir().unwrap();
+        let layer = result_layer(values.path(), SampleFormat::F32, false, climb);
+        let drawn = colors_drawn(&layer).await;
+        assert!(drawn.iter().any(|[red, _, blue, _]| red > blue));
+        assert!(drawn.iter().any(|[red, _, blue, _]| blue > red));
     }
 
     #[test]

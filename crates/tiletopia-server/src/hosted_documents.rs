@@ -25,7 +25,7 @@ use crate::{AppState, AssetType};
 pub(crate) const DOCUMENT_DIRECTORY: &str = "data";
 const KML_DOCUMENT: &str = "doc.kml";
 const KMZ_DOCUMENT: &str = "doc.kmz";
-const GEOJSON_DOCUMENT: &str = "doc.geojson";
+pub(crate) const GEOJSON_DOCUMENT: &str = "doc.geojson";
 pub(crate) const CLIPPING_POLYGON_DOCUMENT: &str = "clipping-polygon.geojson";
 
 pub fn hosted_document_routes() -> Router<Arc<AppState>> {

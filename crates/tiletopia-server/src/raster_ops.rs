@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitStatus;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as BlockingMutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
@@ -12,12 +13,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
-use geoplumb::Source;
 use geoplumb::caps::ValueKind;
-use geoplumb::elements::CogSrc;
+use geoplumb::elements::{CogSrc, projected_envelope};
+use geoplumb::export::{COG_TILE_PX, overview_levels};
+use geoplumb::{Crs, Source};
 use geoplumb_server::raster_op::{
-    RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpRun, published_ops,
-    works_on_single_cells,
+    RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpResult, RasterOpRun, published_ops,
+    value_kind_of_input, works_on_single_cells,
 };
 #[cfg(unix)]
 use libc::{SIGABRT, SIGXFSZ};
@@ -33,7 +35,10 @@ use crate::asset_files::{disk_for_new_files, refuse_full_disk};
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
+use crate::class_raster::ClassRaster;
 use crate::db::Database;
+use crate::elevation::{DemFile, DemSource, ElevationGap, ElevationSources};
+use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
 use crate::imagery::{self, ImageryForm};
 use crate::job_queue::stored_input_path;
 use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
@@ -45,7 +50,8 @@ use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
 pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
 const RASTER_OP_TAG: &str = "raster-op";
 const REQUEST_FILE: &str = "request.json";
-const RESULT_FILE: &str = "imagery/result.tif";
+const RASTER_FILE: &str = "imagery/result.tif";
+const SUMMARY_DOCUMENT: &str = "summary.json";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
@@ -129,9 +135,10 @@ async fn list_ops(headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InputRaster {
-    asset: Uuid,
+#[serde(rename_all = "snake_case")]
+enum InputRaster {
+    Terrain,
+    Asset(Uuid),
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,7 +171,8 @@ struct StartedOp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum StoredInput {
     Imagery(Uuid),
-    Terrain { asset: Uuid, file: String },
+    TerrainUpload { asset: Uuid, file: String },
+    Terrain { files: Vec<DemFile> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,21 +194,31 @@ fn open_input(
     input: &StoredInput,
     request: &RasterOpRequest,
 ) -> Result<Arc<dyn Source>, String> {
-    match input {
+    let value_kind = value_kind_of_input(&request.op)?;
+    let raster = match input {
         StoredInput::Imagery(asset) => {
             let asset_dir = data_dir.join(asset.to_string());
             match works_on_single_cells(&request.op) {
-                true => imagery::raster_source(&asset_dir),
-                false => imagery::raster_source_for_neighbours(&asset_dir),
-            }
+                true => imagery::raster_source(&asset_dir, value_kind),
+                false => imagery::raster_source_for_neighbours(&asset_dir, value_kind),
+            }?
         }
-        StoredInput::Terrain { asset, file } => {
+        StoredInput::TerrainUpload { asset, file } => {
             let path = data_dir.join(asset.to_string()).join(file);
-            CogSrc::open_file_cells(&path, ValueKind::Continuous, None)
+            CogSrc::open_file_cells(&path, value_kind, None)
                 .and_then(|raster| raster.on_square_grid())
                 .map(Arc::from)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?
         }
+        StoredInput::Terrain { files } => {
+            Arc::new(DemSource::of_files(data_dir.to_path_buf(), files.clone()))
+        }
+    };
+    match value_kind {
+        ValueKind::Categorical => ClassRaster::new(raster)
+            .map(|classes| Arc::new(classes) as Arc<dyn Source>)
+            .map_err(|error| error.to_string()),
+        _ => Ok(raster),
     }
 }
 
@@ -215,7 +233,7 @@ fn checked_name(name: String) -> Result<String, Refusal> {
     Ok(name)
 }
 
-async fn terrain_input(
+async fn uploaded_terrain(
     db: &Database,
     asset: &Asset,
     request: &mut RasterOpRequest,
@@ -246,9 +264,69 @@ async fn terrain_input(
     request.metres_per_height_unit = request
         .metres_per_height_unit
         .or(options.metres_per_height_unit);
-    Ok(StoredInput::Terrain {
+    Ok(StoredInput::TerrainUpload {
         asset: asset.id,
         file: job.input_path,
+    })
+}
+
+struct NamedInput {
+    name: String,
+    description: String,
+    stored: StoredInput,
+}
+
+async fn asset_input(
+    state: &AppState,
+    id: Uuid,
+    claims: &Claims,
+    request: &mut RasterOpRequest,
+) -> Result<NamedInput, Refusal> {
+    let asset = viewable_asset(state, id, claims)
+        .await
+        .map_err(|status| match status {
+            StatusCode::NOT_FOUND => Refusal::new(status, format!("no asset {id}")),
+            status => status.into(),
+        })?;
+    if !matches!(asset.status, AssetStatus::Ready) {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "the input is not ready yet",
+        ));
+    }
+    let stored = match asset.asset_type {
+        AssetType::Imagery => StoredInput::Imagery(asset.id),
+        AssetType::Terrain => uploaded_terrain(&state.db, &asset, request).await?,
+        _ => {
+            return Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                "the input is not a raster",
+            ));
+        }
+    };
+    Ok(NamedInput {
+        name: asset.name,
+        description: format!("asset {id}"),
+        stored,
+    })
+}
+
+fn platform_terrain(request: &RasterOpRequest) -> Result<NamedInput, Refusal> {
+    let refuse = |reason: &str| Err(Refusal::new(StatusCode::BAD_REQUEST, reason));
+    if request.region.is_none() {
+        return refuse("terrain covers the whole earth, so set region to the part the op computes");
+    }
+    if request.metres_per_height_unit.is_some() {
+        return refuse("the heights of terrain are in metres, so leave metres_per_height_unit out");
+    }
+    if value_kind_of_input(&request.op) == Ok(ValueKind::Categorical) {
+        return refuse("terrain has heights, and this op reads a raster of classes");
+    }
+    Ok(NamedInput {
+        name: "terrain".to_string(),
+        description: "terrain".to_string(),
+        // known when the op's grid is
+        stored: StoredInput::Terrain { files: Vec::new() },
     })
 }
 
@@ -267,18 +345,6 @@ async fn run_op(
     }
     let Json(body) =
         body.map_err(|rejection| Refusal::new(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let input = viewable_asset(&state, body.input.asset, &claims)
-        .await
-        .map_err(|status| match status {
-            StatusCode::NOT_FOUND => Refusal::new(status, format!("no asset {}", body.input.asset)),
-            status => status.into(),
-        })?;
-    if !matches!(input.status, AssetStatus::Ready) {
-        return Err(Refusal::new(
-            StatusCode::CONFLICT,
-            "the input is not ready yet",
-        ));
-    }
     let name = body.name.map(checked_name).transpose()?;
     let mut request = RasterOpRequest {
         op: body.op,
@@ -286,33 +352,79 @@ async fn run_op(
         cell_size_metres: body.cell_size,
         metres_per_height_unit: body.metres_per_height_unit,
     };
-    let stored_input = match input.asset_type {
-        AssetType::Imagery => StoredInput::Imagery(input.id),
-        AssetType::Terrain => terrain_input(&state.db, &input, &mut request).await?,
-        _ => {
-            return Err(Refusal::new(
-                StatusCode::BAD_REQUEST,
-                "the input is not a raster",
-            ));
-        }
+    value_kind_of_input(&request.op)
+        .map_err(|reason| Refusal::new(StatusCode::BAD_REQUEST, reason))?;
+    let input = match body.input {
+        InputRaster::Asset(id) => asset_input(&state, id, &claims, &mut request).await?,
+        InputRaster::Terrain => platform_terrain(&request)?,
     };
-    let started =
-        run_past_disconnect(start_op(state, claims, input, name, stored_input, request)).await?;
+    let started = run_past_disconnect(start_op(state, claims, input, name, request)).await?;
     let audited = AuditedResource(started.asset.id.to_string());
     Ok((StatusCode::ACCEPTED, Extension(audited), Json(started)))
 }
 
+// an op reads the ground around its area for the cells at the edge
+const TERRAIN_MARGIN_CELLS: f64 = 100.0;
+// SRTM tiles are about 10 MB to download and 25 MB on the disk
+const MOST_DOWNLOADED_TILES: usize = 16;
+
+fn terrain_files(elevation: &ElevationSources, run: &RasterOpRun) -> Result<Vec<DemFile>, Refusal> {
+    let grid = run.grid();
+    let degrees_around = |cells: f64| {
+        let area = grid.bbox().expand(cells * grid.pixel_size);
+        projected_envelope(run.crs(), &Crs::wgs84(), &area)
+            .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))
+    };
+    let cells_of_coarsest_block = COG_TILE_PX << overview_levels(grid.cols, grid.rows);
+    // geoplumb reads a block that crosses 180 degrees all the way around the earth, and a block starts up to its own size before the edge
+    let most_past_the_edge = 2.0 * cells_of_coarsest_block as f64 + TERRAIN_MARGIN_CELLS;
+    if degrees_around(most_past_the_edge)?.width() > 180.0 {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "the region is too close to 180 degrees of longitude, choose one further away or a smaller one",
+        ));
+    }
+    let files = elevation.dem_files(&degrees_around(TERRAIN_MARGIN_CELLS)?);
+    if files.is_empty() {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "no elevation data staged for this region",
+        ));
+    }
+    let not_here = missing_files(elevation, &files).count();
+    if not_here > MOST_DOWNLOADED_TILES {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the heights of {not_here} square degrees would have to be downloaded, and the most for one op is {MOST_DOWNLOADED_TILES}: choose a smaller region"
+            ),
+        ));
+    }
+    Ok(files)
+}
+
+fn missing_files<'a>(
+    elevation: &'a ElevationSources,
+    files: &'a [DemFile],
+) -> impl Iterator<Item = &'a DemFile> {
+    files
+        .iter()
+        .filter(|file| !file.is_on_disk(elevation.data_dir()))
+}
+
 struct CheckedOp {
     stored: StoredRequest,
+    asset_type: AssetType,
     grid: ResultGrid,
 }
 
 fn check_op(
-    data_dir: &Path,
+    elevation: &ElevationSources,
     input: StoredInput,
     request: RasterOpRequest,
     most_memory_bytes: u64,
 ) -> Result<CheckedOp, Refusal> {
+    let data_dir = elevation.data_dir();
     refuse_full_disk(data_dir)
         .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
     let source = open_input(data_dir, &input, &request).map_err(|reason| {
@@ -332,8 +444,18 @@ fn check_op(
             "the raster's coordinate system has no EPSG code: upload it again with asset_type imagery and a crs",
         )
     })?;
+    let input = match input {
+        StoredInput::Terrain { .. } => StoredInput::Terrain {
+            files: terrain_files(elevation, &run)?,
+        },
+        asset => asset,
+    };
     let grid = run.grid();
     Ok(CheckedOp {
+        asset_type: match run.result() {
+            RasterOpResult::Raster { .. } => AssetType::Imagery,
+            RasterOpResult::Features => AssetType::Geojson,
+        },
         grid: ResultGrid {
             crs: format!("EPSG:{crs}"),
             cell_size: grid.pixel_size,
@@ -348,24 +470,102 @@ fn check_op(
     })
 }
 
+const LONGEST_DOWNLOAD: Duration = Duration::from_secs(30);
+
+// the server downloads two tiles at a time, so each user waits in that line once
+static DOWNLOADING_USERS: BlockingMutex<BTreeSet<String>> = BlockingMutex::new(BTreeSet::new());
+
+struct DownloadTurn {
+    user: String,
+}
+
+impl DownloadTurn {
+    fn take(user: &str) -> Option<DownloadTurn> {
+        let mut users = DOWNLOADING_USERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        users.insert(user.to_string()).then(|| DownloadTurn {
+            user: user.to_string(),
+        })
+    }
+}
+
+impl Drop for DownloadTurn {
+    fn drop(&mut self) {
+        DOWNLOADING_USERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.user);
+    }
+}
+
+async fn download_missing_heights(
+    elevation: &ElevationSources,
+    files: &[DemFile],
+    user: &str,
+) -> Result<(), Refusal> {
+    let missing: Vec<&DemFile> = missing_files(elevation, files).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let _turn = DownloadTurn::take(user).ok_or_else(|| {
+        Refusal::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "heights for another of your ops are being downloaded, run this one after that",
+        )
+    })?;
+    let downloads = async {
+        for file in &missing {
+            elevation.download(file).await?;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(LONGEST_DOWNLOAD, downloads).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(gap)) => {
+            let gap: ElevationGap = gap;
+            tracing::warn!("a raster op got no heights: {}", gap.message());
+            Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the heights of this region could not be downloaded, try again later",
+            ))
+        }
+        Err(_) => Err(Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "{} of {} files with the heights of this region were still not here after {} seconds, run the op again to go on with the download",
+                missing_files(elevation, files).count(),
+                missing.len(),
+                LONGEST_DOWNLOAD.as_secs()
+            ),
+        )),
+    }
+}
+
 // two requests at once both count the jobs before either adds one
 static SUBMITTING: Mutex<()> = Mutex::const_new(());
 
 async fn start_op(
     state: Arc<AppState>,
     claims: Claims,
-    input: Asset,
+    input: NamedInput,
     name: Option<String>,
-    stored_input: StoredInput,
     request: RasterOpRequest,
 ) -> Result<StartedOp, Refusal> {
-    let data_dir = state.data_dir.clone();
+    let elevation = state.elevation_sources();
     let most_memory_bytes = state.job_queue.most_bytes_of_a_job();
-    let CheckedOp { stored, grid } = tokio::task::spawn_blocking(move || {
-        check_op(&data_dir, stored_input, request, most_memory_bytes)
+    let CheckedOp {
+        stored,
+        asset_type,
+        grid,
+    } = tokio::task::spawn_blocking(move || {
+        check_op(&elevation, input.stored, request, most_memory_bytes)
     })
     .await
     .map_err(|error| Refusal::server("the op could not be checked", error))??;
+    if let StoredInput::Terrain { files } = &stored.input {
+        download_missing_heights(&state.elevation_sources(), files, &claims.sub).await?;
+    }
 
     let _submitting = SUBMITTING.lock().await;
     let waiting = state
@@ -392,12 +592,12 @@ async fn start_op(
     let asset = Asset {
         id: Uuid::new_v4(),
         name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
-        asset_type: AssetType::Imagery,
+        asset_type,
         status: AssetStatus::Uploading,
         created_at: jiff::Timestamp::now(),
         tile_count: 0,
         size_bytes: 0,
-        description: format!("{} of asset {}", stored.request.op, input.id),
+        description: format!("{} of {}", stored.request.op, input.description),
         tags: vec![RASTER_OP_TAG.to_string()],
         owner_id: Some(claims.sub),
         tile_access: TileAccess::private(),
@@ -564,20 +764,29 @@ pub async fn run_request(
         .map_err(|refusal| refusal.to_string())?;
     let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
 
-    let result = output_dir.join(RESULT_FILE);
-    let not_written = |error: std::io::Error| format!("the result could not be written: {error}");
-    std::fs::create_dir_all(result.parent().expect("the result is in a directory"))
-        .map_err(not_written)?;
-    run.write(std::fs::File::create(&result).map_err(not_written)?)
-        .await?;
+    let not_written =
+        |error: &dyn std::fmt::Display| format!("the result could not be written: {error}");
+    let result = run.result();
+    let file = output_dir.join(match result {
+        RasterOpResult::Raster { .. } => RASTER_FILE.to_string(),
+        RasterOpResult::Features => format!("{DOCUMENT_DIRECTORY}/{GEOJSON_DOCUMENT}"),
+    });
+    std::fs::create_dir_all(file.parent().expect("the result is in a directory"))
+        .map_err(|error| not_written(&error))?;
+    let summary =
+        serde_json::to_value(run.write(&file).await?).map_err(|error| not_written(&error))?;
+    let RasterOpResult::Raster { is_categorical, .. } = result else {
+        return std::fs::write(file.with_file_name(SUMMARY_DOCUMENT), summary.to_string())
+            .map_err(|error| not_written(&error));
+    };
     let form = ImageryForm {
         crs,
         asset_type: Some("imagery".to_string()),
         ..ImageryForm::default()
     };
-    imagery::prepare_upload(&result, output_dir, AssetType::Imagery, &form)
-        .map_err(|error| format!("the result cannot be drawn: {error}"))?;
-    Ok(())
+    imagery::prepare_upload(&file, output_dir, AssetType::Imagery, &form)
+        .and_then(|_| imagery::describe_op_result(output_dir, is_categorical, summary))
+        .map_err(|error| format!("the result cannot be drawn: {error}"))
 }
 
 async fn raster_file(state: &AppState, asset: &Asset) -> Result<PathBuf, Refusal> {

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -87,6 +87,10 @@ fn keep_four_processors() -> std::io::Result<()> {
 
 impl Server {
     fn start() -> Server {
+        Server::with_heights_from("")
+    }
+
+    fn with_heights_from(srtm_url: &str) -> Server {
         let data_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -105,6 +109,7 @@ impl Server {
             .arg(data_dir.path())
             .env("TILETOPIA_JWT_SECRET", SECRET)
             .env("TILETOPIA_ION_BASE_URL", &address)
+            .env("TILETOPIA_SRTM_BASE_URL", srtm_url)
             .env_remove("TILETOPIA_AUTH_DISABLED")
             .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
             .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")
@@ -176,11 +181,33 @@ impl Server {
     }
 
     fn started(&self, bearer: &str, asset: &str, op: Value) -> StartedOp {
-        let answer = body(self.run(bearer, asset, op), StatusCode::ACCEPTED);
-        StartedOp {
-            asset: answer["id"].as_str().unwrap().to_string(),
-            job: answer["job_id"].as_str().unwrap().to_string(),
-            grid: answer["grid"].clone(),
+        StartedOp::of(self.run(bearer, asset, op))
+    }
+
+    fn done(&self, bearer: &str, started: &StartedOp) {
+        let job = self.ended_job(bearer, &started.job);
+        assert_eq!(job["status"], "done", "{job}");
+    }
+
+    fn downloaded_raster(&self, bearer: &str, asset: &str) -> Raster {
+        let answer = self.get(&format!("/api/v1/assets/{asset}/raster.tif"), bearer);
+        first_band(answer.bytes().unwrap().to_vec(), self.data_dir.path())
+    }
+
+    fn summary_of_raster(&self, bearer: &str, asset: &str) -> Value {
+        let path = format!("/api/v1/assets/{asset}/imagery/tilejson.json");
+        body(self.get(&path, bearer), StatusCode::OK)["summary"].clone()
+    }
+
+    fn run_on_terrain(&self, bearer: &str, op: Value, region: [f64; 4]) -> Response {
+        let request = json!({ "input": "terrain", "op": op, "region": region });
+        self.post("/api/v1/raster-ops", bearer, &request)
+    }
+
+    fn assert_hidden_from(&self, bearer: &str, paths: &[String]) {
+        for path in paths {
+            let status = self.get(path, bearer).status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
     }
 
@@ -254,6 +281,20 @@ struct StartedOp {
     asset: String,
     job: String,
     grid: Value,
+    asset_type: Value,
+}
+
+impl StartedOp {
+    fn of(answer: Response) -> StartedOp {
+        let answer = body(answer, StatusCode::ACCEPTED);
+        assert_eq!(answer["public"], false);
+        StartedOp {
+            asset: answer["id"].as_str().unwrap().to_string(),
+            job: answer["job_id"].as_str().unwrap().to_string(),
+            grid: answer["grid"].clone(),
+            asset_type: answer["asset_type"].clone(),
+        }
+    }
 }
 
 fn dem(side: usize) -> Vec<u8> {
@@ -644,11 +685,8 @@ fn neighbour_ops_on_cells_that_are_not_square_read_the_uploaded_cells() {
     };
     let result_of = |asset: &str, op: Value| {
         let started = server.started(&owner, asset, op);
-        let job = server.ended_job(&owner, &started.job);
-        assert_eq!(job["status"], "done", "{job}");
-        let download = format!("/api/v1/assets/{}/raster.tif", started.asset);
-        let answer = server.get(&download, &owner);
-        first_band(answer.bytes().unwrap().to_vec(), server.data_dir.path())
+        server.done(&owner, &started);
+        server.downloaded_raster(&owner, &started.asset)
     };
 
     let dem = server.upload(&owner, plane(), multipart::Form::new());
@@ -728,4 +766,382 @@ fn an_op_of_more_than_its_time_is_refused_before_it_is_queued() {
         "{refused}"
     );
     assert!(refused["finest_cell_size"].is_number());
+}
+
+#[test]
+fn a_region_op_gives_classes_with_their_areas() {
+    const SIDE: usize = 300;
+    let server = Server::start();
+    let owner = editor("owner");
+    // two slopes that meet in the middle column, which falls to the south
+    let valley = tiff(SIDE, CELL_METRES, |(row, column)| {
+        column.abs_diff(SIDE / 2) as f64 * 4.0 + (SIDE - row) as f64
+    });
+    let dem = server.upload(&owner, valley, multipart::Form::new());
+    let started = server.started(
+        &owner,
+        &dem,
+        json!({ "kind": "stream_order", "threshold": 200_000 }),
+    );
+    assert_eq!(started.asset_type, "imagery");
+    server.done(&owner, &started);
+
+    let streams = server.downloaded_raster(&owner, &started.asset);
+    let count = |cells: &mut dyn Iterator<Item = (usize, usize)>| {
+        cells
+            .filter(|(row, column)| streams.get(*row, *column).is_some_and(|order| order >= 1.0))
+            .count()
+    };
+    let middle = SIDE / 2;
+    assert!(count(&mut (100..SIDE - 5).map(|row| (row, middle))) > 150);
+    assert_eq!(count(&mut (100..200).map(|row| (row, middle + 60))), 0);
+
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    assert_eq!(summary["kind"], "classes", "{summary}");
+    let cells = streams.data().iter().filter(|order| **order == 1.0).count();
+    let areas = summary["areas"].as_array().unwrap();
+    let first_order = areas.iter().find(|area| area["value"] == 1.0).unwrap();
+    assert_eq!(
+        first_order["square_metres"],
+        cells as f64 * CELL_METRES * CELL_METRES
+    );
+    let upload = body(
+        server.get(
+            &format!("/api/v1/assets/{dem}/imagery/tilejson.json"),
+            &owner,
+        ),
+        StatusCode::OK,
+    );
+    assert!(upload.get("summary").is_none());
+}
+
+#[test]
+fn an_op_on_classes_reads_no_averaged_code() {
+    let server = Server::start();
+    let owner = editor("owner");
+    // the overview has the average of 3, 8, 8 and 8, which is no code of the raster
+    let code = |(row, column): (usize, usize)| match (row % 2, column % 2) {
+        (0, 0) => 3.0,
+        _ => 8.0,
+    };
+    for cell_width in [CELL_METRES, 1.5 * CELL_METRES] {
+        let raster = tiff(1200, cell_width, code);
+        let classes = server.upload(&owner, raster, multipart::Form::new());
+        let request = json!({
+            "input": { "asset": classes },
+            "op": { "kind": "sieve", "threshold": 2 },
+            "cell_size": 40.0,
+        });
+        let started = StartedOp::of(server.post("/api/v1/raster-ops", &owner, &request));
+        server.done(&owner, &started);
+        let summary = server.summary_of_raster(&owner, &started.asset);
+        assert_eq!(summary["kind"], "classes");
+        for area in summary["areas"].as_array().unwrap() {
+            assert!(
+                [3.0, 8.0].contains(&area["value"].as_f64().unwrap()),
+                "{summary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn features_are_a_private_document_with_a_summary() {
+    let server = Server::start();
+    let (owner, stranger) = (editor("owner"), editor("stranger"));
+    let dem = server.upload_dem(&owner, 200);
+    let started = server.started(&owner, &dem, json!({ "kind": "contours", "interval": 100 }));
+    assert_eq!(started.asset_type, "geojson");
+    server.done(&owner, &started);
+
+    let result = &started.asset;
+    let asset = body(
+        server.get(&format!("/api/v1/assets/{result}"), &owner),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        (&asset["asset_type"], &asset["status"], &asset["public"]),
+        (&json!("geojson"), &json!("ready"), &json!(false))
+    );
+    let document = format!("/api/v1/assets/{result}/documents/doc.geojson");
+    let summary = format!("/api/v1/assets/{result}/documents/summary.json");
+    let answer = server.get(&document, &owner);
+    assert_eq!(answer.headers()["content-type"], "application/geo+json");
+    let contours = body(answer, StatusCode::OK);
+    let features = contours["features"].as_array().unwrap();
+    // the ground climbs from 0 to 995 metres
+    assert!((9..=10).contains(&features.len()), "{}", features.len());
+    let summary_answer = body(server.get(&summary, &owner), StatusCode::OK);
+    assert_eq!(summary_answer["kind"], "features");
+    assert_eq!(summary_answer["count"], features.len());
+    let metres = summary_answer["length_metres"].as_f64().unwrap();
+    let expected = features.len() as f64 * 2000.0;
+    assert!((metres - expected).abs() < 0.02 * expected, "{metres}");
+
+    server.assert_hidden_from(&stranger, &[document.clone(), summary.clone()]);
+    let key = asset["tile_key"].as_str().unwrap();
+    for path in [&document, &summary] {
+        let anonymous = |query: &str| {
+            let url = format!("{}{path}{query}", server.address);
+            server.http.get(url).send().unwrap().status()
+        };
+        assert_eq!(anonymous(&format!("?tile_key={key}")), StatusCode::OK);
+        assert_eq!(anonymous(""), StatusCode::NOT_FOUND);
+    }
+    let raster = server.get(&format!("/api/v1/assets/{result}/raster.tif"), &owner);
+    assert_eq!(raster.status(), StatusCode::NOT_FOUND);
+}
+
+const TERRAIN_SAMPLES: usize = 601;
+
+// the height at a sample of a one-degree cell, counted from its south west corner
+fn terrain_height(row: usize, column: usize) -> f32 {
+    (row * 3 + column * 2) as f32 + ((row * column) % 17) as f32
+}
+
+fn stage_terrain(server: &Server, south: i32, west: i32) {
+    let directory = server.data_dir.path().join("dem");
+    std::fs::create_dir_all(&directory).unwrap();
+    let heights: Vec<u8> = (0..TERRAIN_SAMPLES * TERRAIN_SAMPLES)
+        .map(|index| terrain_height(index / TERRAIN_SAMPLES, index % TERRAIN_SAMPLES))
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(directory.join(format!("{south}_{west}.bin")), heights).unwrap();
+}
+
+fn assert_heights_of_a_click(server: &Server, bearer: &str, started: &StartedOp, region: [f64; 4]) {
+    let heights = server.downloaded_raster(bearer, &started.asset);
+    let cell = started.grid["cell_size"].as_f64().unwrap();
+    for (row, column) in [(0, 0), (37, 91), (100, 100), (150, 20)] {
+        let longitude = region[0] + (column as f64 + 0.5) * cell;
+        let latitude = region[3] - (row as f64 + 0.5) * cell;
+        let click = format!("/api/v1/elevation/point?lat={latitude}&lon={longitude}");
+        let click = body(server.get(&click, bearer), StatusCode::OK);
+        let (found, expected) = (
+            heights.get(row, column).unwrap(),
+            click["elevation_m"].as_f64().unwrap(),
+        );
+        assert!((found - expected).abs() < 2e-3, "{found} {expected}");
+    }
+}
+
+#[test]
+fn users_run_ops_on_the_heights_that_a_click_shows() {
+    let server = Server::start();
+    let users = [editor("first"), editor("second")];
+    stage_terrain(&server, 46, 7);
+    let region = [7.25, 46.5, 7.35, 46.6];
+    let same_heights = json!({ "kind": "bandmath", "expr": "b0" });
+    let started = users
+        .each_ref()
+        .map(|bearer| StartedOp::of(server.run_on_terrain(bearer, same_heights.clone(), region)));
+    for (bearer, started) in users.iter().zip(&started) {
+        assert_eq!(started.grid["crs"], "EPSG:4326");
+        server.done(bearer, started);
+        assert_heights_of_a_click(&server, bearer, started, region);
+    }
+    for (bearer, of_the_other) in users.iter().rev().zip(&started) {
+        let result = &of_the_other.asset;
+        let paths = [
+            "raster.tif",
+            "imagery/tilejson.json",
+            "imagery/10/532/361.png",
+        ];
+        let paths = paths.map(|path| format!("/api/v1/assets/{result}/{path}"));
+        server.assert_hidden_from(bearer, &paths);
+        let again = server.run(bearer, result, json!({ "kind": "slope" }));
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    }
+
+    let owner = &users[0];
+    let slope = json!({ "kind": "slope" });
+    let on_the_ground = StartedOp::of(server.run_on_terrain(owner, slope.clone(), region));
+    assert_eq!(on_the_ground.grid["crs"], "EPSG:32632");
+    server.done(owner, &on_the_ground);
+    let summary = server.summary_of_raster(owner, &on_the_ground.asset);
+    assert_eq!(summary["kind"], "values");
+
+    // the last column is compared with one of the next degree cell
+    stage_terrain(&server, 46, 8);
+    let up_to_the_next_cell = [7.95, 46.5, 8.0, 46.55];
+    let position = json!({ "kind": "tpi" });
+    let answer = server.run_on_terrain(owner, position, up_to_the_next_cell);
+    let at_the_edge = StartedOp::of(answer);
+    server.done(owner, &at_the_edge);
+    let position = server.downloaded_raster(owner, &at_the_edge.asset);
+    let last_column = position.width() - 1;
+    assert!(position.get(90, last_column).is_some_and(f64::is_finite));
+
+    let without_region = json!({ "input": "terrain", "op": slope });
+    let in_feet = json!({
+        "input": "terrain", "op": slope, "region": region, "metres_per_height_unit": 0.3048,
+    });
+    let classes = json!({ "input": "terrain", "op": { "kind": "polygonize" }, "region": region });
+    let not_staged = json!({ "input": "terrain", "op": slope, "region": [2.1, 48.1, 2.2, 48.2] });
+    let at_the_date_line = json!({
+        "input": "terrain", "op": slope, "region": [179.8, -16.6, 179.99, -16.5],
+    });
+    for (request, reason) in [
+        (without_region, "set region"),
+        (in_feet, "leave metres_per_height_unit out"),
+        (classes, "reads a raster of classes"),
+        (not_staged, "no elevation data staged"),
+        (at_the_date_line, "180 degrees"),
+    ] {
+        let answer = server.post("/api/v1/raster-ops", owner, &request);
+        let refused = body(answer, StatusCode::BAD_REQUEST);
+        assert!(
+            refused["error"].as_str().unwrap().contains(reason),
+            "{refused}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bucket {
+    Missing,
+    Stalled,
+    Working,
+}
+
+struct SrtmBucket {
+    url: String,
+    state: Arc<Mutex<Bucket>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl SrtmBucket {
+    fn start() -> SrtmBucket {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = SrtmBucket {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            state: Arc::new(Mutex::new(Bucket::Missing)),
+            requests: Arc::default(),
+        };
+        let (state, requests) = (Arc::clone(&bucket.state), Arc::clone(&bucket.requests));
+        std::thread::spawn(move || {
+            let mut stalled = Vec::new();
+            for connection in listener.incoming() {
+                let mut request = BufReader::new(connection.unwrap());
+                let mut first_line = String::new();
+                request.read_line(&mut first_line).unwrap();
+                requests.lock().unwrap().push(first_line);
+                let content = match *state.lock().unwrap() {
+                    Bucket::Stalled => {
+                        stalled.push(request);
+                        continue;
+                    }
+                    Bucket::Missing => None,
+                    Bucket::Working => Some(gzipped_tile()),
+                };
+                let status = if content.is_some() {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let content = content.unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    content.len()
+                );
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                // a server that is killed has closed the connection
+                let _ = request.get_mut().write_all(head.as_bytes());
+                let _ = request.get_mut().write_all(&content);
+            }
+        });
+        bucket
+    }
+
+    fn becomes(&self, state: Bucket) {
+        *self.state.lock().unwrap() = state;
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn gzipped_tile() -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    for index in 0..TERRAIN_SAMPLES * TERRAIN_SAMPLES {
+        let row_from_the_south = TERRAIN_SAMPLES - 1 - index / TERRAIN_SAMPLES;
+        let metres = terrain_height(row_from_the_south, index % TERRAIN_SAMPLES) as i16;
+        encoder.write_all(&metres.to_be_bytes()).unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn heights_are_downloaded_before_an_op_takes_a_place() {
+    let bucket = SrtmBucket::start();
+    let server = Server::with_heights_from(&bucket.url);
+    let (first, second) = (editor("first"), editor("second"));
+    let dem = server.upload_dem(&second, 64);
+    let region = [7.25, 46.5, 7.35, 46.6];
+    let same_heights = json!({ "kind": "bandmath", "expr": "b0" });
+    let run = |bearer: &str, region| server.run_on_terrain(bearer, same_heights.clone(), region);
+    let error = |answer: Response, status| {
+        let refused = body(answer, status);
+        refused["error"].as_str().unwrap().to_string()
+    };
+
+    let missing = error(run(&first, region), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(missing.contains("could not be downloaded"), "{missing}");
+    assert!(!missing.contains("127.0.0.1"), "{missing}");
+
+    let continent = json!({
+        "input": "terrain", "op": { "kind": "slope" }, "cell_size": 1000.0,
+        "region": [2.0, 44.0, 12.0, 52.0],
+    });
+    let requests = bucket.requests();
+    let answer = server.post("/api/v1/raster-ops", &first, &continent);
+    let too_many = error(answer, StatusCode::BAD_REQUEST);
+    assert!(too_many.contains("smaller region"), "{too_many}");
+    assert_eq!(bucket.requests(), requests);
+
+    bucket.becomes(Bucket::Stalled);
+    std::thread::scope(|scope| {
+        let stalled = scope.spawn(|| run(&first, region));
+        wait_until("the download", || {
+            (bucket.requests() > requests).then_some(())
+        });
+        let busy = error(run(&first, region), StatusCode::TOO_MANY_REQUESTS);
+        assert!(busy.contains("being downloaded"), "{busy}");
+        assert_eq!(bucket.requests(), requests + 1);
+        for _ in 0..3 {
+            let slope = server.started(&second, &dem, json!({ "kind": "slope" }));
+            server.done(&second, &slope);
+        }
+        assert!(!stalled.is_finished());
+        let slow = error(stalled.join().unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(slow.contains("1 of 1 files"), "{slow}");
+    });
+
+    bucket.becomes(Bucket::Working);
+    let started = StartedOp::of(run(&first, region));
+    server.done(&first, &started);
+    assert_heights_of_a_click(&server, &first, &started, region);
+    let requests = bucket.requests();
+    server.done(&second, &StartedOp::of(run(&second, region)));
+    assert_eq!(bucket.requests(), requests);
+
+    // a file that is gone when the op starts fails it and leaves no hole in the result
+    let blocking_dem = server.upload_dem(&first, 1500);
+    let blocking = [(); 3].map(|()| server.started(&first, &blocking_dem, slow_op()));
+    let waiting = StartedOp::of(run(&first, region));
+    let cache = server.data_dir.path().join("dem_cache");
+    std::fs::remove_file(cache.join("N46E007.hgt")).unwrap();
+    for op in &blocking {
+        server.cancel(&first, &op.job);
+    }
+    let job = server.ended_job(&first, &waiting.job);
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        job["error"].as_str().unwrap().contains("N46E007.hgt"),
+        "{job}"
+    );
 }
