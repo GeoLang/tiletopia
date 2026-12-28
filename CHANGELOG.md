@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-28: raster ops for land cover from example places, the accuracy of a class map and the objects of an image. A raster of classes has names and colours in its summary, later ops keep the names, and the accuracy leaves out the examples that a map was made from.
 - 2026-12-28: `POST /api/v1/image-periods` takes `result`, `first_year` and `day` for the trend over years with its significance, a year against earlier ones, one day with its clouds filled, and the growing season. Sentinel-1 radar is in the built-in collections.
 - 2026-12-28: the raster op `trend` gives the change per year from a raster with one band for each date, drawn from brown to green.
 - 2026-12-28: `POST /api/v1/scan-ops` makes terrain models, surface models, height statistics and cleaned scans from an uploaded LAS or LAZ file, as a job. `GET /api/v1/assets/{id}/scan` and `/scan.laz` describe and download the scan.
