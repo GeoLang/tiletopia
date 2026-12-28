@@ -270,7 +270,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
-- `POST /api/v1/raster-ops` runs one of 42 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
+- `POST /api/v1/raster-ops` runs one of 45 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the difference of two periods (see [Satellite images of a period](#satellite-images-of-a-period))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
@@ -810,9 +810,10 @@ The numbers of a result are the `summary` in `imagery/tilejson.json` of a raster
 {"kind": "classes", "areas": [{"value": 1.0, "name": "visible", "square_metres": 12000.0}], "other_square_metres": 0.0}
 {"kind": "values", "bands": [{"lowest": 0.0, "highest": 61.2, "mean": 14.8}]}
 {"kind": "features", "count": 1, "length_metres": 2031.4, "cost": 4100.2, "walking_seconds": null}
+{"kind": "report", "values": [{"name": "Area", "value": 6030000.0, "unit": "m²"}], "notes": []}
 ```
 
-`areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `name` is there for `viewshed`, `geomorphon` and `flow_direction`. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
+`report` is that of `basin_report` and `curve_number_runoff`, with sentences in `notes` on what the numbers leave out. `areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `name` is there for `viewshed`, `geomorphon` and `flow_direction`. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
 
 `"input": "terrain"` reads the heights that `/api/v1/elevation/point` answers: the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A cell of the result has the same height as a click on its centre, before a change of CRS. Files that are not on the server are downloaded before the POST answers and before the op takes a place in the queue, for 30 seconds at most and 16 files at most. A download that fails or takes longer answers 503, no job is made, and the files that did arrive are kept for the next try. A server with an empty `TILETOPIA_SRTM_BASE_URL` downloads nothing: cells with no DEM file are without a value then, and a region with no DEM file at all answers 400. An op reads the files within 100 cells of its region. Heights further out in another one-degree cell count as missing, as past the edge of a raster. That matters only for `geomorphon`, `mean_shift` and `fill_nodata`, which can look further.
 
