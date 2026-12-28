@@ -81,6 +81,24 @@ impl DemSource {
     }
 }
 
+pub struct BetweenSamples {
+    pub before: u32,
+    pub after: u32,
+    pub part: f64,
+}
+
+impl BetweenSamples {
+    pub fn at(degrees_into_tile: f64, samples: u32) -> BetweenSamples {
+        let position = degrees_into_tile * (samples - 1) as f64;
+        let before = position as u32;
+        BetweenSamples {
+            before,
+            after: (before + 1).min(samples - 1),
+            part: position - before as f64,
+        }
+    }
+}
+
 /// A DEM tile (1°×1° cell).
 ///
 /// Built only through [`DemTile::from_south_up`] or [`DemTile::from_north_up`],
@@ -94,6 +112,7 @@ pub struct DemTile {
     lon: i32,
     /// Elevation data (row-major, south to north).
     elevations: Vec<f32>,
+    southmost_row: u32,
     /// Number of samples in each direction.
     samples: u32,
     /// No-data value.
@@ -114,13 +133,28 @@ impl DemTile {
         samples: u32,
         nodata: f32,
     ) -> Option<Self> {
-        if samples < 2 || elevations.len() != (samples as usize).pow(2) {
+        if elevations.len() != (samples as usize).pow(2) {
+            return None;
+        }
+        Self::from_south_up_rows(lat, lon, elevations, 0, samples, nodata)
+    }
+
+    pub fn from_south_up_rows(
+        lat: i32,
+        lon: i32,
+        elevations: Vec<f32>,
+        southmost_row: u32,
+        samples: u32,
+        nodata: f32,
+    ) -> Option<Self> {
+        if samples < 2 || !elevations.len().is_multiple_of(samples as usize) {
             return None;
         }
         Some(Self {
             lat,
             lon,
             elevations,
+            southmost_row,
             samples,
             nodata,
         })
@@ -156,19 +190,19 @@ impl DemTile {
             return None;
         }
 
-        let fx = local_lon * (self.samples - 1) as f64;
-        let fy = local_lat * (self.samples - 1) as f64;
-        let x0 = fx as u32;
-        let y0 = fy as u32;
-        let x1 = (x0 + 1).min(self.samples - 1);
-        let y1 = (y0 + 1).min(self.samples - 1);
-        let dx = fx - x0 as f64;
-        let dy = fy - y0 as f64;
+        let column = BetweenSamples::at(local_lon, self.samples);
+        let row = BetweenSamples::at(local_lat, self.samples);
+        let (dx, dy) = (column.part, row.part);
+        let elevation = |row: u32, column: u32| {
+            let rows_before = row.checked_sub(self.southmost_row)? as usize;
+            let index = rows_before * self.samples as usize + column as usize;
+            self.elevations.get(index).copied()
+        };
 
-        let v00 = self.elevations[(y0 * self.samples + x0) as usize];
-        let v10 = self.elevations[(y0 * self.samples + x1) as usize];
-        let v01 = self.elevations[(y1 * self.samples + x0) as usize];
-        let v11 = self.elevations[(y1 * self.samples + x1) as usize];
+        let v00 = elevation(row.before, column.before)?;
+        let v10 = elevation(row.before, column.after)?;
+        let v01 = elevation(row.after, column.before)?;
+        let v11 = elevation(row.after, column.after)?;
 
         // Skip nodata. HGT voids arrive as NaN rather than the sentinel, and a
         // NaN corner would otherwise poison the interpolation, so `Some` here

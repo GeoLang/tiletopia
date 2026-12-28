@@ -44,11 +44,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use futures::future::BoxFuture;
-use geoplumb::caps::{
-    BandDtypes, BandKinds, CapsPattern, CapsSet, Constraint, Crs, Dtype, RasterPattern, ResRange,
-    SetField, ValueKind,
-};
+use geoplumb::caps::{Constraint, Crs};
 use geoplumb::chunk::{Chunk, RasterChunk};
 use geoplumb::element::{Source, Transform};
 use geoplumb::elements::{
@@ -57,10 +53,9 @@ use geoplumb::elements::{
 };
 use geoplumb::export::{COG_TILE_PX, ExportGrid, TiffOptions, write_geotiff};
 use geoplumb::tile::{XyzTile, render_tile};
-use geoplumb::window::{Bbox, DirtyArea, GridSpec, WindowReq};
+use geoplumb::window::{Bbox, DirtyArea, WindowReq};
 use geoplumb::{Engine, Graph, NodeId, RasterBands};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use terrano_core::{CellSpacing, Raster, SampleGrid, TypedBand, slope_with_spacing};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
@@ -68,9 +63,8 @@ use tokio_util::io::ReaderStream;
 
 use crate::AppState;
 use crate::analysis;
-use crate::elevation::{ElevationField, ElevationSources};
+use crate::elevation::{DemSource, ElevationSources};
 use crate::terrain_api::Refusal;
-use crate::users::to_hex;
 
 /// Zooms past this are refused: the tile maths shifts by `z`, and no viewer
 /// asks for more than sub-metre pixels anyway.
@@ -82,10 +76,6 @@ pub(crate) const CHUNK_BUDGET_BYTES: usize = 64 << 20;
 /// How many engines to keep. A viewer runs one or two analysis layers at a
 /// time, and each engine holds a cache of its own.
 const MAX_ENGINES: usize = 8;
-
-/// Ladder anchor when no grid is loaded: one arc-second, the spacing of the
-/// SRTM tiles the store falls back to.
-const SRTM_RESOLUTION_DEG: f64 = 1.0 / 3600.0;
 
 /// Angles are keyed in tenths of a degree, so a turn is this many steps.
 const AZIMUTH_STEPS: i64 = 3600;
@@ -783,147 +773,11 @@ fn ndvi_color(v: f64) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-/// geoplumb source over the server's DEM stores: every pixel is an
-/// [`ElevationField`] sample, so loaded grids, staged tiles and the SRTM cache
-/// all serve, exactly as they do for the one-shot handlers.
-struct DemSource {
-    elevation: ElevationSources,
-    origin_x: f64,
-    origin_y: f64,
-    base_resolution: f64,
-}
-
-impl DemSource {
-    /// The grid anchors the resolution ladder on the finest loaded DEM when
-    /// there is one, so its cells land on ladder level 0 instead of between two
-    /// levels. With no grid loaded it is a whole-world WGS84 grid at the SRTM
-    /// spacing the store falls back to.
-    fn new(elevation: ElevationSources) -> DemSource {
-        let (origin_x, origin_y, base_resolution) = match elevation.grids().finest_grid() {
-            Some(g) => (
-                g.bounds[0],
-                g.bounds[3],
-                g.cell_size_x.min(g.cell_size_y).max(f64::MIN_POSITIVE),
-            ),
-            None => (-180.0, 90.0, SRTM_RESOLUTION_DEG),
-        };
-        DemSource {
-            elevation,
-            origin_x,
-            origin_y,
-            base_resolution,
-        }
-    }
-
-    /// Pixels the field does not cover stay NaN, the chunk's nodata, so an
-    /// uncovered tile renders transparent instead of flat ground.
-    fn sample(&self, req: &WindowReq, field: &ElevationField) -> RasterChunk {
-        let res = req.resolution;
-        let cols = (req.bbox.width() / res).round().max(1.0) as usize;
-        let rows = (req.bbox.height() / res).round().max(1.0) as usize;
-        let mut data = Vec::with_capacity(cols * rows);
-        for row in 0..rows {
-            let lat = req.bbox.max_y - (row as f64 + 0.5) * res;
-            for col in 0..cols {
-                let lon = req.bbox.min_x + (col as f64 + 0.5) * res;
-                data.push(field.elevation_at(lat, lon).unwrap_or(f64::NAN));
-            }
-        }
-        let band = Raster::from_vec(cols, rows, data, res, f64::NAN).expect("sample dims");
-        RasterChunk {
-            bands: RasterBands::from_rasters(vec![band]).expect("one band"),
-            bbox: req.bbox,
-            resolution: res,
-            crs: Crs::wgs84(),
-        }
-    }
-}
-
-impl Source for DemSource {
-    fn identity(&self) -> String {
-        // the loaded grids never change after startup, so their cells stand
-        // in for the content, and the srtm fallback is named by where it reads
-        let mut digest = Sha256::new();
-        let grids = self.elevation.grids().grids();
-        for grid in grids {
-            digest.update(
-                format!(
-                    "{:?} {} {} {:?} {:?} {:?}",
-                    grid.bounds,
-                    grid.width,
-                    grid.height,
-                    grid.cell_size_x,
-                    grid.cell_size_y,
-                    grid.nodata
-                )
-                .as_bytes(),
-            );
-            for v in &grid.elevations {
-                digest.update(v.to_le_bytes());
-            }
-        }
-        format!(
-            "DemSource grids={} origin_x={:?} origin_y={:?} base_resolution={:?} srtm_dir={:?} srtm_base_url={:?} content={}",
-            grids.len(),
-            self.origin_x,
-            self.origin_y,
-            self.base_resolution,
-            self.elevation.data_dir(),
-            self.elevation.srtm_base_url(),
-            to_hex(&digest.finalize())
-        )
-    }
-
-    fn constraint(&self) -> Constraint {
-        Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
-            dtypes: SetField::one(BandDtypes::from(Dtype::F64)),
-            bands: SetField::one(1),
-            crs: SetField::one(Crs::wgs84()),
-            resolution: ResRange::at_least(self.base_resolution),
-            chunk_px: SetField::Any,
-            value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
-            masked: SetField::one(false),
-        })))
-    }
-
-    fn grid(&self) -> GridSpec {
-        GridSpec {
-            origin_x: self.origin_x,
-            origin_y: self.origin_y,
-            base_resolution: self.base_resolution,
-            chunk_px: 256,
-            chunk_px_halving_levels: 0,
-        }
-    }
-
-    fn extent(&self) -> Option<Bbox> {
-        // ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
-        Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
-    }
-
-    fn data_bounds(&self) -> Option<Bbox> {
-        // geoplumb blanks every cell of a utm reproject when these bounds are the whole globe
-        None
-    }
-
-    fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
-        Box::pin(async move {
-            let bbox = req.bbox;
-            let field = self
-                .elevation
-                .field([bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y])
-                .await
-                .map_err(|gap| geoplumb::Error::Source(gap.message().to_string()))?;
-            Ok(Chunk::Raster(self.sample(req, &field)))
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::elevation::{DemGrid, DemStore};
+    use crate::elevation::{DemGrid, DemStore, SRTM_RESOLUTION_DEG};
 
     /// Sources with nothing staged and no SRTM fallback, so a test never
     /// reaches the disk or the network.

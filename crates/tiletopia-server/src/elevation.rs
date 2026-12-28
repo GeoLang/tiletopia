@@ -10,6 +10,8 @@
 //! [`ElevationGap::NoCoverage`] naming the location, and a tile that should be
 //! there but cannot be read answers [`ElevationGap::Unreadable`].
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -18,8 +20,22 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures::future::BoxFuture;
+use geoplumb::RasterBands;
+use geoplumb::caps::{
+    BandDtypes, BandKinds, CapsPattern, CapsSet, Constraint, Crs, Dtype, RasterPattern, ResRange,
+    SetField, ValueKind,
+};
+use geoplumb::chunk::{Chunk, RasterChunk};
+use geoplumb::element::Source;
+use geoplumb::window::{Bbox, GridSpec, WindowReq};
 use serde::{Deserialize, Serialize};
-use tiletopia_terrain::global_dem::DemTile;
+use sha2::{Digest, Sha256};
+use terrano_core::{SampleGrid, TypedBand};
+use tiletopia_terrain::dem_cache::{DemCache, srtm_tile_name};
+use tiletopia_terrain::global_dem::{BetweenSamples, DemTile, required_dem_tiles};
+
+use crate::users::to_hex;
 
 /// Metres per degree of latitude, and per degree of longitude at the equator.
 pub const METERS_PER_DEG_LAT: f64 = 111_320.0;
@@ -35,6 +51,10 @@ const SRTM1_SAMPLES: u64 = 3601 * 3601;
 const SRTM_KEPT_BYTES_PER_TILE: u64 = SRTM1_SAMPLES * 4;
 // one tile at a time is decoded through its raw i16 bytes and an f64 heightmap
 const SRTM_DECODE_BYTES: u64 = SRTM1_SAMPLES * (2 + 8);
+
+/// Ladder anchor when no grid is loaded: one arc-second, the spacing of the
+/// SRTM tiles the store falls back to.
+pub(crate) const SRTM_RESOLUTION_DEG: f64 = 1.0 / 3600.0;
 
 fn srtm_build_bytes(tiles: usize) -> u64 {
     SRTM_KEPT_BYTES_PER_TILE * tiles as u64 + SRTM_DECODE_BYTES
@@ -227,6 +247,15 @@ impl DemStore {
     }
 }
 
+const SRTM_DIRECTORY: &str = "dem_cache";
+
+async fn fetched_srtm_tile(cache: &DemCache, lat: i32, lon: i32) -> Result<PathBuf, ElevationGap> {
+    cache.get_srtm_tile(lat, lon).await.map_err(|e| {
+        let name = srtm_tile_name(lat, lon);
+        ElevationGap::Unreadable(format!("SRTM tile {name} could not be fetched: {e}"))
+    })
+}
+
 /// The DEM stores the server reads, in the order it reads them.
 ///
 /// Cheap to clone, so an analysis engine can hold one for as long as it lives
@@ -292,19 +321,13 @@ impl ElevationSources {
             });
         }
 
-        let cache = tiletopia_terrain::dem_cache::DemCache::new(
-            self.data_dir.join("dem_cache"),
-            self.srtm_base_url.clone(),
-        );
+        let cache = self.srtm_cache();
         let mut to_fetch = srtm_tiles_to_fetch(bounds);
         to_fetch.retain(|&(lat, lon)| !self.staged_path(lat, lon).exists());
         let mut fetched = Vec::new();
         for (lat, lon) in to_fetch {
-            let name = tiletopia_terrain::dem_cache::srtm_tile_name(lat, lon);
-            let hgt_path = cache.get_srtm_tile(lat, lon).await.map_err(|e| {
-                ElevationGap::Unreadable(format!("SRTM tile {name} could not be fetched: {e}"))
-            })?;
-            fetched.push((lat, lon, name, hgt_path));
+            let hgt_path = fetched_srtm_tile(&cache, lat, lon).await?;
+            fetched.push((lat, lon, srtm_tile_name(lat, lon), hgt_path));
         }
         let srtm_build_slot = if fetched.is_empty() {
             None
@@ -325,12 +348,46 @@ impl ElevationSources {
     }
 
     fn staged_path(&self, lat: i32, lon: i32) -> PathBuf {
-        self.data_dir.join(format!("dem/{lat}_{lon}.bin"))
+        self.data_dir.join(DemFile::staged(lat, lon).name())
+    }
+
+    fn srtm_cache(&self) -> DemCache {
+        DemCache::new(
+            self.data_dir.join(SRTM_DIRECTORY),
+            self.srtm_base_url.clone(),
+        )
+    }
+
+    pub(crate) fn dem_files(&self, area: &Bbox) -> Vec<DemFile> {
+        let on_the_globe = [
+            area.min_x.max(-180.0),
+            area.min_y.max(-90.0),
+            area.max_x.min(180.0),
+            area.max_y.min(90.0),
+        ];
+        let (mut files, not_staged): (Vec<DemFile>, Vec<DemFile>) =
+            required_dem_tiles(on_the_globe)
+                .into_iter()
+                .map(|(south, west)| DemFile::staged(south, west))
+                .partition(|file| file.is_on_disk(&self.data_dir));
+        if !self.srtm_base_url.is_empty() {
+            files.extend(not_staged.into_iter().map(|file| DemFile {
+                format: DemFileFormat::Srtm,
+                ..file
+            }));
+        }
+        files
+    }
+
+    pub(crate) async fn download(&self, file: &DemFile) -> Result<(), ElevationGap> {
+        fetched_srtm_tile(&self.srtm_cache(), file.south, file.west)
+            .await
+            .map(drop)
     }
 
     /// DEM tiles for these bounds that are already on disk under `dem/`.
     fn staged_tiles(&self, bounds: [f64; 4]) -> Result<Vec<DemTile>, ElevationGap> {
-        tiletopia_terrain::global_dem::required_dem_tiles(bounds)
+        required_dem_tiles(bounds)
             .into_iter()
             .map(|(lat, lon)| (self.staged_path(lat, lon), lat, lon))
             .filter(|(path, _, _)| path.exists())
@@ -512,21 +569,365 @@ fn dem_tile_from_hgt(path: &Path, lat: i32, lon: i32) -> Result<DemTile, std::io
     })
 }
 
-/// Read a staged DEM tile from a binary file (simple format: f32 elevation array).
 fn staged_tile_from_file(path: &Path, lat: i32, lon: i32) -> std::io::Result<DemTile> {
-    let data = std::fs::read(path)?;
-    let samples = ((data.len() / 4) as f64).sqrt() as u32;
+    let file = OpenDemFile::open(DemFile::staged(lat, lon), path)?;
+    file.rows(0, file.samples)
+}
 
-    let elevations: Vec<f32> = data
-        .as_chunks::<4>()
-        .0
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum DemFileFormat {
+    // little endian f32, the south row first
+    Staged,
+    // big endian i16, the north row first
+    Srtm,
+}
+
+impl DemFileFormat {
+    fn bytes_per_sample(self) -> u64 {
+        match self {
+            DemFileFormat::Staged => 4,
+            DemFileFormat::Srtm => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DemFile {
+    south: i32,
+    west: i32,
+    format: DemFileFormat,
+}
+
+impl DemFile {
+    fn staged(south: i32, west: i32) -> DemFile {
+        DemFile {
+            south,
+            west,
+            format: DemFileFormat::Staged,
+        }
+    }
+
+    fn name(&self) -> PathBuf {
+        let DemFile { south, west, .. } = *self;
+        match self.format {
+            DemFileFormat::Staged => PathBuf::from(format!("dem/{south}_{west}.bin")),
+            DemFileFormat::Srtm => {
+                Path::new(SRTM_DIRECTORY).join(format!("{}.hgt", srtm_tile_name(south, west)))
+            }
+        }
+    }
+
+    pub(crate) fn is_on_disk(&self, data_dir: &Path) -> bool {
+        data_dir.join(self.name()).exists()
+    }
+
+    fn bbox(&self) -> Bbox {
+        let (west, south) = (f64::from(self.west), f64::from(self.south));
+        Bbox::new(west, south, west + 1.0, south + 1.0)
+    }
+}
+
+struct OpenDemFile {
+    cell: DemFile,
+    file: File,
+    samples: u32,
+}
+
+impl OpenDemFile {
+    fn open(cell: DemFile, path: &Path) -> std::io::Result<OpenDemFile> {
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        let samples = (bytes / cell.format.bytes_per_sample()).isqrt();
+        if samples < 2 || samples * samples * cell.format.bytes_per_sample() != bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{bytes} bytes are not a square DEM grid"),
+            ));
+        }
+        Ok(OpenDemFile {
+            cell,
+            file,
+            samples: samples as u32,
+        })
+    }
+
+    fn rows(&self, southmost_row: u32, rows: u32) -> std::io::Result<DemTile> {
+        let first_stored_row = match self.cell.format {
+            DemFileFormat::Staged => southmost_row,
+            DemFileFormat::Srtm => self.samples - southmost_row - rows,
+        };
+        let row_bytes = u64::from(self.samples) * self.cell.format.bytes_per_sample();
+        let mut bytes = vec![0; (u64::from(rows) * row_bytes) as usize];
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(u64::from(first_stored_row) * row_bytes))?;
+        file.read_exact(&mut bytes)?;
+        let elevations: Vec<f32> = match self.cell.format {
+            DemFileFormat::Staged => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| f32::from_le_bytes(*sample))
+                .collect(),
+            DemFileFormat::Srtm => bytes
+                .chunks_exact(row_bytes as usize)
+                .rev()
+                .flat_map(|row| row.as_chunks::<2>().0)
+                .map(|sample| match i16::from_be_bytes(*sample) {
+                    i16::MIN => f32::NAN,
+                    metres => f32::from(metres),
+                })
+                .collect(),
+        };
+        let DemFile { south, west, .. } = self.cell;
+        Ok(DemTile::from_south_up_rows(
+            south,
+            west,
+            elevations,
+            southmost_row,
+            self.samples,
+            DEM_NODATA,
+        )
+        .expect("the rows are whole"))
+    }
+
+    fn rows_around(&self, latitude: f64) -> std::io::Result<DemTile> {
+        let row = BetweenSamples::at(latitude - f64::from(self.cell.south), self.samples);
+        self.rows(row.before, row.after - row.before + 1)
+    }
+}
+
+struct CellCentres {
+    window: WindowReq,
+    columns: usize,
+    rows: usize,
+}
+
+impl CellCentres {
+    fn of(window: &WindowReq) -> CellCentres {
+        let cells = |length: f64| (length / window.resolution).round().max(1.0) as usize;
+        CellCentres {
+            window: *window,
+            columns: cells(window.bbox.width()),
+            rows: cells(window.bbox.height()),
+        }
+    }
+
+    fn latitude(&self, row: usize) -> f64 {
+        self.window.bbox.max_y - (row as f64 + 0.5) * self.window.resolution
+    }
+
+    fn longitude(&self, column: usize) -> f64 {
+        self.window.bbox.min_x + (column as f64 + 0.5) * self.window.resolution
+    }
+
+    fn chunk(&self, heights: Vec<f32>) -> RasterChunk {
+        let WindowReq {
+            bbox, resolution, ..
+        } = self.window;
+        let heights = SampleGrid::new(self.columns, self.rows, resolution, heights)
+            .expect("one height for every cell");
+        RasterChunk {
+            bands: RasterBands::new(vec![TypedBand::F32(heights)]).expect("one band"),
+            bbox,
+            resolution,
+            crs: Crs::wgs84(),
+        }
+    }
+}
+
+fn heights_of_files(
+    data_dir: &Path,
+    files: &[DemFile],
+    centres: &CellCentres,
+) -> Result<Vec<f32>, ElevationGap> {
+    let mut heights = vec![f32::NAN; centres.columns * centres.rows];
+    let touched = files
         .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
+        .filter(|file| file.bbox().intersects(&centres.window.bbox));
+    for cell in touched {
+        let name = cell.name();
+        let unreadable = |e: std::io::Error| {
+            ElevationGap::Unreadable(format!("DEM file {}: {e}", name.display()))
+        };
+        let file = OpenDemFile::open(*cell, &data_dir.join(&name)).map_err(unreadable)?;
+        let bbox = cell.bbox();
+        for (row, heights) in heights.chunks_exact_mut(centres.columns).enumerate() {
+            let latitude = centres.latitude(row);
+            if !(bbox.min_y..=bbox.max_y).contains(&latitude) {
+                continue;
+            }
+            // a whole SRTM tile takes 50 MiB, and a raster op reads a window on every processor
+            let tile = file.rows_around(latitude).map_err(unreadable)?;
+            for (column, height) in heights.iter_mut().enumerate() {
+                if height.is_nan()
+                    && let Some(metres) = tile.sample(latitude, centres.longitude(column))
+                {
+                    *height = metres;
+                }
+            }
+        }
+    }
+    Ok(heights)
+}
 
-    DemTile::from_south_up(lat, lon, elevations, samples, DEM_NODATA).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "not a square f32 DEM grid")
-    })
+/// geoplumb source over the server's DEM stores: every pixel is an
+/// [`ElevationField`] sample, so loaded grids, staged tiles and the SRTM cache
+/// all serve, exactly as they do for the one-shot handlers.
+pub(crate) struct DemSource {
+    heights: Heights,
+    origin_x: f64,
+    origin_y: f64,
+    base_resolution: f64,
+}
+
+enum Heights {
+    OfEveryStore(ElevationSources),
+    OfFiles {
+        data_dir: PathBuf,
+        files: Vec<DemFile>,
+    },
+}
+
+impl DemSource {
+    /// The grid anchors the resolution ladder on the finest loaded DEM when
+    /// there is one, so its cells land on ladder level 0 instead of between two
+    /// levels. With no grid loaded it is a whole-world WGS84 grid at the SRTM
+    /// spacing the store falls back to.
+    pub(crate) fn new(elevation: ElevationSources) -> DemSource {
+        let (origin_x, origin_y, base_resolution) = match elevation.grids().finest_grid() {
+            Some(g) => (
+                g.bounds[0],
+                g.bounds[3],
+                g.cell_size_x.min(g.cell_size_y).max(f64::MIN_POSITIVE),
+            ),
+            None => (-180.0, 90.0, SRTM_RESOLUTION_DEG),
+        };
+        DemSource {
+            heights: Heights::OfEveryStore(elevation),
+            origin_x,
+            origin_y,
+            base_resolution,
+        }
+    }
+
+    pub(crate) fn of_files(data_dir: PathBuf, files: Vec<DemFile>) -> DemSource {
+        DemSource {
+            heights: Heights::OfFiles { data_dir, files },
+            origin_x: -180.0,
+            origin_y: 90.0,
+            base_resolution: SRTM_RESOLUTION_DEG,
+        }
+    }
+}
+
+impl Source for DemSource {
+    fn identity(&self) -> String {
+        let elevation = match &self.heights {
+            Heights::OfEveryStore(elevation) => elevation,
+            Heights::OfFiles { data_dir, files } => {
+                return format!("DemSource data_dir={data_dir:?} files={files:?}");
+            }
+        };
+        // the loaded grids never change after startup, so their cells stand
+        // in for the content, and the srtm fallback is named by where it reads
+        let mut digest = Sha256::new();
+        let grids = elevation.grids().grids();
+        for grid in grids {
+            digest.update(
+                format!(
+                    "{:?} {} {} {:?} {:?} {:?}",
+                    grid.bounds,
+                    grid.width,
+                    grid.height,
+                    grid.cell_size_x,
+                    grid.cell_size_y,
+                    grid.nodata
+                )
+                .as_bytes(),
+            );
+            for v in &grid.elevations {
+                digest.update(v.to_le_bytes());
+            }
+        }
+        format!(
+            "DemSource grids={} origin_x={:?} origin_y={:?} base_resolution={:?} srtm_dir={:?} srtm_base_url={:?} content={}",
+            grids.len(),
+            self.origin_x,
+            self.origin_y,
+            self.base_resolution,
+            elevation.data_dir(),
+            elevation.srtm_base_url(),
+            to_hex(&digest.finalize())
+        )
+    }
+
+    fn constraint(&self) -> Constraint {
+        Constraint::Produces(CapsSet::one(CapsPattern::Raster(RasterPattern {
+            dtypes: SetField::one(BandDtypes::from(Dtype::F32)),
+            bands: SetField::one(1),
+            crs: SetField::one(Crs::wgs84()),
+            resolution: ResRange::at_least(self.base_resolution),
+            chunk_px: SetField::Any,
+            value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
+            masked: SetField::one(false),
+        })))
+    }
+
+    fn grid(&self) -> GridSpec {
+        GridSpec {
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            base_resolution: self.base_resolution,
+            chunk_px: 256,
+            chunk_px_halving_levels: 0,
+        }
+    }
+
+    fn extent(&self) -> Option<Bbox> {
+        // ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
+        Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
+    }
+
+    fn data_bounds(&self) -> Option<Bbox> {
+        // geoplumb blanks every cell of a utm reproject when these bounds are the whole globe
+        None
+    }
+
+    fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
+        Box::pin(async move {
+            let unreadable = |gap: ElevationGap| geoplumb::Error::Source(gap.message().to_string());
+            let centres = CellCentres::of(req);
+            let elevation = match &self.heights {
+                Heights::OfEveryStore(elevation) => elevation,
+                Heights::OfFiles { data_dir, files } => {
+                    let (data_dir, files) = (data_dir.clone(), files.clone());
+                    return tokio::task::spawn_blocking(move || {
+                        heights_of_files(&data_dir, &files, &centres)
+                            .map(|heights| Chunk::Raster(centres.chunk(heights)))
+                    })
+                    .await
+                    .expect("reading DEM files panicked")
+                    .map_err(unreadable);
+                }
+            };
+            let bbox = req.bbox;
+            let field = elevation
+                .field([bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y])
+                .await
+                .map_err(unreadable)?;
+            // ground without a DEM stays NaN, the chunk's nodata
+            let heights = (0..centres.rows)
+                .flat_map(|row| (0..centres.columns).map(move |column| (row, column)))
+                .map(|(row, column)| {
+                    let (latitude, longitude) = (centres.latitude(row), centres.longitude(column));
+                    field
+                        .elevation_at(latitude, longitude)
+                        .map_or(f32::NAN, |metres| metres as f32)
+                })
+                .collect();
+            Ok(Chunk::Raster(centres.chunk(heights)))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -600,6 +1001,77 @@ mod tests {
         );
         assert!(gap.message().contains("43.7"), "{gap:?}");
         assert!(field.sample(43.7, 7.4).is_none());
+    }
+
+    #[tokio::test]
+    async fn heights_read_by_rows_are_those_of_the_elevation_routes() {
+        let dir = StagedDir::new("rows");
+        dir.stage(43, 7, 5);
+        dir.stage(44, 7, 9);
+        let cache = dir.path.join(SRTM_DIRECTORY);
+        std::fs::create_dir_all(&cache).unwrap();
+        let hgt = |first: i16| -> Vec<u8> {
+            (0..7 * 7)
+                .map(|index| {
+                    if index == 17 {
+                        i16::MIN
+                    } else {
+                        first + index * 13
+                    }
+                })
+                .flat_map(i16::to_be_bytes)
+                .collect()
+        };
+        std::fs::write(cache.join("N43E008.hgt"), hgt(100)).unwrap();
+        std::fs::write(cache.join("N44E008.hgt"), hgt(-300)).unwrap();
+        let unreachable = "http://127.0.0.1:9".to_string();
+        let sources =
+            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let window = WindowReq {
+            bbox: Bbox::new(7.0, 43.0, 9.0, 45.0),
+            resolution: 1.0 / 32.0,
+            time: None,
+        };
+        let files = sources.dem_files(&window.bbox);
+        assert_eq!(files.len(), 4);
+
+        let field = sources.field([7.0, 43.0, 9.0, 45.0]).await.unwrap();
+        let by_rows = DemSource::of_files(dir.path.clone(), files.clone());
+        let chunk = by_rows.read(&window).await.unwrap().into_raster().unwrap();
+        let heights = chunk.bands.band(0).unwrap().to_raster().unwrap();
+        let centres = CellCentres::of(&window);
+        let mut voids = 0;
+        for (index, height) in heights.data().iter().enumerate() {
+            let latitude = centres.latitude(index / centres.columns);
+            let longitude = centres.longitude(index % centres.columns);
+            match field.elevation_at(latitude, longitude) {
+                Some(expected) => assert_eq!(*height, expected, "{latitude} {longitude}"),
+                None => {
+                    assert!(height.is_nan());
+                    voids += 1;
+                }
+            }
+        }
+        assert!((1..300).contains(&voids), "{voids}");
+
+        std::fs::remove_file(cache.join("N43E008.hgt")).unwrap();
+        let error = by_rows.read(&window).await.unwrap_err().to_string();
+        assert!(error.contains("N43E008.hgt"), "{error}");
+        assert!(!error.contains(dir.path.to_str().unwrap()), "{error}");
+    }
+
+    #[test]
+    fn a_server_without_downloads_lists_only_staged_files() {
+        let dir = StagedDir::new("listed");
+        dir.stage(43, 7, 3);
+        let area = Bbox::new(7.5, 43.5, 8.5, 43.6);
+        assert_eq!(dir.sources().dem_files(&area), [DemFile::staged(43, 7)]);
+        let globe = Bbox::new(-200.0, -100.0, 200.0, 100.0);
+        assert_eq!(dir.sources().dem_files(&globe), [DemFile::staged(43, 7)]);
+        let downloads = "http://127.0.0.1:9".to_string();
+        let sources = ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), downloads);
+        let past_the_edge = Bbox::new(179.5, 89.5, 180.5, 90.5);
+        assert_eq!(sources.dem_files(&past_the_edge).len(), 1);
     }
 
     /// A point outside every staged tile is a gap even when the field holds
