@@ -46,6 +46,7 @@ use crate::analysis_tiles::{
 use crate::asset_files::refuse_full_disk;
 use crate::asset_tiles::LinkKey;
 use crate::cell_types::{as_cell_type, cell_type};
+use crate::earthworks::cut_or_fill_color;
 use crate::elevation::BUILD_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::http_cache::CachePolicy;
@@ -184,6 +185,7 @@ enum BandColors {
     Hues,
     // red, green and blue of each sample value
     Table(Vec<[u8; 3]>),
+    CutAndFill,
 }
 
 fn mercator_footprint(bounds_degrees: [f64; 4]) -> Bbox {
@@ -1554,6 +1556,18 @@ pub(crate) fn describe_op_result(
     summary: serde_json::Value,
 ) -> Result<(), String> {
     let manifest = stored_manifest(asset_dir)?;
+    if summary["kind"] == "height_change" {
+        let metres = |end: &str| summary[end].as_f64().map_or(0.0, f64::abs);
+        let largest = metres("lowest").max(metres("highest"));
+        let described = ImageryManifest {
+            colors: BandColors::CutAndFill,
+            value_low: -largest,
+            value_high: largest,
+            summary: Some(summary),
+            ..manifest
+        };
+        return store_manifest(asset_dir, &described);
+    }
     let is_u8 = manifest.sample_format == format!("{:?}", SampleFormat::U8);
     let colors = match (is_categorical, is_u8) {
         (true, _) => BandColors::Hues,
@@ -2352,7 +2366,7 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
     let mut layers = Vec::new();
     let value_kind = match manifest.colors {
         BandColors::Hues | BandColors::Table(_) => ValueKind::Categorical,
-        BandColors::Grey | BandColors::Ramp => ValueKind::Continuous,
+        BandColors::Grey | BandColors::Ramp | BandColors::CutAndFill => ValueKind::Continuous,
     };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
         let source = cog_source(asset_dir, &cogs, &manifest.bands, value_kind)?;
@@ -2489,6 +2503,10 @@ fn paint(
         {
             continue;
         }
+        // ground without a change shows the map under it
+        if manifest.colors == BandColors::CutAndFill && color[0][index] == 0.0 {
+            continue;
+        }
         let opacity = alpha.map_or(255, |band| to_channel(band[index], 0.0, bands.opaque_alpha));
         let first = channel(color[0][index]);
         *pixel = match color.as_slice() {
@@ -2502,6 +2520,12 @@ fn paint(
                         [red, green, blue]
                     }
                     BandColors::Table(colors) => colors[color[0][index] as usize],
+                    BandColors::CutAndFill => {
+                        let share_of_largest = color[0][index] / manifest.value_high;
+                        let Rgba([red, green, blue, _]) =
+                            cut_or_fill_color(share_of_largest.clamp(-1.0, 1.0));
+                        [red, green, blue]
+                    }
                 };
                 Rgba([red, green, blue, opacity])
             }

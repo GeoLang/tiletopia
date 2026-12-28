@@ -270,7 +270,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph and returns the visible cells
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
-- `POST /api/v1/raster-ops` runs one of 45 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
+- `POST /api/v1/raster-ops` runs one of 57 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the difference of two periods (see [Satellite images of a period](#satellite-images-of-a-period))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
@@ -786,7 +786,16 @@ curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: applicatio
 curl -fsS -H "Authorization: Bearer $token" -o contours.geojson "$api/assets/$contours_id/documents/doc.geojson"
 ```
 
-`GET /api/v1/raster-ops` answers `{"ops": [...]}`, each op with its title, what it reads (`x-input`: `elevation`, `cost`, `raster` or `classes`), what it gives (`x-output`: `raster` or `features`), and the type, limits, unit (`x-unit`) and default of each setting as JSON Schema. A setting with `x-pick` is a `[longitude, latitude]` place. A server path, a URL or the name of a layer is in no setting.
+`GET /api/v1/raster-ops` answers `{"ops": [...]}`, each op with its title, what it reads (`x-input`: `elevation`, `cost`, `raster` or `classes`), what it gives (`x-output`: `raster` or `features`), and the type, limits, unit (`x-unit`) and default of each setting as JSON Schema. A setting with `x-pick` is one of these, or a list of them when `x-pick` is on its `items`:
+
+| `x-pick` | Value |
+|---|---|
+| `point` | a place, `[longitude, latitude]` |
+| `raster` | another raster: the id of an imagery or terrain asset of the caller, or `"terrain"` when `x-values` is not `classes` |
+| `polygons` | the coordinates of a GeoJSON MultiPolygon in longitude and latitude |
+| `features` | `[{"value": 3.5, "geometry": {...}}]`, GeoJSON geometries in longitude and latitude |
+
+A request takes at most 8 MiB, 16 other rasters and 100,000 corners. Another raster is checked like the input: one of another user answers 404. The result has the cells of the input. A server path, a URL or the name of a layer is in no setting.
 
 | Field | Meaning |
 |---|---|
@@ -811,7 +820,12 @@ The numbers of a result are the `summary` in `imagery/tilejson.json` of a raster
 {"kind": "values", "bands": [{"lowest": 0.0, "highest": 61.2, "mean": 14.8}]}
 {"kind": "features", "count": 1, "length_metres": 2031.4, "cost": 4100.2, "walking_seconds": null}
 {"kind": "report", "values": [{"name": "Area", "value": 6030000.0, "unit": "m²"}], "notes": []}
+{"kind": "height_change", "cut_cubic_metres": 1763.3, "fill_cubic_metres": 1822.6, "net_cubic_metres": 59.3,
+ "lowered_square_metres": 5100.0, "raised_square_metres": 4900.0, "unchanged_square_metres": 210.0, "lowest": -2.1, "highest": 3.4}
+{"kind": "class_statistics", "classes": [{"value": 10.0, "square_metres": 12000.0, "mean": 21.4, "lowest": 0.0, "highest": 61.2, "standard_deviation": 8.1, "sum": 256800.0}]}
 ```
+
+`height_change` compares two surveys, the later one as `input` and the older one as `earlier`. Net is fill minus cut, as in `/v1/assets/{id}/earthworks`. Both measure on the ellipsoid. That route reads heights with their vertical CRS, and this op takes both heights as they are, so upload both surveys with heights above the same level. Its tiles are red for cut and blue for fill, darkest at the largest change, and clear where nothing changed.
 
 `report` is that of `basin_report` and `curve_number_runoff`, with sentences in `notes` on what the numbers leave out. `areas` lists the 256 values with the largest areas, and `other_square_metres` is the rest. `name` is there for `viewshed`, `geomorphon` and `flow_direction`. The tiles of `viewshed` are transparent where the ground is hidden. A band without a value is `null`. `cost` and `walking_seconds` are those of one path.
 
@@ -834,7 +848,7 @@ Every refusal but the 403 has its reason in `error`.
 
 The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its private memory (`RLIMIT_DATA`) ends at the job's memory and a third, plus 64 MiB, 8 MiB for each processor and 2 MiB for each processor squared, for the thread stacks. A run past a limit fails its job.
 
-An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca` and `kmeans` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
+An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath`, `reclassify`, `apply_constant`, `apply_function`, `cast`, `mask`, `pca`, `kmeans` and the ops that join rasters or shapes read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 
 Most ops compute one strip after the other, so their memory grows with the columns of the result and with the bands, not with the rows. With the 1024 MiB one job gets by default, one band always fits, up to the 16384 columns of a square result. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. With 5 processors most of them are accepted for their time on 10,000 x 10,000 cells of one band. With blocks of 4096 cells a side the limit for `slope` is about 7,700 x 7,700, or 5,100 x 5,100 without overviews, and `gdal_translate -of COG` converts such a file.
 

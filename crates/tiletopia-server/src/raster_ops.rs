@@ -1,3 +1,5 @@
+mod other_rasters;
+
 use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -8,7 +10,7 @@ use std::sync::{Arc, Mutex as BlockingMutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as RoutePath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as RoutePath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -18,7 +20,7 @@ use geoplumb::elements::{CogSrc, projected_envelope};
 use geoplumb::{Bbox, Crs, Source};
 use geoplumb_server::raster_op::{
     RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpResult, RasterOpRun, published_ops,
-    value_kind_of_input, works_on_single_cells,
+    value_kind_of_input,
 };
 #[cfg(unix)]
 use libc::{SIGABRT, SIGXFSZ};
@@ -46,6 +48,7 @@ use crate::past_disconnect::run_past_disconnect;
 use crate::surfaces::Surface;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
+use other_rasters::{StoredRasters, described_op};
 
 // uploads can never choose a job's output format, and a file name could
 pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
@@ -56,6 +59,8 @@ const SUMMARY_DOCUMENT: &str = "summary.json";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
+// 100000 corners of an outline with 15 digits each take 4 MB
+const MOST_REQUEST_BYTES: usize = 8 << 20;
 // ops at once share the processors, and the estimate is for a server with nothing else to do
 pub(crate) const MOST_OPS_AT_ONCE: usize = 3;
 pub(crate) const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);
@@ -72,6 +77,7 @@ pub fn raster_op_routes() -> Router<Arc<AppState>> {
         .merge(
             Router::new()
                 .route("/api/v1/raster-ops", post(run_op))
+                .layer(DefaultBodyLimit::max(MOST_REQUEST_BYTES))
                 .layer(middleware::from_fn(users::require_editor)),
         )
 }
@@ -180,7 +186,7 @@ pub(crate) enum StoredInput {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum StoredWork {
     Op {
-        input: StoredInput,
+        rasters: StoredRasters,
         request: RasterOpRequest,
     },
     Surface(Surface),
@@ -209,16 +215,16 @@ impl StoredJob {
     }
 }
 
-fn open_input(
+fn open_raster(
     data_dir: &Path,
     input: &StoredInput,
-    request: &RasterOpRequest,
+    value_kind: ValueKind,
+    on_single_cells: bool,
 ) -> Result<Arc<dyn Source>, String> {
-    let value_kind = value_kind_of_input(&request.op)?;
     let raster = match input {
         StoredInput::Imagery(asset) => {
             let asset_dir = data_dir.join(asset.to_string());
-            match works_on_single_cells(&request.op) {
+            match on_single_cells {
                 true => imagery::raster_source(&asset_dir, value_kind),
                 false => imagery::raster_source_for_neighbours(&asset_dir, value_kind),
             }?
@@ -407,17 +413,23 @@ const MOST_DOWNLOADED_TILES: usize = 16;
 fn terrain_files(
     elevation: &ElevationSources,
     run: &RasterOpRun,
-    [west, south, east, north]: [f64; 4],
+    region: Option<[f64; 4]>,
 ) -> Result<Vec<DemFile>, Refusal> {
     let grid = run.grid();
     let margin = TERRAIN_MARGIN_CELLS * grid.pixel_size;
     let around = projected_envelope(run.crs(), &Crs::wgs84(), &grid.bbox().expand(margin))
         .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?;
-    // envelopes that cross 180 degrees go all the way around the earth
-    let near_the_region = Bbox::new(west, south, east, north).expand(TERRAIN_MARGIN_DEGREES);
-    let read = around
-        .intersection(&near_the_region)
-        .expect("the grid covers the region");
+    let read = match region {
+        Some([west, south, east, north]) => {
+            // envelopes that cross 180 degrees go all the way around the earth
+            let near_the_region =
+                Bbox::new(west, south, east, north).expand(TERRAIN_MARGIN_DEGREES);
+            around
+                .intersection(&near_the_region)
+                .expect("the grid is in the region")
+        }
+        None => around,
+    };
     let files = elevation.dem_files(&read);
     check_heights_can_be_read(elevation, &files)?;
     Ok(files)
@@ -455,7 +467,7 @@ fn missing_files<'a>(
 }
 
 struct CheckedOp {
-    input: StoredInput,
+    rasters: StoredRasters,
     request: RasterOpRequest,
     memory_bytes: u64,
     asset_type: AssetType,
@@ -464,12 +476,12 @@ struct CheckedOp {
 
 fn check_op(
     elevation: &ElevationSources,
-    input: StoredInput,
+    rasters: StoredRasters,
     request: RasterOpRequest,
     most_memory_bytes: u64,
 ) -> Result<CheckedOp, Refusal> {
     let data_dir = elevation.data_dir();
-    let source = open_input(data_dir, &input, &request).map_err(|reason| {
+    let opened = rasters.open(data_dir, &request.op).map_err(|reason| {
         Refusal::new(
             StatusCode::BAD_REQUEST,
             format!("the input raster cannot be used: {reason}"),
@@ -479,21 +491,16 @@ fn check_op(
         memory_bytes: most_memory_bytes,
         time: LONGEST_ESTIMATED_RUN,
     };
-    let run = RasterOpRun::open(source, &request, limits)?;
+    let run = RasterOpRun::open(opened, &request, limits)?;
     let crs = run.crs().epsg().ok_or_else(|| {
         Refusal::new(
             StatusCode::BAD_REQUEST,
             "the raster's coordinate system has no EPSG code: upload it again with asset_type imagery and a crs",
         )
     })?;
-    let input = match input {
-        StoredInput::Terrain { .. } => {
-            let region = request.region.expect("terrain is refused without a region");
-            StoredInput::Terrain {
-                files: terrain_files(elevation, &run, region)?,
-            }
-        }
-        asset => asset,
+    let rasters = match rasters.has_terrain() {
+        true => rasters.with_terrain_files(&terrain_files(elevation, &run, request.region)?),
+        false => rasters,
     };
     let grid = run.grid();
     Ok(CheckedOp {
@@ -508,7 +515,7 @@ fn check_op(
             rows: grid.rows,
         },
         memory_bytes: run.memory_bytes(),
-        input,
+        rasters,
         request,
     })
 }
@@ -594,32 +601,33 @@ async fn start_op(
     name: Option<String>,
     request: RasterOpRequest,
 ) -> Result<StartedOp, Refusal> {
+    let rasters = StoredRasters::of_request(&state, &claims, input.stored, &request.op).await?;
     let elevation = state.elevation_sources();
     let most_memory_bytes = state.job_queue.most_bytes_of_a_job();
     let CheckedOp {
-        input: stored_input,
+        rasters: stored_rasters,
         request,
         memory_bytes,
         asset_type,
         grid,
     } = tokio::task::spawn_blocking(move || {
-        check_op(&elevation, input.stored, request, most_memory_bytes)
+        check_op(&elevation, rasters, request, most_memory_bytes)
     })
     .await
     .map_err(|error| Refusal::server("the op could not be checked", error))??;
-    if let StoredInput::Terrain { files } = &stored_input {
+    if let Some(files) = stored_rasters.terrain_files() {
         download_missing_heights(&state.elevation_sources(), files, &claims.sub).await?;
     }
 
     let op_name = request.op["kind"].as_str().unwrap_or_default();
     let result = NewResult {
         name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
-        description: format!("{} of {}", request.op, input.description),
+        description: format!("{} of {}", described_op(&request.op), input.description),
         asset_type,
         grid,
         stored: StoredJob {
             work: StoredWork::Op {
-                input: stored_input,
+                rasters: stored_rasters,
                 request,
             },
             memory_bytes,
@@ -848,8 +856,8 @@ pub async fn run_request(
     output_dir: &Path,
 ) -> Result<(), String> {
     match StoredJob::read(request_file)?.work {
-        StoredWork::Op { input, request } => {
-            run_stored_op(data_dir, &input, &request, output_dir).await
+        StoredWork::Op { rasters, request } => {
+            run_stored_op(data_dir, &rasters, &request, output_dir).await
         }
         StoredWork::Surface(surface) => {
             let file = output_dir.join(RASTER_FILE);
@@ -904,13 +912,14 @@ fn describe_raster(
 
 async fn run_stored_op(
     data_dir: &Path,
-    input: &StoredInput,
+    rasters: &StoredRasters,
     request: &RasterOpRequest,
     output_dir: &Path,
 ) -> Result<(), String> {
-    let source = open_input(data_dir, input, request)
+    let opened = rasters
+        .open(data_dir, &request.op)
         .map_err(|error| format!("the input raster cannot be used: {error}"))?;
-    let run = RasterOpRun::open(source, request, RasterOpLimits::NONE)
+    let run = RasterOpRun::open(opened, request, RasterOpLimits::NONE)
         .map_err(|refusal| refusal.to_string())?;
     let crs = run.crs().epsg().map(|code| format!("EPSG:{code}"));
 

@@ -370,7 +370,7 @@ pub struct EarthworksAnswer {
     pub image: CutAndFillImage,
 }
 
-fn cut_or_fill_color(share_of_darkest: f64) -> Rgba<u8> {
+pub(crate) fn cut_or_fill_color(share_of_darkest: f64) -> Rgba<u8> {
     let faded = (255.0 * (1.0 - share_of_darkest.abs())).round() as u8;
     if share_of_darkest < 0.0 {
         Rgba([255, faded, faded, 255])

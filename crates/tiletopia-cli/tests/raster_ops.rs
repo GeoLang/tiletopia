@@ -1615,3 +1615,105 @@ fn a_slow_archive_holds_up_no_job_and_a_download_goes_on_after_a_restart() {
     );
     assert!(!images.exists());
 }
+
+fn raised_dem(side: usize, metres: impl Fn((usize, usize)) -> f64) -> Vec<u8> {
+    tiff(side, CELL_METRES, |place| {
+        place.1 as f64 * RISE_PER_CELL + metres(place)
+    })
+}
+
+#[test]
+fn two_surveys_of_an_owner_give_volumes_and_no_other_user_can_name_one() {
+    let server = Server::start();
+    let (owner, stranger) = (editor("owner"), editor("stranger"));
+    let earlier = server.upload_dem(&owner, 300);
+    let change = |(row, _): (usize, usize)| match row {
+        0..100 => 2.0,
+        100..200 => -1.0,
+        _ => 0.0,
+    };
+    let later = server.upload(&owner, raised_dem(300, change), multipart::Form::new());
+    let of_strangers = server.upload_dem(&stranger, 300);
+
+    let height_change = |earlier: &str| json!({ "kind": "height_change", "earlier": earlier });
+    let started = server.started(&owner, &later, height_change(&earlier));
+    server.done(&owner, &started);
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    for (name, on_the_grid) in [
+        ("cut_cubic_metres", 3e6),
+        ("fill_cubic_metres", 6e6),
+        ("net_cubic_metres", 3e6),
+    ] {
+        // a square metre of utm is 0.056 % larger on the ground there
+        let share = summary[name].as_f64().unwrap() / on_the_grid;
+        assert!((share - 1.00056).abs() < 5e-5, "{name} {share}");
+    }
+
+    for (bearer, input, second) in [
+        (&owner, &later, &of_strangers),
+        (&stranger, &of_strangers, &earlier),
+    ] {
+        let refused = server.run(bearer, input, height_change(second));
+        let refused = body(refused, StatusCode::NOT_FOUND);
+        assert_eq!(refused["error"], format!("no asset {second}"));
+        let assets = body(server.get("/api/v1/assets", bearer), StatusCode::OK);
+        let text = assets.to_string();
+        assert!(!text.contains("uploading"), "{text}");
+    }
+    for (second, reason) in [
+        ("/etc/passwd", "is not the id of a raster"),
+        (
+            &started.asset.replace('-', "_"),
+            "is not the id of a raster",
+        ),
+    ] {
+        let refused = server.run(&owner, &later, height_change(second));
+        let refused = body(refused, StatusCode::BAD_REQUEST);
+        assert!(refused["error"].as_str().unwrap().contains(reason));
+    }
+}
+
+#[test]
+fn a_dem_is_compared_with_the_terrain_and_cut_to_an_outline() {
+    let server = Server::start();
+    let owner = editor("owner");
+    stage_terrain(&server, 46, 7);
+    let dem = server.upload_dem(&owner, 300);
+    let against_terrain = json!({ "kind": "combine", "other": "terrain", "op": "subtract" });
+    let started = server.started(&owner, &dem, against_terrain);
+    server.done(&owner, &started);
+    let difference = server.downloaded_raster(&owner, &started.asset);
+    let (longitude, latitude) = (7.6888, 46.9446);
+    let click = format!("/api/v1/elevation/point?lat={latitude}&lon={longitude}");
+    let click = body(server.get(&click, &owner), StatusCode::OK);
+    let terrain = click["elevation_m"].as_f64().unwrap();
+    // the place is in column 21 and row 15
+    let found = 21.0 * RISE_PER_CELL - difference.get(15, 21).unwrap();
+    assert!((found - terrain).abs() < 5.0, "{found} {terrain}");
+
+    // axum refuses a body over 2 MiB when a route sets no limit
+    let (west, south, width) = (7.69, 46.93, 0.01);
+    let mut ring: Vec<[f64; 2]> = (0..60_000)
+        .map(|index| {
+            let along = f64::from(index) / 60_000.0;
+            [west + width * along, south + 1e-7 * along]
+        })
+        .collect();
+    ring.extend([
+        [west + width, south + width],
+        [west, south + width],
+        ring[0],
+    ]);
+    let outline = json!({ "kind": "clip_to_outline", "outline": [[ring]] });
+    assert!(outline.to_string().len() > 2 << 20);
+    let started = server.started(&owner, &dem, outline);
+    server.done(&owner, &started);
+    let asset = format!("/api/v1/assets/{}", started.asset);
+    let asset = body(server.get(&asset, &owner), StatusCode::OK);
+    let description = asset["description"].as_str().unwrap();
+    assert!(description.contains("entries") && description.len() < 200);
+    let cut = server.downloaded_raster(&owner, &started.asset);
+    let kept = cut.data().iter().filter(|height| !height.is_nan()).count();
+    // 0.01 degrees are 761 m and 1112 m there
+    assert!((8_200..8_700).contains(&kept), "{kept}");
+}
