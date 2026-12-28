@@ -732,10 +732,11 @@ fn signal_of(_status: &ExitStatus) -> Option<i32> {
 }
 
 fn run_failure(failure: ProcessFailure, limits: ProcessLimits, memory_bytes: u64) -> AssetFailure {
-    // the texts of rust's allocator, and of tokio, rayon and std when there is no memory for a thread's stack
-    const OUT_OF_MEMORY_TEXTS: [&str; 5] = [
+    // the texts of rust's allocator, of zlib-rs, and of tokio, rayon and std when there is no memory for a thread's stack
+    const OUT_OF_MEMORY_TEXTS: [&str; 6] = [
         "memory allocation of",
         "Cannot allocate memory",
+        "MemError",
         "OS can't spawn worker thread",
         "ThreadPoolBuildError",
         "failed to spawn thread",
@@ -969,6 +970,8 @@ mod tests {
         let shown = shown_failure(&write, limits).await;
         assert!(shown.contains("fit in the 2 MiB of disk"), "{shown}");
         let shown = shown_failure("kill -ABRT $$", limits).await;
+        assert!(shown.contains("needed more than its 300 MiB"), "{shown}");
+        let shown = shown_failure("echo '  left: MemError' >&2; exit 101", limits).await;
         assert!(shown.contains("needed more than its 300 MiB"), "{shown}");
     }
 }
