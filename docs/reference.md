@@ -308,7 +308,7 @@ Storage is the local filesystem.
 
 ### Audit trail
 
-- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, a raster op, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, token create, change and delete, label writes, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create, change, delete and label changes
+- Every mutation that passed a role gate and answered 2xx writes one row to SQLite: asset create, delete and re-tile, a raster op, a scan op, making an asset public or private, replacing its tile key, annotation writes, export start, tileset create and delete, webhook and scheduled job writes, org create, admin user delete, role change and org change, token create, change and delete, label writes, story create, update and delete, `PUT /api/v1/users/me`, and the Ion-compat asset create, change, delete and label changes
 - A row for a request made with an access token has the account behind the token as its user, and the token's id in `details`
 - A row records the JWT `sub`, the action (`Create`, `Delete`, `PermissionChange` and so on), the resource type and id, the method, path and status, and the peer address. Refusals are not recorded, so a caller cannot fill the table by being refused in a loop
 - The address is the direct socket peer, which is the proxy when one fronts the server. `X-Forwarded-For` is not read
@@ -997,6 +997,41 @@ A run has at most 4096 x 4096 cells, 60 images per period, about 1 GiB to downlo
 
 `TILETOPIA_IMAGE_COLLECTIONS` names a JSON file that replaces the two built-in collections, and an empty value turns the feature off. The built-in list is [image_collections.json](https://github.com/GeoLang/geoplumb/blob/master/crates/geoplumb-server/src/image_periods/image_collections.json): Sentinel-2 from `earth-search.aws.element84.com` and Landsat from `planetarycomputer.microsoft.com`, both without an account. The server sends them the region and the days of a request. An entry needs a STAC API with item search, one COG per band with `raster:bands` scale and offset, and a file that marks clear cells by `values` or by `bits_not_set`. File URLs have to be https unless the API itself is http, redirects are not followed, and `token` names the service and storage host of an archive that signs its URLs as Planetary Computer does.
 
+### Lidar scans
+
+`POST /api/v1/scan-ops` reads one LAS or LAZ asset of the caller and writes a new private asset. A scan that failed to tile because it has too many points is accepted too, so it can be thinned. The files of a merged upload count as one scan.
+
+```sh
+curl -fsS -H "Authorization: Bearer $token" "$api/assets/$scan_id/scan"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/scan-ops" \
+  -d "{\"input\": \"$scan_id\", \"product\": {\"kind\": \"terrain_model\"}, \"cell_size\": 0.5}"
+curl -fsS -H "Authorization: Bearer $token" -o cleaned.laz "$api/assets/$cleaned_id/scan.laz"
+```
+
+| `product.kind` | Result | Settings |
+|---|---|---|
+| `terrain_model` | GeoTIFF with the mean height of the ground points of each cell | `ground`, `largest_gap` |
+| `surface_model` | GeoTIFF with the highest point of each cell | `largest_gap` |
+| `heights` | GeoTIFF with one statistic of the heights in each cell | `statistic`: `points`, `lowest`, `highest`, `mean`, `standard_deviation` or `{"percentile": 95}`. `above_ground` measures from the terrain model, so `highest` is the height of trees and buildings. `ground`, `largest_gap` |
+| `cleaned_scan` | point cloud, tiled as an upload is, and one LAZ file for each file of the scan | `stray_beyond_deviations`, `ground`, `kept_classes`, `spacing`, `colors_from`, each optional |
+
+- `ground` is `{"widest_object": 33, "steepest_slope_percent": 15}`, in metres and percent. They are the settings of the progressive morphological filter (Zhang and others 2003) with cells of 1 m. A building wider than `widest_object` can be taken for ground, and ground steeper than `steepest_slope_percent` can be left out. A raster uses the ground class of the scan when it has one, and the filter otherwise.
+- `largest_gap` is 50 m by default, at most 200. Gaps between points up to that width are filled with a surface stretched between their edges. Wider ones and the land around the scan stay without a value.
+- `cell_size` is in metres. By default it is at least twice the spacing of the points.
+- Points of the classes 7 and 18, and points marked as withheld, are noise and take no part in a raster.
+- `stray_beyond_deviations` removes a point when the mean distance to its 8 nearest points is that many standard deviations above the average of the scan. It also removes the points marked as noise.
+- `ground` of a cleaned scan replaces the ground class. A point that had it and is not found again gets class 1.
+- `spacing` keeps the first point of each cube with sides of that many metres.
+- `colors_from` is an imagery asset with 8 bit colors that covers the scan. Points outside of it keep their color.
+- The steps run in that order. The other attributes of the points, the scale and the CRS stay. The output is LAS 1.4.
+- Heights are metres in a raster, whatever the unit of the scan. Heights of a scan without a vertical CRS count as the unit of its coordinates.
+- A scan in longitude and latitude is refused, and for a raster one without an EPSG code or in Web Mercator.
+- A point exactly on the border of two cells counts for the cell to the east and to the north.
+
+Jobs, limits and refusals are those of a [raster op](#raster-ops). A scan op takes one of the same 3 places and counts to the same 10 waiting ones. The tiling of a cleaned scan is queued afterwards as a tiling job with the same `job_id`. The summary of a raster also has `ground`, with the number of ground points and `found_by_the_filter`. The numbers of a cleaned scan are `cleaned` in `GET /api/v1/assets/{id}/scan`.
+
+By default one job has 1 GiB, and with 4 processors a scan of 5000 x 4000 m with 196 million points as LAZ gives a terrain or surface model of 1 m cells in half a minute. The estimate refuses a scan op over 1 minute, so about 200 million points are the most for one reading of a LAZ file. A scan without a ground class is read twice for a terrain model, and `above_ground` and a percentile read it more often. Thinning takes 150 million points. Removing stray points holds every point in memory, 22 bytes each: about 29 million points fit in 1 GiB, and with more memory about 45 million in the minute.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
@@ -1338,7 +1373,10 @@ tiletopia/
 | `POST` | `/api/v1/surfaces` | Make a [surface from points](#surfaces-from-points) as a job |
 | `GET` | `/api/v1/image-periods` | The satellite image collections, [measures](#satellite-images-of-a-period) and statistics |
 | `POST` | `/api/v1/image-periods` | Compute a statistic of the satellite images of a period, or the difference of two |
+| `POST` | `/api/v1/scan-ops` | Make a raster or a cleaned scan from a [lidar scan](#lidar-scans) as a job |
 | `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
+| `GET` | `/api/v1/assets/{id}/scan.laz` | The scan as LAZ, for its owner |
+| `GET` | `/api/v1/assets/{id}/scan` | Size, spacing and CRS of a LAS or LAZ scan |
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
 

@@ -17,6 +17,7 @@ use terrano_core::{CogParams, Compression, GeoKeyDirectory, Raster, SampleFormat
 
 use crate::analysis::Utm;
 use crate::audit::AuditedResource;
+use crate::db::ModelPlacement;
 use crate::elevation::on_the_globe;
 use crate::kriging::{BATCH, Kriging, Variogram, VariogramSummary};
 use crate::past_disconnect::run_past_disconnect;
@@ -578,12 +579,13 @@ async fn make_surface(
         name,
         description,
         asset_type: AssetType::Imagery,
-        grid: ResultGrid {
+        grid: Some(ResultGrid {
             crs: surface.crs(),
             cell_size: surface.cell_size,
             columns: surface.columns,
             rows: surface.rows,
-        },
+        }),
+        placement: ModelPlacement::default(),
         stored: StoredJob {
             memory_bytes: surface.memory_bytes(),
             work: StoredWork::Surface(surface),

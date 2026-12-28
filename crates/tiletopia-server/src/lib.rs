@@ -100,6 +100,8 @@ mod revit;
 pub mod rfc3339;
 pub mod s3_client;
 mod s3_import;
+mod scan_ops;
+mod scan_photo;
 pub mod schedule_files;
 pub mod scheduler;
 mod schedules;
@@ -501,6 +503,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(raster_values::raster_value_routes())
         .merge(surfaces::surface_routes())
         .merge(image_periods::image_period_routes())
+        .merge(scan_ops::scan_op_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())

@@ -26,6 +26,7 @@ use crate::asset_failure::AssetFailure;
 use crate::asset_files::{disk_for_new_files, refuse_full_disk};
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
+use crate::db::ModelPlacement;
 use crate::past_disconnect::run_past_disconnect;
 use crate::raster_ops::{
     BusyUsers, LONGEST_ESTIMATED_RUN, NewResult, OnlyTurnOfUser, Refusal, ResultGrid, StartedOp,
@@ -370,12 +371,13 @@ async fn plan_and_submit(
         name: name.unwrap_or_else(|| title.clone()),
         description: title,
         asset_type: AssetType::Imagery,
-        grid: ResultGrid {
+        grid: Some(ResultGrid {
             crs: format!("EPSG:{}", plan.epsg),
             cell_size: plan.grid.pixel_size,
             columns: plan.grid.cols,
             rows: plan.grid.rows,
-        },
+        }),
+        placement: ModelPlacement::default(),
         stored: StoredJob {
             memory_bytes: plan.memory_bytes,
             work: StoredWork::ImagePeriod(Box::new(plan)),

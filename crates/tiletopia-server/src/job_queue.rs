@@ -27,6 +27,7 @@ use crate::photogrammetry::{
 use crate::raster_ops::{self, RASTER_OP_FORMAT};
 use crate::reality_capture;
 use crate::revit;
+use crate::scan_ops::keep_cleaned_scan;
 use crate::source_options::SourceOptions;
 use crate::terrain_bundle::LAYER_JSON;
 use crate::terrain_mosaic::DemMeaning;
@@ -561,6 +562,8 @@ impl JobQueue {
         {
             tracing::warn!("Job {}: progress write failed: {error}", job.id);
         }
+        let is_cleaned_scan =
+            job.output_format == RASTER_OP_FORMAT && asset_type == AssetType::PointCloud;
         let outcome = if is_op(&job) {
             self.run_op(&job, &asset_dir, &place, memory_bytes).await
         } else if is_photo_set_job(&asset_type, &job) {
@@ -585,6 +588,18 @@ impl JobQueue {
             }
         };
         let job_id = job.id;
+        let outcome = match outcome {
+            Ok(_) if is_cleaned_scan && !place.cancellation.is_cancelled() => {
+                match self.store_cleaned_scan(job_id, &asset_dir).await {
+                    Ok(()) => {
+                        self.leave_queued(job_id, place).await;
+                        return;
+                    }
+                    Err(reason) => Err(AssetFailure::Server(reason)),
+                }
+            }
+            outcome => outcome,
+        };
         let outcome = self
             .settled_tiles(
                 &job,
@@ -615,6 +630,23 @@ impl JobQueue {
     async fn queue_again(&self, job_id: Uuid, place: JobPlace) -> Result<(), sqlx::Error> {
         self.db.requeue_job_that_gave_way(job_id).await?;
         tracing::info!("Job {job_id} gave way to another user's job and is queued again");
+        self.leave_queued(job_id, place).await;
+        Ok(())
+    }
+
+    async fn store_cleaned_scan(&self, job_id: Uuid, asset_dir: &Path) -> Result<(), String> {
+        let (output_dir, asset_dir) = (tiling_dir(asset_dir), asset_dir.to_path_buf());
+        let input_path =
+            tokio::task::spawn_blocking(move || keep_cleaned_scan(&output_dir, &asset_dir))
+                .await
+                .map_err(|error| error.to_string())??;
+        self.db
+            .requeue_op_as_tiling(job_id, &input_path)
+            .await
+            .map_err(|error| format!("queueing the tiling of the cleaned scan failed: {error}"))
+    }
+
+    async fn leave_queued(&self, job_id: Uuid, place: JobPlace) {
         let cancellation = place.cancellation.clone();
         drop(place);
         if cancellation.is_cancelled()
@@ -622,7 +654,6 @@ impl JobQueue {
         {
             tracing::error!("Job {job_id}: cancelling it failed: {error}");
         }
-        Ok(())
     }
 
     async fn download_images(
@@ -1048,9 +1079,13 @@ impl JobQueue {
         asset_id: Uuid,
         request_path: String,
         job_format: &str,
+        placement: ModelPlacement,
     ) -> Result<JobRecord, sqlx::Error> {
-        self.queue_job(new_job(asset_id, request_path, job_format))
-            .await
+        self.queue_job(JobRecord {
+            placement,
+            ..new_job(asset_id, request_path, job_format)
+        })
+        .await
     }
 
     async fn queue_job(&self, job: JobRecord) -> Result<JobRecord, sqlx::Error> {

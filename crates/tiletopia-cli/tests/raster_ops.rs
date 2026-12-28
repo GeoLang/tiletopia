@@ -16,6 +16,9 @@ use terrano_core::{
     CogParams, CogReader, Compression, GeoKeyDirectory, Nodata, Raster, SampleFormat, write_cog,
 };
 
+#[path = "raster_ops/scans.rs"]
+mod scans;
+
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const CELL_METRES: f64 = 10.0;
 const IMAGE_COLLECTIONS: &str = "image_collections.json";

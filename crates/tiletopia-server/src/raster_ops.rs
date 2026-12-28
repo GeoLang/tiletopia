@@ -37,7 +37,7 @@ use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::class_raster::ClassRaster;
-use crate::db::Database;
+use crate::db::{Database, ModelPlacement};
 use crate::elevation::{DemFile, DemSource, ElevationGap, ElevationSources};
 use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
 use crate::image_periods::{self, IMAGE_PERIOD_FORMAT, PeriodPlan};
@@ -45,6 +45,7 @@ use crate::imagery::{self, ImageryForm};
 use crate::job_queue::stored_input_path;
 use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::past_disconnect::run_past_disconnect;
+use crate::scan_ops::ScanWork;
 use crate::surfaces::Surface;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
@@ -54,7 +55,7 @@ use other_rasters::{StoredRasters, described_op};
 pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
 const RASTER_OP_TAG: &str = "raster-op";
 const REQUEST_FILE: &str = "request.json";
-const RASTER_FILE: &str = "imagery/result.tif";
+pub(crate) const RASTER_FILE: &str = "imagery/result.tif";
 const SUMMARY_DOCUMENT: &str = "summary.json";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
@@ -173,7 +174,8 @@ pub(crate) struct StartedOp {
     #[serde(flatten)]
     pub(crate) asset: Asset,
     job_id: Uuid,
-    grid: ResultGrid,
+    // none for a point cloud
+    grid: Option<ResultGrid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,12 +193,15 @@ pub(crate) enum StoredWork {
     },
     Surface(Surface),
     ImagePeriod(Box<PeriodPlan>),
+    Scan(ScanWork),
 }
 
 impl StoredWork {
     fn job_format(&self) -> &'static str {
         match self {
-            StoredWork::Op { .. } | StoredWork::Surface(_) => RASTER_OP_FORMAT,
+            StoredWork::Op { .. } | StoredWork::Surface(_) | StoredWork::Scan(_) => {
+                RASTER_OP_FORMAT
+            }
             StoredWork::ImagePeriod(_) => IMAGE_PERIOD_FORMAT,
         }
     }
@@ -624,7 +629,8 @@ async fn start_op(
         name: name.unwrap_or_else(|| format!("{op_name} of {}", input.name)),
         description: format!("{} of {}", described_op(&request.op), input.description),
         asset_type,
-        grid,
+        grid: Some(grid),
+        placement: ModelPlacement::default(),
         stored: StoredJob {
             work: StoredWork::Op {
                 rasters: stored_rasters,
@@ -640,7 +646,8 @@ pub(crate) struct NewResult {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) asset_type: AssetType,
-    pub(crate) grid: ResultGrid,
+    pub(crate) grid: Option<ResultGrid>,
+    pub(crate) placement: ModelPlacement,
     pub(crate) stored: StoredJob,
 }
 
@@ -680,6 +687,7 @@ pub(crate) async fn submit(
         description,
         asset_type,
         grid,
+        placement,
         stored,
     } = result;
     let asset = Asset {
@@ -718,6 +726,7 @@ pub(crate) async fn submit(
             asset.id,
             stored_input_path(REQUEST_FILE.as_ref()),
             stored.work.job_format(),
+            placement,
         )
         .await
         .map_err(|error| not_stored(&error))?;
@@ -865,6 +874,7 @@ pub async fn run_request(
             let summary = surface.write(&file)?;
             describe_raster(&file, output_dir, Some(surface.crs()), false, None, summary)
         }
+        StoredWork::Scan(work) => work.run(data_dir, output_dir),
         StoredWork::ImagePeriod(plan) => {
             let file = output_dir.join(RASTER_FILE);
             create_directory_of(&file)?;
@@ -881,16 +891,16 @@ pub async fn run_request(
     }
 }
 
-fn not_written(error: impl std::fmt::Display) -> String {
+pub(crate) fn not_written(error: impl std::fmt::Display) -> String {
     format!("the result could not be written: {error}")
 }
 
-fn create_directory_of(file: &Path) -> Result<(), String> {
+pub(crate) fn create_directory_of(file: &Path) -> Result<(), String> {
     std::fs::create_dir_all(file.parent().expect("the result is in a directory"))
         .map_err(not_written)
 }
 
-fn describe_raster(
+pub(crate) fn describe_raster(
     file: &Path,
     output_dir: &Path,
     crs: Option<String>,
@@ -964,15 +974,24 @@ async fn download_raster(
     let claims = users::claims_from_headers(request.headers())?;
     let asset = viewable_asset(&state, id, &claims).await?;
     let path = raster_file(&state, &asset).await?;
+    served_download(&path, request, "image/tiff", &format!("raster-{id}.tif")).await
+}
+
+pub(crate) async fn served_download(
+    path: &Path,
+    request: Request,
+    content_type: &str,
+    file_name: &str,
+) -> Result<Response, Refusal> {
     // ServeFile answers Range and If-Range requests
     let served = ServeFile::new(path)
         .try_call(request)
         .await
-        .map_err(|error| Refusal::server("the raster could not be read", error))?;
+        .map_err(|error| Refusal::server("the file could not be read", error))?;
     let mut response = served.into_response();
-    let disposition = format!("attachment; filename=\"raster-{id}.tif\"");
+    let disposition = format!("attachment; filename=\"{file_name}\"");
     for (name, value) in [
-        (header::CONTENT_TYPE, "image/tiff"),
+        (header::CONTENT_TYPE, content_type),
         (header::CONTENT_DISPOSITION, disposition.as_str()),
         (header::CACHE_CONTROL, "private, no-store"),
     ] {

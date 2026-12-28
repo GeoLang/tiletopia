@@ -70,8 +70,8 @@ pub fn colorize_from_ortho(points: &[[f64; 3]], ortho: &OrthoImage) -> Vec<Point
     points
         .iter()
         .map(|p| {
-            let px = ((p[0] - ortho.bounds[0]) * x_scale) as i64;
-            let py = ((ortho.bounds[3] - p[1]) * y_scale) as i64; // flip Y
+            let px = ((p[0] - ortho.bounds[0]) * x_scale).floor() as i64;
+            let py = ((ortho.bounds[3] - p[1]) * y_scale).floor() as i64; // flip Y
 
             if px < 0 || py < 0 || px >= ortho.width as i64 || py >= ortho.height as i64 {
                 return PointColor::default();
@@ -220,7 +220,7 @@ mod tests {
             height: 4,
             data: vec![128; 4 * 4 * 3],
         };
-        let points = vec![[-1.0, -1.0, 0.0], [10.0, 10.0, 0.0]];
+        let points = vec![[-0.5, 2.0, 0.0], [10.0, 10.0, 0.0]];
         let colors = colorize_from_ortho(&points, &ortho);
         assert_eq!(colors[0].confidence, 0.0);
         assert_eq!(colors[1].confidence, 0.0);

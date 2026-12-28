@@ -301,7 +301,7 @@ pub fn read_point_cloud_wgs84(
     const POINTS_REPROJECTED_AT_ONCE: usize = 65_536;
     check_export_point_count(path, max_bytes_held)?;
     let mut points = read_point_cloud(path)?;
-    let crs = source_crs(path, upload_crs);
+    let crs = point_cloud_crs(path, upload_crs);
     if !matches!(
         crs,
         crs_detect::DetectedCrs::Wgs84
@@ -400,7 +400,7 @@ pub fn read_merged_point_cloud(
 
     let systems: Vec<crs_detect::DetectedCrs> = paths
         .iter()
-        .map(|path| source_crs(path, upload_crs))
+        .map(|path| point_cloud_crs(path, upload_crs))
         .collect();
     let routes = paths
         .iter()
@@ -465,7 +465,10 @@ pub fn read_merged_point_cloud(
     })
 }
 
-fn source_crs(path: &std::path::Path, upload_crs: Option<&UploadCrs>) -> crs_detect::DetectedCrs {
+pub fn point_cloud_crs(
+    path: &std::path::Path,
+    upload_crs: Option<&UploadCrs>,
+) -> crs_detect::DetectedCrs {
     let Some(upload_crs) = upload_crs else {
         return crs_detect::detect_crs(path);
     };

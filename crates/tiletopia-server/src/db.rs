@@ -1250,6 +1250,24 @@ impl Database {
         Ok(())
     }
 
+    pub async fn requeue_op_as_tiling(
+        &self,
+        id: Uuid,
+        input_path: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', progress = 0, started_at = NULL, \
+             starts = starts - 1, output_format = '3dtiles', input_path = ? \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(input_path)
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn cancel_queued_job(&self, id: Uuid) -> Result<Option<JobRecord>, sqlx::Error> {
         let row = sqlx::query(AssertSqlSafe(format!(
             "UPDATE jobs SET status = 'cancelled' \
