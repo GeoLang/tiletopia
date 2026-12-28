@@ -577,11 +577,36 @@ impl JobQueue {
                 place.cancellation.is_cancelled(),
             )
             .await;
+        let gave_way =
+            matches!(outcome, Err(AssetFailure::Cancelled)) && !place.cancellation.is_cancelled();
+        let outcome = if gave_way {
+            match self.queue_again(job_id, place).await {
+                Ok(()) => return,
+                Err(error) => Err(AssetFailure::Server(format!(
+                    "queueing the stopped raster op again failed: {error}"
+                ))),
+            }
+        } else {
+            outcome
+        };
         self.record_outcome(job, status_follows_job, outcome).await;
         if let Err(error) = tilings::settle(&self.db, job_id).await {
             tracing::error!("Job {job_id}: settling its tiling failed: {error}");
         }
         tilings::sweep(&self.db, &self.data_dir).await;
+    }
+
+    async fn queue_again(&self, job_id: Uuid, place: JobPlace) -> Result<(), sqlx::Error> {
+        self.db.requeue_job_that_gave_way(job_id).await?;
+        tracing::info!("Job {job_id} gave way to another user's job and is queued again");
+        let cancellation = place.cancellation.clone();
+        drop(place);
+        if cancellation.is_cancelled()
+            && let Err(error) = self.cancel(job_id).await
+        {
+            tracing::error!("Job {job_id}: cancelling it failed: {error}");
+        }
+        Ok(())
     }
 
     async fn run_raster_op(
@@ -597,7 +622,7 @@ impl JobQueue {
             &asset_dir.join(&job.input_path),
             &output_dir,
             memory_bytes,
-            &place.cancellation,
+            &place.stop,
         )
         .await?;
         let result_bytes = files_below(&output_dir)?
@@ -2478,26 +2503,74 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    async fn most_tilers_at_once(tiling_memory_bytes: u64) -> usize {
-        let dir = tempfile::tempdir().unwrap();
+    async fn queue_in(data_dir: &Path, tiling_memory_bytes: u64) -> JobQueue {
         // sqlite shared-cache memory databases answer concurrent writers with table locks
-        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("jobs.db").display());
+        let db_url = format!("sqlite://{}?mode=rwc", data_dir.join("jobs.db").display());
         let db = Arc::new(Database::new(&db_url).await.unwrap());
         db.migrate().await.unwrap();
-        let queue = Arc::new(JobQueue::new(
+        JobQueue::new(
             Arc::clone(&db),
-            dir.path().to_path_buf(),
+            data_dir.to_path_buf(),
             None,
             None,
             Arc::new(WebhookQueue::new(
-                Arc::clone(&db),
+                db,
                 platform_webhook::PrivateHosts::Refused,
             )),
             Arc::new(DemStore::new()),
             None,
             tiling_memory_bytes,
             None,
+        )
+    }
+
+    async fn only_queued_job(queue: &JobQueue) -> QueuedJob {
+        let mut queued = queue.db.queued_jobs().await.unwrap();
+        assert_eq!(queued.len(), 1);
+        queued.remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_job_that_gave_way_is_queued_again_unless_it_was_cancelled_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_in(dir.path(), JOB_BUDGET_BYTES).await;
+        let job = queue_with_point_cloud_job(&queue, dir.path()).await;
+        let memory = queue
+            .memory_needed(&only_queued_job(&queue).await, AssetType::PointCloud)
+            .await;
+
+        let started = queue.next_startable_job().await.unwrap().unwrap();
+        queue.queue_again(job.id, started.place).await.unwrap();
+        let again = only_queued_job(&queue).await;
+        assert!(again.has_given_way);
+        assert!(again.job.started_at.is_none());
+        // a job that was running when the server stopped takes all of the memory
+        let memory_again = queue.memory_needed(&again, AssetType::PointCloud).await;
+        assert_eq!(memory_again.least_bytes, memory.least_bytes);
+        assert!(memory.least_bytes < JOB_BUDGET_BYTES);
+
+        // a server that ends now leaves the job queued
+        let recovered = queue.recover_interrupted_jobs().await.unwrap();
+        assert_eq!((recovered.requeued, recovered.failed), (0, 0));
+        let started = queue.next_startable_job().await.unwrap().unwrap();
+        // and one that ends while the op is being stopped queues it at its next start
+        let recovered = queue.recover_interrupted_jobs().await.unwrap();
+        assert_eq!((recovered.requeued, recovered.failed), (1, 0));
+        drop(started);
+
+        let started = queue.next_startable_job().await.unwrap().unwrap();
+        assert!(matches!(
+            queue.cancel(job.id).await.unwrap(),
+            Cancellation::Stopping
         ));
+        queue.queue_again(job.id, started.place).await.unwrap();
+        let ended = queue.db.get_job(job.id).await.unwrap().unwrap();
+        assert_eq!(ended.status, JobStatus::Cancelled);
+    }
+
+    async fn most_tilers_at_once(tiling_memory_bytes: u64) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(queue_in(dir.path(), tiling_memory_bytes).await);
         let jobs = [
             queue_with_point_cloud_job(&queue, dir.path()).await,
             queue_with_point_cloud_job(&queue, dir.path()).await,
@@ -2506,7 +2579,7 @@ pub(crate) mod tests {
         for job in jobs {
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             loop {
-                let stored = db.get_job(job.id).await.unwrap().unwrap();
+                let stored = queue.db.get_job(job.id).await.unwrap().unwrap();
                 if stored.status == JobStatus::Done {
                     break;
                 }

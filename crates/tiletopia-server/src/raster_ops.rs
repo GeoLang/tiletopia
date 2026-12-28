@@ -49,7 +49,9 @@ const RESULT_FILE: &str = "imagery/result.tif";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
-const LONGEST_RUN: Duration = Duration::from_secs(30 * 60);
+// the estimate is for a server with nothing else to do
+const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);
+const LONGEST_RUN: Duration = Duration::from_secs(3 * 60);
 // classic tiff offsets end at 4 GiB
 const LARGEST_RESULT_BYTES: u64 = 4 << 30;
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -319,8 +321,7 @@ fn check_op(
     })?;
     let limits = RasterOpLimits {
         memory_bytes: most_memory_bytes,
-        // the estimate is for a server with nothing else to do
-        time: LONGEST_RUN / 2,
+        time: LONGEST_ESTIMATED_RUN,
     };
     let run = RasterOpRun::open(source, &request, limits)?;
     let crs = run.crs().epsg().ok_or_else(|| {

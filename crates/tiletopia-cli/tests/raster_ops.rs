@@ -1,8 +1,10 @@
 #![cfg(target_os = "linux")]
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -105,6 +107,7 @@ impl Server {
             .env("TILETOPIA_ION_BASE_URL", &address)
             .env_remove("TILETOPIA_AUTH_DISABLED")
             .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
+            .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -167,6 +170,28 @@ impl Server {
         asset["id"].as_str().unwrap().to_string()
     }
 
+    // a mesh upload takes all of the default memory for jobs
+    fn upload_mesh(&self, bearer: &str) -> String {
+        let triangle = "v 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n";
+        let form = multipart::Form::new()
+            .text("name", "triangle.obj")
+            .text("longitude", "7.7")
+            .text("latitude", "46.9")
+            .part(
+                "file",
+                multipart::Part::text(triangle).file_name("triangle.obj"),
+            );
+        let response = self
+            .http
+            .post(format!("{}/api/v1/assets", self.address))
+            .bearer_auth(bearer)
+            .multipart(form)
+            .send()
+            .unwrap();
+        let asset = body(response, StatusCode::CREATED);
+        asset["job_id"].as_str().unwrap().to_string()
+    }
+
     fn run(&self, bearer: &str, asset: &str, op: Value) -> Response {
         let request = json!({ "input": { "asset": asset }, "op": op });
         self.post("/api/v1/raster-ops", bearer, &request)
@@ -181,12 +206,28 @@ impl Server {
         }
     }
 
+    fn job(&self, bearer: &str, job: &str) -> Value {
+        body(
+            self.get(&format!("/api/v1/jobs/{job}"), bearer),
+            StatusCode::OK,
+        )
+    }
+
+    fn cancel(&self, bearer: &str, job: &str) -> StatusCode {
+        self.post(&format!("/api/v1/jobs/{job}/cancel"), bearer, &json!({}))
+            .status()
+    }
+
+    fn running_job(&self, bearer: &str, job: &str) -> Value {
+        wait_until("the start of the job", || {
+            let job = self.job(bearer, job);
+            (job["status"] == "running").then_some(job)
+        })
+    }
+
     fn ended_job(&self, bearer: &str, job: &str) -> Value {
         wait_until("the end of the job", || {
-            let job = body(
-                self.get(&format!("/api/v1/jobs/{job}"), bearer),
-                StatusCode::OK,
-            );
+            let job = self.job(bearer, job);
             let is_running = matches!(job["status"].as_str(), Some("queued" | "running"));
             (!is_running).then_some(job)
         })
@@ -254,7 +295,11 @@ fn first_band(bytes: Vec<u8>, directory: &Path) -> Raster {
 }
 
 fn slow_op() -> Value {
-    json!({ "kind": "focal", "op": "median", "radius": 50 })
+    json!({ "kind": "focal", "op": "median", "radius": 20 })
+}
+
+fn medium_op() -> Value {
+    json!({ "kind": "focal", "op": "median", "radius": 1 })
 }
 
 #[test]
@@ -372,16 +417,129 @@ fn a_cancelled_op_leaves_no_process() {
     let environment = std::fs::read(processes[0].join("environ")).unwrap();
     assert!(!String::from_utf8_lossy(&environment).contains(SECRET));
 
-    let cancel = format!("/api/v1/jobs/{}/cancel", started.job);
-    assert_eq!(
-        server.post(&cancel, &owner, &json!({})).status(),
-        StatusCode::ACCEPTED
-    );
+    assert_eq!(server.cancel(&owner, &started.job), StatusCode::ACCEPTED);
     assert_eq!(
         server.ended_job(&owner, &started.job)["status"],
         "cancelled"
     );
     assert_eq!(server.op_processes(), Vec::<PathBuf>::new());
+}
+
+fn webhook_receiver() -> (String, mpsc::Receiver<Value>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut request = BufReader::new(connection.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut content = vec![0; length];
+            request.read_exact(&mut content).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            request.get_mut().write_all(answer).unwrap();
+            if sender
+                .send(serde_json::from_slice(&content).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (url, receiver)
+}
+
+fn time_of(job: &Value, field: &str) -> jiff::Timestamp {
+    job[field].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn an_op_gives_way_to_another_user_once_and_ends_later() {
+    let server = Server::start();
+    let (first, second, third) = (editor("first"), editor("second"), editor("third"));
+    let (url, events) = webhook_receiver();
+    let subscription =
+        json!({ "url": url, "events": ["job.completed", "job.failed", "job.cancelled"] });
+    let created = server.post("/api/v1/webhooks", &first, &subscription);
+    assert_eq!(created.status(), StatusCode::CREATED);
+    // ops of 3000 and of 1500 columns do not fit in the default memory together
+    let dem = server.upload_dem(&first, 3000);
+    let long_dem = server.upload_dem(&second, 1500);
+
+    let long = server.started(&first, &dem, medium_op());
+    server.running_job(&first, &long.job);
+    let queued_behind = server.started(&first, &dem, json!({ "kind": "slope" }));
+    let other = server.started(&second, &long_dem, slow_op());
+    server.running_job(&second, &other.job);
+    let gave_way = server.job(&first, &long.job);
+    assert_eq!(gave_way["status"], "queued", "{gave_way}");
+    assert_eq!(gave_way["progress"], 0.0);
+    assert!(gave_way["error"].is_null() && gave_way["started_at"].is_null());
+    assert_eq!(server.job(&first, &queued_behind.job)["status"], "queued");
+    let files = std::fs::read_dir(server.data_dir.path().join(&long.asset)).unwrap();
+    let names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(names, ["input"]);
+    assert_eq!(server.op_processes().len(), 1);
+
+    assert_eq!(server.cancel(&second, &other.job), StatusCode::ACCEPTED);
+    server.running_job(&first, &long.job);
+    let mesh_job = server.upload_mesh(&third);
+    let long_end = server.ended_job(&first, &long.job);
+    assert_eq!(long_end["status"], "done", "{long_end}");
+    let mesh_end = server.ended_job(&third, &mesh_job);
+    assert_eq!(mesh_end["status"], "done", "{mesh_end}");
+    assert!(time_of(&mesh_end, "started_at") >= time_of(&long_end, "completed_at"));
+    let behind_end = server.ended_job(&first, &queued_behind.job);
+    assert_eq!(behind_end["status"], "done", "{behind_end}");
+    assert!(time_of(&behind_end, "started_at") >= time_of(&mesh_end, "completed_at"));
+
+    for job in [&long.job, &queued_behind.job] {
+        let event = events.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(event["event"], "job.completed", "{event}");
+        assert_eq!(event["data"]["job_id"], **job);
+    }
+}
+
+#[test]
+fn a_cancel_or_a_delete_of_an_op_that_gives_way_ends_it() {
+    let server = Server::start();
+    let (first, second) = (editor("first"), editor("second"));
+    let dem = server.upload_dem(&first, 1500);
+    for pause in [0, 5, 20, 60, 200] {
+        let long = server.started(&first, &dem, slow_op());
+        server.running_job(&first, &long.job);
+        let mesh_job = server.upload_mesh(&second);
+        std::thread::sleep(Duration::from_millis(pause));
+        assert!(server.cancel(&first, &long.job).is_success());
+        assert_eq!(server.ended_job(&first, &long.job)["status"], "cancelled");
+        assert_eq!(server.ended_job(&second, &mesh_job)["status"], "done");
+
+        let long = server.started(&first, &dem, slow_op());
+        server.running_job(&first, &long.job);
+        let mesh_job = server.upload_mesh(&second);
+        std::thread::sleep(Duration::from_millis(pause));
+        let deleted = server
+            .http
+            .delete(format!("{}/api/v1/assets/{}", server.address, long.asset))
+            .bearer_auth(&first)
+            .send()
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(server.ended_job(&second, &mesh_job)["status"], "done");
+        let directory = server.data_dir.path().join(&long.asset);
+        wait_until("the end of the deleted op", || {
+            (server.op_processes().is_empty() && !directory.exists()).then_some(())
+        });
+    }
 }
 
 #[test]
@@ -398,13 +556,7 @@ fn an_op_over_its_memory_fails_and_the_server_answers() {
     request["request"]["cell_size_metres"] = json!(1.0);
     request["memory_bytes"] = json!(0);
     std::fs::write(&request_file, request.to_string()).unwrap();
-    let cancel = format!("/api/v1/jobs/{}/cancel", blocking.job);
-    assert!(
-        server
-            .post(&cancel, &owner, &json!({}))
-            .status()
-            .is_success()
-    );
+    assert!(server.cancel(&owner, &blocking.job).is_success());
 
     let job = server.ended_job(&owner, &waiting.job);
     assert_eq!(job["status"], "failed", "{job}");
@@ -542,7 +694,7 @@ fn a_focal_op_of_more_than_its_time_is_refused_before_it_is_queued() {
     let refused = body(server.run(&owner, &dem, slow_op()), StatusCode::BAD_REQUEST);
     let reason = refused["error"].as_str().unwrap();
     assert!(
-        reason.contains("minutes") && reason.contains("radius"),
+        reason.contains("an op here may take 1.") && reason.contains("radius"),
         "{refused}"
     );
     assert!(refused["finest_cell_size"].is_number());

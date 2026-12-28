@@ -242,6 +242,7 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 - A queued job starts as soon as its memory is free. Set `TILETOPIA_MEMORY_LIMIT_MIB` to the container's memory limit. Two thirds of 1 GiB are kept for requests that build something in memory, and tiling jobs share the rest, which is 341 MiB by default
 - Each job takes its share before it starts, from the point or sample counts in the file headers. An OBJ, glTF or GLB takes 341 MiB, or 548 MiB with KTX2 in the [out-of-core tiler](#reality-capture-meshes). A job in that tiler also takes the memory that is free, up to 96 MiB for each core past the second, or 400 MiB for each past the first with KTX2, and leaves 341 MiB for another job. Any other mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A [raster op](#raster-ops) takes what its columns and bands need. A job that needs more than all of the memory for jobs takes all of it, runs alone, and fails naming its own limit if the file is past it
 - The user with the fewest running jobs goes next, then the one who has waited longest. One user's second job starts only while 341 MiB, or half the memory for jobs if that is less, stays free for someone else
+- A running raster op is stopped when a user with no running job queues a job that has no room, and stopping ops makes the room. As few ops as possible are stopped. The op is `queued` again, its owner goes to the back of the line, and it starts over later. An op is stopped once at most, and not for a job that was waiting already when the op started. A photo set that waits for memory after NodeODM also stops ops, those of its own user too. Uploads that are being tiled are not stopped
 - `progress` runs from 0 to 1 by points read, triangles, splats, terrain tiles or files done, and is written twice a second. A vector job that goes to mago takes it from the files and tiles mago logs. A photo set reaches 0.9 while NodeODM works
 - `POST /api/v1/jobs/{id}/cancel` cancels a job. It takes the asset's owner or an admin. A queued job answers 200 and is `cancelled`. A running one answers 202 and is `cancelled` once its tiler has stopped and its files are gone. A job that has ended answers 409. Deleting the asset cancels its jobs
 - A tiler stops at its next progress report. Reading one DEM, raster or mesh file is not interrupted
@@ -798,21 +799,21 @@ The answer is 202 with the new asset, its `job_id`, and `grid` with the CRS, cel
 
 | Answer | When |
 |---|---|
-| 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, may take over 15 minutes, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits, unless none does |
+| 400 | the op, a setting or the input is not accepted. An op that needs more memory than the jobs have, may take over 1 minute, or writes over 16384 x 16384 values, also has `finest_cell_size`, the finest one in metres that fits, unless none does |
 | 401, 403 | no valid token, or the caller is a viewer, or a tool token has no `tiletopia:write` |
 | 404 | the input is not the caller's |
 | 409 | the input is not ready |
-| 429 | 10 raster ops of the caller are waiting |
+| 429 | 10 raster ops of the caller are waiting, a stopped one included |
 | 501 | the server does not run on Linux. Windows and macOS cannot limit the memory of an op |
 | 507 | the disk is nearly full |
 
 Every refusal but the 403 has its reason in `error`.
 
-The op runs in a child process of the server, killed when the job is cancelled or after 30 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its address space ends at the job's memory and a third, plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past a limit fails its job.
+The op runs in a child process of the server, killed when the job is cancelled, when it [gives way](#tiling-jobs) to another user's job, or after 3 minutes. It gets `PROJ_DATA` and no other variable of the server. It is also killed when the server ends. Its result ends at 4 GiB, or at the free disk less 1 GiB if that is smaller, and a run stops when less than 1 GiB of disk is free. Its address space ends at the job's memory and a third, plus 256 MiB, 8 MiB for each processor and 2 MiB for each processor squared, since the program and the thread stacks take addresses too. A run past a limit fails its job.
 
 An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath` and `reclassify` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 
-An op's memory grows with the columns of its result and with the bands, not with the rows. With the default 341 MiB for jobs and 5 processors, about 12,500 columns of one band fit, and with 16 processors about 7,000. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. `focal` reads `(2 * radius + 1)²` cells for each cell. With 5 processors a median of radius 50 is accepted up to about 2600 x 2600 cells, and a mean up to 5900 x 5900.
+An op's memory grows with the columns of its result and with the bands, not with the rows. With the default 341 MiB for jobs and 5 processors, about 12,500 columns of one band fit, and with 16 processors about 7,000. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. `focal` reads `(2 * radius + 1)²` cells for each cell. With 5 processors a median of radius 50 is accepted up to about 675 x 675 cells, and a mean up to 1500 x 1500.
 
 ### STAC search and collections
 

@@ -1,6 +1,8 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use jiff::Timestamp;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -9,6 +11,7 @@ use crate::db::QueuedJob;
 use crate::elevation::{
     BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES, TASK_MEMORY_BYTES,
 };
+use crate::raster_ops::RASTER_OP_FORMAT;
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
@@ -54,7 +57,10 @@ struct RunningJob {
     asset_id: Uuid,
     owner: Owner,
     memory_bytes: u64,
+    started_at: Timestamp,
+    can_give_way: bool,
     cancellation: CancellationToken,
+    stop: CancellationToken,
 }
 
 #[derive(Default)]
@@ -83,6 +89,17 @@ impl ScheduleState {
             .filter(|job| job.memory_bytes > 0 && job.owner == *owner)
             .count()
     }
+
+    fn take_turn(&mut self, owner: Owner) {
+        self.turns += 1;
+        self.last_turn_of_owner.insert(owner, self.turns);
+    }
+}
+
+struct WaitingJob {
+    owner: Owner,
+    since: Timestamp,
+    memory_bytes: u64,
 }
 
 pub(crate) struct JobSchedule {
@@ -119,6 +136,7 @@ pub(crate) struct JobPlace {
     schedule: Arc<JobSchedule>,
     job_id: Uuid,
     pub(crate) cancellation: CancellationToken,
+    pub(crate) stop: CancellationToken,
 }
 
 impl Drop for JobPlace {
@@ -190,25 +208,35 @@ impl JobSchedule {
                 return Admission::KeepsMemoryForOtherOwners;
             }
             if has_no_room {
+                if state.jobs_waiting_for_memory == 0 {
+                    self.stop_ops_for(
+                        &mut state,
+                        &WaitingJob {
+                            owner: queued.owner_id.clone(),
+                            since: queued.job.created_at,
+                            memory_bytes: memory.least_bytes,
+                        },
+                    );
+                }
                 return Admission::WaitsForMemory;
             }
         }
         let memory_bytes = free
             .saturating_sub(left_for_others)
             .clamp(memory.least_bytes, memory.most_bytes);
-        state.turns += 1;
-        let turn = state.turns;
-        state
-            .last_turn_of_owner
-            .insert(queued.owner_id.clone(), turn);
+        state.take_turn(queued.owner_id.clone());
         let cancellation = CancellationToken::new();
+        let stop = cancellation.child_token();
         state.running.insert(
             queued.job.id,
             RunningJob {
                 asset_id: queued.job.asset_id,
                 owner: queued.owner_id.clone(),
                 memory_bytes,
+                started_at: Timestamp::now(),
+                can_give_way: queued.job.output_format == RASTER_OP_FORMAT && !queued.has_given_way,
                 cancellation: cancellation.clone(),
+                stop: stop.clone(),
             },
         );
         Admission::Started {
@@ -216,14 +244,60 @@ impl JobSchedule {
                 schedule: Arc::clone(self),
                 job_id: queued.job.id,
                 cancellation,
+                stop,
             },
             memory_bytes,
         }
     }
 
+    fn stop_ops_for(&self, state: &mut ScheduleState, waiting: &WaitingJob) {
+        let owner_is_tiling = state.tiling_jobs_of(&waiting.owner) > 0;
+        let must_give_way = |op: &RunningJob| {
+            op.started_at < waiting.since && (!owner_is_tiling || op.owner == waiting.owner)
+        };
+        let mut ops: Vec<&RunningJob> = state
+            .running
+            .values()
+            .filter(|job| job.can_give_way && (job.stop.is_cancelled() || must_give_way(job)))
+            .collect();
+        ops.sort_by_key(|op| {
+            (
+                !op.stop.is_cancelled(),
+                Reverse(op.memory_bytes),
+                Reverse(op.started_at),
+            )
+        });
+        let mut free = self.tiling_memory_bytes - state.memory_in_use();
+        let mut tiling_jobs = state.tiling_jobs();
+        let mut stopped = Vec::new();
+        for op in ops {
+            if free >= waiting.memory_bytes && tiling_jobs < self.most_tiling_jobs {
+                break;
+            }
+            free += op.memory_bytes;
+            tiling_jobs -= 1;
+            stopped.push((op.owner.clone(), op.stop.clone()));
+        }
+        if free < waiting.memory_bytes || tiling_jobs >= self.most_tiling_jobs {
+            return;
+        }
+        for (owner, stop) in stopped {
+            stop.cancel();
+            state.take_turn(owner);
+        }
+    }
+
     // photo sets hold no memory while NodeODM works, so they ask for it once they have something to tile
     pub(crate) async fn take_memory(&self, place: &JobPlace, memory_bytes: u64) {
-        self.lock().jobs_waiting_for_memory += 1;
+        let waiting = {
+            let mut state = self.lock();
+            state.jobs_waiting_for_memory += 1;
+            WaitingJob {
+                owner: state.running[&place.job_id].owner.clone(),
+                since: Timestamp::now(),
+                memory_bytes,
+            }
+        };
         loop {
             let freed = self.memory_freed.notified();
             tokio::pin!(freed);
@@ -240,6 +314,7 @@ impl JobSchedule {
                     }
                     break;
                 }
+                self.stop_ops_for(&mut state, &waiting);
             }
             tokio::select! {
                 () = freed => {}
@@ -296,7 +371,31 @@ mod tests {
             },
             owner_id: Some(owner.to_string()),
             starts: 0,
+            has_given_way: false,
         }
+    }
+
+    fn raster_op(owner: &str, second: i64) -> QueuedJob {
+        let mut op = queued(owner, second);
+        op.job.output_format = RASTER_OP_FORMAT.to_string();
+        op
+    }
+
+    fn arriving_now(mut job: QueuedJob) -> QueuedJob {
+        // windows clocks tick every 100 ns, so two calls in a row can give one time
+        job.job.created_at = Timestamp::now() + std::time::Duration::from_millis(1);
+        job
+    }
+
+    fn mebibytes(count: u64) -> JobMemory {
+        JobMemory::fixed(count * MEBIBYTE)
+    }
+
+    fn waits(schedule: &Arc<JobSchedule>, job: &QueuedJob, count: u64) {
+        assert!(matches!(
+            schedule.admit(job, mebibytes(count)),
+            Admission::WaitsForMemory
+        ));
     }
 
     fn started(admission: Admission) -> JobPlace {
@@ -403,5 +502,162 @@ mod tests {
         assert!(schedule.next_of_each_owner(vec![again.clone()]).is_empty());
         drop(place);
         assert_eq!(schedule.next_of_each_owner(vec![again]).len(), 1);
+    }
+
+    #[test]
+    fn an_op_gives_way_to_a_later_job_of_another_owner_and_starts_again_after_it() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let mut op = raster_op("many", 1);
+        let place = started(schedule.admit(&op, mebibytes(50)));
+        drop(started(schedule.admit(&raster_op("one", 0), mebibytes(50))));
+        let upload = arriving_now(queued("one", 0));
+
+        waits(&schedule, &upload, 100);
+        assert!(place.stop.is_cancelled());
+        assert!(!place.cancellation.is_cancelled());
+        waits(&schedule, &upload, 100);
+
+        drop(place);
+        op.has_given_way = true;
+        let next = schedule.next_of_each_owner(vec![op, raster_op("many", 2), upload.clone()]);
+        assert_eq!(next[0].job.id, upload.job.id);
+        started(schedule.admit(&next[0], mebibytes(100)));
+    }
+
+    #[test]
+    fn an_op_stopped_once_a_tiling_job_and_an_op_that_started_in_its_turn_are_not_stopped() {
+        let mut stopped_before = raster_op("many", 0);
+        stopped_before.has_given_way = true;
+        for job in [stopped_before, queued("many", 0)] {
+            let schedule = JobSchedule::new(100 * MEBIBYTE);
+            let place = started(schedule.admit(&job, mebibytes(100)));
+            waits(&schedule, &arriving_now(queued("one", 0)), 10);
+            assert!(!place.stop.is_cancelled());
+        }
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let waiting_already = arriving_now(raster_op("many", 0));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let place = started(schedule.admit(&raster_op("one", 0), mebibytes(100)));
+        waits(&schedule, &waiting_already, 10);
+        assert!(!place.stop.is_cancelled());
+    }
+
+    #[test]
+    fn as_few_ops_as_needed_are_stopped_and_none_when_that_is_too_little() {
+        let schedule = JobSchedule::new(200 * MEBIBYTE);
+        let _tiling = started(schedule.admit(&queued("tiler", 0), mebibytes(50)));
+        let ops: Vec<JobPlace> = [("a", 40), ("b", 60), ("c", 50)]
+            .map(|(owner, count)| started(schedule.admit(&raster_op(owner, 0), mebibytes(count))))
+            .into();
+        let stopped = || -> Vec<bool> { ops.iter().map(|op| op.stop.is_cancelled()).collect() };
+
+        waits(&schedule, &arriving_now(queued("one", 0)), 151);
+        assert_eq!(stopped(), [false, false, false]);
+        waits(&schedule, &arriving_now(queued("one", 0)), 60);
+        assert_eq!(stopped(), [false, true, false]);
+        waits(&schedule, &arriving_now(queued("one", 0)), 60);
+        assert_eq!(stopped(), [false, true, false]);
+        waits(&schedule, &arriving_now(queued("one", 0)), 61);
+        assert_eq!(stopped(), [false, true, true]);
+    }
+
+    #[test]
+    fn no_op_is_stopped_when_one_that_is_ending_makes_the_room() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let ending = started(schedule.admit(&raster_op("a", 0), mebibytes(40)));
+        waits(&schedule, &arriving_now(queued("one", 0)), 100);
+        assert!(ending.stop.is_cancelled());
+        let larger = started(schedule.admit(&raster_op("b", 0), mebibytes(60)));
+        waits(&schedule, &arriving_now(queued("one", 0)), 40);
+        assert!(!larger.stop.is_cancelled());
+    }
+
+    #[test]
+    fn an_op_gives_way_when_every_job_slot_is_taken() {
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 2,
+            ..Arc::into_inner(JobSchedule::new(100 * MEBIBYTE)).unwrap()
+        });
+        let first = started(schedule.admit(&raster_op("many", 0), mebibytes(1)));
+        let second = started(schedule.admit(&raster_op("many", 1), mebibytes(1)));
+        let slope = arriving_now(raster_op("one", 0));
+        waits(&schedule, &slope, 1);
+        assert_eq!(
+            [&first, &second].map(|place| place.stop.is_cancelled()),
+            [false, true]
+        );
+        drop(second);
+        started(schedule.admit(&slope, mebibytes(1)));
+    }
+
+    #[tokio::test]
+    async fn an_op_gives_way_to_a_photo_set_that_waits_for_memory() {
+        for owner_of_the_op in ["many", "one"] {
+            let schedule = JobSchedule::new(100 * MEBIBYTE);
+            let photo_set = started(schedule.admit(&queued("one", 0), mebibytes(0)));
+            let op = started(schedule.admit(&raster_op(owner_of_the_op, 0), mebibytes(100)));
+            let work = schedule.take_memory(&photo_set, 100 * MEBIBYTE);
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                () = &mut work => panic!("the photo set took the memory of a running op"),
+                () = op.stop.cancelled() => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                    panic!("the op was not stopped")
+                }
+            }
+            // the memory is for the photo set, whoever comes next
+            waits(&schedule, &arriving_now(raster_op("third", 0)), 1);
+            drop(op);
+            work.await;
+            waits(&schedule, &arriving_now(raster_op("third", 0)), 1);
+        }
+    }
+
+    #[test]
+    fn owners_with_many_ops_take_turns_and_each_op_is_stopped_once_at_most() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let owners = ["a", "b", "c"];
+        let mut waiting: Vec<QueuedJob> = Vec::new();
+        let mut running: Vec<(QueuedJob, JobPlace)> = Vec::new();
+        let mut finished: Vec<String> = Vec::new();
+        let mut starts = 0;
+        for step in 0.. {
+            // the next owner's ops come while an op of the one before is running
+            if let Some(owner) = owners.get(step) {
+                waiting.extend((0..3).map(|_| arriving_now(raster_op(owner, 0))));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for job in schedule.next_of_each_owner(waiting.clone()) {
+                match schedule.admit(&job, mebibytes(100)) {
+                    Admission::Started { place, .. } => {
+                        starts += 1;
+                        waiting.retain(|other| other.job.id != job.job.id);
+                        running.push((job, place));
+                    }
+                    Admission::KeepsMemoryForOtherOwners => continue,
+                    Admission::WaitsForMemory => break,
+                }
+            }
+            let Some((mut job, place)) = running.pop() else {
+                break;
+            };
+            if place.stop.is_cancelled() {
+                assert!(!job.has_given_way);
+                job.has_given_way = true;
+                waiting.insert(0, job);
+            } else if step >= owners.len() {
+                finished.extend(job.owner_id);
+            } else {
+                running.push((job, place));
+            }
+        }
+        assert_eq!(finished.len(), 9);
+        for round in finished.chunks(3) {
+            let mut round = round.to_vec();
+            round.sort();
+            assert_eq!(round, owners);
+        }
+        assert!(starts <= 2 * finished.len());
     }
 }

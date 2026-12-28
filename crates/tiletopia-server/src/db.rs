@@ -93,6 +93,7 @@ pub struct QueuedJob {
     pub job: JobRecord,
     pub owner_id: Option<String>,
     pub starts: u32,
+    pub has_given_way: bool,
 }
 
 /// Registry row for one vector tileset: the PMTiles archive manby built,
@@ -393,7 +394,8 @@ impl Database {
                     CHECK (photogrammetry_preset IN ('fast', 'default', 'high_quality')),
                 ellipsoid_height REAL,
                 source_options TEXT NOT NULL DEFAULT '{}',
-                starts INTEGER NOT NULL DEFAULT 0
+                starts INTEGER NOT NULL DEFAULT 0,
+                has_given_way INTEGER NOT NULL DEFAULT 0
             )",
         )
         .execute(&self.pool)
@@ -1175,7 +1177,7 @@ impl Database {
 
     async fn jobs_with_owners(&self, status: JobStatus) -> Result<Vec<QueuedJob>, sqlx::Error> {
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {JOB_COLUMNS}, starts, \
+            "SELECT {JOB_COLUMNS}, starts, has_given_way, \
              (SELECT owner_id FROM assets WHERE assets.id = jobs.asset_id) AS owner_id \
              FROM jobs WHERE status = ? ORDER BY created_at, rowid"
         )))
@@ -1189,6 +1191,7 @@ impl Database {
                 job: row_to_job(row),
                 owner_id: row.get("owner_id"),
                 starts: row.get("starts"),
+                has_given_way: row.get("has_given_way"),
             })
             .collect())
     }
@@ -1213,6 +1216,19 @@ impl Database {
     pub async fn requeue_running_job(&self, id: Uuid) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE jobs SET status = 'queued', progress = 0, started_at = NULL \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn requeue_job_that_gave_way(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', progress = 0, started_at = NULL, \
+             starts = starts - 1, has_given_way = 1 \
              WHERE id = ? AND status = 'running'",
         )
         .bind(id.to_string())
