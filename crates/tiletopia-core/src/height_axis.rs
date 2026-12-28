@@ -110,6 +110,25 @@ impl HeightAxis {
         self.vertical_crs.as_ref().map(Crs::name)
     }
 
+    pub fn crs_with(&self, horizontal: &CrsDef) -> Result<String, ReprojError> {
+        let vertical = self.vertical_crs.clone().ok_or_else(|| {
+            ReprojError::Heights("the heights are above the ellipsoid already".to_string())
+        })?;
+        let horizontal = match horizontal.parsed()? {
+            Crs::Compound(compound) => compound.components[0].clone(),
+            horizontal => horizontal,
+        };
+        Crs::Compound(CompoundCrs {
+            name: format!("{} + {}", horizontal.name(), vertical.name()),
+            identifiers: Vec::new(),
+            remarks: String::new(),
+            domains: Vec::new(),
+            components: vec![horizontal, vertical],
+        })
+        .to_wkt(WktDialect::Wkt2_2019, WktLayout::SingleLine)
+        .map_err(projicio_error)
+    }
+
     pub fn is_above_ellipsoid(&self) -> bool {
         self.vertical_crs.is_none()
     }
@@ -147,23 +166,8 @@ pub struct EllipsoidHeights {
 impl EllipsoidHeights {
     pub fn new(horizontal: &CrsDef, axis: &HeightAxis) -> Result<Self, ReprojError> {
         const WGS84_GEOGRAPHIC_3D: &str = "EPSG:4979";
-        let vertical = axis.vertical_crs.clone().ok_or_else(|| {
-            ReprojError::Heights("the heights are above the ellipsoid already".to_string())
-        })?;
-        let vertical_name = vertical.name().to_string();
-        let horizontal = match horizontal.parsed()? {
-            Crs::Compound(compound) => compound.components[0].clone(),
-            horizontal => horizontal,
-        };
-        let compound = Crs::Compound(CompoundCrs {
-            name: format!("{} + {vertical_name}", horizontal.name()),
-            identifiers: Vec::new(),
-            remarks: String::new(),
-            domains: Vec::new(),
-            components: vec![horizontal, vertical],
-        })
-        .to_wkt(WktDialect::Wkt2_2019, WktLayout::SingleLine)
-        .map_err(projicio_error)?;
+        let vertical_name = axis.vertical_crs_name().unwrap_or_default().to_string();
+        let compound = axis.crs_with(horizontal)?;
         Ok(Self {
             transform: Transform::new(&compound, WGS84_GEOGRAPHIC_3D).map_err(projicio_error)?,
             metres_per_unit: axis.metres_per_unit,
