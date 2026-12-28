@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-28: `POST /api/v1/image-periods` takes `result`, `first_year` and `day` for the trend over years with its significance, a year against earlier ones, one day with its clouds filled, and the growing season. Sentinel-1 radar is in the built-in collections.
+- 2026-12-28: the raster op `trend` gives the change per year from a raster with one band for each date, drawn from brown to green.
 - 2026-12-28: `POST /api/v1/scan-ops` makes terrain models, surface models, height statistics and cleaned scans from an uploaded LAS or LAZ file, as a job. `GET /api/v1/assets/{id}/scan` and `/scan.laz` describe and download the scan.
 - 2026-12-28: `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the change between two periods, as a job. `TILETOPIA_IMAGE_COLLECTIONS` sets the archives.
 - 2026-12-28: raster ops read a second raster, an outline or shapes with a number, each checked for its owner. New: the change between two surveys with cut, fill and net volume, two rasters combined, cut to an outline, map sheets joined, bands of several files in one raster, shapes to raster, statistics for each class, a sharpened colour image, even mountain light, another coordinate system, a DEM without depressions and the most common class nearby.

@@ -2434,7 +2434,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#7c224d3e3e1886a95c4bd91d9c987b7c4408eae8"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#081307cb75939b532b85e0636d5ee3c85d6defe6"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2487,7 +2487,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#7c224d3e3e1886a95c4bd91d9c987b7c4408eae8"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#081307cb75939b532b85e0636d5ee3c85d6defe6"
 dependencies = [
  "axum",
  "clap",
@@ -3759,7 +3759,7 @@ dependencies = [
 [[package]]
 name = "jung-core"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#bac1c55015f8d8ee23bee179a05a14d4261c1725"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
 dependencies = [
  "jung-mvt",
  "jung-style",
@@ -3772,7 +3772,7 @@ dependencies = [
 [[package]]
 name = "jung-mvt"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#bac1c55015f8d8ee23bee179a05a14d4261c1725"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3780,7 +3780,7 @@ dependencies = [
 [[package]]
 name = "jung-style"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#bac1c55015f8d8ee23bee179a05a14d4261c1725"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
 dependencies = [
  "color",
  "serde",
@@ -7423,7 +7423,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#501dfe85e0ca9ef11ddf3f651342e230a6c0adf6"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#b64cc26df2a4a08ffb31aad03bd4d0a9fefbc34b"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
@@ -8054,7 +8054,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#15315b5bf2e71b812552a840bf99de48f45c3ac0"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#fdfa1a3c4a7a75874b5752f23bb5deff2d998ad4"
 dependencies = [
  "i_overlay 9.3.0",
  "serde",
