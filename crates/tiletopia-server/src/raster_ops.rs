@@ -75,14 +75,14 @@ pub fn raster_op_routes() -> Router<Arc<AppState>> {
         )
 }
 
-struct Refusal {
-    status: StatusCode,
-    reason: String,
+pub(crate) struct Refusal {
+    pub(crate) status: StatusCode,
+    pub(crate) reason: String,
     finest_cell_size: Option<f64>,
 }
 
 impl Refusal {
-    fn new(status: StatusCode, reason: impl Into<String>) -> Refusal {
+    pub(crate) fn new(status: StatusCode, reason: impl Into<String>) -> Refusal {
         Refusal {
             status,
             reason: reason.into(),
@@ -90,7 +90,7 @@ impl Refusal {
         }
     }
 
-    fn server(context: &str, error: impl std::fmt::Display) -> Refusal {
+    pub(crate) fn server(context: &str, error: impl std::fmt::Display) -> Refusal {
         tracing::error!("{context}: {error}");
         Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, context)
     }
@@ -136,7 +136,7 @@ async fn list_ops(headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum InputRaster {
+pub(crate) enum InputRaster {
     Terrain,
     Asset(Uuid),
 }
@@ -169,7 +169,7 @@ struct StartedOp {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-enum StoredInput {
+pub(crate) enum StoredInput {
     Imagery(Uuid),
     TerrainUpload { asset: Uuid, file: String },
     Terrain { files: Vec<DemFile> },
@@ -233,11 +233,12 @@ fn checked_name(name: String) -> Result<String, Refusal> {
     Ok(name)
 }
 
-async fn uploaded_terrain(
-    db: &Database,
-    asset: &Asset,
-    request: &mut RasterOpRequest,
-) -> Result<StoredInput, Refusal> {
+struct UploadedTerrain {
+    stored: StoredInput,
+    metres_per_height_unit: Option<f64>,
+}
+
+async fn uploaded_terrain(db: &Database, asset: &Asset) -> Result<UploadedTerrain, Refusal> {
     let job = db
         .list_jobs_for_asset(asset.id)
         .await
@@ -261,26 +262,26 @@ async fn uploaded_terrain(
     if options.crs_overrides_the_files {
         return Err(refuse("the terrain's crs is not the one in its file"));
     }
-    request.metres_per_height_unit = request
-        .metres_per_height_unit
-        .or(options.metres_per_height_unit);
-    Ok(StoredInput::TerrainUpload {
-        asset: asset.id,
-        file: job.input_path,
+    Ok(UploadedTerrain {
+        metres_per_height_unit: options.metres_per_height_unit,
+        stored: StoredInput::TerrainUpload {
+            asset: asset.id,
+            file: job.input_path,
+        },
     })
 }
 
-struct NamedInput {
+pub(crate) struct NamedInput {
     name: String,
     description: String,
-    stored: StoredInput,
+    pub(crate) stored: StoredInput,
+    metres_per_height_unit: Option<f64>,
 }
 
-async fn asset_input(
+pub(crate) async fn asset_input(
     state: &AppState,
     id: Uuid,
     claims: &Claims,
-    request: &mut RasterOpRequest,
 ) -> Result<NamedInput, Refusal> {
     let asset = viewable_asset(state, id, claims)
         .await
@@ -294,9 +295,12 @@ async fn asset_input(
             "the input is not ready yet",
         ));
     }
-    let stored = match asset.asset_type {
-        AssetType::Imagery => StoredInput::Imagery(asset.id),
-        AssetType::Terrain => uploaded_terrain(&state.db, &asset, request).await?,
+    let (stored, metres_per_height_unit) = match asset.asset_type {
+        AssetType::Imagery => (StoredInput::Imagery(asset.id), None),
+        AssetType::Terrain => {
+            let terrain = uploaded_terrain(&state.db, &asset).await?;
+            (terrain.stored, terrain.metres_per_height_unit)
+        }
         _ => {
             return Err(Refusal::new(
                 StatusCode::BAD_REQUEST,
@@ -308,6 +312,7 @@ async fn asset_input(
         name: asset.name,
         description: format!("asset {id}"),
         stored,
+        metres_per_height_unit,
     })
 }
 
@@ -327,6 +332,7 @@ fn platform_terrain(request: &RasterOpRequest) -> Result<NamedInput, Refusal> {
         description: "terrain".to_string(),
         // known when the op's grid is
         stored: StoredInput::Terrain { files: Vec::new() },
+        metres_per_height_unit: None,
     })
 }
 
@@ -355,9 +361,12 @@ async fn run_op(
     value_kind_of_input(&request.op)
         .map_err(|reason| Refusal::new(StatusCode::BAD_REQUEST, reason))?;
     let input = match body.input {
-        InputRaster::Asset(id) => asset_input(&state, id, &claims, &mut request).await?,
+        InputRaster::Asset(id) => asset_input(&state, id, &claims).await?,
         InputRaster::Terrain => platform_terrain(&request)?,
     };
+    request.metres_per_height_unit = request
+        .metres_per_height_unit
+        .or(input.metres_per_height_unit);
     let started = run_past_disconnect(start_op(state, claims, input, name, request)).await?;
     let audited = AuditedResource(started.asset.id.to_string());
     Ok((StatusCode::ACCEPTED, Extension(audited), Json(started)))
@@ -385,22 +394,30 @@ fn terrain_files(elevation: &ElevationSources, run: &RasterOpRun) -> Result<Vec<
         ));
     }
     let files = elevation.dem_files(&degrees_around(TERRAIN_MARGIN_CELLS)?);
+    check_heights_can_be_read(elevation, &files)?;
+    Ok(files)
+}
+
+pub(crate) fn check_heights_can_be_read(
+    elevation: &ElevationSources,
+    files: &[DemFile],
+) -> Result<(), Refusal> {
     if files.is_empty() {
         return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
             "no elevation data staged for this region",
         ));
     }
-    let not_here = missing_files(elevation, &files).count();
+    let not_here = missing_files(elevation, files).count();
     if not_here > MOST_DOWNLOADED_TILES {
         return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "the heights of {not_here} square degrees would have to be downloaded, and the most for one op is {MOST_DOWNLOADED_TILES}: choose a smaller region"
+                "the heights of {not_here} square degrees would have to be downloaded, and the most at once is {MOST_DOWNLOADED_TILES}: choose a smaller region"
             ),
         ));
     }
-    Ok(files)
+    Ok(())
 }
 
 fn missing_files<'a>(
@@ -472,34 +489,36 @@ fn check_op(
 
 const LONGEST_DOWNLOAD: Duration = Duration::from_secs(30);
 
-// the server downloads two tiles at a time, so each user waits in that line once
-static DOWNLOADING_USERS: BlockingMutex<BTreeSet<String>> = BlockingMutex::new(BTreeSet::new());
+pub(crate) type BusyUsers = BlockingMutex<BTreeSet<String>>;
 
-struct DownloadTurn {
+// the server downloads two tiles at a time, so each user waits in that line once
+static DOWNLOADING_USERS: BusyUsers = BlockingMutex::new(BTreeSet::new());
+
+pub(crate) struct OnlyTurnOfUser {
+    busy: &'static BusyUsers,
     user: String,
 }
 
-impl DownloadTurn {
-    fn take(user: &str) -> Option<DownloadTurn> {
-        let mut users = DOWNLOADING_USERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        users.insert(user.to_string()).then(|| DownloadTurn {
+impl OnlyTurnOfUser {
+    pub(crate) fn take(busy: &'static BusyUsers, user: &str) -> Option<OnlyTurnOfUser> {
+        let mut users = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        users.insert(user.to_string()).then(|| OnlyTurnOfUser {
+            busy,
             user: user.to_string(),
         })
     }
 }
 
-impl Drop for DownloadTurn {
+impl Drop for OnlyTurnOfUser {
     fn drop(&mut self) {
-        DOWNLOADING_USERS
+        self.busy
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.user);
     }
 }
 
-async fn download_missing_heights(
+pub(crate) async fn download_missing_heights(
     elevation: &ElevationSources,
     files: &[DemFile],
     user: &str,
@@ -508,10 +527,10 @@ async fn download_missing_heights(
     if missing.is_empty() {
         return Ok(());
     }
-    let _turn = DownloadTurn::take(user).ok_or_else(|| {
+    let _turn = OnlyTurnOfUser::take(&DOWNLOADING_USERS, user).ok_or_else(|| {
         Refusal::new(
             StatusCode::TOO_MANY_REQUESTS,
-            "heights for another of your ops are being downloaded, run this one after that",
+            "heights for another of your requests are being downloaded, run this one after that",
         )
     })?;
     let downloads = async {
@@ -524,7 +543,7 @@ async fn download_missing_heights(
         Ok(Ok(())) => Ok(()),
         Ok(Err(gap)) => {
             let gap: ElevationGap = gap;
-            tracing::warn!("a raster op got no heights: {}", gap.message());
+            tracing::warn!("no heights for a raster request: {}", gap.message());
             Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the heights of this region could not be downloaded, try again later",
@@ -533,7 +552,7 @@ async fn download_missing_heights(
         Err(_) => Err(Refusal::new(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
-                "{} of {} files with the heights of this region were still not here after {} seconds, run the op again to go on with the download",
+                "{} of {} files with the heights of this region were still not here after {} seconds, try again to go on with the download",
                 missing_files(elevation, files).count(),
                 missing.len(),
                 LONGEST_DOWNLOAD.as_secs()

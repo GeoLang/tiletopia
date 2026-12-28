@@ -91,6 +91,7 @@ pub mod premium_routes;
 mod quantized_mesh_extensions;
 mod raster_files;
 pub mod raster_ops;
+mod raster_values;
 pub mod reality_capture;
 pub mod realtime;
 pub(crate) mod request_limits;
@@ -494,6 +495,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(analysis::analysis_routes())
         .merge(analysis_tiles::analysis_tile_routes())
         .merge(raster_ops::raster_op_routes())
+        .merge(raster_values::raster_value_routes())
         .merge(premium_routes::geostatistics_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())

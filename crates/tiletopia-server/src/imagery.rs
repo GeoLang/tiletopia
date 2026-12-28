@@ -2234,6 +2234,43 @@ pub(crate) fn raster_source(
     Ok(Arc::new(source))
 }
 
+pub(crate) struct CellSize {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) columns: usize,
+    pub(crate) rows: usize,
+}
+
+pub(crate) struct ImageryCells {
+    pub(crate) source: Arc<dyn Source>,
+    // set when the source repeats the upload's cells to make them square
+    pub(crate) uploaded: Option<CellSize>,
+    pub(crate) alpha_band: Option<usize>,
+    pub(crate) block: (usize, usize),
+}
+
+pub(crate) fn stored_cells(asset_dir: &FilePath) -> Result<ImageryCells, String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let source = raster_source(asset_dir, ValueKind::Continuous)?;
+    let first = OpenCog::open(asset_dir, &manifest.cogs[0]).map_err(|e| e.to_string())?;
+    let level = &first.reader.levels()[0];
+    let uploaded = match manifest.cogs.as_slice() {
+        [only] => only.uploaded_cells.as_ref().map(|cells| CellSize {
+            width: cells.width,
+            height: cells.height,
+            columns: cells.cols,
+            rows: cells.rows,
+        }),
+        _ => None,
+    };
+    Ok(ImageryCells {
+        source,
+        uploaded,
+        alpha_band: manifest.bands.alpha_band,
+        block: (level.tile_width, level.tile_height),
+    })
+}
+
 fn advice_for_square_cells(
     cogs: &[PlacedCog],
     placed: &PlacedCog,

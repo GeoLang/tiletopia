@@ -121,6 +121,15 @@ fn required_tool_scope(method: &Method, path: &str) -> &'static str {
     if *method == Method::POST && path_segments(path) == ["api", "v1", "raster-ops"] {
         return TILETOPIA_RASTER_OPS_SCOPE;
     }
+    // a list of places is too long for the address of a GET
+    if *method == Method::POST
+        && matches!(
+            path_segments(path)[..],
+            ["api", "v1", "raster-values" | "raster-statistics"]
+        )
+    {
+        return TILETOPIA_READ_SCOPE;
+    }
     if path.starts_with(REALTIME_PREFIX)
         || !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
     {

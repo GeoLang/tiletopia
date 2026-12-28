@@ -851,6 +851,39 @@ These ops hold their whole area, so their memory grows with the cells. The sizes
 
 `contours` ends with an error when its lines have more than 500,000 points, and `polygonize` past 300,000, since that depends on the ground.
 
+### Raster values
+
+Two routes read the cells of one raster at full resolution. They store nothing. Any signed in user can use them on their own assets, also a viewer, and a tool token needs `tiletopia:read`. `raster` is `{"asset": "<uuid>"}` or `"terrain"`, with the assets and the terrain that a [raster op](#raster-ops) reads.
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/raster-values" \
+  -d "{\"raster\": {\"asset\": \"$asset_id\"}, \"points\": [[7.61, 46.62], [7.65, 46.6]]}"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/raster-statistics" \
+  -d "{\"raster\": \"terrain\", \"statistics\": [\"mean\", \"maximum\"], \"polygons\": [{\"type\": \"Polygon\", \"coordinates\": [[[7.6, 46.6], [7.7, 46.6], [7.7, 46.7], [7.6, 46.6]]]}]}"
+```
+
+```json
+{"bands": [1, 2], "values": [[812.4, 3.0], null]}
+{"bands": [1], "polygons": [[{"mean": 1204.7, "maximum": 1893.0}]]}
+```
+
+`bands` counts from 1 and leaves the alpha band out. The rows have the order of the request. A point outside the raster is `null`, and so is a band without a value. The statistics are `count`, `mean`, `minimum`, `maximum`, `sum`, `standard_deviation` (of the population), `median` and `most_common`, the lowest of equally common values. A polygon without a value has the count 0 and `null` for the rest.
+
+- A cell belongs to a polygon when its centre is inside. A centre on the edge between two polygons is in one of them. A polygon smaller than a cell can contain no centre. Polygons can overlap, each gets all its cells, and only the part on the raster counts.
+- Cells that are not square are read as uploaded. An asset of several files is read on the grid of its finest file, so a cell of a coarser file counts several times.
+- Points on `"terrain"` have the height of `/api/v1/elevation/point`. Its statistics are of one height per arc second. Missing height files are downloaded as for a raster op.
+- Edges are straight in longitude and latitude, as in GeoJSON.
+
+| Limit of one request | |
+|---|---|
+| Points | 10,000 |
+| Polygons | 1,000 with 200,000 corners together. An outline that crosses the rows of the raster over a million times is refused, and so are polygons that cover over 2 million pieces of rows together |
+| Cells times bands | 134 million, 11585 x 11585, counted in whole tiles of the file. Past 1 million cells in one polygon, `median` reads that polygon two more times, or four times when the cells are 32 bit integers or 64 bit |
+| Body | 8 MiB |
+| Time | 50 seconds |
+
+Past a limit the answer is 413, or 503 for the time, with the reason in `error`: send fewer places. A second request with over 20 points or with polygons answers 429 while another of the same user runs. Four requests with polygons are read at once and the next ones wait for them, inside the 50 seconds. Tables are read in turns of 50 ms on a quarter of the processors. Requests of up to 20 points have another quarter, so a click does not wait for a table.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
