@@ -41,7 +41,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2435,7 +2434,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#8746aaba71d8c0a70d18c88fdcc59dfb24e3428b"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#688507f4583be33fa6821347e7ad0cc00724dae0"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2488,7 +2487,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#8746aaba71d8c0a70d18c88fdcc59dfb24e3428b"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#688507f4583be33fa6821347e7ad0cc00724dae0"
 dependencies = [
  "axum",
  "clap",
@@ -7403,7 +7402,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7566,6 +7565,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "flate2",
  "jiff",
  "jsonwebtoken",
  "libc",
