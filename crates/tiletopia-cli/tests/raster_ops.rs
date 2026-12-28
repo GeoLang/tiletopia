@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -72,16 +73,18 @@ fn body(response: Response, status: StatusCode) -> Value {
 }
 
 // an op's memory and its limit depend on the processor count
-fn keep_four_processors() -> std::io::Result<()> {
+fn keep_four_processors(server_index: usize) -> std::io::Result<()> {
     let size = std::mem::size_of::<libc::cpu_set_t>();
     unsafe {
         let mut allowed: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, size, &mut allowed) != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        let groups_of_four = (libc::CPU_COUNT(&allowed) as usize / 4).max(1);
         let mut kept: libc::cpu_set_t = std::mem::zeroed();
         (0..libc::CPU_SETSIZE as usize)
             .filter(|processor| libc::CPU_ISSET(*processor, &allowed))
+            .skip(server_index % groups_of_four * 4)
             .take(4)
             .for_each(|processor| libc::CPU_SET(processor, &mut kept));
         if libc::sched_setaffinity(0, size, &kept) != 0 {
@@ -129,10 +132,12 @@ impl Server {
 
     fn process(data_dir: &Path, address: &str, srtm_url: &str) -> Child {
         let port = address.rsplit(':').next().unwrap();
+        static SERVERS_STARTED: AtomicUsize = AtomicUsize::new(0);
+        let server_index = SERVERS_STARTED.fetch_add(1, Ordering::Relaxed);
         let mut command = Command::new(env!("CARGO_BIN_EXE_tiletopia"));
         // safety: sched_getaffinity and sched_setaffinity are bare syscalls on stack values
         unsafe {
-            command.pre_exec(keep_four_processors);
+            command.pre_exec(move || keep_four_processors(server_index));
         }
         command
             .args(["serve", "--host", "127.0.0.1", "--port", port])
