@@ -17,7 +17,7 @@ pub(crate) struct ProcessLimits {
 #[derive(Debug)]
 pub(crate) enum ProcessFailure {
     NotStarted(std::io::Error),
-    Cancelled { stderr: String },
+    Cancelled,
     TimedOut { stderr: String },
     Exited { status: ExitStatus, stderr: String },
 }
@@ -117,7 +117,7 @@ pub(crate) async fn run_limited(
     }
     let stderr = collect.await.unwrap_or_default();
     match waited {
-        None => Err(ProcessFailure::Cancelled { stderr }),
+        None => Err(ProcessFailure::Cancelled),
         Some(Err(_)) => Err(ProcessFailure::TimedOut { stderr }),
         Some(Ok(Err(error))) => Err(ProcessFailure::NotStarted(error)),
         Some(Ok(Ok(status))) if status.success() => Ok(()),

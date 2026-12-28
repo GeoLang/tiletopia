@@ -250,8 +250,8 @@ async fn run_manby(
         .await
         .map_err(|failure| match failure {
             ProcessFailure::NotStarted(error) => format!("could not run {MANBY}: {error}"),
-            ProcessFailure::Cancelled { stderr } => {
-                format!("{MANBY} was killed because the tileset was deleted: {stderr}")
+            ProcessFailure::Cancelled => {
+                format!("{MANBY} was killed because the tileset was deleted")
             }
             ProcessFailure::TimedOut { stderr } => {
                 let seconds = limits.timeout.as_secs();

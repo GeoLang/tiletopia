@@ -470,12 +470,15 @@ fn run_failure(failure: ProcessFailure, limits: ProcessLimits, memory_bytes: u64
     let ran_out_of_memory =
         |stderr: &str| OUT_OF_MEMORY_TEXTS.iter().any(|text| stderr.contains(text));
     AssetFailure::Server(match failure {
-        ProcessFailure::Cancelled { .. } => return AssetFailure::Cancelled,
+        ProcessFailure::Cancelled => return AssetFailure::Cancelled,
         ProcessFailure::NotStarted(error) => format!("the raster op could not be started: {error}"),
-        ProcessFailure::TimedOut { .. } => format!(
-            "the raster op was stopped after {} minutes, choose a larger cell size or a smaller region",
-            LONGEST_RUN.as_secs() / 60
-        ),
+        ProcessFailure::TimedOut { stderr } => {
+            tracing::error!("a raster op ran out of time: {stderr}");
+            format!(
+                "the raster op was stopped after {} minutes, choose a larger cell size or a smaller region",
+                LONGEST_RUN.as_secs() / 60
+            )
+        }
         ProcessFailure::Exited { status, .. } if signal_of(&status) == Some(SIGXFSZ) => format!(
             "the result did not fit in the {} MiB of disk that the server has for it, choose a larger cell size or a smaller region, or delete results you no longer need",
             limits.file_bytes >> 20
