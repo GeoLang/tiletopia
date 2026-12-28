@@ -13,11 +13,12 @@ use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response, multipart};
 use serde_json::{Value, json};
 use terrano_core::{
-    CogParams, CogReader, Compression, GeoKeyDirectory, Raster, SampleFormat, write_cog,
+    CogParams, CogReader, Compression, GeoKeyDirectory, Nodata, Raster, SampleFormat, write_cog,
 };
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const CELL_METRES: f64 = 10.0;
+const IMAGE_COLLECTIONS: &str = "image_collections.json";
 // 5 metres up for every 10 metres east
 const RISE_PER_CELL: f64 = 5.0;
 
@@ -25,6 +26,7 @@ struct Server {
     process: Child,
     data_dir: tempfile::TempDir,
     address: String,
+    srtm_url: String,
     http: Client,
 }
 
@@ -92,44 +94,73 @@ impl Server {
     }
 
     fn with_heights_from(srtm_url: &str) -> Server {
+        Server::with_sources(srtm_url, &json!([]))
+    }
+
+    fn with_sources(srtm_url: &str, image_collections: &Value) -> Server {
         let data_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        std::fs::write(
+            data_dir.path().join(IMAGE_COLLECTIONS),
+            image_collections.to_string(),
+        )
+        .unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
         let address = format!("http://127.0.0.1:{port}");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tiletopia"));
-        // safety: sched_getaffinity and sched_setaffinity are bare syscalls on stack values
-        unsafe {
-            command.pre_exec(keep_four_processors);
-        }
-        let process = command
-            .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
-            .arg("--data-dir")
-            .arg(data_dir.path())
-            .env("TILETOPIA_JWT_SECRET", SECRET)
-            .env("TILETOPIA_ION_BASE_URL", &address)
-            .env("TILETOPIA_SRTM_BASE_URL", srtm_url)
-            .env_remove("TILETOPIA_AUTH_DISABLED")
-            .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
-            .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
         let server = Server {
-            process,
+            process: Server::process(data_dir.path(), &address, srtm_url),
             data_dir,
             address,
+            srtm_url: srtm_url.to_string(),
             http: Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap(),
         };
-        wait_until("the server's first answer", || {
-            server.is_healthy().then_some(())
-        });
+        server.wait_for_its_answer();
         server
+    }
+
+    fn process(data_dir: &Path, address: &str, srtm_url: &str) -> Child {
+        let port = address.rsplit(':').next().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tiletopia"));
+        // safety: sched_getaffinity and sched_setaffinity are bare syscalls on stack values
+        unsafe {
+            command.pre_exec(keep_four_processors);
+        }
+        command
+            .args(["serve", "--host", "127.0.0.1", "--port", port])
+            .arg("--data-dir")
+            .arg(data_dir)
+            .env("TILETOPIA_JWT_SECRET", SECRET)
+            .env("TILETOPIA_ION_BASE_URL", address)
+            .env("TILETOPIA_SRTM_BASE_URL", srtm_url)
+            .env(
+                "TILETOPIA_IMAGE_COLLECTIONS",
+                data_dir.join(IMAGE_COLLECTIONS),
+            )
+            .env_remove("TILETOPIA_AUTH_DISABLED")
+            .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
+            .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn restart(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+        self.process = Server::process(self.data_dir.path(), &self.address, &self.srtm_url);
+        self.wait_for_its_answer();
+    }
+
+    fn wait_for_its_answer(&self) {
+        wait_until("the server's first answer", || {
+            self.is_healthy().then_some(())
+        });
     }
 
     fn is_healthy(&self) -> bool {
@@ -1291,4 +1322,296 @@ fn heights_are_downloaded_before_an_op_takes_a_place() {
         job["error"].as_str().unwrap().contains("N46E007.hgt"),
         "{job}"
     );
+}
+
+// scenes of 10 m cells over the place of the dem, in june and in september
+struct ImageArchive {
+    url: String,
+    files_are_stalled: Arc<Mutex<bool>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+const IMAGE_CELLS: usize = 600;
+
+// near infrared stays at 0.4, and shortwave infrared goes from 0.1 to 0.4 in the west: nbr falls from 0.6 to 0
+fn image_file(name: &str) -> Vec<u8> {
+    let (format, nodata) = match name.ends_with("scl.tif") {
+        true => (SampleFormat::U8, None),
+        false => (SampleFormat::U16, Some(Nodata::F64(0.0))),
+    };
+    let value = |(_, column): (usize, usize)| match name {
+        _ if name.ends_with("scl.tif") => 4.0,
+        _ if name.ends_with("nir.tif") => 5000.0,
+        _ if name.contains("september") && column < IMAGE_CELLS / 2 => 5000.0,
+        _ => 2000.0,
+    };
+    let params = CogParams {
+        tile_width: 128,
+        tile_height: 128,
+        overview_levels: 2,
+        geo_keys: GeoKeyDirectory::projected(32632),
+        origin_x: 400_000.0,
+        origin_y: 5_200_000.0,
+        pixel_width: CELL_METRES,
+        pixel_height: CELL_METRES,
+        compression: Compression::Deflate,
+        format,
+        nodata,
+        ..CogParams::default()
+    };
+    let cells = (0..IMAGE_CELLS * IMAGE_CELLS)
+        .map(|index| value((index / IMAGE_CELLS, index % IMAGE_CELLS)))
+        .collect();
+    let raster = Raster::from_vec(IMAGE_CELLS, IMAGE_CELLS, cells, CELL_METRES, f64::NAN).unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    write_cog(&raster, &params, &mut bytes).unwrap();
+    bytes.into_inner()
+}
+
+impl ImageArchive {
+    fn start() -> ImageArchive {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let archive = ImageArchive {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            files_are_stalled: Arc::default(),
+            requests: Arc::default(),
+        };
+        let url = archive.url.clone();
+        let files_are_stalled = Arc::clone(&archive.files_are_stalled);
+        let requests = Arc::clone(&archive.requests);
+        std::thread::spawn(move || {
+            let mut stalled = Vec::new();
+            for connection in listener.incoming() {
+                let mut request = BufReader::new(connection.unwrap());
+                let mut first_line = String::new();
+                request.read_line(&mut first_line).unwrap();
+                let mut range = None;
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap() > 2 {
+                    if let Some(bytes) = line.to_lowercase().strip_prefix("range: bytes=") {
+                        let (first, last) = bytes.trim().split_once('-').unwrap();
+                        range = Some((first.parse().unwrap(), last.parse().unwrap()));
+                    }
+                    line.clear();
+                }
+                let path = first_line.split(' ').nth(1).unwrap().to_string();
+                let is_block = range.is_some_and(|(first, _): (usize, usize)| first > 0);
+                if is_block && *files_are_stalled.lock().unwrap() {
+                    stalled.push(request);
+                    continue;
+                }
+                requests.lock().unwrap().push(path.clone());
+                let (status, content) = match range {
+                    None => ("200 OK", ImageArchive::search_answer(&url, &path)),
+                    Some((first, last)) => {
+                        let file = image_file(&path);
+                        let end = file.len().min(last + 1);
+                        ("206 Partial Content", file[first..end].to_vec())
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    content.len()
+                );
+                let _ = request.get_mut().write_all(head.as_bytes());
+                let _ = request.get_mut().write_all(&content);
+            }
+        });
+        archive
+    }
+
+    fn search_answer(url: &str, path: &str) -> Vec<u8> {
+        let month = match path.contains("2026-09") {
+            true => ("september", "2026-09-10"),
+            false => ("june", "2026-06-10"),
+        };
+        let asset = |name: &str| {
+            json!({ "href": format!("{url}/{}/{name}.tif", month.0),
+                "raster:bands": [{ "scale": 0.0001, "offset": -0.1 }] })
+        };
+        let item = json!({
+            "id": month.0, "bbox": [7.0, 46.0, 8.0, 47.0],
+            "properties": { "datetime": format!("{}T10:30:00Z", month.1), "eo:cloud_cover": 3.5, "platform": "a" },
+            "assets": { "nir": asset("nir"), "swir": asset("swir"), "scl": asset("scl") },
+        });
+        json!({ "features": [item] }).to_string().into_bytes()
+    }
+
+    fn collections(&self) -> Value {
+        json!([{
+            "id": "scenes", "title": "Scenes", "credit": "Test images", "api": self.url,
+            "collection": "scenes", "cell_size_metres": 10,
+            "bands": { "nir": "nir", "swir2": "swir" },
+            "clear_cells": { "asset": "scl", "values": [4] },
+        }])
+    }
+
+    fn stall_files(&self, stalled: bool) {
+        *self.files_are_stalled.lock().unwrap() = stalled;
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn burn_from_june_to_september() -> Value {
+    json!({
+        "collection": "scenes", "measure": "nbr",
+        "period": ["2026-09-01", "2026-09-30"], "compare_with": ["2026-06-01", "2026-06-30"],
+        "region": [7.7, 46.92, 7.75, 46.94],
+    })
+}
+
+const IMAGE_PERIODS: &str = "/api/v1/image-periods";
+
+#[test]
+fn the_difference_of_two_periods_is_a_private_raster_for_the_raster_ops() {
+    let archive = ImageArchive::start();
+    let server = Server::with_sources("", &archive.collections());
+    let (owner, stranger) = (editor("owner"), editor("stranger"));
+
+    let choices = body(
+        server
+            .http
+            .get(format!("{}{IMAGE_PERIODS}", server.address))
+            .send()
+            .unwrap(),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        choices["collections"][0]["measures"],
+        json!(["nbr", "nir", "swir2"])
+    );
+    assert!(!choices.to_string().contains(&archive.url));
+
+    let viewer = token("owner", json!({ "role": "viewer" }));
+    let write = token(
+        "owner",
+        json!({ "token_use": "tool", "scope": ["tiletopia:read", "tiletopia:write"] }),
+    );
+    let requests = archive.requests();
+    for refused in [viewer, write] {
+        let answer = server.post(IMAGE_PERIODS, &refused, &burn_from_june_to_september());
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    }
+    let mut at_an_address = burn_from_june_to_september();
+    at_an_address["collection"] = json!("http://10.0.0.1/v1");
+    let refused = body(
+        server.post(IMAGE_PERIODS, &owner, &at_an_address),
+        StatusCode::BAD_REQUEST,
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("there is no collection"),
+        "{refused}"
+    );
+    assert_eq!(archive.requests(), requests);
+
+    let of_the_chat = token(
+        "owner",
+        json!({ "token_use": "tool", "scope": ["tiletopia:read", "tiletopia:raster-ops"] }),
+    );
+    let started =
+        StartedOp::of(server.post(IMAGE_PERIODS, &of_the_chat, &burn_from_june_to_september()));
+    assert_eq!(started.asset_type, "imagery");
+    assert_eq!(started.grid["crs"], "EPSG:32632");
+    server.done(&owner, &started);
+
+    let raster = server.downloaded_raster(&owner, &started.asset);
+    assert_eq!(
+        raster.width() as u64,
+        started.grid["columns"].as_u64().unwrap()
+    );
+    let (first, last) = (
+        raster.get(0, 0).unwrap(),
+        raster.get(0, raster.width() - 1).unwrap(),
+    );
+    assert!(
+        (first + 0.6).abs() < 1e-6 && last.abs() < 1e-6,
+        "{first} and {last}"
+    );
+    let summary = server.summary_of_raster(&owner, &started.asset);
+    assert_eq!(summary["images"][0]["days"], json!(["2026-09-10"]));
+    assert_eq!(summary["images"][1]["days"], json!(["2026-06-10"]));
+    let burned_cells = raster.data().iter().filter(|value| **value < -0.27).count();
+    assert!(burned_cells > 0 && burned_cells < raster.data().len());
+    assert_eq!(
+        summary["change"]["fell_square_metres"],
+        burned_cells as f64 * 100.0
+    );
+
+    server.assert_hidden_from(
+        &stranger,
+        &[
+            format!("/api/v1/assets/{}/raster.tif", started.asset),
+            format!("/api/v1/assets/{}/imagery/tilejson.json", started.asset),
+            format!("/api/v1/jobs/{}", started.job),
+        ],
+    );
+    let burned = json!({ "kind": "bandmath", "expr": "b0 < -0.27" });
+    let refused = server.run(&stranger, &started.asset, burned.clone());
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    let burned = server.started(&owner, &started.asset, burned);
+    server.done(&owner, &burned);
+    let images = server
+        .data_dir
+        .path()
+        .join(&started.asset)
+        .join("input/images");
+    assert!(!images.exists());
+}
+
+#[test]
+fn a_slow_archive_holds_up_no_job_and_a_download_goes_on_after_a_restart() {
+    let archive = ImageArchive::start();
+    let mut server = Server::with_sources("", &archive.collections());
+    let (first, second) = (editor("first"), editor("second"));
+    let dem = server.upload_dem(&second, 64);
+    let run_as = |server: &Server, user: &str| {
+        StartedOp::of(server.post(IMAGE_PERIODS, user, &burn_from_june_to_september()))
+    };
+    let run = |server: &Server| run_as(server, &first);
+    archive.stall_files(true);
+    let slow = run(&server);
+    server.running_job(&first, &slow.job);
+    let waiting = run(&server);
+    // as many downloads as the server runs ops at once
+    for user in [editor("third"), editor("fourth")] {
+        let download = run_as(&server, &user);
+        server.running_job(&user, &download.job);
+    }
+    for _ in 0..4 {
+        let slope = server.started(&second, &dem, json!({ "kind": "slope" }));
+        server.done(&second, &slope);
+    }
+    assert_eq!(server.job(&first, &waiting.job)["status"], "queued");
+    server.running_job(&first, &slow.job);
+
+    assert_eq!(server.cancel(&first, &waiting.job), StatusCode::OK);
+    archive.stall_files(false);
+    server.restart();
+    server.done(&first, &slow);
+    let raster = server.downloaded_raster(&first, &slow.asset);
+    assert!((raster.get(0, 0).unwrap() + 0.6).abs() < 1e-6);
+
+    archive.stall_files(true);
+    let cancelled = run(&server);
+    server.running_job(&first, &cancelled.job);
+    let images = server
+        .data_dir
+        .path()
+        .join(&cancelled.asset)
+        .join("input/images");
+    wait_until("the first file of the download", || {
+        images.exists().then_some(())
+    });
+    server.cancel(&first, &cancelled.job);
+    assert_eq!(
+        server.ended_job(&first, &cancelled.job)["status"],
+        "cancelled"
+    );
+    assert!(!images.exists());
 }

@@ -271,6 +271,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
 - `POST /api/v1/raster-ops` runs one of 42 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
+- `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, or the difference of two periods (see [Satellite images of a period](#satellite-images-of-a-period))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -918,6 +919,69 @@ The surface is computed in the UTM zone at the middle of the points and covers t
 
 A 400 names the reason: too few or too many points, all values equal, points on one line, on both sides of 180 degrees of longitude, beyond 84 degrees north or 80 south, or over 1000 km apart, or a cell size that would take over a minute, with `finest_cell_size`.
 
+### Satellite images of a period
+
+`POST /api/v1/image-periods` searches an image archive for a place and a period, leaves out clouds, and writes one statistic of an index or band, or the difference of two periods. The result is a private imagery asset like that of a [raster op](#raster-ops): the same tiles, `raster.tif`, tile key and roles, and it is an input for the raster ops. For the area of each class of a burn, run `reclassify` on it.
+
+```sh
+curl -fsS "$api/image-periods"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/image-periods" \
+  -d '{"collection": "sentinel-2", "measure": "nbr", "period": ["2023-09-01", "2023-09-30"],
+       "compare_with": ["2023-06-01", "2023-06-30"], "region": [26.0, 40.95, 26.15, 41.05]}'
+```
+
+`GET` answers the collections, measures and statistics of this server and needs no token.
+
+| Field | Meaning |
+|---|---|
+| `collection` | `id` of a collection. A request has no URL |
+| `measure` | an index or a band, see below |
+| `statistic` | `median` by default, `mean`, `lowest`, `highest`, `latest`, `standard_deviation`, `count`, or `percentile` with `percent` from 0 to 100. The index is computed for each image, then the statistic of each cell. `count` is the number of clear images |
+| `period` | first and last day, both included |
+| `compare_with` | an earlier period. The result is `period` minus `compare_with`, so a burn is below 0 for `nbr` |
+| `least_change` | with `compare_with`: the summary has the areas that fell and rose by at least this much. 0.27 for `nbr` by default, none for the others |
+| `region` | `[west, south, east, north]` in degrees |
+| `cell_size` | in metres, that of the images by default and at least that |
+| `most_cloud_percent` | images with more cloud are left out, 60 by default |
+| `name` | optional name of the result |
+
+| `measure` | Formula | Source |
+|---|---|---|
+| `ndvi`, vegetation | (nir - red) / (nir + red) | Rouse et al. 1974, NASA SP-351 |
+| `evi`, dense vegetation | 2.5 (nir - red) / (nir + 6 red - 7.5 blue + 1) | Huete et al. 2002, Remote Sensing of Environment 83, 195-213 |
+| `ndwi`, open water | (green - nir) / (green + nir) | McFeeters 1996, International Journal of Remote Sensing 17, 1425-1432 |
+| `nbr`, burned land | (nir - swir2) / (nir + swir2) | Key and Benson 2006, USDA RMRS-GTR-164-CD, which also has the 0.27 |
+| `ndmi`, moisture of vegetation | (nir - swir1) / (nir + swir1) | Wilson and Sader 2002, Remote Sensing of Environment 80, 385-396 |
+| `ndbi`, built-up land | (swir1 - nir) / (swir1 + nir), the negative of `ndmi` | Zha, Gao and Ni 2003, International Journal of Remote Sensing 24, 583-594 |
+| `ground_temperature`, °C | thermal - 273.15 | USGS Landsat Collection 2 Level-2 surface temperature |
+| `blue`, `green`, `red`, `nir`, `swir1`, `swir2` | the band, reflectance 0 to 1 | |
+
+| Band | Sentinel-2 | Landsat 8 and 9 | Landsat 4 to 7 |
+|---|---|---|---|
+| `blue`, `green`, `red` | B02, B03, B04 | 2, 3, 4 | 1, 2, 3 |
+| `nir` | B08 | 5 | 4 |
+| `swir1`, `swir2` | B11, B12 | 6, 7 | 5, 7 |
+| `thermal` | none | 10 | not read |
+
+- Stored numbers become reflectance or Kelvin with the scale and offset of each image's STAC item. earth-search lists the offset of -0.1 also for `sentinel-2-l2a` files whose cells it has already moved by it, those with `earthsearch:boa_offset_applied`. For them the offset is 0. Reflectance below 0 counts as 0, and a cell where an index is outside -1 to 1 has no value
+- Cells are clear in Sentinel-2's scene classification 2, 4, 5, 6, 7 and 11 (dark, vegetation, bare, water, unclassified, snow), and in Landsat's `qa_pixel` without the bits for fill, dilated cloud, cirrus, cloud and cloud shadow
+- The files that one satellite took within 20 minutes are one image. Of two processings of one tile the newer is read
+- The result is in the UTM zone at the middle of the region, on the grid of the images. An image of another zone is resampled onto it
+- `summary` in `imagery/tilejson.json` has `bands`, and per period `images`: how many were `found`, `too_cloudy` and `used`, their `days`, `fewest_per_cell`, `most_per_cell` and `square_metres_without_image`. Cells without a clear image, or with none in one of the two periods, have no value
+
+The POST searches the archive and reads the start of one image's files, for 30 seconds at most. The answer is that of a raster op with `download_bytes`, an estimate. The job then downloads the parts of the files that the region needs. While it does, its `progress` goes from 0 to 1, and it takes no memory and no place of another job. At most 3 downloads run at once and one per user, and one ends after 15 minutes. Then the job is `queued` again and is computed as a raster op. The downloaded files are deleted when the job ends, and a restarted server goes on with the files that are missing.
+
+A run has at most 4096 x 4096 cells, 60 images per period, about 1 GiB to download and an estimated minute to compute. On 4 processors that is 14 images of an index of two bands over 4096 x 4096 cells. The refusal of a larger one has `finest_cell_size` when a coarser one fits.
+
+| Answer | When |
+|---|---|
+| 400 | a field is not accepted, no image is there or all are too cloudy, or the run is too large |
+| 401, 403 | as for a raster op, with the same scope `tiletopia:raster-ops` |
+| 429 | the archive is being searched for another request of the caller, or 10 of the caller's ops are waiting |
+| 503 | the archive could not be used |
+
+`TILETOPIA_IMAGE_COLLECTIONS` names a JSON file that replaces the two built-in collections, and an empty value turns the feature off. The built-in list is [image_collections.json](https://github.com/GeoLang/geoplumb/blob/master/crates/geoplumb-server/src/image_periods/image_collections.json): Sentinel-2 from `earth-search.aws.element84.com` and Landsat from `planetarycomputer.microsoft.com`, both without an account. The server sends them the region and the days of a request. An entry needs a STAC API with item search, one COG per band with `raster:bands` scale and offset, and a file that marks clear cells by `values` or by `bits_not_set`. File URLs have to be https unless the API itself is http, redirects are not followed, and `token` names the service and storage host of an archive that signs its URLs as Planetary Computer does.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
@@ -1257,6 +1321,8 @@ tiletopia/
 | `GET` | `/api/v1/raster-ops` | The [raster ops](#raster-ops) and their settings |
 | `POST` | `/api/v1/raster-ops` | Run a raster op as a job |
 | `POST` | `/api/v1/surfaces` | Make a [surface from points](#surfaces-from-points) as a job |
+| `GET` | `/api/v1/image-periods` | The satellite image collections, [measures](#satellite-images-of-a-period) and statistics |
+| `POST` | `/api/v1/image-periods` | Compute a statistic of the satellite images of a period, or the difference of two |
 | `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
@@ -1401,6 +1467,8 @@ On top of the role tier:
 | `POST /api/v1/raster-ops` | editor and owner of the input asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/raster-ops` | any platform or tool token |
 | `POST /api/v1/surfaces` | editor |
+| `POST /api/v1/image-periods` | editor or admin |
+| `GET /api/v1/image-periods` | anyone |
 | `GET /api/v1/assets/{id}/documents/{path}` of a raster op's result | owner of the asset, or admin, or the asset's key. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/assets/{id}/raster.tif` | owner of the asset, or admin. The asset's key does not open it, and anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |

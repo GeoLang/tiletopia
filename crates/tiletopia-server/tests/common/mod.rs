@@ -548,6 +548,7 @@ async fn build_state_with_account_limits(
         // empty turns the SRTM download fallback off: a case reads the staged
         // fixture or gets an explicit gap, never the network
         srtm_base_url: String::new(),
+        image_collections: Default::default(),
         ion_base_url: TEST_ION_BASE_URL.to_string(),
         s3_private_hosts: platform_webhook::PrivateHosts::AllowedForTestReceiver,
         staged_upload_ledgers: Default::default(),

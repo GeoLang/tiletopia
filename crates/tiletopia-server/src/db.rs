@@ -1225,6 +1225,18 @@ impl Database {
         Ok(())
     }
 
+    pub async fn requeue_downloaded_job(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', progress = 1, started_at = NULL, starts = starts - 1 \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn requeue_job_that_gave_way(&self, id: Uuid) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE jobs SET status = 'queued', progress = 0, started_at = NULL, \

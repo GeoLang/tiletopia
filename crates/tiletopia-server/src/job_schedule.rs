@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::db::QueuedJob;
 use crate::elevation::{BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES};
+use crate::image_periods::{IMAGE_PERIOD_FORMAT, MOST_DOWNLOADS_AT_ONCE};
 use crate::raster_ops::{MOST_OPS_AT_ONCE, RASTER_OP_FORMAT};
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
@@ -61,6 +62,7 @@ struct RunningJob {
     memory_bytes: u64,
     started_at: Timestamp,
     is_raster_op: bool,
+    is_download: bool,
     has_given_way: bool,
     cancellation: CancellationToken,
     stop: CancellationToken,
@@ -88,6 +90,11 @@ impl ScheduleState {
 
     fn raster_ops(&self) -> usize {
         self.running.values().filter(|job| job.is_raster_op).count()
+    }
+
+    fn has_download_slot(&self, owner: &Owner) -> bool {
+        let downloads = || self.running.values().filter(|job| job.is_download);
+        downloads().count() < MOST_DOWNLOADS_AT_ONCE && downloads().all(|job| job.owner != *owner)
     }
 
     fn tiling_jobs_of(&self, owner: &Owner) -> usize {
@@ -208,7 +215,14 @@ impl JobSchedule {
 
     pub(crate) fn admit(self: &Arc<Self>, queued: &QueuedJob, memory: JobMemory) -> Admission {
         let mut state = self.lock();
-        let is_raster_op = queued.job.output_format == RASTER_OP_FORMAT;
+        let has_images = queued.job.output_format == IMAGE_PERIOD_FORMAT;
+        // images are computed with memory, and downloaded without
+        let is_download = has_images && memory.most_bytes == 0;
+        let is_raster_op =
+            queued.job.output_format == RASTER_OP_FORMAT || (has_images && !is_download);
+        if is_download && !state.has_download_slot(&queued.owner_id) {
+            return Admission::OtherOwnersMayStart;
+        }
         let free = self.tiling_memory_bytes - state.memory_in_use();
         let left_for_others = self.bytes_left_for_others();
         if memory.least_bytes > 0 {
@@ -254,6 +268,7 @@ impl JobSchedule {
                 memory_bytes,
                 started_at: Timestamp::now(),
                 is_raster_op,
+                is_download,
                 has_given_way: queued.has_given_way,
                 cancellation: cancellation.clone(),
                 stop: stop.clone(),
@@ -408,6 +423,34 @@ mod tests {
         let mut op = queued(owner, second);
         op.job.output_format = RASTER_OP_FORMAT.to_string();
         op
+    }
+
+    #[test]
+    fn downloads_take_no_place_of_other_jobs_and_one_owner_has_one_at_a_time() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let images = |owner: &str| {
+            let mut job = queued(owner, 0);
+            job.job.output_format = IMAGE_PERIOD_FORMAT.to_string();
+            job
+        };
+        let waits_for_a_slot = |job: &QueuedJob| {
+            matches!(
+                schedule.admit(job, mebibytes(0)),
+                Admission::OtherOwnersMayStart
+            )
+        };
+        let mut downloads = vec![started(schedule.admit(&images("a"), mebibytes(0)))];
+        assert!(waits_for_a_slot(&images("a")));
+        for owner in ["b", "c"] {
+            downloads.push(started(schedule.admit(&images(owner), mebibytes(0))));
+        }
+        assert_eq!(downloads.len(), MOST_DOWNLOADS_AT_ONCE);
+        assert!(waits_for_a_slot(&images("d")));
+
+        let _whole_memory = started(schedule.admit(&queued("e", 0), mebibytes(100)));
+        drop(downloads.pop());
+        started(schedule.admit(&images("d"), mebibytes(0)));
+        waits(&schedule, &images("d"), 10);
     }
 
     fn arriving_now(mut job: QueuedJob) -> QueuedJob {

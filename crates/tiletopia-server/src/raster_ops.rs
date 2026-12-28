@@ -38,6 +38,7 @@ use crate::class_raster::ClassRaster;
 use crate::db::Database;
 use crate::elevation::{DemFile, DemSource, ElevationGap, ElevationSources};
 use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
+use crate::image_periods::{self, IMAGE_PERIOD_FORMAT, PeriodPlan};
 use crate::imagery::{self, ImageryForm};
 use crate::job_queue::stored_input_path;
 use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
@@ -183,6 +184,16 @@ pub(crate) enum StoredWork {
         request: RasterOpRequest,
     },
     Surface(Surface),
+    ImagePeriod(Box<PeriodPlan>),
+}
+
+impl StoredWork {
+    fn job_format(&self) -> &'static str {
+        match self {
+            StoredWork::Op { .. } | StoredWork::Surface(_) => RASTER_OP_FORMAT,
+            StoredWork::ImagePeriod(_) => IMAGE_PERIOD_FORMAT,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -192,7 +203,7 @@ pub(crate) struct StoredJob {
 }
 
 impl StoredJob {
-    fn read(path: &Path) -> Result<StoredJob, String> {
+    pub(crate) fn read(path: &Path) -> Result<StoredJob, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -643,7 +654,8 @@ pub(crate) async fn submit(
         .map_err(|error| Refusal::server("the job queue could not be read", error))?
         .iter()
         .filter(|queued| {
-            queued.job.output_format == RASTER_OP_FORMAT && queued.owner_id.as_ref() == Some(&owner)
+            [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT].contains(&queued.job.output_format.as_str())
+                && queued.owner_id.as_ref() == Some(&owner)
         })
         .count();
     if waiting >= MOST_WAITING_OPS_PER_USER {
@@ -694,7 +706,11 @@ pub(crate) async fn submit(
         .map_err(|error| not_stored(&error))?;
     let job = state
         .job_queue
-        .submit_raster_op(asset.id, stored_input_path(REQUEST_FILE.as_ref()))
+        .submit_op(
+            asset.id,
+            stored_input_path(REQUEST_FILE.as_ref()),
+            stored.work.job_format(),
+        )
         .await
         .map_err(|error| not_stored(&error))?;
     Ok(StartedOp {
@@ -840,6 +856,19 @@ pub async fn run_request(
             create_directory_of(&file)?;
             let summary = surface.write(&file)?;
             describe_raster(&file, output_dir, Some(surface.crs()), false, None, summary)
+        }
+        StoredWork::ImagePeriod(plan) => {
+            let file = output_dir.join(RASTER_FILE);
+            create_directory_of(&file)?;
+            let summary = image_periods::write(&plan, request_file, &file).await?;
+            describe_raster(
+                &file,
+                output_dir,
+                Some(format!("EPSG:{}", plan.epsg)),
+                false,
+                None,
+                summary,
+            )
         }
     }
 }

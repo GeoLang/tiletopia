@@ -118,7 +118,12 @@ fn required_tool_scope(method: &Method, path: &str) -> &'static str {
     if path_segments(path) == ["mcp"] {
         return TILETOPIA_READ_SCOPE;
     }
-    if *method == Method::POST && path_segments(path) == ["api", "v1", "raster-ops"] {
+    if *method == Method::POST
+        && matches!(
+            path_segments(path).as_slice(),
+            ["api", "v1", "raster-ops" | "image-periods"]
+        )
+    {
         return TILETOPIA_RASTER_OPS_SCOPE;
     }
     // a list of places is too long for the address of a GET
@@ -239,6 +244,9 @@ pub fn is_public_read(method: &Method, path: &str) -> bool {
         // the op, z, x and y segments are all matched, so the POST compute
         // routes under /api/v1/analysis/ stay gated
         ["api", "v1", "analysis", "xyz", _, _, _, _] => true,
+
+        // the list of satellite image collections and indices
+        ["api", "v1", "image-periods"] => true,
 
         ["api", "v1", "buildings", "osm", "tileset.json"] => true,
         [

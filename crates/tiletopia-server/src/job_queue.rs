@@ -16,6 +16,7 @@ use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
+use crate::image_periods::{self, IMAGE_PERIOD_FORMAT};
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule};
 use crate::landxml_placement::{self, LandXmlPlacement, is_landxml};
@@ -402,11 +403,16 @@ impl JobQueue {
 
     async fn memory_needed(&self, queued: &QueuedJob, asset_type: AssetType) -> JobMemory {
         let most_bytes = self.schedule.most_bytes_of_a_job();
+        let asset_dir = self.data_dir.join(queued.job.asset_id.to_string());
+        if queued.job.output_format == IMAGE_PERIOD_FORMAT
+            && !image_periods::is_downloaded(&asset_dir)
+        {
+            return JobMemory::fixed(0);
+        }
         // a job that was running when the process ended can be what ended it, by using more than its share
         if queued.starts > 0 {
             return JobMemory::fixed(most_bytes);
         }
-        let asset_dir = self.data_dir.join(queued.job.asset_id.to_string());
         let job = job_with_input_in_asset_dir(&queued.job, &asset_dir);
         let needed = tokio::task::spawn_blocking(move || memory_needed(&asset_type, &job))
             .await
@@ -544,9 +550,19 @@ impl JobQueue {
             return;
         }
         let progress = Arc::new(JobProgress::default());
-        let outcome = if job.output_format == RASTER_OP_FORMAT {
-            self.run_raster_op(&job, &asset_dir, &place, memory_bytes)
-                .await
+        if job.output_format == IMAGE_PERIOD_FORMAT && !image_periods::is_downloaded(&asset_dir) {
+            self.download_images(job, &asset_dir, place, &progress)
+                .await;
+            return;
+        }
+        if job.output_format == IMAGE_PERIOD_FORMAT
+            // starting the job set the progress of the download back to 0
+            && let Err(error) = self.db.set_running_job_progress(job.id, 1.0).await
+        {
+            tracing::warn!("Job {}: progress write failed: {error}", job.id);
+        }
+        let outcome = if is_op(&job) {
+            self.run_op(&job, &asset_dir, &place, memory_bytes).await
         } else if is_photo_set_job(&asset_type, &job) {
             let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
             self.write_progress_during(job.id, &progress, work).await
@@ -609,7 +625,48 @@ impl JobQueue {
         Ok(())
     }
 
-    async fn run_raster_op(
+    async fn download_images(
+        &self,
+        job: JobRecord,
+        asset_dir: &Path,
+        place: JobPlace,
+        progress: &JobProgress,
+    ) {
+        let request = asset_dir.join(&job.input_path);
+        let work = image_periods::download(
+            &self.data_dir,
+            asset_dir,
+            &request,
+            progress,
+            &place.cancellation,
+        );
+        let downloaded = self.write_progress_during(job.id, progress, work).await;
+        let failure = match downloaded {
+            Ok(()) if !place.cancellation.is_cancelled() => {
+                match self.db.requeue_downloaded_job(job.id).await {
+                    // the place is given back first, or the queue finds the asset busy
+                    Ok(()) => {
+                        let cancellation = place.cancellation.clone();
+                        drop(place);
+                        if cancellation.is_cancelled()
+                            && let Err(error) = self.cancel(job.id).await
+                        {
+                            tracing::error!("Job {}: cancelling it failed: {error}", job.id);
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        AssetFailure::Server(format!("queueing the job again failed: {error}"))
+                    }
+                }
+            }
+            Ok(()) => AssetFailure::Cancelled,
+            Err(failure) => failure,
+        };
+        self.record_outcome(job, true, Err(failure)).await;
+    }
+
+    async fn run_op(
         &self,
         job: &JobRecord,
         asset_dir: &Path,
@@ -904,6 +961,10 @@ impl JobQueue {
         mut asset: Option<crate::Asset>,
         outcome: Result<TiledAsset, AssetFailure>,
     ) {
+        if job.output_format == IMAGE_PERIOD_FORMAT {
+            let asset_dir = self.data_dir.join(job.asset_id.to_string());
+            image_periods::remove_downloads(&asset_dir).await;
+        }
         let (mut settled, mut event) = settled_job(job.clone(), outcome.clone());
         if let Err(write_error) = self.write_end(&settled, asset.as_ref()).await {
             tracing::error!("Job {}: writing its outcome failed: {write_error}", job.id);
@@ -982,12 +1043,13 @@ impl JobQueue {
         .await
     }
 
-    pub(crate) async fn submit_raster_op(
+    pub(crate) async fn submit_op(
         &self,
         asset_id: Uuid,
         request_path: String,
+        job_format: &str,
     ) -> Result<JobRecord, sqlx::Error> {
-        self.queue_job(new_job(asset_id, request_path, RASTER_OP_FORMAT))
+        self.queue_job(new_job(asset_id, request_path, job_format))
             .await
     }
 
@@ -1023,9 +1085,13 @@ fn is_tiled_out_of_core(job: &JobRecord, model_files: &[PathBuf]) -> bool {
     ) || passes_the_job_budget(model_files).unwrap_or(false)
 }
 
+fn is_op(job: &JobRecord) -> bool {
+    [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT].contains(&job.output_format.as_str())
+}
+
 // 0 for a file the tiler is about to refuse
 fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
-    if job.output_format == RASTER_OP_FORMAT {
+    if is_op(job) {
         let bytes = raster_ops::memory_needed(Path::new(&job.input_path));
         return JobMemory::fixed(bytes.unwrap_or(0));
     }

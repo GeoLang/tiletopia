@@ -58,6 +58,7 @@ mod horizon_occlusion;
 pub mod hosted_documents;
 pub mod http_cache;
 pub mod ids_check;
+pub mod image_periods;
 pub mod imagery;
 pub mod imagery_services;
 pub mod ion_account;
@@ -162,6 +163,7 @@ pub struct AppState {
     /// Where the terrain routes fetch SRTM tiles from, see
     /// [`tiletopia_terrain::dem_cache::srtm_base_url_from_env`].
     pub srtm_base_url: String,
+    pub image_collections: image_periods::ImageCollections,
     pub ion_base_url: String,
     pub s3_private_hosts: platform_webhook::PrivateHosts,
     pub staged_upload_ledgers: ion_s3_endpoint::StagedLedgers,
@@ -498,6 +500,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(raster_ops::raster_op_routes())
         .merge(raster_values::raster_value_routes())
         .merge(surfaces::surface_routes())
+        .merge(image_periods::image_period_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())
