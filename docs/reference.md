@@ -813,7 +813,7 @@ The op runs in a child process of the server, killed when the job is cancelled, 
 
 An imagery upload whose cells are not square is drawn from a copy with repeated cells. `bandmath` and `reclassify` read that copy. The other ops compare neighbours, so they read the uploaded GeoTIFF, resampled onto square cells. When the upload was placed by the form's `bounds`, `world_file` or `crs`, or is not a GeoTIFF, or has several files, they answer 400 with the GDAL commands that make it square.
 
-An op's memory grows with the columns of its result and with the bands, not with the rows. With the default 341 MiB for jobs and 5 processors, about 12,500 columns of one band fit, and with 16 processors about 7,000. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. `focal` reads `(2 * radius + 1)²` cells for each cell. With 5 processors a median of radius 50 is accepted up to about 675 x 675 cells, and a mean up to 1500 x 1500.
+An op's memory grows with the columns of its result and with the bands, not with the rows. With the default 341 MiB for jobs and 5 processors, about 12,500 columns of one band fit, and with 16 processors about 7,000. A file with blocks of 2048 cells a side or more, or without overviews, needs more, and is refused with the command that converts it. With 5 processors every op on 10,000 x 10,000 cells of one band is accepted for its time. With blocks of 4096 cells a side the limit for `slope` is about 7,700 x 7,700, or 5,100 x 5,100 without overviews, and `gdal_translate -of COG` converts such a file.
 
 ### STAC search and collections
 

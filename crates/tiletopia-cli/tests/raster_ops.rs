@@ -295,7 +295,7 @@ fn first_band(bytes: Vec<u8>, directory: &Path) -> Raster {
 }
 
 fn slow_op() -> Value {
-    json!({ "kind": "focal", "op": "median", "radius": 20 })
+    json!({ "kind": "focal", "op": "median", "radius": 50 })
 }
 
 fn medium_op() -> Value {
@@ -687,14 +687,21 @@ fn a_killed_server_leaves_no_op_process() {
 }
 
 #[test]
-fn a_focal_op_of_more_than_its_time_is_refused_before_it_is_queued() {
+fn an_op_of_more_than_its_time_is_refused_before_it_is_queued() {
     let server = Server::start();
     let owner = editor("owner");
-    let dem = server.upload_dem(&owner, 7000);
-    let refused = body(server.run(&owner, &dem, slow_op()), StatusCode::BAD_REQUEST);
+    let dem = server.upload_dem(&owner, 1500);
+    // 11539 cells a side fit in the default memory
+    let request = json!({
+        "input": { "asset": dem },
+        "op": { "kind": "bandmath", "expr": vec!["b0"; 160].join("+") },
+        "cell_size": 1.3,
+    });
+    let answer = server.post("/api/v1/raster-ops", &owner, &request);
+    let refused = body(answer, StatusCode::BAD_REQUEST);
     let reason = refused["error"].as_str().unwrap();
     assert!(
-        reason.contains("an op here may take 1.") && reason.contains("radius"),
+        reason.contains("an op here may take 1 minute."),
         "{refused}"
     );
     assert!(refused["finest_cell_size"].is_number());
