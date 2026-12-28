@@ -123,10 +123,16 @@ impl FootprintGrid {
         }
     }
 
-    fn mark_outside(&mut self) {
-        let mut pending = vec![0];
+    pub(crate) fn cell(&self) -> f64 {
+        self.cell
+    }
+
+    pub(crate) fn fill_courtyards(&mut self) {
+        // u32 halves a list that can name half the cells of the grid
+        let mut pending: Vec<u32> = vec![0];
         self.cells[0] = OUTSIDE;
         while let Some(index) = pending.pop() {
+            let index = index as usize;
             let (row, column) = (index / self.columns, index % self.columns);
             let neighbours = [
                 (row > 0).then(|| index - self.columns),
@@ -137,16 +143,50 @@ impl FootprintGrid {
             for neighbour in neighbours.into_iter().flatten() {
                 if self.cells[neighbour] == EMPTY {
                     self.cells[neighbour] = OUTSIDE;
-                    pending.push(neighbour);
+                    pending.push(neighbour as u32);
                 }
             }
         }
     }
 
-    pub(crate) fn outlines(mut self, simplification_tolerance: f64) -> Vec<Vec<[f64; 2]>> {
-        self.mark_outside();
-        let is_inside =
-            |column: usize, row: usize| self.cells[row * self.columns + column] != OUTSIDE;
+    fn is_inside(&self, column: usize, row: usize) -> bool {
+        self.cells[row * self.columns + column] != OUTSIDE
+    }
+
+    pub(crate) fn outline_edges(&self) -> usize {
+        let mut edges = 0;
+        for row in 1..self.rows {
+            for column in 1..self.columns {
+                let inside = self.is_inside(column, row);
+                edges += usize::from(inside != self.is_inside(column - 1, row));
+                edges += usize::from(inside != self.is_inside(column, row - 1));
+            }
+        }
+        edges
+    }
+
+    pub(crate) fn with_cells_twice_as_large(&self) -> Self {
+        let [columns, rows] = [self.columns, self.rows].map(|cells| (cells - 2).div_ceil(2) + 2);
+        let mut larger = FootprintGrid {
+            low: self.low,
+            cell: self.cell * 2.0,
+            columns,
+            rows,
+            cells: vec![EMPTY; columns * rows],
+        };
+        for row in 1..self.rows - 1 {
+            for column in 1..self.columns - 1 {
+                if self.is_inside(column, row) {
+                    let index = row.div_ceil(2) * columns + column.div_ceil(2);
+                    larger.cells[index] = COVERED;
+                }
+            }
+        }
+        larger.fill_courtyards();
+        larger
+    }
+
+    pub(crate) fn outlines(self, simplification_tolerance: f64) -> Vec<Vec<[f64; 2]>> {
         // each edge runs with the inside on its left, so rings come out counter-clockwise
         let mut edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
         let mut add = |from: (usize, usize), to: (usize, usize)| {
@@ -154,19 +194,19 @@ impl FootprintGrid {
         };
         for row in 1..self.rows - 1 {
             for column in 1..self.columns - 1 {
-                if !is_inside(column, row) {
+                if !self.is_inside(column, row) {
                     continue;
                 }
-                if !is_inside(column, row - 1) {
+                if !self.is_inside(column, row - 1) {
                     add((column, row), (column + 1, row));
                 }
-                if !is_inside(column + 1, row) {
+                if !self.is_inside(column + 1, row) {
                     add((column + 1, row), (column + 1, row + 1));
                 }
-                if !is_inside(column, row + 1) {
+                if !self.is_inside(column, row + 1) {
                     add((column + 1, row + 1), (column, row + 1));
                 }
-                if !is_inside(column - 1, row) {
+                if !self.is_inside(column - 1, row) {
                     add((column, row + 1), (column, row));
                 }
             }
@@ -253,6 +293,7 @@ mod tests {
         for triangle in triangles {
             grid.cover_triangle(*triangle);
         }
+        grid.fill_courtyards();
         grid.outlines(cell)
     }
 
@@ -295,6 +336,26 @@ mod tests {
         );
         assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(|part| ring_area(part) > 0.0));
+    }
+
+    #[test]
+    fn a_grid_with_larger_cells_keeps_every_covered_part() {
+        let mut grid = FootprintGrid::new([0.0; 2], [20.0; 2], 1.0, 1 << 24).unwrap();
+        for corner in 0..10 {
+            grid.cover_point([2.0 * corner as f64 + 0.5, 2.0 * corner as f64 + 0.5]);
+        }
+        grid.cover_point([20.0, 0.5]);
+        grid.fill_courtyards();
+        assert_eq!(grid.outline_edges(), 11 * 4);
+
+        let larger = grid.with_cells_twice_as_large();
+
+        assert_eq!(larger.cell(), 2.0);
+        assert_eq!(larger.outline_edges(), 11 * 4);
+        let parts = larger.outlines(0.0);
+        assert_eq!(parts.len(), 11);
+        assert!(parts.iter().all(|part| ring_area(part) == 4.0));
+        assert!(parts.contains(&vec![[20.0, 0.0], [22.0, 0.0], [22.0, 2.0], [20.0, 2.0]]));
     }
 
     #[test]

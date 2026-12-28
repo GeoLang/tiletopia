@@ -35,6 +35,7 @@ pub mod clipping_polygon;
 pub mod coarse_dem;
 pub mod cog;
 pub(crate) mod crs_search;
+mod cut_limits;
 pub mod czml;
 pub mod dashboard_files;
 pub mod db;

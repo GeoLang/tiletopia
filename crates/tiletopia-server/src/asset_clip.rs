@@ -20,6 +20,7 @@ use crate::asset_files::zip_files;
 use crate::base_terrain::TerrainAccess;
 use crate::citygml_tiling::{self, placed_city_model};
 use crate::clip_area::{ClipArea, MeshClipper, transformed};
+use crate::cut_limits::Deadline;
 use crate::db::{JobRecord, ModelPlacement};
 use crate::dxf_export::{MeshSource, TilesetMeshes, mesh_source};
 use crate::elements::element_error;
@@ -283,12 +284,17 @@ fn for_each_clipped_batch(
     area: &ClipArea,
     mut on_batch: impl FnMut(Vec<MeshData>, &[f64; 16]) -> Result<(), IngestError> + Send,
 ) -> Result<(), AssetFailure> {
+    let deadline = Deadline::from_now();
     for_each_placed_batch(source, tileset_dir, terrain, |batch, to_ecef| {
         let clipper = MeshClipper {
             area,
             to_ecef: *to_ecef,
+            deadline,
         };
-        let clipped = batch.iter().filter_map(|mesh| clipper.clip(mesh)).collect();
+        let clipped = batch
+            .iter()
+            .filter_map(|mesh| clipper.clip(mesh).transpose())
+            .collect::<Result<_, _>>()?;
         on_batch(clipped, to_ecef)
     })
 }
@@ -390,18 +396,23 @@ fn clip_point_cloud(
         &TilingProgress::unreported(),
     )?;
     let to_earth = &located.to_earth;
+    let deadline = Deadline::from_now();
     let mut failure = None;
-    located
-        .cloud
-        .retain(|position| match to_earth.apply(position) {
-            Ok(ecef) => area.contains_ecef(ecef),
-            Err(error) => {
-                failure.get_or_insert(error);
+    located.cloud.retain(|position| {
+        if failure.is_some() {
+            return false;
+        }
+        let ecef = deadline
+            .check()
+            .and_then(|()| Ok(to_earth.apply(position)?));
+        ecef.map(|ecef| area.contains_ecef(ecef))
+            .unwrap_or_else(|error| {
+                failure = Some(error);
                 false
-            }
-        });
+            })
+    });
     if let Some(error) = failure {
-        return Err(IngestError::Reprojection(error).into());
+        return Err(error.into());
     }
     if located.cloud.points().is_empty() {
         return Err(nothing_inside());
@@ -577,8 +588,9 @@ fn clip_terrain(
     let clipped = MeshClipper {
         area,
         to_ecef: frame.to_ecef,
+        deadline: Deadline::from_now(),
     }
-    .clip(&whole)
+    .clip(&whole)?
     .ok_or_else(nothing_inside)?;
     let meshes = [TiledMesh::from(clipped)];
     match output.format {

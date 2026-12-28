@@ -24,6 +24,7 @@ use crate::asset_clip::{
 use crate::asset_files::{HostedFiles, has_hosted_files, hosted_files, zip_files};
 use crate::audit::AuditedResource;
 use crate::clip_area::ClipArea;
+use crate::cut_limits::CutPlace;
 use crate::db::Database;
 use crate::elements::{element_error, invalid_parameter, readable_asset, server_failure};
 use crate::ion_account::{ItemList, Page, QueryParameters};
@@ -760,11 +761,19 @@ async fn write_archive(
 }
 
 async fn run_archive(state: Arc<AppState>, archive: Archive, content: ArchiveContent) {
-    let _slot = ARCHIVE_SLOTS
-        .acquire()
-        .await
-        .expect("the archive semaphore is never closed");
-    let outcome = write_archive(&state, &archive, content).await;
+    let outcome = match content {
+        ArchiveContent::Full(_) => {
+            let _slot = ARCHIVE_SLOTS
+                .acquire()
+                .await
+                .expect("the archive semaphore is never closed");
+            write_archive(&state, &archive, content).await
+        }
+        ArchiveContent::Clip { .. } => {
+            let _place = CutPlace::of_owner(&archive.owner_id).await;
+            write_archive(&state, &archive, content).await
+        }
+    };
     let recorded = match outcome {
         Ok(bytes) => {
             write_status(&state.db, archive.id, ArchiveStatus::Complete, bytes, None).await

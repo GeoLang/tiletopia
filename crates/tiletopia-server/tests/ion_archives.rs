@@ -716,6 +716,103 @@ async fn a_clipping_polygon_is_a_geojson_asset_around_the_model() {
     }
 }
 
+#[tokio::test]
+async fn another_owners_asset_is_not_cut_or_outlined() {
+    let state = test_state().await;
+    let asset_id = tiled_plate(&state).await;
+    let ring: Vec<[f64; 2]> = [
+        [-10.0, -10.0],
+        [10.0, -10.0],
+        [10.0, 10.0],
+        [-10.0, 10.0],
+        [-10.0, -10.0],
+    ]
+    .iter()
+    .map(|[east, north]| degrees_at(*east, *north))
+    .collect();
+    let cut = |asset_ids: Value| {
+        json!({
+            "name": "piece",
+            "assetIds": asset_ids,
+            "type": "CLIP_POLYGON",
+            "format": "GLTF",
+            "clipPolygon": { "type": "Polygon", "coordinates": [ring] },
+        })
+    };
+    let missing = 999_999;
+    for asset_ids in [
+        json!([asset_id]),
+        json!([asset_id, missing]),
+        json!([missing]),
+    ] {
+        let refused = call(
+            &state,
+            "someone-else",
+            "POST",
+            "/v1/archives",
+            Some(cut(asset_ids.clone())),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{asset_ids}");
+    }
+    let refused = call(
+        &state,
+        "someone-else",
+        "POST",
+        "/v1/assets/clipping-polygon",
+        Some(json!({ "assetId": asset_id })),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+
+    let owners = cut(json!([asset_id]));
+    let archive = call(&state, OWNER, "POST", "/v1/archives", Some(owners)).await;
+    let archive_uri = format!("/v1/archives/{}", archive.json()["id"]);
+    assert_eq!(settled(&state, &archive_uri).await["status"], "COMPLETE");
+    let outline = json!({ "assetId": asset_id });
+    let outline_uri = "/v1/assets/clipping-polygon";
+    let outline = call(&state, OWNER, "POST", outline_uri, Some(outline)).await;
+    let outline_uri = format!("/v1/assets/{}", outline.json()["id"]);
+    assert_eq!(settled(&state, &outline_uri).await["status"], "COMPLETE");
+    for uri in [
+        archive_uri.clone(),
+        format!("{archive_uri}/download"),
+        outline_uri.clone(),
+        format!("{outline_uri}/endpoint"),
+    ] {
+        let answer = call(&state, "someone-else", "GET", &uri, None).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(
+            call(&state, OWNER, "GET", &uri, None).await.status,
+            StatusCode::OK
+        );
+    }
+    let list = call(
+        &state,
+        "someone-else",
+        "GET",
+        "/v1/archives?clipped=true",
+        None,
+    )
+    .await;
+    assert_eq!(list.json()["items"], json!([]));
+    let uuid = state
+        .db
+        .get_asset_by_ion_id(outline.json()["id"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .id;
+    let document = format!("/api/v1/assets/{uuid}/documents/doc.geojson");
+    let answer = call(&state, "someone-else", "GET", &document, None).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call(&state, OWNER, "GET", &document, None).await.status,
+        StatusCode::OK
+    );
+}
+
 async fn tile_again(state: &Arc<AppState>, ion_id: i64) {
     let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
     let asset_id = found.unwrap().0.id;

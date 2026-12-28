@@ -1,7 +1,12 @@
-use tiletopia_ingest::MeshData;
 use tiletopia_ingest::ifc_elements::ecef_to_geodetic;
+use tiletopia_ingest::{IngestError, MeshData};
+
+use crate::cut_limits::Deadline;
 
 const MEAN_EARTH_RADIUS_METRES: f64 = 6_371_008.8;
+
+// 48 bytes of position, normal, texture place and index for each, a third of 1 GiB together
+const MOST_CUT_CORNERS: usize = 7_000_000;
 
 // ion's limit on a clip of the caller's own assets
 const MOST_SQUARE_KILOMETRES: f64 = 200.0;
@@ -390,6 +395,7 @@ impl CutMesh {
 pub(crate) struct MeshClipper<'a> {
     pub(crate) area: &'a ClipArea,
     pub(crate) to_ecef: [f64; 16],
+    pub(crate) deadline: Deadline,
 }
 
 impl MeshClipper<'_> {
@@ -487,7 +493,7 @@ impl MeshClipper<'_> {
         }
     }
 
-    pub(crate) fn clip(&self, mesh: &MeshData) -> Option<MeshData> {
+    pub(crate) fn clip(&self, mesh: &MeshData) -> Result<Option<MeshData>, IngestError> {
         let vertex_count = mesh.positions.len();
         let mut cut = CutMesh {
             has_normals: mesh.normals.len() == vertex_count,
@@ -514,6 +520,12 @@ impl MeshClipper<'_> {
             .collect();
         let mut kept_vertices: Vec<Option<u32>> = vec![None; vertex_count];
         for triangle in mesh.indices.as_chunks::<3>().0 {
+            self.deadline.check()?;
+            if cut.mesh.positions.len() > MOST_CUT_CORNERS {
+                return Err(IngestError::TooLarge(format!(
+                    "the cut piece has over {MOST_CUT_CORNERS} corners: cut a smaller area, or an area with fewer corners"
+                )));
+            }
             let corners = triangle.map(|vertex| {
                 let vertex = vertex as usize;
                 Corner {
@@ -555,10 +567,10 @@ impl MeshClipper<'_> {
             }
         }
         if cut.mesh.indices.is_empty() {
-            return None;
+            return Ok(None);
         }
         cut.mesh.material = mesh.material.clone();
-        Some(cut.mesh)
+        Ok(Some(cut.mesh))
     }
 }
 
@@ -621,8 +633,10 @@ mod tests {
         MeshClipper {
             area,
             to_ecef: frame(),
+            deadline: Deadline::from_now(),
         }
         .clip(mesh)
+        .unwrap()
     }
 
     #[test]
@@ -725,5 +739,20 @@ mod tests {
         let bow_tie = vec![[7.0, 46.0], [7.01, 46.01], [7.01, 46.0], [7.0, 46.01]];
         let crossed = ClipArea::from_polygon_degrees(&[bow_tie]).unwrap_err();
         assert!(crossed.contains("crosses itself"), "{crossed}");
+    }
+
+    #[test]
+    fn a_cut_past_its_deadline_is_refused() {
+        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]].map(degrees_at);
+        let area = ClipArea::from_polygon_degrees(&[corners.to_vec()]).unwrap();
+        let clipper = MeshClipper {
+            area: &area,
+            to_ecef: frame(),
+            deadline: Deadline::passed(),
+        };
+        assert!(matches!(
+            clipper.clip(&square_mesh(10.0)),
+            Err(IngestError::TooLarge(_))
+        ));
     }
 }

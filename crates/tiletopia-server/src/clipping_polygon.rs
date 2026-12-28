@@ -22,11 +22,12 @@ use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::base_terrain::TerrainAccess;
 use crate::clip_area::transformed;
+use crate::cut_limits::{CutPlace, Deadline};
 use crate::db::{JobRecord, JobStatus};
 use crate::elements::{invalid_parameter, readable_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::footprint::FootprintGrid;
-use crate::hosted_documents::{CLIPPING_POLYGON_DOCUMENT, DOCUMENT_DIRECTORY};
+use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, to_ion_asset};
 use crate::ion_upload::refuse_limited_token;
 use crate::job_queue::{main_files, point_cloud_upload_crs};
@@ -37,6 +38,9 @@ use crate::{AppState, Asset, AssetStatus, AssetType, users};
 const DEFAULT_GRID_SIZE: f64 = 4096.0;
 const MOST_GRID_SIZE: f64 = 8192.0;
 const MOST_GRID_CELLS: u64 = 8194 * 8194;
+
+// tracing an outline takes about 200 bytes for each edge of a cell
+const MOST_OUTLINE_EDGES: usize = 1_000_000;
 
 // two cells hold the staircase a slanted wall leaves on the grid
 const AUTOMATIC_TOLERANCE_CELLS: f64 = 2.0;
@@ -100,13 +104,22 @@ impl ClippingPolygonOptions {
             .max(1e-3)
     }
 
-    fn outlines(&self, grid: FootprintGrid, cell: f64) -> Vec<Vec<[f64; 2]>> {
+    fn outlines(&self, mut grid: FootprintGrid) -> Result<Vec<Vec<[f64; 2]>>, AssetFailure> {
+        grid.fill_courtyards();
+        while grid.outline_edges() > MOST_OUTLINE_EDGES {
+            if self.resolution > 0.0 {
+                return Err(AssetFailure::UploadedData(format!(
+                    "the outline has over {MOST_OUTLINE_EDGES} edges: send a larger resolution"
+                )));
+            }
+            grid = grid.with_cells_twice_as_large();
+        }
         let tolerance = if self.simplification_tolerance > 0.0 {
             self.simplification_tolerance
         } else {
-            cell * AUTOMATIC_TOLERANCE_CELLS
+            grid.cell() * AUTOMATIC_TOLERANCE_CELLS
         };
-        grid.outlines(tolerance)
+        Ok(grid.outlines(tolerance))
     }
 }
 
@@ -168,11 +181,13 @@ fn mesh_footprint(
     let cell = options.cell_over(low, high, 0.0);
     let mut grid =
         FootprintGrid::new(low, high, cell, MOST_GRID_CELLS).map_err(AssetFailure::UploadedData)?;
+    let deadline = Deadline::from_now();
     let mut placement = None;
     for_each_placed_batch(source, tileset_dir, terrain, |batch, to_ecef| {
         placement = Some(*to_ecef);
         for mesh in batch {
             for triangle in mesh.indices.as_chunks::<3>().0 {
+                deadline.check()?;
                 let corners = triangle.map(|vertex| {
                     let [x, y, _] = mesh.positions[vertex as usize];
                     [x, y]
@@ -187,7 +202,7 @@ fn mesh_footprint(
     let to_ecef = placement
         .ok_or_else(|| AssetFailure::UploadedData("the asset has no geometry".to_string()))?;
     Ok(Footprint {
-        outlines: options.outlines(grid, cell),
+        outlines: options.outlines(grid)?,
         to_ecef,
         height: bounds[2],
     })
@@ -215,32 +230,33 @@ fn point_footprint(
         .ok_or_else(|| AssetFailure::UploadedData("the asset has no points".to_string()))?;
     let (latitude, longitude, height) = ecef_to_geodetic(earth_position(first)?);
     let to_ecef = enu_to_ecef_matrix(latitude, longitude, height);
-    let plan: Vec<[f64; 2]> = points
-        .iter()
-        .map(|point| {
-            let [x, y, _] = to_east_north_up(&to_ecef, earth_position(point)?);
-            Ok([x, y])
-        })
-        .collect::<Result<_, AssetFailure>>()?;
+    let plan_of = |point| -> Result<[f64; 2], AssetFailure> {
+        let [x, y, _] = to_east_north_up(&to_ecef, earth_position(point)?);
+        Ok([x, y])
+    };
+    let deadline = Deadline::from_now();
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
-    for point in &plan {
+    for point in points {
+        deadline.check()?;
+        let point = plan_of(point)?;
         for axis in 0..2 {
             low[axis] = low[axis].min(point[axis]);
             high[axis] = high[axis].max(point[axis]);
         }
     }
     // evenly spread points are this far apart, so a cell of twice that is seldom empty
-    let spacing = ((high[0] - low[0]) * (high[1] - low[1]) / plan.len() as f64).sqrt();
+    let spacing = ((high[0] - low[0]) * (high[1] - low[1]) / points.len() as f64).sqrt();
     let cell = options.cell_over(low, high, spacing * 2.0);
     let mut grid =
         FootprintGrid::new(low, high, cell, MOST_GRID_CELLS).map_err(AssetFailure::UploadedData)?;
-    for point in plan {
-        grid.cover_point(point);
+    for point in points {
+        deadline.check()?;
+        grid.cover_point(plan_of(point)?);
     }
     grid.close_gaps();
     Ok(Footprint {
-        outlines: options.outlines(grid, cell),
+        outlines: options.outlines(grid)?,
         to_ecef,
         height: 0.0,
     })
@@ -272,7 +288,7 @@ fn write_document(
     let document = serde_json::to_vec(&footprint.geojson(name))
         .map_err(|error| AssetFailure::Server(error.to_string()))?;
     std::fs::create_dir_all(directory)
-        .and_then(|()| std::fs::write(directory.join(CLIPPING_POLYGON_DOCUMENT), &document))
+        .and_then(|()| std::fs::write(directory.join(GEOJSON_DOCUMENT), &document))
         .map_err(|error| format!("writing the clipping polygon failed: {error}"))?;
     Ok(document.len() as u64)
 }
@@ -370,6 +386,7 @@ async fn run_clipping_polygon(
     source: ClipSource,
     options: ClippingPolygonOptions,
 ) {
+    let _place = CutPlace::of_owner(asset.owner_id.as_deref().unwrap_or_default()).await;
     let asset_dir: PathBuf = state.data_dir.join(asset.id.to_string());
     let directory = asset_dir.join(DOCUMENT_DIRECTORY);
     let written = written_polygon(&state, source, options, asset.name.clone(), directory).await;
