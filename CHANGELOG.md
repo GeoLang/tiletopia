@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-28: requests failed with 500 `could not read its database` when the disk was busy, because a lock on the database was waited for only 5 seconds. It is 30 now.
 - 2026-12-28: small raster ops failed on x86 with `needed more than its 102 MiB of memory`, because the size of the program counted as memory of the op. Only private memory counts now, for the builds of vector tilesets too.
 - 2026-12-27: a DXF or DWG uploaded with a `crs` in feet was placed as if its coordinates were metres in that CRS, far from its site. It is converted to the unit of the CRS now. Tile such a drawing again to move it.
 - 2026-12-27: a point cloud with two joined codes as its `crs`, such as `EPSG:25832+7837`, failed with `no +proj= names a CRS`. It is placed now.

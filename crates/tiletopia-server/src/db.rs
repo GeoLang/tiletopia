@@ -2,10 +2,12 @@
 //! and scheduled jobs.
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteExecutor, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteExecutor, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
@@ -268,9 +270,12 @@ async fn write_job(
 
 impl Database {
     pub async fn new(url: &str) -> Result<Self, sqlx::Error> {
+        // sqlx gives up on a locked file after 5 seconds, and a commit on a busy disk can take longer
+        const LONGEST_WAIT_FOR_A_LOCK: Duration = Duration::from_secs(30);
+        let options = SqliteConnectOptions::from_str(url)?.busy_timeout(LONGEST_WAIT_FOR_A_LOCK);
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(url)
+            .connect_with(options)
             .await?;
         Ok(Self {
             pool,
@@ -2895,6 +2900,30 @@ fn row_to_story(row: &sqlx::sqlite::SqliteRow) -> crate::stories_api::Story {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_read_waits_for_a_commit_of_six_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("test.db").display()
+        );
+        let database = Database::new(&url).await.unwrap();
+        database.migrate().await.unwrap();
+        let mut writer = database.pool.acquire().await.unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        let commit = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        };
+        let (read, ()) = tokio::join!(database.get_job(Uuid::new_v4()), commit);
+
+        assert!(read.unwrap().is_none());
+    }
 
     #[test]
     fn stored_timestamps_read_back_as_written() {
