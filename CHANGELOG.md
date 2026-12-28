@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-28: when an op gives way to the op of another user, the place it leaves goes to that op. A later op in the queue could take it, and then an op of a third user was stopped too.
 - 2026-12-28: an elevation profile over more than four cells of one degree answered that there is no elevation data. It takes up to 16 cells now, and more answer 400.
 - 2026-12-28: reading DEM files for terrain and heights no longer holds up the requests of other users.
 - 2026-12-28: a clipping polygon asset is stored as `doc.geojson`, the name that its endpoint gives.

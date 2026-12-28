@@ -18,7 +18,7 @@ use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
 use crate::image_periods::{self, IMAGE_PERIOD_FORMAT};
 use crate::ion_upload::remove_dir_if_present;
-use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule};
+use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule, QueuePass};
 use crate::landxml_placement::{self, LandXmlPlacement, is_landxml};
 use crate::photogrammetry::placement::convert_metres_to_units_of;
 use crate::photogrammetry::{
@@ -428,6 +428,7 @@ impl JobQueue {
 
     async fn next_startable_job(&self) -> Result<Option<StartedJob>, sqlx::Error> {
         let queued = self.db.queued_jobs().await?;
+        let mut queue_pass = QueuePass::new(&self.schedule);
         for candidate in self.schedule.next_of_each_owner(queued) {
             let asset_type = self
                 .db
@@ -441,12 +442,12 @@ impl JobQueue {
                 Some(asset_type) => self.memory_needed(&candidate, asset_type).await,
                 None => JobMemory::fixed(0),
             };
-            let (place, memory_bytes) = match self.schedule.admit(&candidate, memory) {
+            let (place, memory_bytes) = match queue_pass.admit(&candidate, memory) {
                 Admission::Started {
                     place,
                     memory_bytes,
                 } => (place, memory_bytes),
-                Admission::OtherOwnersMayStart => continue,
+                Admission::OtherOwnersMayStart | Admission::WaitsForOpSlot => continue,
                 Admission::WaitsForMemory => return Ok(None),
             };
             let started = self

@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::db::QueuedJob;
 use crate::elevation::{BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES};
-use crate::image_periods::{IMAGE_PERIOD_FORMAT, MOST_DOWNLOADS_AT_ONCE};
-use crate::raster_ops::{MOST_OPS_AT_ONCE, RASTER_OP_FORMAT};
+use crate::image_periods::MOST_DOWNLOADS_AT_ONCE;
+use crate::job_queue::is_op;
+use crate::raster_ops::MOST_OPS_AT_ONCE;
 use crate::raw_scenes::SCENE_FORMAT;
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
@@ -145,7 +146,39 @@ impl JobMemory {
 pub(crate) enum Admission {
     Started { place: JobPlace, memory_bytes: u64 },
     OtherOwnersMayStart,
+    WaitsForOpSlot,
     WaitsForMemory,
+}
+
+fn needs_op_slot(queued: &QueuedJob, memory: JobMemory) -> bool {
+    // images are computed with memory, and downloaded without
+    is_op(&queued.job) && memory.most_bytes > 0
+}
+
+pub(crate) struct QueuePass<'a> {
+    schedule: &'a Arc<JobSchedule>,
+    freed_op_slot_is_taken: bool,
+}
+
+impl<'a> QueuePass<'a> {
+    pub(crate) fn new(schedule: &'a Arc<JobSchedule>) -> Self {
+        Self {
+            schedule,
+            freed_op_slot_is_taken: false,
+        }
+    }
+
+    pub(crate) fn admit(&mut self, queued: &QueuedJob, memory: JobMemory) -> Admission {
+        if self.freed_op_slot_is_taken && needs_op_slot(queued, memory) {
+            return Admission::WaitsForOpSlot;
+        }
+        let admission = self.schedule.admit(queued, memory);
+        // an op that gave way stops no other op, so no slot is freed for it
+        if matches!(admission, Admission::WaitsForOpSlot) && !queued.has_given_way {
+            self.freed_op_slot_is_taken = true;
+        }
+        admission
+    }
 }
 
 pub(crate) struct JobPlace {
@@ -217,13 +250,9 @@ impl JobSchedule {
 
     pub(crate) fn admit(self: &Arc<Self>, queued: &QueuedJob, memory: JobMemory) -> Admission {
         let mut state = self.lock();
-        let has_images = queued.job.output_format == IMAGE_PERIOD_FORMAT;
-        // images are computed with memory, and downloaded without
-        let is_download = has_images && memory.most_bytes == 0;
         let is_scene = queued.job.output_format == SCENE_FORMAT;
-        let is_raster_op = is_scene
-            || queued.job.output_format == RASTER_OP_FORMAT
-            || (has_images && !is_download);
+        let is_raster_op = needs_op_slot(queued, memory);
+        let is_download = is_op(&queued.job) && !is_raster_op;
         if is_download && !state.has_download_slot(&queued.owner_id) {
             return Admission::OtherOwnersMayStart;
         }
@@ -258,7 +287,7 @@ impl JobSchedule {
                 }
                 return match has_no_room {
                     true => Admission::WaitsForMemory,
-                    false => Admission::OtherOwnersMayStart,
+                    false => Admission::WaitsForOpSlot,
                 };
             }
         }
@@ -399,6 +428,8 @@ impl JobSchedule {
 mod tests {
     use super::*;
     use crate::db::{JobRecord, JobStatus};
+    use crate::image_periods::IMAGE_PERIOD_FORMAT;
+    use crate::raster_ops::RASTER_OP_FORMAT;
 
     const MEBIBYTE: u64 = BYTES_PER_MEBIBYTE;
 
@@ -504,9 +535,7 @@ mod tests {
     fn started(admission: Admission) -> JobPlace {
         match admission {
             Admission::Started { place, .. } => place,
-            Admission::OtherOwnersMayStart | Admission::WaitsForMemory => {
-                panic!("the job did not start")
-            }
+            _ => panic!("the job did not start"),
         }
     }
 
@@ -717,14 +746,13 @@ mod tests {
             let stopped = running.iter().filter(|op| op.stop.is_cancelled());
             stopped.count()
         };
-        let waits_for_a_slot = |op: &QueuedJob| {
-            matches!(
-                schedule.admit(op, mebibytes(1)),
-                Admission::OtherOwnersMayStart
-            )
-        };
+        let waits_for_a_slot =
+            |op: &QueuedJob| matches!(schedule.admit(op, mebibytes(1)), Admission::WaitsForOpSlot);
 
-        assert!(waits_for_a_slot(&arriving_now(raster_op("a", 0))));
+        assert!(matches!(
+            schedule.admit(&arriving_now(raster_op("a", 0)), mebibytes(1)),
+            Admission::OtherOwnersMayStart
+        ));
         assert_eq!(stopped(&running), 0);
         let _upload = started(schedule.admit(&arriving_now(queued("d", 0)), mebibytes(1)));
         let fourth = arriving_now(raster_op("e", 0));
@@ -734,6 +762,55 @@ mod tests {
 
         running.retain(|op| !op.stop.is_cancelled());
         started(schedule.admit(&fourth, mebibytes(1)));
+    }
+
+    #[test]
+    fn a_slot_freed_during_a_pass_is_for_the_op_that_waited_first() {
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(1000 * MEBIBYTE)).unwrap()
+        });
+        let mut running: Vec<JobPlace> = ["a", "b", "c"]
+            .map(|owner| started(schedule.admit(&raster_op(owner, 0), mebibytes(1))))
+            .into();
+        let first = arriving_now(raster_op("d", 0));
+        let later = arriving_now(raster_op("e", 0));
+
+        let mut queue_pass = QueuePass::new(&schedule);
+        assert!(matches!(
+            queue_pass.admit(&first, mebibytes(1)),
+            Admission::WaitsForOpSlot
+        ));
+        running.retain(|op| !op.stop.is_cancelled());
+        assert_eq!(running.len(), 2);
+        assert!(matches!(
+            queue_pass.admit(&later, mebibytes(1)),
+            Admission::WaitsForOpSlot
+        ));
+        let _upload = started(queue_pass.admit(&queued("f", 0), mebibytes(1)));
+        let _first = started(QueuePass::new(&schedule).admit(&first, mebibytes(1)));
+        assert!(running.iter().all(|op| !op.stop.is_cancelled()));
+    }
+
+    #[test]
+    fn an_op_that_gave_way_does_not_keep_later_ops_from_a_slot() {
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(1000 * MEBIBYTE)).unwrap()
+        });
+        let running = ["a", "b", "c"]
+            .map(|owner| started(schedule.admit(&raster_op(owner, 0), mebibytes(1))));
+        let mut gave_way = arriving_now(raster_op("d", 0));
+        gave_way.has_given_way = true;
+
+        let mut queue_pass = QueuePass::new(&schedule);
+        assert!(matches!(
+            queue_pass.admit(&gave_way, mebibytes(1)),
+            Admission::WaitsForOpSlot
+        ));
+        assert!(running.iter().all(|op| !op.stop.is_cancelled()));
+        queue_pass.admit(&arriving_now(raster_op("e", 0)), mebibytes(1));
+        assert!(running.iter().any(|op| op.stop.is_cancelled()));
     }
 
     #[test]
@@ -749,7 +826,7 @@ mod tests {
         let new = arriving_now(raster_op("d", 0));
         assert!(matches!(
             schedule.admit(&new, mebibytes(1)),
-            Admission::OtherOwnersMayStart
+            Admission::WaitsForOpSlot
         ));
         assert!(place.stop.is_cancelled());
         drop(place);
@@ -758,7 +835,7 @@ mod tests {
         largest.has_given_way = true;
         assert!(matches!(
             schedule.admit(&largest, mebibytes(2)),
-            Admission::OtherOwnersMayStart
+            Admission::WaitsForOpSlot
         ));
         assert!(others.iter().all(|op| !op.stop.is_cancelled()));
     }
@@ -808,7 +885,7 @@ mod tests {
                         waiting.retain(|other| other.job.id != job.job.id);
                         running.push((job, place));
                     }
-                    Admission::OtherOwnersMayStart => continue,
+                    Admission::OtherOwnersMayStart | Admission::WaitsForOpSlot => continue,
                     Admission::WaitsForMemory => break,
                 }
             }
