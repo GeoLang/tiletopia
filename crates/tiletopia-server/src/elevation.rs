@@ -10,6 +10,7 @@
 //! [`ElevationGap::NoCoverage`] naming the location, and a tile that should be
 //! there but cannot be read answers [`ElevationGap::Unreadable`].
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -102,12 +103,15 @@ pub enum ElevationGap {
     NoCoverage(String),
     /// The DEM this query needs could not be read or fetched.
     Unreadable(String),
+    TooFar(String),
 }
 
 impl ElevationGap {
     pub fn message(&self) -> &str {
         match self {
-            ElevationGap::NoCoverage(message) | ElevationGap::Unreadable(message) => message,
+            ElevationGap::NoCoverage(message)
+            | ElevationGap::Unreadable(message)
+            | ElevationGap::TooFar(message) => message,
         }
     }
 }
@@ -116,6 +120,7 @@ impl IntoResponse for ElevationGap {
     fn into_response(self) -> Response {
         match self {
             ElevationGap::NoCoverage(message) => (StatusCode::NOT_FOUND, message).into_response(),
+            ElevationGap::TooFar(message) => (StatusCode::BAD_REQUEST, message).into_response(),
             ElevationGap::Unreadable(message) => {
                 tracing::warn!("elevation refused: {message}");
                 (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
@@ -249,11 +254,22 @@ impl DemStore {
 
 const SRTM_DIRECTORY: &str = "dem_cache";
 
+// a first profile downloads up to 25 MB for each cell
+const MOST_PROFILE_CELLS: usize = 16;
+
 async fn fetched_srtm_tile(cache: &DemCache, lat: i32, lon: i32) -> Result<PathBuf, ElevationGap> {
     cache.get_srtm_tile(lat, lon).await.map_err(|e| {
         let name = srtm_tile_name(lat, lon);
         ElevationGap::Unreadable(format!("SRTM tile {name} could not be fetched: {e}"))
     })
+}
+
+async fn off_the_async_threads<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, ElevationGap> + Send + 'static,
+) -> Result<T, ElevationGap> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|error| ElevationGap::Unreadable(format!("reading a DEM file stopped: {error}")))?
 }
 
 /// The DEM stores the server reads, in the order it reads them.
@@ -300,6 +316,45 @@ impl ElevationSources {
         })
     }
 
+    pub async fn profile(&self, path: &[[f64; 2]]) -> Result<ElevationProfile, ElevationGap> {
+        let is_on_a_border =
+            |&stop: &usize| path[stop].iter().any(|degrees| degrees.fract() == 0.0);
+        let mut stops: Vec<usize> = (0..path.len()).collect();
+        stops.sort_by_key(is_on_a_border);
+        let mut stops_by_cell: BTreeMap<[i32; 2], Vec<usize>> = BTreeMap::new();
+        for stop in stops {
+            let point = path[stop];
+            // two DEM files have the heights of their common border, and only one of them may be there
+            let known = stops_by_cell.keys().copied().find(|cell| {
+                (0..2).all(|axis| (0.0..=1.0).contains(&(point[axis] - f64::from(cell[axis]))))
+            });
+            // the easternmost and northernmost cells end at 180 and 90 degrees
+            let cell = known.unwrap_or([
+                (point[0].floor() as i32).min(179),
+                (point[1].floor() as i32).min(89),
+            ]);
+            stops_by_cell.entry(cell).or_default().push(stop);
+        }
+        if stops_by_cell.len() > MOST_PROFILE_CELLS {
+            return Err(ElevationGap::TooFar(format!(
+                "the line crosses {} cells of one degree, and {MOST_PROFILE_CELLS} is the most: send a shorter one",
+                stops_by_cell.len()
+            )));
+        }
+        let mut points: Vec<Option<ElevationPoint>> = vec![None; path.len()];
+        for ([west, south], stops) in stops_by_cell {
+            let [longitude, latitude] = [f64::from(west) + 0.5, f64::from(south) + 0.5];
+            let field = self
+                .field([longitude, latitude, longitude, latitude])
+                .await?;
+            for stop in stops {
+                let [longitude, latitude] = path[stop];
+                points[stop] = Some(field.point(latitude, longitude)?);
+            }
+        }
+        Ok(ElevationProfile::of(points.into_iter().flatten().collect()))
+    }
+
     /// One-degree DEM tiles covering `bounds`: the staged file of a cell, else
     /// its SRTM tile. A cell with no staged file has no tile when the area is
     /// too wide to fetch, or when the SRTM fallback is off.
@@ -311,7 +366,8 @@ impl ElevationSources {
     /// simply flat.
     pub async fn dem_tiles(&self, bounds: [f64; 4]) -> Result<DemCoverage, ElevationGap> {
         let bounds = whole_degrees(bounds);
-        let mut tiles = self.staged_tiles(bounds)?;
+        let sources = self.clone();
+        let mut tiles = off_the_async_threads(move || sources.staged_tiles(bounds)).await?;
         let staged_count = tiles.len();
         if self.srtm_base_url.is_empty() {
             return Ok(DemCoverage {
@@ -335,10 +391,12 @@ impl ElevationSources {
             Some(self.grids.build_slot().await)
         };
         for (lat, lon, name, hgt_path) in fetched {
-            let tile = dem_tile_from_hgt(&hgt_path, lat, lon).map_err(|e| {
-                ElevationGap::Unreadable(format!("SRTM tile {name} is unusable: {e}"))
-            })?;
-            tiles.push(tile);
+            let read = move || {
+                dem_tile_from_hgt(&hgt_path, lat, lon).map_err(|e| {
+                    ElevationGap::Unreadable(format!("SRTM tile {name} is unusable: {e}"))
+                })
+            };
+            tiles.push(off_the_async_threads(read).await?);
         }
         Ok(DemCoverage {
             tiles,
@@ -458,67 +516,43 @@ impl ElevationField {
         self.sample(latitude, longitude)
             .ok_or_else(|| no_coverage(latitude, longitude))
     }
+}
 
-    /// Elevation along a path of `[longitude, latitude]` points, refusing the
-    /// query at the first point no DEM covers.
-    pub fn profile(&self, path: &[[f64; 2]]) -> Result<ElevationProfile, ElevationGap> {
-        let mut points: Vec<ElevationPoint> = Vec::with_capacity(path.len());
+impl ElevationProfile {
+    fn of(points: Vec<ElevationPoint>) -> Self {
         let mut total_distance_m = 0.0;
         let mut elevation_gain_m = 0.0;
         let mut elevation_loss_m = 0.0;
-
-        for &[longitude, latitude] in path {
-            let point = self.point(latitude, longitude)?;
-            if let Some(previous) = points.last() {
-                total_distance_m += crate::terrain_api::haversine_distance_km(
-                    previous.latitude,
-                    previous.longitude,
-                    point.latitude,
-                    point.longitude,
-                ) * 1000.0;
-                let climb = point.elevation_m - previous.elevation_m;
-                if climb > 0.0 {
-                    elevation_gain_m += climb;
-                } else {
-                    elevation_loss_m += climb.abs();
-                }
+        for step in points.windows(2) {
+            let [previous, point] = [&step[0], &step[1]];
+            total_distance_m += crate::terrain_api::haversine_distance_km(
+                previous.latitude,
+                previous.longitude,
+                point.latitude,
+                point.longitude,
+            ) * 1000.0;
+            let climb = point.elevation_m - previous.elevation_m;
+            if climb > 0.0 {
+                elevation_gain_m += climb;
+            } else {
+                elevation_loss_m += climb.abs();
             }
-            points.push(point);
         }
-
-        Ok(ElevationProfile {
-            min_elevation_m: points
-                .iter()
-                .map(|p| p.elevation_m)
-                .fold(f64::INFINITY, f64::min),
-            max_elevation_m: points
-                .iter()
-                .map(|p| p.elevation_m)
-                .fold(f64::NEG_INFINITY, f64::max),
-            points,
+        let heights = || points.iter().map(|point| point.elevation_m);
+        ElevationProfile {
+            min_elevation_m: heights().fold(f64::INFINITY, f64::min),
+            max_elevation_m: heights().fold(f64::NEG_INFINITY, f64::max),
             total_distance_m,
             elevation_gain_m,
             elevation_loss_m,
-        })
+            points,
+        }
     }
 }
 
 /// Whether a coordinate names a point on the globe.
 pub fn on_the_globe(longitude: f64, latitude: f64) -> bool {
     (-180.0..=180.0).contains(&longitude) && (-90.0..=90.0).contains(&latitude)
-}
-
-/// The box holding these `[longitude, latitude]` points, `None` for no points.
-pub fn bounds_of(points: &[[f64; 2]]) -> Option<[f64; 4]> {
-    let [first_lon, first_lat] = *points.first()?;
-    let mut bounds = [first_lon, first_lat, first_lon, first_lat];
-    for &[lon, lat] in points {
-        bounds[0] = bounds[0].min(lon);
-        bounds[1] = bounds[1].min(lat);
-        bounds[2] = bounds[2].max(lon);
-        bounds[3] = bounds[3].max(lat);
-    }
-    Some(bounds)
 }
 
 /// Snap a box out to whole degrees, at least one degree per axis: the DEM
@@ -1084,10 +1118,11 @@ mod tests {
     async fn a_profile_walks_the_path_and_measures_the_climb() {
         let dir = StagedDir::new("profile");
         dir.stage(43, 7, 3);
-        let field = dir.sources().field([7.0, 43.0, 8.0, 44.0]).await.unwrap();
+        let sources = dir.sources();
         // north-east along the tile, so every step climbs
-        let profile = field
+        let profile = sources
             .profile(&[[7.0, 43.0], [7.5, 43.5], [8.0, 44.0]])
+            .await
             .unwrap();
         assert_eq!(profile.points.len(), 3);
         assert_eq!(profile.min_elevation_m, 0.0);
@@ -1097,11 +1132,39 @@ mod tests {
         assert!(profile.total_distance_m > 100_000.0);
 
         // one point off the tile refuses the whole profile
-        let gap = field.profile(&[[7.5, 43.5], [8.5, 43.5]]).unwrap_err();
+        let gap = sources
+            .profile(&[[7.5, 43.5], [8.5, 43.5]])
+            .await
+            .unwrap_err();
         assert!(
             gap.message().contains("no elevation data staged"),
             "{gap:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_profile_crosses_cells_and_keeps_the_order_of_its_points() {
+        let dir = StagedDir::new("long-profile");
+        for west in 0..17 {
+            dir.stage(43, west, 3);
+        }
+        let sources = dir.sources();
+        let across = |cells: usize| -> Vec<[f64; 2]> {
+            (0..cells).map(|west| [west as f64 + 0.25, 43.5]).collect()
+        };
+
+        let mut path = across(16);
+        path.reverse();
+        let profile = sources.profile(&path).await.unwrap();
+        let longitudes: Vec<f64> = profile.points.iter().map(|point| point.longitude).collect();
+        assert_eq!(
+            longitudes,
+            path.iter().map(|[west, _]| *west).collect::<Vec<_>>()
+        );
+
+        let gap = sources.profile(&across(17)).await.unwrap_err();
+        assert!(matches!(gap, ElevationGap::TooFar(_)), "{gap:?}");
+        assert!(gap.message().contains("17 cells"), "{gap:?}");
     }
 
     #[tokio::test]
@@ -1329,15 +1392,5 @@ mod tests {
         };
         // Interpolation touching the nodata cell should return None
         assert!(grid.sample(2.0, 0.5).is_none());
-    }
-
-    #[test]
-    fn a_box_holds_every_point_of_a_path() {
-        assert_eq!(bounds_of(&[]), None);
-        assert_eq!(bounds_of(&[[7.4, 43.7]]), Some([7.4, 43.7, 7.4, 43.7]));
-        assert_eq!(
-            bounds_of(&[[7.4, 43.7], [7.1, 44.2], [8.0, 43.1]]),
-            Some([7.1, 43.1, 8.0, 44.2])
-        );
     }
 }

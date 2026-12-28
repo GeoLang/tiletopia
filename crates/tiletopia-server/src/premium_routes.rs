@@ -995,9 +995,7 @@ async fn elevation_profile(
     Query(params): Query<ProfileQuery>,
 ) -> Result<Json<elevation::ElevationProfile>, Refusal> {
     let path = parse_path(&params.path)?;
-    let bounds = elevation::bounds_of(&path).ok_or_else(bad_coordinates)?;
-    let field = state.elevation_sources().field(bounds).await?;
-    Ok(Json(field.profile(&path)?))
+    Ok(Json(state.elevation_sources().profile(&path).await?))
 }
 
 /// Parse `lon,lat;lon,lat` into the points to walk.
