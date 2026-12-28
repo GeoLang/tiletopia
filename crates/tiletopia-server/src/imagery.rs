@@ -170,6 +170,8 @@ pub(crate) struct ImageryManifest {
     bands: BandLayout,
     value_low: f64,
     value_high: f64,
+    // one for each color band, or empty when all are drawn from value_low to value_high
+    band_ranges: Vec<[f64; 2]>,
     colors: BandColors,
     transparent_class: Option<f64>,
     // of a raster op's result
@@ -1535,6 +1537,7 @@ fn write_manifest(
         bands,
         value_low,
         value_high,
+        band_ranges: Vec::new(),
         colors: band_colors(base.palette()),
         transparent_class: None,
         summary: None,
@@ -1641,6 +1644,58 @@ fn coarsest_cells(reader: &CogReader<File>) -> Result<BandedRaster, String> {
     reader
         .read_window_bands(coarsest.index, 0, 0, level.width, level.height)
         .map_err(|e| e.to_string())
+}
+
+// none when cog_file was written by this server, without the tags of the upload
+pub(crate) fn file_with_its_own_tags(asset_dir: &FilePath) -> Result<Option<PathBuf>, String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let [placed] = manifest.cogs.as_slice() else {
+        return Ok(None);
+    };
+    let file = match &placed.uploaded_cells {
+        Some(cells) => cells.file.as_ref(),
+        None => (placed.cog_file != SOURCE_COG_FILE).then_some(&placed.cog_file),
+    };
+    Ok(file.map(|file| asset_dir.join(file)))
+}
+
+// a cloud or a roof in the sun makes the ground black when the brightest pixel is white
+const DRAWN_PART: [f64; 2] = [0.02, 0.98];
+
+pub(crate) fn describe_scene(
+    asset_dir: &FilePath,
+    colour_bands: Option<[usize; 3]>,
+    summary: serde_json::Value,
+) -> Result<(), String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let color_bands = colour_bands.map_or(vec![0], |bands| bands.to_vec());
+    let file = File::open(asset_dir.join(&manifest.cogs[0].cog_file)).map_err(|e| e.to_string())?;
+    let reader = CogReader::open(file).map_err(|e| e.to_string())?;
+    let cells = coarsest_cells(&reader)?;
+    // raw blue is brighter than raw red, so one range for all bands gives a green picture
+    let band_ranges = color_bands
+        .iter()
+        .map(|&band| {
+            let mut values: Vec<f64> = cells.bands()[band].data().to_vec();
+            values.retain(|value| value.is_finite());
+            values.sort_by(f64::total_cmp);
+            let last = values.len().checked_sub(1)?;
+            Some(DRAWN_PART.map(|part| values[(part * last as f64) as usize]))
+        })
+        .collect::<Option<Vec<[f64; 2]>>>()
+        .ok_or("no part of the scene is on the terrain")?;
+    let described = ImageryManifest {
+        bands: BandLayout {
+            color_bands,
+            alpha_band: None,
+            ..manifest.bands
+        },
+        band_ranges,
+        colors: BandColors::Grey,
+        summary: Some(summary),
+        ..manifest
+    };
+    store_manifest(asset_dir, &described)
 }
 
 fn value_range(
@@ -2567,7 +2622,15 @@ fn paint(
     let color: Vec<&[f64]> = color_rasters.iter().map(|raster| raster.data()).collect();
     let alpha_raster = bands.alpha_band.map(raster).transpose()?;
     let alpha = alpha_raster.as_deref().map(Raster::data);
-    let channel = |value: f64| to_channel(value, manifest.value_low, manifest.value_high);
+    let shared_range = [manifest.value_low, manifest.value_high];
+    let channel = |place: usize, value: f64| {
+        let [low, high] = manifest
+            .band_ranges
+            .get(place)
+            .copied()
+            .unwrap_or(shared_range);
+        to_channel(value, low, high)
+    };
     let mut image = RgbaImage::new(cols, rows);
     for (index, pixel) in image.pixels_mut().enumerate() {
         // gdal nodata applies per band
@@ -2581,9 +2644,14 @@ fn paint(
             continue;
         }
         let opacity = alpha.map_or(255, |band| to_channel(band[index], 0.0, bands.opaque_alpha));
-        let first = channel(color[0][index]);
+        let first = channel(0, color[0][index]);
         *pixel = match color.as_slice() {
-            [_, green, blue] => Rgba([first, channel(green[index]), channel(blue[index]), opacity]),
+            [_, green, blue] => Rgba([
+                first,
+                channel(1, green[index]),
+                channel(2, blue[index]),
+                opacity,
+            ]),
             _ => {
                 let [red, green, blue] = match &manifest.colors {
                     BandColors::Grey => [first; 3],
@@ -3226,6 +3294,54 @@ mod tests {
             .map(|pixel| pixel.0)
             .filter(|color| color[3] > 0)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_scene_is_drawn_in_its_colours_with_the_ground_not_the_clouds_as_white() {
+        const SIDE: usize = 512;
+        const CLOUD_COLUMNS: usize = 4;
+        // blue comes first and is brighter than red, and red falls to the east where the others rise
+        let band = |value_at: fn(f64) -> f64| {
+            let values = (0..SIDE * SIDE)
+                .map(|index| match index % SIDE < CLOUD_COLUMNS {
+                    true => 10_000.0,
+                    false => value_at((index % SIDE) as f64),
+                })
+                .collect();
+            Raster::from_vec(SIDE, SIDE, values, 10.0, f64::NAN).unwrap()
+        };
+        let blue = band(|column| 1000.0 + 2.0 * column);
+        let green = band(|column| 500.0 + column);
+        let red = band(|column| 300.0 - column / 2.0);
+        let bands = terrano_core::BandedRaster::new(vec![blue, green, red]).unwrap();
+        let params = CogParams {
+            geo_keys: terrano_core::GeoKeyDirectory::projected(32632),
+            origin_x: 400_000.0,
+            origin_y: 5_200_000.0,
+            pixel_width: 10.0,
+            pixel_height: 10.0,
+            overview_levels: 0,
+            format: SampleFormat::F32,
+            ..CogParams::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("result.tif");
+        let mut file = File::create(&path).unwrap();
+        terrano_core::write_cog_bands(&bands, &params, &mut file).unwrap();
+        let form = ImageryForm {
+            asset_type: Some("imagery".to_string()),
+            ..ImageryForm::default()
+        };
+        prepare_upload(&path, directory.path(), AssetType::Imagery, &form).unwrap();
+        let summary = serde_json::json!({ "kind": "scene" });
+        describe_scene(directory.path(), Some([2, 1, 0]), summary).unwrap();
+        let manifest = stored_manifest(directory.path()).unwrap();
+        let layer = open_layer(directory.path(), manifest).unwrap();
+        let drawn = colors_drawn(&layer).await;
+        let west = |[red, green, blue, _]: &[u8; 4]| *red > 200 && *green < 50 && *blue < 50;
+        let east = |[red, green, blue, _]: &[u8; 4]| *red < 50 && *green > 200 && *blue > 200;
+        assert!(drawn.iter().any(west), "{drawn:?}");
+        assert!(drawn.iter().any(east), "{drawn:?}");
     }
 
     #[tokio::test]

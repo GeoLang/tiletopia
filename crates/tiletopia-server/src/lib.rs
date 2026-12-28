@@ -94,6 +94,7 @@ mod quantized_mesh_extensions;
 mod raster_files;
 pub mod raster_ops;
 mod raster_values;
+pub mod raw_scenes;
 pub mod reality_capture;
 pub mod realtime;
 pub(crate) mod request_limits;
@@ -505,6 +506,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(surfaces::surface_routes())
         .merge(image_periods::image_period_routes())
         .merge(scan_ops::scan_op_routes())
+        .merge(raw_scenes::raw_scene_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())
         .merge(ion_compat::ion_compat_write_routes())

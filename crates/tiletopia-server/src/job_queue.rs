@@ -25,6 +25,7 @@ use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
 use crate::raster_ops::{self, RASTER_OP_FORMAT};
+use crate::raw_scenes::SCENE_FORMAT;
 use crate::reality_capture;
 use crate::revit;
 use crate::scan_ops::keep_cleaned_scan;
@@ -1120,8 +1121,8 @@ fn is_tiled_out_of_core(job: &JobRecord, model_files: &[PathBuf]) -> bool {
     ) || passes_the_job_budget(model_files).unwrap_or(false)
 }
 
-fn is_op(job: &JobRecord) -> bool {
-    [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT].contains(&job.output_format.as_str())
+pub(crate) fn is_op(job: &JobRecord) -> bool {
+    [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT, SCENE_FORMAT].contains(&job.output_format.as_str())
 }
 
 // 0 for a file the tiler is about to refuse

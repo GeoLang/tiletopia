@@ -21,7 +21,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ use crate::users::claims_of_stored_subject;
 /// How often the worker looks for a job that is due, which is also the finest
 /// schedule granularity there is.
 const TICK: Duration = Duration::from_secs(1);
+const SCENE_SWEEP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Failures in a row a job gets before it is disabled. A failed run is retried
 /// on the next tick, so this counts attempts and there is no backoff.
@@ -352,6 +353,7 @@ impl Scheduler {
     /// Start the background worker loop.
     pub fn start(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut last_scene_sweep: Option<Instant> = None;
             loop {
                 self.run_due().await;
                 if let Err(error) = crate::ion_upload::expire_abandoned_uploads(
@@ -362,6 +364,14 @@ impl Scheduler {
                 .await
                 {
                     tracing::error!("expiring abandoned ion uploads failed: {error}");
+                }
+                if last_scene_sweep.is_none_or(|sweep| sweep.elapsed() > SCENE_SWEEP_INTERVAL) {
+                    last_scene_sweep = Some(Instant::now());
+                    if let Err(error) =
+                        crate::raw_scenes::delete_unused_scenes(&self.data_dir, Timestamp::now())
+                    {
+                        tracing::error!("deleting unused scenes failed: {error}");
+                    }
                 }
                 tokio::time::sleep(TICK).await;
             }

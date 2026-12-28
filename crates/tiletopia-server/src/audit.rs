@@ -319,6 +319,24 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "asset",
     },
     AuditedRoute {
+        method: "POST",
+        template: "/api/v1/scenes",
+        action: AuditAction::Create,
+        resource_type: "scene",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/scenes/{id}",
+        action: AuditAction::Delete,
+        resource_type: "scene",
+    },
+    AuditedRoute {
+        method: "POST",
+        template: "/api/v1/scenes/{id}/orthorectify",
+        action: AuditAction::Create,
+        resource_type: "asset",
+    },
+    AuditedRoute {
         method: "DELETE",
         template: "/api/v1/assets/{id}",
         action: AuditAction::Delete,

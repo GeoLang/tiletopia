@@ -272,6 +272,7 @@ Several main files in one Ion upload:
 - `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
 - `POST /api/v1/raster-ops` runs one of 61 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
+- `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery, or a GeoTIFF with RPC numbers, and `POST /api/v1/scenes/{id}/orthorectify` sets one of its images onto the terrain as a map layer and a GeoTIFF (see [Raw satellite scenes](#raw-satellite-scenes))
 - `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
@@ -1061,6 +1062,42 @@ Jobs, limits and refusals are those of a [raster op](#raster-ops). A scan op tak
 
 By default one job has 1 GiB, and with 4 processors a scan of 5000 x 4000 m with 196 million points as LAZ gives a terrain or surface model of 1 m cells in half a minute. The estimate refuses a scan op over 1 minute, so about 200 million points are the most for one reading of a LAZ file. A scan without a ground class is read twice for a terrain model, and `above_ground` and a percentile read it more often. Thinning takes 150 million points. Removing stray points holds every point in memory, 22 bytes each: about 29 million points fit in 1 GiB, and with more memory about 45 million in the minute.
 
+### Raw satellite scenes
+
+A raw scene is an image as the satellite saw it, with RPC numbers that tell where each pixel is at a given height. It is uploaded once, and each of its images can then be set onto the terrain as often as needed.
+
+```sh
+curl -fsS -H "Authorization: Bearer $token" -F file=@delivery.zip "$api/scenes"
+curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$api/scenes/$scene_id/orthorectify" \
+  -d '{"image": "IMG_PHR1B_MS_002/DIM_PHR1B_MS_1.XML", "name": "Port"}'
+```
+
+The upload is one zip of the whole delivery, or the files of one scene in several `file` fields, such as `photo.tif` and `photo.RPB`. It is at most 4 GiB, packed and unpacked. These are read:
+
+- Pleiades, Pleiades Neo and SPOT 6 and 7 in DIMAP 2, by their `DIM_*.XML`, with GeoTIFF or JPEG 2000 tiles. Only sensor products are raw. An `ORTHO` product is on the ground already, so upload its GeoTIFF as an asset.
+- WorldView, GeoEye and QuickBird, by their `.TIL` with its `.IMD` and `.RPB` and GeoTIFF tiles. NITF tiles are not read.
+- Any GeoTIFF with RPC numbers in its tag, or in an `.RPB`, `_RPC.TXT` or `<isd>` `.XML` beside it.
+
+The answer has `id`, `deleted_at`, `images`, each with `name`, `columns`, `rows`, `bands`, `cell_size` in metres and `bounds` in degrees, and `unusable`, the images that cannot be used with the reason. An upload with no usable image answers 400. The files are deleted 48 hours after their last use, and results stay. A user has at most 4 uploads and sends one at a time. `GET /api/v1/scenes` lists them and `DELETE /api/v1/scenes/{id}` deletes one. Nobody else sees them, admins neither.
+
+| Field of `orthorectify` | Meaning |
+|---|---|
+| `image` | `name` of one of the images |
+| `terrain` | `"terrain"`, the default, or `{"asset": "<uuid>"}`, a raster with one band |
+| `heights_above` | `mean_sea_level` or `wgs84`, for a terrain of your own |
+| `metres_per_height_unit` | optional, such as 0.3048 for feet |
+| `cell_size` | optional, in metres. The size of a pixel on the ground by default |
+| `name` | optional name of the result |
+
+RPC numbers take heights above the ellipsoid, and most terrain is above sea level. The difference is up to 100 m, and it moves the scene by up to half of that. `"terrain"` is taken as above the EGM96 geoid. Your own terrain is taken as its vertical CRS says, then as the `height_reference` of its upload says. When neither is there the request answers 400 until it has `heights_above`. The geoid is added from the grids in `PROJ_DATA`, see [Geoid grids](#geoid-grids), and without the grid no scene is made.
+
+The result is in the UTM zone of the middle of the scene, has the bands and the sample type of the image, and is resampled with a cubic kernel. It covers the ground the image shows at every height its RPC numbers are valid for, so it has an edge without values. Terrain that covers a part of the scene gives that part. A pixel is without a value where every band is 0, unless the file declares another nodata value. `summary` in `imagery/tilejson.json` is `{"kind": "scene", "image", "cell_size", "columns", "rows", "share_of_scene"}`, the last the part of the scene's area that the terrain covers. The map shows red, green and blue where the `.IMD` or the DIMAP order has them, each from its 2nd to its 98th percentile.
+
+It runs as a [raster op](#raster-ops) does, with the same answers and limits, except for these:
+
+- One scene is computed at a time on the server, at a lower processor priority. It takes one of the three places of raster ops.
+- An estimate over 15 minutes, a side over 65,535 cells or a GeoTIFF that could pass 4 GiB is refused with `finest_cell_size`. One band of 16 bits fits up to 40,000 cells a side, and four up to 20,000. A run is stopped after 45 minutes.
+
 ### STAC search and collections
 
 `GET /api/v1/stac/search` forwards an item search to an upstream STAC API and returns its item collection unchanged. It takes `bbox=west,south,east,north` in degrees, `datetime` as a STAC instant or interval, `collections` as a comma-separated list, and `limit`, capped at 500 and 10 by default. `GET /api/v1/stac/collections` returns the upstream's `/collections` unchanged.
@@ -1403,6 +1440,10 @@ tiletopia/
 | `GET` | `/api/v1/image-periods` | The satellite image collections, [measures](#satellite-images-of-a-period) and statistics |
 | `POST` | `/api/v1/image-periods` | Compute a statistic of the satellite images of a period, the difference of two, a trend, an unusual year, a filled day or a season |
 | `POST` | `/api/v1/scan-ops` | Make a raster or a cleaned scan from a [lidar scan](#lidar-scans) as a job |
+| `POST` | `/api/v1/scenes` | Upload a [raw satellite scene](#raw-satellite-scenes) |
+| `GET` | `/api/v1/scenes` | The caller's uploaded scenes |
+| `DELETE` | `/api/v1/scenes/{id}` | Delete an uploaded scene |
+| `POST` | `/api/v1/scenes/{id}/orthorectify` | Set an image of a scene onto the terrain as a job |
 | `GET` | `/api/v1/assets/{id}/raster.tif` | An imagery asset's values as a GeoTIFF |
 | `GET` | `/api/v1/assets/{id}/scan.laz` | The scan as LAZ, for its owner |
 | `GET` | `/api/v1/assets/{id}/scan` | Size, spacing and CRS of a LAS or LAZ scan |
@@ -1551,6 +1592,9 @@ On top of the role tier:
 | `POST /api/v1/surfaces` | editor |
 | `POST /api/v1/image-periods` | editor or admin |
 | `GET /api/v1/image-periods` | anyone |
+| `POST /api/v1/scenes` | editor |
+| `GET /api/v1/scenes` | any platform token, for its own scenes |
+| `DELETE /api/v1/scenes/{id}`, `POST /api/v1/scenes/{id}/orthorectify` | editor and owner of the scene. Anyone else gets the 404 a missing scene gets, and so does a terrain that is not the caller's |
 | `GET /api/v1/assets/{id}/documents/{path}` of a raster op's result | owner of the asset, or admin, or the asset's key. Anyone else gets the 404 a missing asset gets |
 | `GET /api/v1/assets/{id}/raster.tif` | owner of the asset, or admin. The asset's key does not open it, and anyone else gets the 404 a missing asset gets |
 | `POST /v1/assets/{id}/uploadComplete` | editor and owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |

@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "raster_ops/raw_scenes.rs"]
+mod raw_scenes;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -23,6 +26,7 @@ mod scans;
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const CELL_METRES: f64 = 10.0;
 const IMAGE_COLLECTIONS: &str = "image_collections.json";
+const GEOID_GRIDS: &str = "geoid_grids";
 // 5 metres up for every 10 metres east
 const RISE_PER_CELL: f64 = 5.0;
 
@@ -150,6 +154,7 @@ impl Server {
                 "TILETOPIA_IMAGE_COLLECTIONS",
                 data_dir.join(IMAGE_COLLECTIONS),
             )
+            .env("PROJ_DATA", data_dir.join(GEOID_GRIDS))
             .env_remove("TILETOPIA_AUTH_DISABLED")
             .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
             .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")

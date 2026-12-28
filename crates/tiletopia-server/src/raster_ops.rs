@@ -43,9 +43,10 @@ use crate::elevation::{DemFile, DemSource, ElevationGap, ElevationSources};
 use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
 use crate::image_periods::{self, IMAGE_PERIOD_FORMAT, PeriodPlan};
 use crate::imagery::{self, ImageryForm};
-use crate::job_queue::stored_input_path;
+use crate::job_queue::{is_op, stored_input_path};
 use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::past_disconnect::run_past_disconnect;
+use crate::raw_scenes::{self, SCENE_FORMAT, SceneWork};
 use crate::scan_ops::ScanWork;
 use crate::surfaces::Surface;
 use crate::upload::lowercase_extension;
@@ -195,6 +196,7 @@ pub(crate) enum StoredWork {
     Surface(Surface),
     ImagePeriod(Box<PeriodPlan>),
     Scan(ScanWork),
+    Scene(Box<SceneWork>),
 }
 
 impl StoredWork {
@@ -204,6 +206,17 @@ impl StoredWork {
                 RASTER_OP_FORMAT
             }
             StoredWork::ImagePeriod(_) => IMAGE_PERIOD_FORMAT,
+            StoredWork::Scene(_) => SCENE_FORMAT,
+        }
+    }
+
+    fn longest_run(&self) -> Duration {
+        match self {
+            StoredWork::Op { .. }
+            | StoredWork::Surface(_)
+            | StoredWork::Scan(_)
+            | StoredWork::ImagePeriod(_) => LONGEST_RUN,
+            StoredWork::Scene(_) => raw_scenes::longest_run(),
         }
     }
 }
@@ -307,7 +320,7 @@ pub(crate) struct NamedInput {
     name: String,
     description: String,
     pub(crate) stored: StoredInput,
-    metres_per_height_unit: Option<f64>,
+    pub(crate) metres_per_height_unit: Option<f64>,
 }
 
 pub(crate) async fn asset_input(
@@ -669,10 +682,7 @@ pub(crate) async fn submit(
         .await
         .map_err(|error| Refusal::server("the job queue could not be read", error))?
         .iter()
-        .filter(|queued| {
-            [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT].contains(&queued.job.output_format.as_str())
-                && queued.owner_id.as_ref() == Some(&owner)
-        })
+        .filter(|queued| is_op(&queued.job) && queued.owner_id.as_ref() == Some(&owner))
         .count();
     if waiting >= MOST_WAITING_OPS_PER_USER {
         return Err(Refusal::new(
@@ -784,7 +794,7 @@ fn run_failure(failure: ProcessFailure, limits: ProcessLimits, memory_bytes: u64
             tracing::error!("a raster op ran out of time: {stderr}");
             format!(
                 "the raster op was stopped after {} minutes, choose a larger cell size or a smaller region",
-                LONGEST_RUN.as_secs() / 60
+                limits.timeout.as_secs() / 60
             )
         }
         ProcessFailure::Exited { status, .. } if signal_of(&status) == Some(SIGXFSZ) => format!(
@@ -840,8 +850,12 @@ pub(crate) async fn run_job(
     if let Some(proj_data) = std::env::var_os("PROJ_DATA") {
         command.env("PROJ_DATA", proj_data);
     }
+    let work = StoredJob::read(request_file)?.work;
+    if let StoredWork::Scene(_) = work {
+        raw_scenes::run_behind_other_work(&mut command);
+    }
     let limits = ProcessLimits {
-        timeout: LONGEST_RUN,
+        timeout: work.longest_run(),
         // 40 bands and blocks of 4096 x 4096 cells took a third more addresses than memory
         memory_bytes: memory_bytes + memory_bytes / 3 + memory_beside_the_op(),
         file_bytes: LARGEST_RESULT_BYTES.min(disk_bytes),
@@ -888,6 +902,20 @@ pub async fn run_request(
                 None,
                 summary,
             )
+        }
+        StoredWork::Scene(scene) => {
+            let file = output_dir.join(RASTER_FILE);
+            create_directory_of(&file)?;
+            let summary = scene.write(data_dir, &file).await?;
+            describe_raster(
+                &file,
+                output_dir,
+                Some(scene.crs()),
+                false,
+                None,
+                Value::Null,
+            )?;
+            imagery::describe_scene(output_dir, scene.colour_bands(), summary)
         }
     }
 }

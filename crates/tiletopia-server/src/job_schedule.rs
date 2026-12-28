@@ -11,6 +11,7 @@ use crate::db::QueuedJob;
 use crate::elevation::{BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES};
 use crate::image_periods::{IMAGE_PERIOD_FORMAT, MOST_DOWNLOADS_AT_ONCE};
 use crate::raster_ops::{MOST_OPS_AT_ONCE, RASTER_OP_FORMAT};
+use crate::raw_scenes::SCENE_FORMAT;
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
@@ -63,6 +64,7 @@ struct RunningJob {
     started_at: Timestamp,
     is_raster_op: bool,
     is_download: bool,
+    is_scene: bool,
     has_given_way: bool,
     cancellation: CancellationToken,
     stop: CancellationToken,
@@ -218,9 +220,15 @@ impl JobSchedule {
         let has_images = queued.job.output_format == IMAGE_PERIOD_FORMAT;
         // images are computed with memory, and downloaded without
         let is_download = has_images && memory.most_bytes == 0;
-        let is_raster_op =
-            queued.job.output_format == RASTER_OP_FORMAT || (has_images && !is_download);
+        let is_scene = queued.job.output_format == SCENE_FORMAT;
+        let is_raster_op = is_scene
+            || queued.job.output_format == RASTER_OP_FORMAT
+            || (has_images && !is_download);
         if is_download && !state.has_download_slot(&queued.owner_id) {
+            return Admission::OtherOwnersMayStart;
+        }
+        // a scene takes minutes, and the other places of raster ops stay free for short ones
+        if is_scene && state.running.values().any(|job| job.is_scene) {
             return Admission::OtherOwnersMayStart;
         }
         let free = self.tiling_memory_bytes - state.memory_in_use();
@@ -269,6 +277,7 @@ impl JobSchedule {
                 started_at: Timestamp::now(),
                 is_raster_op,
                 is_download,
+                is_scene,
                 has_given_way: queued.has_given_way,
                 cancellation: cancellation.clone(),
                 stop: stop.clone(),
@@ -451,6 +460,28 @@ mod tests {
         drop(downloads.pop());
         started(schedule.admit(&images("d"), mebibytes(0)));
         waits(&schedule, &images("d"), 10);
+    }
+
+    #[test]
+    fn one_scene_runs_at_a_time_beside_short_ops() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let scene = |owner: &str| {
+            let mut job = queued(owner, 0);
+            job.job.output_format = SCENE_FORMAT.to_string();
+            job
+        };
+        let first = started(schedule.admit(&scene("a"), mebibytes(10)));
+        assert!(matches!(
+            schedule.admit(&scene("b"), mebibytes(10)),
+            Admission::OtherOwnersMayStart
+        ));
+        assert!(!first.stop.is_cancelled());
+        let _op = started(schedule.admit(&raster_op("b", 0), mebibytes(10)));
+        // a scene gives way to a job that has no room, as an op does
+        waits(&schedule, &arriving_now(queued("c", 0)), 95);
+        assert!(first.stop.is_cancelled());
+        drop(first);
+        started(schedule.admit(&scene("d"), mebibytes(10)));
     }
 
     fn arriving_now(mut job: QueuedJob) -> QueuedJob {

@@ -812,7 +812,16 @@ pub(crate) struct DemSource {
     origin_x: f64,
     origin_y: f64,
     base_resolution: f64,
+    extent: Bbox,
 }
+
+// ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
+const WHOLE_EARTH: Bbox = Bbox {
+    min_x: -180.0,
+    min_y: -90.0,
+    max_x: 180.0,
+    max_y: 90.0,
+};
 
 enum Heights {
     OfEveryStore(ElevationSources),
@@ -841,6 +850,7 @@ impl DemSource {
             origin_x,
             origin_y,
             base_resolution,
+            extent: WHOLE_EARTH,
         }
     }
 
@@ -850,6 +860,18 @@ impl DemSource {
             origin_x: -180.0,
             origin_y: 90.0,
             base_resolution: SRTM_RESOLUTION_DEG,
+            extent: WHOLE_EARTH,
+        }
+    }
+
+    // SRTM samples are on whole arc-seconds, and cells centred there read them without smoothing
+    pub(crate) fn on_srtm_samples(data_dir: PathBuf, files: Vec<DemFile>) -> DemSource {
+        let to_the_corner = SRTM_RESOLUTION_DEG / 2.0;
+        DemSource {
+            origin_x: WHOLE_EARTH.min_x - to_the_corner,
+            origin_y: WHOLE_EARTH.max_y + to_the_corner,
+            extent: WHOLE_EARTH.expand(to_the_corner),
+            ..DemSource::of_files(data_dir, files)
         }
     }
 }
@@ -918,8 +940,7 @@ impl Source for DemSource {
     }
 
     fn extent(&self) -> Option<Bbox> {
-        // ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
-        Some(Bbox::new(-180.0, -90.0, 180.0, 90.0))
+        Some(self.extent)
     }
 
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
@@ -1087,6 +1108,46 @@ mod tests {
         let error = by_rows.read(&window).await.unwrap_err().to_string();
         assert!(error.contains("N43E008.hgt"), "{error}");
         assert!(!error.contains(dir.path.to_str().unwrap()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_scene_reads_the_samples_of_the_terrain_and_no_mean_of_them() {
+        let dir = StagedDir::new("samples");
+        let cache = dir.path.join(SRTM_DIRECTORY);
+        std::fs::create_dir_all(&cache).unwrap();
+        // the north row first, a spike of 1000 m on the sample at row 3 and column 2
+        let spike = |index: usize| if index == 3 * 3601 + 2 { 1000 } else { 0 };
+        let samples: Vec<u8> = (0..3601 * 3601)
+            .map(spike)
+            .flat_map(i16::to_be_bytes)
+            .collect();
+        std::fs::write(cache.join("N43E008.hgt"), samples).unwrap();
+        let unreachable = "http://127.0.0.1:9".to_string();
+        let sources =
+            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let files = sources.dem_files(&Bbox::new(8.1, 43.1, 8.2, 43.2));
+        let terrain = DemSource::on_srtm_samples(dir.path.clone(), files);
+        let grid = geoplumb::elements::sensor_heights::DemGrid::of_source(&terrain).unwrap();
+        assert_eq!((grid.columns, grid.rows), (360 * 3600 + 1, 180 * 3600 + 1));
+        let step = SRTM_RESOLUTION_DEG;
+        let window = WindowReq {
+            bbox: Bbox::new(
+                8.0 - step / 2.0,
+                44.0 - 4.5 * step,
+                8.0 + 3.5 * step,
+                44.0 + step / 2.0,
+            ),
+            resolution: step,
+            time: None,
+        };
+        let chunk = terrain.read(&window).await.unwrap().into_raster().unwrap();
+        let heights = chunk.bands.band(0).unwrap().to_raster().unwrap();
+        assert_eq!((heights.width(), heights.height()), (4, 5));
+        let highest = (0..20)
+            .max_by(|&a, &b| heights.data()[a].total_cmp(&heights.data()[b]))
+            .unwrap();
+        assert_eq!((highest / 4, highest % 4), (3, 2));
+        assert!((heights.data()[highest] - 1000.0).abs() < 0.01);
     }
 
     #[test]
