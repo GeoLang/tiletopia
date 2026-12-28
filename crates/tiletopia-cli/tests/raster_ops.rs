@@ -170,28 +170,6 @@ impl Server {
         asset["id"].as_str().unwrap().to_string()
     }
 
-    // a mesh upload takes all of the default memory for jobs
-    fn upload_mesh(&self, bearer: &str) -> String {
-        let triangle = "v 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n";
-        let form = multipart::Form::new()
-            .text("name", "triangle.obj")
-            .text("longitude", "7.7")
-            .text("latitude", "46.9")
-            .part(
-                "file",
-                multipart::Part::text(triangle).file_name("triangle.obj"),
-            );
-        let response = self
-            .http
-            .post(format!("{}/api/v1/assets", self.address))
-            .bearer_auth(bearer)
-            .multipart(form)
-            .send()
-            .unwrap();
-        let asset = body(response, StatusCode::CREATED);
-        asset["job_id"].as_str().unwrap().to_string()
-    }
-
     fn run(&self, bearer: &str, asset: &str, op: Value) -> Response {
         let request = json!({ "input": { "asset": asset }, "op": op });
         self.post("/api/v1/raster-ops", bearer, &request)
@@ -222,6 +200,27 @@ impl Server {
         wait_until("the start of the job", || {
             let job = self.job(bearer, job);
             (job["status"] == "running").then_some(job)
+        })
+    }
+
+    fn users_with_a_dem(&self) -> [(String, String); 2] {
+        ["blocking one", "blocking two"].map(|subject| {
+            let bearer = editor(subject);
+            // the op with the most columns is stopped first, and those of the tests have 3000
+            let dem = self.upload_dem(&bearer, 2900);
+            (bearer, dem)
+        })
+    }
+
+    // three raster ops run at once at most
+    fn all_but_one_op_slot_taken<'a>(
+        &self,
+        users: &'a [(String, String); 2],
+    ) -> [(&'a str, StartedOp); 2] {
+        users.each_ref().map(|(bearer, dem)| {
+            let op = self.started(bearer, dem, slow_op());
+            self.running_job(bearer, &op.job);
+            (bearer.as_str(), op)
         })
     }
 
@@ -465,15 +464,16 @@ fn time_of(job: &Value, field: &str) -> jiff::Timestamp {
 #[test]
 fn an_op_gives_way_to_another_user_once_and_ends_later() {
     let server = Server::start();
-    let (first, second, third) = (editor("first"), editor("second"), editor("third"));
+    let (first, second) = (editor("first"), editor("second"));
     let (url, events) = webhook_receiver();
     let subscription =
         json!({ "url": url, "events": ["job.completed", "job.failed", "job.cancelled"] });
     let created = server.post("/api/v1/webhooks", &first, &subscription);
     assert_eq!(created.status(), StatusCode::CREATED);
-    // ops of 3000 and of 1500 columns do not fit in the default memory together
     let dem = server.upload_dem(&first, 3000);
     let long_dem = server.upload_dem(&second, 1500);
+    let users = server.users_with_a_dem();
+    let blocking = server.all_but_one_op_slot_taken(&users);
 
     let long = server.started(&first, &dem, medium_op());
     server.running_job(&first, &long.job);
@@ -488,19 +488,29 @@ fn an_op_gives_way_to_another_user_once_and_ends_later() {
     let files = std::fs::read_dir(server.data_dir.path().join(&long.asset)).unwrap();
     let names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
     assert_eq!(names, ["input"]);
-    assert_eq!(server.op_processes().len(), 1);
+    // a job is running a moment before its process is
+    wait_until("three processes", || {
+        (server.op_processes().len() == 3).then_some(())
+    });
+    for (bearer, op) in &blocking {
+        assert_eq!(server.job(bearer, &op.job)["status"], "running");
+    }
 
     assert_eq!(server.cancel(&second, &other.job), StatusCode::ACCEPTED);
     server.running_job(&first, &long.job);
-    let mesh_job = server.upload_mesh(&third);
+    // the op that gave way has the most columns again, and one of the others is stopped now
+    let small_dem = server.upload_dem(&second, 64);
+    let small = server.started(&second, &small_dem, json!({ "kind": "slope" }));
+    let small_end = server.ended_job(&second, &small.job);
+    assert_eq!(small_end["status"], "done", "{small_end}");
     let long_end = server.ended_job(&first, &long.job);
     assert_eq!(long_end["status"], "done", "{long_end}");
-    let mesh_end = server.ended_job(&third, &mesh_job);
-    assert_eq!(mesh_end["status"], "done", "{mesh_end}");
-    assert!(time_of(&mesh_end, "started_at") >= time_of(&long_end, "completed_at"));
+    assert!(time_of(&long_end, "started_at") < time_of(&small_end, "started_at"));
+    for (bearer, op) in &blocking {
+        server.cancel(bearer, &op.job);
+    }
     let behind_end = server.ended_job(&first, &queued_behind.job);
     assert_eq!(behind_end["status"], "done", "{behind_end}");
-    assert!(time_of(&behind_end, "started_at") >= time_of(&mesh_end, "completed_at"));
 
     for job in [&long.job, &queued_behind.job] {
         let event = events.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -513,19 +523,23 @@ fn an_op_gives_way_to_another_user_once_and_ends_later() {
 fn a_cancel_or_a_delete_of_an_op_that_gives_way_ends_it() {
     let server = Server::start();
     let (first, second) = (editor("first"), editor("second"));
-    let dem = server.upload_dem(&first, 1500);
+    let dem = server.upload_dem(&first, 3000);
+    let users = server.users_with_a_dem();
+    let small_dem = server.upload_dem(&second, 64);
+    let slope = || json!({ "kind": "slope" });
     for pause in [0, 5, 20, 60, 200] {
+        let blocking = server.all_but_one_op_slot_taken(&users);
         let long = server.started(&first, &dem, slow_op());
         server.running_job(&first, &long.job);
-        let mesh_job = server.upload_mesh(&second);
+        let other = server.started(&second, &small_dem, slope());
         std::thread::sleep(Duration::from_millis(pause));
         assert!(server.cancel(&first, &long.job).is_success());
         assert_eq!(server.ended_job(&first, &long.job)["status"], "cancelled");
-        assert_eq!(server.ended_job(&second, &mesh_job)["status"], "done");
+        assert_eq!(server.ended_job(&second, &other.job)["status"], "done");
 
         let long = server.started(&first, &dem, slow_op());
         server.running_job(&first, &long.job);
-        let mesh_job = server.upload_mesh(&second);
+        let other = server.started(&second, &small_dem, slope());
         std::thread::sleep(Duration::from_millis(pause));
         let deleted = server
             .http
@@ -534,10 +548,16 @@ fn a_cancel_or_a_delete_of_an_op_that_gives_way_ends_it() {
             .send()
             .unwrap();
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        assert_eq!(server.ended_job(&second, &mesh_job)["status"], "done");
+        assert_eq!(server.ended_job(&second, &other.job)["status"], "done");
         let directory = server.data_dir.path().join(&long.asset);
         wait_until("the end of the deleted op", || {
-            (server.op_processes().is_empty() && !directory.exists()).then_some(())
+            (!directory.exists()).then_some(())
+        });
+        for (bearer, op) in &blocking {
+            server.cancel(bearer, &op.job);
+        }
+        wait_until("the end of every op", || {
+            server.op_processes().is_empty().then_some(())
         });
     }
 }
@@ -547,7 +567,7 @@ fn an_op_over_its_memory_fails_and_the_server_answers() {
     let server = Server::start();
     let owner = editor("owner");
     let dem = server.upload_dem(&owner, 1500);
-    let blocking = server.started(&owner, &dem, slow_op());
+    let blocking = [(); 3].map(|()| server.started(&owner, &dem, slow_op()));
     let waiting = server.started(&owner, &dem, json!({ "kind": "slope" }));
     // an op that does not fit is refused before it is queued, so the test changes the stored request
     let request_file = server.stored_request(&waiting.asset);
@@ -556,7 +576,9 @@ fn an_op_over_its_memory_fails_and_the_server_answers() {
     request["request"]["cell_size_metres"] = json!(1.0);
     request["memory_bytes"] = json!(0);
     std::fs::write(&request_file, request.to_string()).unwrap();
-    assert!(server.cancel(&owner, &blocking.job).is_success());
+    for op in &blocking {
+        assert!(server.cancel(&owner, &op.job).is_success());
+    }
 
     let job = server.ended_job(&owner, &waiting.job);
     assert_eq!(job["status"], "failed", "{job}");
@@ -583,14 +605,16 @@ fn an_op_that_does_not_fit_and_an_eleventh_waiting_op_are_refused() {
         });
         server.post("/api/v1/raster-ops", &owner, &request)
     };
-    // 15000 cells a side are few enough for one GeoTIFF and too many for the default memory
-    let refused = body(slope_at(1.0), StatusCode::BAD_REQUEST);
+    // one GeoTIFF has at most 16384 x 16384 cells
+    let refused = body(slope_at(0.5), StatusCode::BAD_REQUEST);
     let finest = refused["finest_cell_size"].as_f64().unwrap();
-    assert!((1.0..10.0).contains(&finest), "{refused}");
+    assert!((0.9..10.0).contains(&finest), "{refused}");
 
-    server.started(&owner, &dem, slow_op());
-    wait_until("the first op", || {
-        (!server.op_processes().is_empty()).then_some(())
+    for _ in 0..3 {
+        server.started(&owner, &dem, slow_op());
+    }
+    wait_until("three ops at once", || {
+        (server.op_processes().len() == 3).then_some(())
     });
     for _ in 0..10 {
         assert_eq!(slope_at(finest).status(), StatusCode::ACCEPTED);
@@ -691,7 +715,6 @@ fn an_op_of_more_than_its_time_is_refused_before_it_is_queued() {
     let server = Server::start();
     let owner = editor("owner");
     let dem = server.upload_dem(&owner, 1500);
-    // 11539 cells a side fit in the default memory
     let request = json!({
         "input": { "asset": dem },
         "op": { "kind": "bandmath", "expr": vec!["b0"; 160].join("+") },

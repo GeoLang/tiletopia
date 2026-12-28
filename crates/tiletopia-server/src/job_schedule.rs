@@ -8,29 +8,31 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::db::QueuedJob;
-use crate::elevation::{
-    BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES, TASK_MEMORY_BYTES,
-};
+use crate::elevation::{BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES};
 use crate::raster_ops::{MOST_OPS_AT_ONCE, RASTER_OP_FORMAT};
 
 pub const MEMORY_LIMIT_VAR: &str = "TILETOPIA_MEMORY_LIMIT_MIB";
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
+const DEFAULT_MEMORY_LIMIT_MEBIBYTES: u64 = 2048;
+// a KTX2 capture mesh takes 548 MiB beside the memory of the builds and of another owner's job
+const LEAST_MEMORY_LIMIT_MEBIBYTES: u64 = 1600;
 
 pub fn tiling_memory_from_env() -> Result<u64, String> {
     tiling_memory(crate::tile_cache::setting_text(MEMORY_LIMIT_VAR).as_deref())
 }
 
 fn tiling_memory(raw: Option<&str>) -> Result<u64, String> {
-    let least_mebibytes = TASK_MEMORY_BYTES / BYTES_PER_MEBIBYTE;
     let mebibytes = match raw {
-        None => least_mebibytes,
+        None => DEFAULT_MEMORY_LIMIT_MEBIBYTES,
         Some(raw) => raw
             .parse::<u64>()
             .ok()
-            .filter(|mebibytes| (least_mebibytes..=u64::MAX / BYTES_PER_MEBIBYTE).contains(mebibytes))
+            .filter(|mebibytes| {
+                (LEAST_MEMORY_LIMIT_MEBIBYTES..=u64::MAX / BYTES_PER_MEBIBYTE).contains(mebibytes)
+            })
             .ok_or_else(|| {
                 format!(
-                    "{MEMORY_LIMIT_VAR} is {raw:?}, expected a whole number of mebibytes of at least {least_mebibytes}"
+                    "{MEMORY_LIMIT_VAR} is {raw:?}, expected a whole number of mebibytes of at least {LEAST_MEMORY_LIMIT_MEBIBYTES}"
                 )
             })?,
     };
@@ -172,8 +174,12 @@ impl JobSchedule {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn tiling_memory_bytes(&self) -> u64 {
-        self.tiling_memory_bytes
+    fn bytes_left_for_others(&self) -> u64 {
+        JOB_BUDGET_BYTES.min(self.tiling_memory_bytes / 2)
+    }
+
+    pub(crate) fn most_bytes_of_a_job(&self) -> u64 {
+        self.tiling_memory_bytes - self.bytes_left_for_others()
     }
 
     // the oldest job of every owner, the owner with the fewest running jobs and the longest wait first
@@ -204,7 +210,7 @@ impl JobSchedule {
         let mut state = self.lock();
         let is_raster_op = queued.job.output_format == RASTER_OP_FORMAT;
         let free = self.tiling_memory_bytes - state.memory_in_use();
-        let left_for_others = JOB_BUDGET_BYTES.min(self.tiling_memory_bytes / 2);
+        let left_for_others = self.bytes_left_for_others();
         if memory.least_bytes > 0 {
             let has_no_room = memory.least_bytes > free
                 || state.tiling_jobs() >= self.most_tiling_jobs
@@ -217,7 +223,7 @@ impl JobSchedule {
                 return Admission::OtherOwnersMayStart;
             }
             if has_no_room || has_no_op_slot {
-                if state.jobs_waiting_for_memory == 0 {
+                if state.jobs_waiting_for_memory == 0 && !queued.has_given_way {
                     self.stop_ops_for(
                         &mut state,
                         &WaitingJob {
@@ -432,14 +438,25 @@ mod tests {
 
     #[test]
     fn the_memory_limit_leaves_out_the_two_build_slots() {
-        assert_eq!(tiling_memory(None).unwrap() / MEBIBYTE, 341);
+        assert_eq!(tiling_memory(None).unwrap() / MEBIBYTE, 1365);
         assert_eq!(
             tiling_memory(Some("4096")).unwrap() - tiling_memory(None).unwrap(),
-            3072 * MEBIBYTE
+            2048 * MEBIBYTE
         );
-        for raw in ["1023", "lots", "-1", "99999999999999999999"] {
+        for raw in ["1599", "lots", "-1", "99999999999999999999"] {
             let error = tiling_memory(Some(raw)).unwrap_err();
             assert!(error.contains(MEMORY_LIMIT_VAR), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_largest_job_leaves_room_for_a_job_of_another_owner() {
+        for memory_limit in [None, Some("1600")] {
+            let schedule = JobSchedule::new(tiling_memory(memory_limit).unwrap());
+            let largest = JobMemory::fixed(schedule.most_bytes_of_a_job());
+            assert!(largest.most_bytes >= 548 * MEBIBYTE);
+            let _large = started(schedule.admit(&queued("many", 0), largest));
+            started(schedule.admit(&queued("one", 1), JobMemory::fixed(JOB_BUDGET_BYTES)));
         }
     }
 
@@ -643,6 +660,33 @@ mod tests {
 
         running.retain(|op| !op.stop.is_cancelled());
         started(schedule.admit(&fourth, mebibytes(1)));
+    }
+
+    #[test]
+    fn an_op_that_gave_way_does_not_stop_the_ops_of_others() {
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(1000 * MEBIBYTE)).unwrap()
+        });
+        let others =
+            ["a", "b"].map(|owner| started(schedule.admit(&raster_op(owner, 0), mebibytes(1))));
+        let mut largest = arriving_now(raster_op("c", 0));
+        let place = started(schedule.admit(&largest, mebibytes(2)));
+        let new = arriving_now(raster_op("d", 0));
+        assert!(matches!(
+            schedule.admit(&new, mebibytes(1)),
+            Admission::OtherOwnersMayStart
+        ));
+        assert!(place.stop.is_cancelled());
+        drop(place);
+        let _new = started(schedule.admit(&new, mebibytes(1)));
+
+        largest.has_given_way = true;
+        assert!(matches!(
+            schedule.admit(&largest, mebibytes(2)),
+            Admission::OtherOwnersMayStart
+        ));
+        assert!(others.iter().all(|op| !op.stop.is_cancelled()));
     }
 
     #[tokio::test]

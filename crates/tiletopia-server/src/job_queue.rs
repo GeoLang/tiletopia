@@ -239,8 +239,8 @@ impl JobQueue {
         self.node_odm.is_some()
     }
 
-    pub(crate) fn tiling_memory_bytes(&self) -> u64 {
-        self.schedule.tiling_memory_bytes()
+    pub(crate) fn most_bytes_of_a_job(&self) -> u64 {
+        self.schedule.most_bytes_of_a_job()
     }
 
     pub fn cancel_jobs_of_asset(&self, asset_id: Uuid) {
@@ -347,7 +347,7 @@ impl JobQueue {
         .await
         .map_err(|error| error.to_string())??;
 
-        let memory_bytes = JOB_BUDGET_BYTES.min(self.schedule.tiling_memory_bytes());
+        let memory_bytes = JOB_BUDGET_BYTES.min(self.schedule.most_bytes_of_a_job());
         self.schedule.take_memory(place, memory_bytes).await;
         let job = job.clone();
         let cancellation = place.cancellation.clone();
@@ -401,17 +401,17 @@ impl JobQueue {
     }
 
     async fn memory_needed(&self, queued: &QueuedJob, asset_type: AssetType) -> JobMemory {
-        let tiling_memory = self.schedule.tiling_memory_bytes();
-        // a job that was running when the process ended can be what ended it, so it runs alone
+        let most_bytes = self.schedule.most_bytes_of_a_job();
+        // a job that was running when the process ended can be what ended it, by using more than its share
         if queued.starts > 0 {
-            return JobMemory::fixed(tiling_memory);
+            return JobMemory::fixed(most_bytes);
         }
         let asset_dir = self.data_dir.join(queued.job.asset_id.to_string());
         let job = job_with_input_in_asset_dir(&queued.job, &asset_dir);
         let needed = tokio::task::spawn_blocking(move || memory_needed(&asset_type, &job))
             .await
             .unwrap_or(JobMemory::fixed(LEAST_JOB_MEMORY_BYTES));
-        let within_limits = |bytes: u64| bytes.max(LEAST_JOB_MEMORY_BYTES).min(tiling_memory);
+        let within_limits = |bytes: u64| bytes.max(LEAST_JOB_MEMORY_BYTES).min(most_bytes);
         JobMemory {
             least_bytes: within_limits(needed.least_bytes),
             most_bytes: within_limits(needed.most_bytes),
@@ -2544,10 +2544,10 @@ pub(crate) mod tests {
         let again = only_queued_job(&queue).await;
         assert!(again.has_given_way);
         assert!(again.job.started_at.is_none());
-        // a job that was running when the server stopped takes all of the memory
+        // a job that was running when the server stopped takes the most one job gets
         let memory_again = queue.memory_needed(&again, AssetType::PointCloud).await;
         assert_eq!(memory_again.least_bytes, memory.least_bytes);
-        assert!(memory.least_bytes < JOB_BUDGET_BYTES);
+        assert!(memory.least_bytes < queue.most_bytes_of_a_job());
 
         // a server that ends now leaves the job queued
         let recovered = queue.recover_interrupted_jobs().await.unwrap();
@@ -2557,6 +2557,10 @@ pub(crate) mod tests {
         let recovered = queue.recover_interrupted_jobs().await.unwrap();
         assert_eq!((recovered.requeued, recovered.failed), (1, 0));
         drop(started);
+        let interrupted = queue
+            .memory_needed(&only_queued_job(&queue).await, AssetType::PointCloud)
+            .await;
+        assert_eq!(interrupted.least_bytes, queue.most_bytes_of_a_job());
 
         let started = queue.next_startable_job().await.unwrap().unwrap();
         assert!(matches!(
@@ -2566,6 +2570,19 @@ pub(crate) mod tests {
         queue.queue_again(job.id, started.place).await.unwrap();
         let ended = queue.db.get_job(job.id).await.unwrap().unwrap();
         assert_eq!(ended.status, JobStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_file_past_the_most_one_job_gets_takes_no_more_than_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue_in(dir.path(), 4 * JOB_BUDGET_BYTES).await;
+        let job = queue_with_point_cloud_job(&queue, dir.path()).await;
+        let many_points = THREE_POINT_PLY.replace("vertex 3", "vertex 900000000");
+        std::fs::write(&job.input_path, many_points).unwrap();
+        let memory = queue
+            .memory_needed(&only_queued_job(&queue).await, AssetType::PointCloud)
+            .await;
+        assert_eq!(memory.least_bytes, 3 * JOB_BUDGET_BYTES);
     }
 
     async fn most_tilers_at_once(tiling_memory_bytes: u64) -> usize {

@@ -470,8 +470,8 @@ pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::Global
     )
 }
 
-// what a server in a 1 GiB container has for its tiling jobs
-const TILING_MEMORY_BYTES: u64 = 1024 * 1024 * 1024 / 3;
+// what a server has for its tiling jobs by default
+const TILING_MEMORY_BYTES: u64 = 4 * (1024 * 1024 * 1024 / 3);
 
 async fn build_state_with_account_limits(
     analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines,

@@ -360,7 +360,7 @@ async fn start_op(
     request: RasterOpRequest,
 ) -> Result<StartedOp, Refusal> {
     let data_dir = state.data_dir.clone();
-    let most_memory_bytes = state.job_queue.tiling_memory_bytes();
+    let most_memory_bytes = state.job_queue.most_bytes_of_a_job();
     let CheckedOp { stored, grid } = tokio::task::spawn_blocking(move || {
         check_op(&data_dir, stored_input, request, most_memory_bytes)
     })

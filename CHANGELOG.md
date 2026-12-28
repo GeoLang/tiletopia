@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-27: `/v1/assets/{id}/earthworks` answers `verticalCrsWarning` when only one of the design and the ground names a vertical CRS, or when the heights of one could not be converted for want of a geoid grid. The volumes could be wrong by the height of the geoid with no message.
 - 2026-12-27: a mesh, drawing, LandXML, CityGML, IFC, capture or point cloud in a compound CRS whose geoid grid the server does not have names that grid in the job's `error`. Its heights were taken as ellipsoidal with no message.
 - 2026-12-27: `POST /api/v1/raster-ops` runs slope, aspect, hillshade, ruggedness, topographic position, roughness, neighbourhood statistics, band math or reclassify over a raster of the caller. The result is an imagery asset with tiles, and `GET /api/v1/assets/{id}/raster.tif` downloads its values as a GeoTIFF. `GET /api/v1/raster-ops` lists the ops with their settings and limits.
-- 2026-12-27: a running raster op is stopped and queued again when a job of a user with no running job has no room. At most 3 ops run at once. An op is stopped once at most, is refused when it may take over a minute, and ends after 3 minutes.
+- 2026-12-27: a running raster op is stopped and queued again when a job of a user with no running job has no room. At most 3 ops run at once. An op is stopped once at most and then stops no other, is refused when it may take over a minute, and ends after 3 minutes.
+- 2026-12-27: one job no longer takes all of the memory for jobs. 341 MiB stay free for a job of another user, also beside a job that was interrupted by a restart. `TILETOPIA_MEMORY_LIMIT_MIB` is 2048 by default, was 1024, and a server with less than 1600 does not start.
 
 ### Changed
 

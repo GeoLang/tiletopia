@@ -854,7 +854,7 @@ async fn a_crs_that_is_no_epsg_code_is_refused_naming_it() {
 
 #[tokio::test]
 async fn a_dem_over_the_sample_cap_fails_its_job_by_name() {
-    const OVERSIZED_SIDE: u64 = 4801;
+    const OVERSIZED_SIDE: u64 = 8401;
     let state = started_state().await;
     let asset_id = Uuid::new_v4();
     let input_dir = state.data_dir.join(asset_id.to_string()).join("input");
