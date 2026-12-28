@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_server::audit::{AuditAction, AuditQuery};
-use tiletopia_server::db::JobRecord;
+use tiletopia_server::db::{JobRecord, JobStatus};
 use tiletopia_server::ion_upload::MOST_ASSETS_AWAITING_FILES_PER_OWNER;
 use tiletopia_server::upload::MAX_UPLOAD_BYTES;
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, router};
@@ -211,7 +211,15 @@ async fn poll_until_settled(state: &Arc<AppState>, created: &Value) -> Value {
             asset["status"].as_str(),
             Some("COMPLETE" | "ERROR" | "DATA_ERROR")
         );
-        if settled || Instant::now() > deadline {
+        let jobs = state
+            .db
+            .list_jobs_for_asset(created_asset_id(created))
+            .await
+            .unwrap();
+        let has_open_job = jobs
+            .iter()
+            .any(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running));
+        if (settled && !has_open_job) || Instant::now() > deadline {
             worker.abort();
             return asset;
         }
@@ -686,7 +694,7 @@ async fn a_tiling_asset_reports_in_progress_at_its_running_jobs_progress() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let mut job = only_job(&state, &created).await;
-    job.status = tiletopia_server::db::JobStatus::Running;
+    job.status = JobStatus::Running;
     job.progress = 0.25;
     state.db.update_job(&job).await.unwrap();
     let mut asset = state
@@ -2945,7 +2953,7 @@ async fn merged_imagery_tiled_again_is_drawn_from_its_new_files() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let newest = state.db.list_jobs_for_asset(id).await.unwrap().remove(0);
-        if newest.status == tiletopia_server::db::JobStatus::Done {
+        if newest.status == JobStatus::Done {
             assert_ne!(newest.id, first_job.id);
             break;
         }
@@ -3622,8 +3630,6 @@ async fn a_clip_on_a_base_terrain_that_is_tiled_again_meanwhile_fails() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_re_tile_leaves_the_old_terrain_served() {
-    use tiletopia_server::db::JobStatus;
-
     let state = test_state().await;
     let base = flat_base_terrain(&state).await;
     let heights = vec![1000.0; (RASTER_SIDE * RASTER_SIDE) as usize];
