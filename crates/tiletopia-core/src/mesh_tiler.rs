@@ -5,8 +5,8 @@ use crate::compression::{
     SIMPLIFICATION_ERROR_FRACTION, reorder_vertices_for_meshopt, simplify_mesh,
 };
 use crate::glb_writer::{
-    self, EdgeVisibility, GlbMesh, InstancedMesh, MeshCompression, MetadataProperty,
-    MetadataValues, TextureData, TileMetadata,
+    self, ELEMENT_ID_PROPERTY, EdgeVisibility, GlbMesh, InstancedMesh, MeshCompression,
+    MetadataProperty, MetadataValues, TextureData, TileMetadata,
 };
 use crate::tiling_progress::{TilingProgress, TilingSteps};
 use crate::{BoundingVolume, Refine, Tile, TileContent, Tileset, TilesetAsset};
@@ -76,7 +76,7 @@ struct WeldedGeometry {
 /// under. The viewer joins a picked feature on this property.
 const ASSET_CLASS_NAME: &str = "asset";
 const FEATURE_COLUMN_NAMES: [&str; 7] = [
-    "asset_id",
+    ELEMENT_ID_PROPERTY,
     "class",
     "storey",
     "layer",
@@ -2785,6 +2785,9 @@ mod tests {
 
         assert_eq!(asset_ids(&json, &views), ["asset-a", ""]);
         assert_eq!(referenced_feature_ids(&json, &views), vec![0, 1]);
+        let schema = &json["extensions"]["EXT_structural_metadata"]["schema"];
+        let columns = &schema["classes"]["asset"]["properties"];
+        assert_eq!(columns["asset_id"]["semantic"], "ID");
     }
 
     #[test]

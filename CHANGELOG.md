@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 2026-12-29: `/api/v1/combined-models` saves a named list of models that are viewed as one building, and answers the newest tiled version of each.
 - 2026-12-29: a grouping can be saved on a combined model. `/quantities` and `/quantities.csv` under it measure the newest version of every model in it, and the CSV opens in Power BI with an API key.
+- 2026-12-29: `asset_id` in the tiles of a model has the 3D Tiles semantic `ID`, so other viewers find the id of a clicked element. Models tiled earlier have to be tiled again.
 - 2026-12-29: a combined model takes one schedule, `/schedule`, `/schedule/links` and `/schedule/elements`, linked to the elements of every model in it.
 - 2026-12-28: the raster op `find_buildings` finds buildings in an aerial photo with IGN's FLAIR-INC model, as polygons with their area. Up to 25 km² run as one job, which saves its parts and goes on after it gave way to another user or the server restarted. `TILETOPIA_BUILDINGS_MODEL` and `ORT_DYLIB_PATH` turn it on, and the Docker image sets both.
 - 2026-12-28: `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery or a GeoTIFF with RPC numbers, and `POST /api/v1/scenes/{id}/orthorectify` sets an image of it onto the terrain of the server or of the user, as a job. It also takes a Sentinel-1 GRD product, and makes a calibrated radar image in decibels of it with the noise removed.

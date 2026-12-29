@@ -98,6 +98,8 @@ pub struct TileMetadata {
     pub properties: Vec<MetadataProperty>,
 }
 
+pub(crate) const ELEMENT_ID_PROPERTY: &str = "asset_id";
+
 pub struct MetadataProperty {
     pub name: String,
     pub values: MetadataValues,
@@ -618,6 +620,9 @@ fn build_document(mesh: &GlbMesh, layout: &BufferLayout) -> serde_json::Value {
                     schema_prop.insert("noData".to_string(), serde_json::json!(FLOAT64_NO_DATA));
                 }
                 _ => {}
+            }
+            if prop.name == ELEMENT_ID_PROPERTY {
+                schema_prop.insert("semantic".to_string(), serde_json::json!("ID"));
             }
             schema_props.insert(prop.name.clone(), serde_json::Value::Object(schema_prop));
 
