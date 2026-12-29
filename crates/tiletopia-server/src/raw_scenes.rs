@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex as BlockingMutex};
 
 use axum::extract::{DefaultBodyLimit, Path as RoutePath, State};
@@ -527,7 +527,7 @@ fn images_in(files: &Path) -> Result<FoundImages, Refusal> {
 
 // geoplumb names files by their path on this server
 fn without_server_path(files: &Path, reason: &str) -> String {
-    reason.replace(&format!("{}/", files.display()), "")
+    reason.replace(&format!("{}{MAIN_SEPARATOR}", files.display()), "")
 }
 
 fn shown_reason(files: &Path, image: &str, reason: &str) -> String {
