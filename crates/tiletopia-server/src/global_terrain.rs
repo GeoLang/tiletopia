@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use axum::{
@@ -1428,9 +1428,22 @@ impl From<reqwest::Error> for RangeFailure {
     }
 }
 
+const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn blocking_http_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(concat!("tiletopia/", env!("CARGO_PKG_VERSION")))
+            .timeout(RANGE_TIMEOUT)
+            .build()
+            .expect("rustls http client")
+    })
+}
+
 fn request_range(url: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, RangeFailure> {
     let last = offset + len - 1;
-    let response = crate::cog::http_client()
+    let response = blocking_http_client()
         .get(url)
         .header(reqwest::header::RANGE, format!("bytes={offset}-{last}"))
         .send()?;

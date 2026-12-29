@@ -34,7 +34,6 @@ mod class_raster;
 mod clip_area;
 pub mod clipping_polygon;
 pub mod coarse_dem;
-pub mod cog;
 pub(crate) mod crs_search;
 mod cut_limits;
 pub mod czml;
@@ -53,7 +52,6 @@ pub mod elevation;
 pub mod export;
 mod external_tiler;
 mod footprint;
-pub mod geoprocessing;
 pub mod global_terrain;
 pub mod groupings;
 mod horizon_occlusion;
@@ -116,7 +114,6 @@ pub(crate) mod single_sign_on;
 pub mod source_options;
 mod source_sets;
 pub mod stac;
-pub mod static_map;
 pub mod stories_api;
 pub mod story_content;
 mod story_images;
@@ -196,7 +193,6 @@ pub struct AppState {
     /// [`job_queue::JobQueue`] the routes use, so a scheduled re-tile lands on
     /// the same queue an uploader's does.
     pub scheduler: Arc<scheduler::Scheduler>,
-    pub cog_engine: cog::CogEngine,
     /// Shared, so the analysis tile engines can sample it from their own graph.
     pub elevation_store: Arc<elevation::DemStore>,
     pub analysis_engines: analysis_tiles::AnalysisEngines,
@@ -495,11 +491,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(premium_routes::scheduler_routes())
         .merge(photogrammetry::photogrammetry_routes())
         .merge(premium_routes::stac_routes())
-        .merge(premium_routes::cog_routes())
-        // Batch 2: competitive gap-closing
-        .merge(premium_routes::geoprocessing_routes())
         .merge(premium_routes::elevation_routes())
-        .merge(premium_routes::static_map_routes())
         .merge(analysis::analysis_routes())
         .merge(analysis_tiles::analysis_tile_routes())
         .merge(raster_ops::raster_op_routes())

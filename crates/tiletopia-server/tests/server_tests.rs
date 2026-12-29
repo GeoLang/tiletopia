@@ -6657,33 +6657,4 @@ f 1 2 4\nf 1 3 2\n";
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap().starts_with("bbox "));
     }
-
-    #[tokio::test]
-    async fn cog_routes_answer_an_empty_registry() {
-        let state = test_state().await;
-        let (token, _) = signup(&state, "cog-empty@example.com").await;
-
-        let (status, body) = get_json(&state, "/api/v1/cog/datasets", &token).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["datasets"].as_array().unwrap().len(), 0);
-
-        let (status, body) = get_json(&state, "/api/v1/cog/stats", &token).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["dataset_count"], 0);
-        assert_eq!(body["total_size_bytes"], 0);
-    }
-
-    #[tokio::test]
-    async fn cog_window_of_an_unregistered_dataset_is_a_404() {
-        let state = test_state().await;
-        let (token, _) = signup(&state, "cog-window@example.com").await;
-        let (status, body) = get_json(
-            &state,
-            "/api/v1/cog/datasets/ramp/window?col=0&row=0&cols=4&rows=4",
-            &token,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(body["error"].as_str().unwrap().contains("ramp"));
-    }
 }

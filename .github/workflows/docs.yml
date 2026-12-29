@@ -27,7 +27,7 @@ jobs:
       - uses: ./.github/actions/install-nasm
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build documentation
-        run: cargo doc --features ml --workspace --no-deps
+        run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: "--cfg docsrs -D warnings"
       # docs/ is the site, rustdoc goes underneath it

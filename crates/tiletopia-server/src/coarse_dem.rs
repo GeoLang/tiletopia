@@ -272,7 +272,7 @@ fn listed_cells(root_url: &str) -> Result<Vec<CopernicusCell>, String> {
     let root_url = root_url.trim_end_matches('/');
     let url = format!("{root_url}/tileList.txt");
     let failed = |e: reqwest::Error| format!("{url}: {e}");
-    let list = crate::cog::http_client()
+    let list = crate::global_terrain::blocking_http_client()
         .get(&url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)

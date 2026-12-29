@@ -95,10 +95,9 @@ rvt = { git = "https://github.com/DrunkOnJava/rvt-rs.git", rev = "eb968d76b9783f
 quick-xml = "0.41"
 encoding_rs = "0.8"
 
-# HTTP client (webhooks, STAC, COG)
+# HTTP client (webhooks, STAC, terrain)
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
-# Image generation (static maps)
 # image's avif feature only encodes, and it adds rav1e
 image = { version = "0.25", default-features = false, features = ["rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 

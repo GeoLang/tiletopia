@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-28: clips and clipping polygons run one at a time, with one turn per account, and stop after 10 minutes. A clip of a mesh stops at 7,000,000 corners. An outline of over 1,000,000 cell edges gets a coarser grid.
 - 2026-12-27: `flow_direction`, `flow_accumulation`, `watershed` and `stream_order` of `POST /api/v1/analysis/terrain` cut through depressions, so flow goes through dams and road embankments. They filled depressions before, and their output changes.
 
+### Removed
+
+- 2026-12-29: `/api/v1/geoprocessing/*`, `/api/v1/static-map/*` and `/api/v1/cog/*` with `TILETOPIA_COG_SOURCES`. No client called them. The viewer's toolbox, print layout and raster values do the same.
+- 2026-12-29: from tiletopia-core the modules `classify`, `diff_viz` and `spatial_query`, the functions `colorize_from_camera` and `merge_colors`, and the feature `ml`. Nothing called them.
+
 ### Fixed
 
 - 2026-12-28: a viewshed ends at the horizon. The ground drops with distance by the curvature of the earth, less 1/7 for refraction: 0.6 m at 3 km and 168 m at 50 km. Ground past the horizon was visible.

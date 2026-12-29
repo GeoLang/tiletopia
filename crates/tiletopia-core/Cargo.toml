@@ -8,7 +8,6 @@ description = "Core tiling engine — spatial indexing, LOD generation, 3D Tiles
 [features]
 default = ["ktx2"]
 ktx2 = ["dep:basisu_c_sys"]
-ml = ["dep:reqwest"]
 
 [dependencies]
 serde = { workspace = true }
@@ -26,7 +25,6 @@ image = { workspace = true }
 earcutr = { workspace = true }
 basisu_c_sys = { workspace = true, optional = true }
 flate2 = "1"
-reqwest = { version = "0.13", features = ["json"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

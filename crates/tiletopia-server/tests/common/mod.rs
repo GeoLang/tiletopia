@@ -565,7 +565,6 @@ async fn build_state_with_account_limits(
         webhooks,
         export_engine,
         scheduler,
-        cog_engine: tiletopia_server::cog::CogEngine::new(),
         elevation_store,
         analysis_engines,
         imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),

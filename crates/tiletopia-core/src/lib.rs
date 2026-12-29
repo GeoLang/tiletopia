@@ -3,11 +3,9 @@
 //! Spatial indexing, LOD generation, and OGC 3D Tiles 1.1 output.
 
 pub mod bounding_volume;
-pub mod classify;
 pub mod colorize;
 pub mod compression;
 pub mod crs;
-pub mod diff_viz;
 mod draco_grid;
 pub mod glb_writer;
 pub mod height_axis;
@@ -17,7 +15,6 @@ pub mod metadata;
 pub mod model_glb;
 pub mod point_cloud_tiler;
 pub mod spatial;
-pub mod spatial_query;
 mod splat_merge;
 pub mod splat_record;
 pub mod splat_store;

@@ -461,18 +461,17 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         }
 
         // catalog and dataset metadata
-        ["api", "v1", "catalog" | "stac" | "cog", ..] if read_only => AnyOf(&[Scope::CatalogRead]),
+        ["api", "v1", "catalog" | "stac", ..] if read_only => AnyOf(&[Scope::CatalogRead]),
 
         // rendered output a caller downloads. the export arm consumes the path
         // whatever the method, so the analysis compute arm below cannot claim a
         // write to it
         ["api", "v1", "analysis", "export", ..] if read_only => AnyOf(&[Scope::RendersRead]),
         ["api", "v1", "analysis", "export", ..] => RouteAccess::None,
-        ["api", "v1", "static-map", ..] if computes => AnyOf(&[Scope::RendersRead]),
 
         ["api", "v1", "elevation", ..] if computes => AnyOf(&[Scope::ElevationRead]),
 
-        ["api", "v1", "analysis" | "geoprocessing", ..] if computes => AnyOf(&[Scope::AnalysisRun]),
+        ["api", "v1", "analysis", ..] if computes => AnyOf(&[Scope::AnalysisRun]),
 
         _ => RouteAccess::None,
     }
@@ -1063,14 +1062,8 @@ mod tests {
         assert!(!is_public_read(&Method::GET, "/api/v1/assets/abc/jobs"));
         // the realtime websocket needs a token like any other non-tile route
         assert!(!is_public_read(&Method::GET, "/api/v1/realtime/room-1"));
-        // a stac search reaches an upstream catalog, and a cog window streams
-        // range requests at an operator's source: neither is anonymous
+        // a stac search reaches an upstream catalog
         assert!(!is_public_read(&Method::GET, "/api/v1/stac/search"));
-        assert!(!is_public_read(&Method::GET, "/api/v1/cog/datasets"));
-        assert!(!is_public_read(
-            &Method::GET,
-            "/api/v1/cog/datasets/ramp/window"
-        ));
     }
 
     #[test]
@@ -1320,28 +1313,11 @@ mod tests {
                 Scope::CatalogRead,
             ),
             (Method::GET, "/api/v1/stac/collections", Scope::CatalogRead),
-            (Method::GET, "/api/v1/cog/datasets", Scope::CatalogRead),
-            (
-                Method::GET,
-                "/api/v1/cog/datasets/ramp/window",
-                Scope::CatalogRead,
-            ),
             (Method::GET, "/api/v1/elevation/point", Scope::ElevationRead),
             (
                 Method::POST,
                 "/api/v1/analysis/viewshed",
                 Scope::AnalysisRun,
-            ),
-            (
-                Method::POST,
-                "/api/v1/geoprocessing/run",
-                Scope::AnalysisRun,
-            ),
-            (Method::GET, "/api/v1/static-map/render", Scope::RendersRead),
-            (
-                Method::POST,
-                "/api/v1/static-map/render",
-                Scope::RendersRead,
             ),
             (
                 Method::GET,
@@ -1415,7 +1391,6 @@ mod tests {
         for path in [
             "/api/v1/catalog",
             "/api/v1/stac/search",
-            "/api/v1/cog/datasets",
             "/api/v1/analysis/export/slope",
         ] {
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
@@ -1425,13 +1400,6 @@ mod tests {
                     "{method} {path}"
                 );
             }
-        }
-        for method in [Method::PUT, Method::DELETE, Method::PATCH] {
-            assert_eq!(
-                route_access(&method, "/api/v1/static-map/render"),
-                RouteAccess::None,
-                "{method}"
-            );
         }
     }
 

@@ -511,13 +511,6 @@ async fn main() -> anyhow::Result<()> {
                 tileset_dir
             };
 
-            // a remote TILETOPIA_COG_SOURCES entry is opened with reqwest's
-            // blocking client, which panics if it is called inside the runtime
-            let cog_engine =
-                tokio::task::spawn_blocking(tiletopia_server::cog::CogEngine::from_env)
-                    .await?
-                    .map_err(anyhow::Error::msg)?;
-
             let account_limits =
                 tiletopia_server::users::AccountLimits::from_env().map_err(anyhow::Error::msg)?;
 
@@ -566,7 +559,6 @@ async fn main() -> anyhow::Result<()> {
                 webhooks,
                 export_engine,
                 scheduler,
-                cog_engine,
                 elevation_store,
                 analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines::new(),
                 imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),

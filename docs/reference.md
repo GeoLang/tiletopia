@@ -1140,14 +1140,6 @@ A scene runs as a [raster op](#raster-ops) does, with the same answers and limit
 
 Unset, both routes answer 503 naming the variable. An upstream that cannot be reached or refuses the call answers 502, and so does a 200 with no `features` or `collections` array. `GET /api/v1/stac` is this server's own catalog root, and with no upstream configured it links to neither route and claims only the core conformance class.
 
-### COG reads
-
-- `TILETOPIA_COG_SOURCES`: the COGs to serve, comma-separated, each a local path or an http(s) URL. Each is keyed by its filename stem, so `/data/ramp.tif` and `https://example.org/cog/ramp.tif` both answer as `ramp`. Unset serves nothing.
-
-Every entry is opened at startup, and `GET /api/v1/cog/datasets` reports what its header declares: size, dimensions, band count, EPSG, bounds in the file's own CRS units, internal tile size and overview levels. A local path that cannot be opened refuses startup. A remote href that cannot be opened is logged and skipped, and so is a host that answers 200 to a `Range` request, since every tile read would fetch the whole file.
-
-`GET /api/v1/cog/datasets/{id}/window?level=0&col=&row=&cols=&rows=` reads pixels from one resolution level, in that level's pixel coordinates, and returns one row-major plane per band with nodata and pixels past the edge as null. Local sources are read by seek and remote ones by HTTP `Range`, so a window costs only the internal tiles it touches. A window is capped at 512x512 pixels.
-
 ### Terrain sources
 
 The `/api/v1/terrain/` routes read DEM files under `<data-dir>/dem` first and fall back to SRTM tiles downloaded from `https://elevation-tiles-prod.s3.amazonaws.com/skadi`, which `TILETOPIA_SRTM_BASE_URL` overrides. A failed download answers 503 naming the tile. One request fetches only as many SRTM tiles as fit in a third of the 1 GiB task, which is four, and at most two such requests or imagery decodes build at once. A wider terrain tile renders flat from SRTM, as the low zooms always have.
@@ -1484,7 +1476,7 @@ tiletopia/
 | `GET` | `/api/v1/audit` | Audit trail, newest first. Instance-admin only |
 | `POST` | `/mcp` | [MCP server](#mcp-server) |
 
-Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, COG windows read `TILETOPIA_COG_SOURCES`, `/api/v1/static-map/` renders the DEM to PNG, JPEG, WebP, SVG or PDF, `POST /api/v1/geoprocessing/run` runs buffer, simplify and boolean overlays, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
+Other routes that do real work on request input: STAC search proxies `TILETOPIA_STAC_API`, webhooks deliver signed events, the scheduler runs the jobs it stores, and [access tokens](#access-tokens) authenticate the routes their scopes name. What answers fixed data instead is in [Not implemented](#not-implemented).
 
 ### Accounts
 
@@ -1686,10 +1678,10 @@ curl -X POST https://tiles.example.com/v2/tokens \
 | `archives:read`, `archives:write` | `/v1/archives` and `/v1/assets/{id}/archives`, downloads with the read scope |
 | `exports:read`, `exports:write` | `/v1/assets/{id}/exports` |
 | `geocode` | `/v1/geocode/...` and `/v1/coordinate-reference-system` |
-| `catalog:read` | `/api/v1/catalog`, `/stac` and `/cog` |
+| `catalog:read` | `/api/v1/catalog` and `/stac` |
 | `elevation:read` | `/api/v1/elevation` |
-| `analysis:run` | `/api/v1/analysis` and `/geoprocessing` |
-| `renders:read` | `/api/v1/static-map` and `/api/v1/analysis/export` |
+| `analysis:run` | `/api/v1/analysis` |
+| `renders:read` | `/api/v1/analysis/export` |
 
 The last four are this server's and not Ion's. No scope opens an admin route.
 

@@ -19,9 +19,6 @@ use tower::ServiceExt;
 /// A read route a key can reach: dataset metadata, no claims of its own.
 const READ_ROUTE: &str = "/api/v1/catalog";
 
-/// A route in the Analytics class, so a read-only key is refused there.
-const ANALYTICS_ROUTE: &str = "/api/v1/geoprocessing/operations";
-
 struct Answer {
     status: StatusCode,
     retry_after: Option<String>,
@@ -166,13 +163,6 @@ async fn an_expired_key_is_unauthorized() {
 #[tokio::test]
 async fn a_key_without_the_scope_for_a_route_class_is_forbidden() {
     let state = common::test_state().await;
-    let key = create_read_key(&state).await;
-
-    let answer = get_with_key(&state, ANALYTICS_ROUTE, Some(&key)).await;
-    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.text);
-    assert_eq!(answer.body["error"], "api key not permitted on this route");
-
-    // the same route with the scope for it
     let (status, created) = create_key(
         &state,
         serde_json::json!({ "name": "analyst", "scopes": ["analysis:run"], "tier": "free" }),
@@ -180,10 +170,15 @@ async fn a_key_without_the_scope_for_a_route_class_is_forbidden() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let analyst = created["token"].as_str().unwrap();
+
+    let answer = get_with_key(&state, READ_ROUTE, Some(analyst)).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.text);
+    assert_eq!(answer.body["error"], "api key not permitted on this route");
+
+    // the same route with the scope for it
+    let reader = create_read_key(&state).await;
     assert_eq!(
-        get_with_key(&state, ANALYTICS_ROUTE, Some(analyst))
-            .await
-            .status,
+        get_with_key(&state, READ_ROUTE, Some(&reader)).await.status,
         StatusCode::OK
     );
 }
