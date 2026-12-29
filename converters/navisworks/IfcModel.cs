@@ -105,7 +105,7 @@ sealed class IfcModel(NwcDocument document, SceneDocument scene)
         {
             IfcClasses.Site => $"IFCSITE({common},{longName},.ELEMENT.,{Angle("REFLATITUDE")},{Angle("REFLONGITUDE")},{Metres("REFELEVATION")},$,$)",
             IfcClasses.Building => $"IFCBUILDING({common},{longName},.ELEMENT.,$,$,$)",
-            IfcClasses.Storey => $"IFCBUILDINGSTOREY({common},{longName},.ELEMENT.,{Metres("ELEVATION")})",
+            IfcClasses.Storey => $"IFCBUILDINGSTOREY({common},{longName},.ELEMENT.,{(entity.RevitElevation is { } elevation ? Real(elevation * _metresPerUnit) : Metres("ELEVATION"))})",
             IfcClasses.Space => $"IFCSPACE({common},{longName},.ELEMENT.,$,$)",
             var element => $"{element}({common},{Text(TextOf("TAG"))}{IfcClasses.AttributesAfterTagOf(element)})",
         });

@@ -2711,6 +2711,7 @@ async fn deleting_every_version_of_a_model_takes_it_out_of_the_combined_model() 
 
 const NAVISWORKS_WALLS: &[u8] = include_bytes!("fixtures/navisworks/walls.nwc");
 const NAVISWORKS_TWO_MODELS: &[u8] = include_bytes!("fixtures/navisworks/two-models.nwc");
+const NAVISWORKS_REVIT_LEVELS: &[u8] = include_bytes!("fixtures/navisworks/revit-levels.nwc");
 const NAVISWORKS_WITHOUT_UNIT: &[u8] = include_bytes!("fixtures/navisworks/walls-without-unit.nwc");
 const NAVISWORKS_CHAIR: &[u8] = include_bytes!("fixtures/navisworks/Chair.nwd");
 
@@ -2797,6 +2798,43 @@ async fn models_that_repeat_a_storey_in_a_navisworks_file_share_it() {
     ] {
         assert_eq!(walls.iter().filter(|id| **id == original).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn levels_of_a_revit_export_are_storeys_with_their_elevation() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let model = upload_and_tile_file(&state, "house.nwc", NAVISWORKS_REVIT_LEVELS, None).await;
+    let ifc = std::fs::read_to_string(&model.input_path).unwrap();
+    let entities_of = |class: &str| {
+        ifc.lines()
+            .filter(|line| line.contains(&format!("={class}(")))
+            .collect::<Vec<_>>()
+    };
+    let id_of = |entity: &str| entity.split('=').next().unwrap().to_owned();
+
+    let storeys = entities_of("IFCBUILDINGSTOREY");
+    let walls = entities_of("IFCWALL");
+    let contained = entities_of("IFCRELCONTAINEDINSPATIALSTRUCTURE");
+    assert_eq!(storeys.len(), 2, "{storeys:?}");
+    assert_eq!(walls.len(), 2, "{walls:?}");
+    for (index, (name, elevation)) in [("Level 1", 0.0), ("Level 2", 3.048)].iter().enumerate() {
+        assert!(storeys[index].contains(&format!("'{name}'")), "{storeys:?}");
+        let written = storeys[index].rsplit([',', ')']).nth(1).unwrap();
+        let metres: f64 = written.parse().unwrap();
+        assert!((metres - elevation).abs() < 1e-9, "{}", storeys[index]);
+        let members = format!("({}),{})", id_of(walls[index]), id_of(storeys[index]));
+        assert!(
+            contained.iter().any(|relation| relation.contains(&members)),
+            "{contained:?}"
+        );
+    }
+    // the groups of a revit export are not elements, and an element without a level is in the building
+    let others = entities_of("IFCBUILDINGELEMENTPROXY");
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert!(others[0].contains("0Element21000000000000"), "{others:?}");
 }
 
 #[tokio::test]
