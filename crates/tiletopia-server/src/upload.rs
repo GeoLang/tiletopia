@@ -402,6 +402,7 @@ async fn store_upload(
 
     let mut unit_name = units.map(|unit| unit.name.to_string());
     if converted_from == Some(ConvertedFrom::Navisworks) {
+        let most_job_bytes = state.job_queue.most_bytes_of_a_job();
         let checked = match (&unit_name, &base_asset) {
             (None, Some(base_asset)) => {
                 let earlier_jobs = state
@@ -412,9 +413,9 @@ async fn store_upload(
                 let earlier_units = earlier_jobs
                     .iter()
                     .find_map(|job| job.placement.units.as_deref());
-                navisworks::units_of_version(&input_path, earlier_units).await
+                navisworks::units_of_version(&input_path, earlier_units, most_job_bytes).await
             }
-            _ => navisworks::check_file(&input_path, unit_name.as_deref())
+            _ => navisworks::check_file(&input_path, unit_name.as_deref(), most_job_bytes)
                 .await
                 .map(|()| unit_name),
         };
