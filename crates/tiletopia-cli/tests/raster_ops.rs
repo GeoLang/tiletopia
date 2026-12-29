@@ -20,6 +20,8 @@ use terrano_core::{
     CogParams, CogReader, Compression, GeoKeyDirectory, Nodata, Raster, SampleFormat, write_cog,
 };
 
+#[path = "raster_ops/buildings.rs"]
+mod buildings;
 #[path = "raster_ops/scans.rs"]
 mod scans;
 
@@ -35,6 +37,7 @@ struct Server {
     data_dir: tempfile::TempDir,
     address: String,
     srtm_url: String,
+    settings: Vec<(&'static str, String)>,
     http: Client,
 }
 
@@ -108,6 +111,14 @@ impl Server {
     }
 
     fn with_sources(srtm_url: &str, image_collections: &Value) -> Server {
+        Server::with_settings(srtm_url, image_collections, Vec::new())
+    }
+
+    fn with_settings(
+        srtm_url: &str,
+        image_collections: &Value,
+        settings: Vec<(&'static str, String)>,
+    ) -> Server {
         let data_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         std::fs::write(
             data_dir.path().join(IMAGE_COLLECTIONS),
@@ -121,10 +132,11 @@ impl Server {
             .port();
         let address = format!("http://127.0.0.1:{port}");
         let server = Server {
-            process: Server::process(data_dir.path(), &address, srtm_url),
+            process: Server::process(data_dir.path(), &address, srtm_url, &settings),
             data_dir,
             address,
             srtm_url: srtm_url.to_string(),
+            settings,
             http: Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -134,7 +146,12 @@ impl Server {
         server
     }
 
-    fn process(data_dir: &Path, address: &str, srtm_url: &str) -> Child {
+    fn process(
+        data_dir: &Path,
+        address: &str,
+        srtm_url: &str,
+        settings: &[(&str, String)],
+    ) -> Child {
         let port = address.rsplit(':').next().unwrap();
         static SERVERS_STARTED: AtomicUsize = AtomicUsize::new(0);
         let server_index = SERVERS_STARTED.fetch_add(1, Ordering::Relaxed);
@@ -157,7 +174,9 @@ impl Server {
             .env("PROJ_DATA", data_dir.join(GEOID_GRIDS))
             .env_remove("TILETOPIA_AUTH_DISABLED")
             .env_remove("TILETOPIA_MEMORY_LIMIT_MIB")
+            .env_remove("TILETOPIA_BUILDINGS_MODEL")
             .env("TILETOPIA_WEBHOOK_ALLOW_PRIVATE_HOSTS", "true")
+            .envs(settings.iter().map(|(name, value)| (name, value)))
             .stdout(Stdio::null())
             .spawn()
             .unwrap()
@@ -166,7 +185,12 @@ impl Server {
     fn restart(&mut self) {
         self.process.kill().unwrap();
         self.process.wait().unwrap();
-        self.process = Server::process(self.data_dir.path(), &self.address, &self.srtm_url);
+        self.process = Server::process(
+            self.data_dir.path(),
+            &self.address,
+            &self.srtm_url,
+            &self.settings,
+        );
         self.wait_for_its_answer();
     }
 

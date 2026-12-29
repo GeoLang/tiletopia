@@ -11,6 +11,7 @@ use crate::AssetType;
 use crate::asset_failure::AssetFailure;
 use crate::asset_files::files_below;
 use crate::base_terrain::TerrainAccess;
+use crate::building_jobs::{self, BUILDINGS_FORMAT};
 use crate::citygml_tiling;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
@@ -24,7 +25,7 @@ use crate::photogrammetry::placement::convert_metres_to_units_of;
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
 };
-use crate::raster_ops::{self, RASTER_OP_FORMAT};
+use crate::raster_ops::{self, OpRun, RASTER_OP_FORMAT};
 use crate::raw_scenes::SCENE_FORMAT;
 use crate::reality_capture;
 use crate::revit;
@@ -567,7 +568,8 @@ impl JobQueue {
         let is_cleaned_scan =
             job.output_format == RASTER_OP_FORMAT && asset_type == AssetType::PointCloud;
         let outcome = if is_op(&job) {
-            self.run_op(&job, &asset_dir, &place, memory_bytes).await
+            let work = self.run_op(&job, &asset_dir, &place, memory_bytes, &progress);
+            self.write_progress_during(job.id, &progress, work).await
         } else if is_photo_set_job(&asset_type, &job) {
             let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
             self.write_progress_during(job.id, &progress, work).await
@@ -705,15 +707,18 @@ impl JobQueue {
         asset_dir: &Path,
         place: &JobPlace,
         memory_bytes: u64,
+        progress: &JobProgress,
     ) -> Result<TiledAsset, AssetFailure> {
         let output_dir = tiling_dir(asset_dir);
-        raster_ops::run_job(
-            &self.data_dir,
-            &asset_dir.join(&job.input_path),
-            &output_dir,
+        raster_ops::run_job(OpRun {
+            data_dir: &self.data_dir,
+            request_file: &asset_dir.join(&job.input_path),
+            output_dir: &output_dir,
             memory_bytes,
-            &place.stop,
-        )
+            cancellation: &place.cancellation,
+            stop: &place.stop,
+            progress,
+        })
         .await?;
         let result_bytes = files_below(&output_dir)?
             .iter()
@@ -998,6 +1003,10 @@ impl JobQueue {
             let asset_dir = self.data_dir.join(job.asset_id.to_string());
             image_periods::remove_downloads(&asset_dir).await;
         }
+        if job.output_format == BUILDINGS_FORMAT {
+            let asset_dir = self.data_dir.join(job.asset_id.to_string());
+            building_jobs::remove_parts(&asset_dir).await;
+        }
         let (mut settled, mut event) = settled_job(job.clone(), outcome.clone());
         if let Err(write_error) = self.write_end(&settled, asset.as_ref()).await {
             tracing::error!("Job {}: writing its outcome failed: {write_error}", job.id);
@@ -1123,7 +1132,13 @@ fn is_tiled_out_of_core(job: &JobRecord, model_files: &[PathBuf]) -> bool {
 }
 
 pub(crate) fn is_op(job: &JobRecord) -> bool {
-    [RASTER_OP_FORMAT, IMAGE_PERIOD_FORMAT, SCENE_FORMAT].contains(&job.output_format.as_str())
+    [
+        RASTER_OP_FORMAT,
+        IMAGE_PERIOD_FORMAT,
+        SCENE_FORMAT,
+        BUILDINGS_FORMAT,
+    ]
+    .contains(&job.output_format.as_str())
 }
 
 // 0 for a file the tiler is about to refuse

@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::building_jobs::BUILDINGS_FORMAT;
 use crate::db::QueuedJob;
 use crate::elevation::{BUILD_BUDGET_BYTES, CONCURRENT_BUILDS, JOB_BUDGET_BYTES};
 use crate::image_periods::MOST_DOWNLOADS_AT_ONCE;
@@ -66,6 +67,8 @@ struct RunningJob {
     is_raster_op: bool,
     is_download: bool,
     is_scene: bool,
+    // such an op loses nothing when it gives way, so it can do so again
+    saves_parts: bool,
     has_given_way: bool,
     cancellation: CancellationToken,
     stop: CancellationToken,
@@ -105,6 +108,12 @@ impl ScheduleState {
             .values()
             .filter(|job| job.memory_bytes > 0 && job.owner == *owner)
             .count()
+    }
+
+    fn finds_buildings_for(&self, owner: &Owner) -> bool {
+        self.running
+            .values()
+            .any(|job| job.saves_parts && job.owner == *owner)
     }
 
     fn take_turn(&mut self, owner: Owner) {
@@ -234,7 +243,10 @@ impl JobSchedule {
                 .values()
                 .any(|job| job.asset_id == candidate.job.asset_id);
             let has_an_older_job = next.iter().any(|job| job.owner_id == candidate.owner_id);
-            if !asset_is_busy && !has_an_older_job {
+            // it takes minutes, and the owner's later jobs do not wait behind a second one
+            let waits_for_the_first = candidate.job.output_format == BUILDINGS_FORMAT
+                && state.finds_buildings_for(&candidate.owner_id);
+            if !asset_is_busy && !has_an_older_job && !waits_for_the_first {
                 next.push(candidate);
             }
         }
@@ -307,6 +319,7 @@ impl JobSchedule {
                 is_raster_op,
                 is_download,
                 is_scene,
+                saves_parts: queued.job.output_format == BUILDINGS_FORMAT,
                 has_given_way: queued.has_given_way,
                 cancellation: cancellation.clone(),
                 stop: stop.clone(),
@@ -331,7 +344,7 @@ impl JobSchedule {
         let mut ops: Vec<&RunningJob> = state
             .running
             .values()
-            .filter(|job| job.is_raster_op && !job.has_given_way)
+            .filter(|job| job.is_raster_op && (job.saves_parts || !job.has_given_way))
             .filter(|op| op.stop.is_cancelled() || must_give_way(op))
             .collect();
         ops.sort_by_key(|op| {
@@ -683,6 +696,43 @@ mod tests {
         let place = started(schedule.admit(&raster_op("one", 0), mebibytes(100)));
         waits(&schedule, &waiting_already, 10);
         assert!(!place.stop.is_cancelled());
+    }
+
+    fn buildings_job(owner: &str, second: i64) -> QueuedJob {
+        let mut job = queued(owner, second);
+        job.job.output_format = BUILDINGS_FORMAT.to_string();
+        job
+    }
+
+    #[test]
+    fn a_job_that_saves_its_parts_gives_way_each_time() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let mut job = buildings_job("many", 0);
+        for _ in 0..3 {
+            let place = started(schedule.admit(&job, mebibytes(100)));
+            waits(&schedule, &arriving_now(queued("one", 0)), 10);
+            assert!(place.stop.is_cancelled());
+            assert!(!place.cancellation.is_cancelled());
+            job.has_given_way = true;
+        }
+    }
+
+    #[test]
+    fn a_second_buildings_job_waits_and_the_owners_other_jobs_do_not() {
+        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let place = started(schedule.admit(&buildings_job("owner", 0), mebibytes(10)));
+        let second = buildings_job("owner", 1);
+        let slope = raster_op("owner", 2);
+        let of_another = buildings_job("another", 3);
+        let queue = vec![second.clone(), slope.clone(), of_another.clone()];
+
+        let next = |queue: &Vec<QueuedJob>| -> Vec<Uuid> {
+            let next = schedule.next_of_each_owner(queue.clone());
+            next.iter().map(|job| job.job.id).collect()
+        };
+        assert_eq!(next(&queue), [of_another.job.id, slope.job.id]);
+        drop(place);
+        assert!(next(&queue).contains(&second.job.id));
     }
 
     #[test]

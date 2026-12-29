@@ -143,7 +143,7 @@ excalibur = { git = "https://github.com/GeoLang/excalibur.git", branch = "master
 # GeoLang ecosystem crates
 terrano-core = { git = "https://github.com/GeoLang/terrano.git", branch = "master", features = ["turbojpeg"] }
 geoplumb = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master", default-features = false }
-geoplumb-server = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master", default-features = false }
+geoplumb-server = { git = "https://github.com/GeoLang/geoplumb.git", branch = "master", default-features = false, features = ["onnx"] }
 nubis-core = { git = "https://github.com/GeoLang/nubis.git", branch = "master" }
 topoi-core = { git = "https://github.com/GeoLang/topoi.git", branch = "master" }
 platform-auth = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }

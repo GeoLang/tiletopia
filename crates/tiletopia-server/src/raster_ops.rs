@@ -18,6 +18,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
 use geoplumb::caps::ValueKind;
 use geoplumb::elements::{CogSrc, projected_envelope};
+use geoplumb::export::ExportGrid;
 use geoplumb::{Bbox, Crs, Source};
 use geoplumb_server::raster_op::{
     RasterOpLimits, RasterOpRefusal, RasterOpRequest, RasterOpResult, RasterOpRun, published_ops,
@@ -37,6 +38,9 @@ use crate::asset_files::{disk_for_new_files, refuse_full_disk};
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
+use crate::building_jobs::{
+    self, BUILDINGS_FORMAT, BuildingsWork, CheckedPhoto, PartsWatch, StoppedBetweenParts,
+};
 use crate::class_raster::ClassRaster;
 use crate::db::{Database, ModelPlacement};
 use crate::elevation::{DemFile, DemSource, ElevationGap, ElevationSources};
@@ -49,6 +53,7 @@ use crate::past_disconnect::run_past_disconnect;
 use crate::raw_scenes::{self, SCENE_FORMAT, SceneWork};
 use crate::scan_ops::ScanWork;
 use crate::surfaces::Surface;
+use crate::tiling_output::JobProgress;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
 use other_rasters::{StoredRasters, described_op};
@@ -58,7 +63,7 @@ pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
 const RASTER_OP_TAG: &str = "raster-op";
 const REQUEST_FILE: &str = "request.json";
 pub(crate) const RASTER_FILE: &str = "imagery/result.tif";
-const SUMMARY_DOCUMENT: &str = "summary.json";
+pub(crate) const SUMMARY_DOCUMENT: &str = "summary.json";
 
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
@@ -142,7 +147,12 @@ impl IntoResponse for Refusal {
 
 async fn list_ops(headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
     users::claims_from_headers(&headers)?;
-    Ok(Json(json!({ "ops": published_ops() })))
+    let find_buildings = building_jobs::listed_op().map_err(|error| {
+        tracing::error!("{error}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let ops: Vec<Value> = published_ops().into_iter().chain(find_buildings).collect();
+    Ok(Json(json!({ "ops": ops })))
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -171,6 +181,23 @@ pub(crate) struct ResultGrid {
     pub(crate) rows: usize,
 }
 
+impl ResultGrid {
+    pub(crate) fn new(crs: &Crs, grid: &ExportGrid) -> Result<ResultGrid, Refusal> {
+        let code = crs.epsg().ok_or_else(|| {
+            Refusal::new(
+                StatusCode::BAD_REQUEST,
+                "the raster's coordinate system has no EPSG code: upload it again with asset_type imagery and a crs",
+            )
+        })?;
+        Ok(ResultGrid {
+            crs: format!("EPSG:{code}"),
+            cell_size: grid.pixel_size,
+            columns: grid.cols,
+            rows: grid.rows,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct StartedOp {
     #[serde(flatten)]
@@ -197,6 +224,7 @@ pub(crate) enum StoredWork {
     ImagePeriod(Box<PeriodPlan>),
     Scan(ScanWork),
     Scene(Box<SceneWork>),
+    Buildings(BuildingsWork),
 }
 
 impl StoredWork {
@@ -207,6 +235,7 @@ impl StoredWork {
             }
             StoredWork::ImagePeriod(_) => IMAGE_PERIOD_FORMAT,
             StoredWork::Scene(_) => SCENE_FORMAT,
+            StoredWork::Buildings(_) => BUILDINGS_FORMAT,
         }
     }
 
@@ -217,6 +246,8 @@ impl StoredWork {
             | StoredWork::Scan(_)
             | StoredWork::ImagePeriod(_) => LONGEST_RUN,
             StoredWork::Scene(_) => raw_scenes::longest_run(),
+            // PartsWatch has the limit of each part
+            StoredWork::Buildings(_) => Duration::MAX,
         }
     }
 }
@@ -234,7 +265,7 @@ impl StoredJob {
     }
 }
 
-fn open_raster(
+pub(crate) fn open_raster(
     data_dir: &Path,
     input: &StoredInput,
     value_kind: ValueKind,
@@ -408,16 +439,27 @@ async fn run_op(
         cell_size_metres: body.cell_size,
         metres_per_height_unit: body.metres_per_height_unit,
     };
-    value_kind_of_input(&request.op)
-        .map_err(|reason| Refusal::new(StatusCode::BAD_REQUEST, reason))?;
+    let finds_buildings = building_jobs::is_find_buildings(&request.op);
+    if finds_buildings {
+        building_jobs::refuse_without_a_model()?;
+    } else {
+        value_kind_of_input(&request.op)
+            .map_err(|reason| Refusal::new(StatusCode::BAD_REQUEST, reason))?;
+    }
     let input = match body.input {
+        InputRaster::Terrain if finds_buildings => {
+            return Err(building_jobs::terrain_is_no_photo());
+        }
         InputRaster::Asset(id) => asset_input(&state, id, &claims).await?,
         InputRaster::Terrain => platform_terrain(&request)?,
     };
     request.metres_per_height_unit = request
         .metres_per_height_unit
         .or(input.metres_per_height_unit);
-    let started = run_past_disconnect(start_op(state, claims, input, name, request)).await?;
+    let started = match finds_buildings {
+        true => run_past_disconnect(start_buildings(state, claims, input, name, request)).await?,
+        false => run_past_disconnect(start_op(state, claims, input, name, request)).await?,
+    };
     let audited = AuditedResource(started.asset.id.to_string());
     Ok((StatusCode::ACCEPTED, Extension(audited), Json(started)))
 }
@@ -512,28 +554,17 @@ fn check_op(
         time: LONGEST_ESTIMATED_RUN,
     };
     let run = RasterOpRun::open(opened, &request, limits)?;
-    let crs = run.crs().epsg().ok_or_else(|| {
-        Refusal::new(
-            StatusCode::BAD_REQUEST,
-            "the raster's coordinate system has no EPSG code: upload it again with asset_type imagery and a crs",
-        )
-    })?;
+    let grid = ResultGrid::new(run.crs(), run.grid())?;
     let rasters = match rasters.has_terrain() {
         true => rasters.with_terrain_files(&terrain_files(elevation, &run, request.region)?),
         false => rasters,
     };
-    let grid = run.grid();
     Ok(CheckedOp {
         asset_type: match run.result() {
             RasterOpResult::Raster { .. } => AssetType::Imagery,
             RasterOpResult::Features => AssetType::Geojson,
         },
-        grid: ResultGrid {
-            crs: format!("EPSG:{crs}"),
-            cell_size: grid.pixel_size,
-            columns: grid.cols,
-            rows: grid.rows,
-        },
+        grid,
         memory_bytes: run.memory_bytes(),
         rasters,
         request,
@@ -651,6 +682,41 @@ async fn start_op(
                 rasters: stored_rasters,
                 request,
             },
+            memory_bytes,
+        },
+    };
+    submit(state, claims.sub, result).await
+}
+
+async fn start_buildings(
+    state: Arc<AppState>,
+    claims: Claims,
+    input: NamedInput,
+    name: Option<String>,
+    request: RasterOpRequest,
+) -> Result<StartedOp, Refusal> {
+    let StoredInput::Imagery(photo) = input.stored else {
+        return Err(building_jobs::terrain_is_no_photo());
+    };
+    let description = format!("{} of {}", described_op(&request.op), input.description);
+    let work = BuildingsWork { photo, request };
+    let data_dir = state.data_dir.clone();
+    let most_memory_bytes = state.job_queue.most_bytes_of_a_job();
+    let (work, checked) = tokio::task::spawn_blocking(move || {
+        let checked = work.check(&data_dir, most_memory_bytes);
+        (work, checked)
+    })
+    .await
+    .map_err(|error| Refusal::server("the photo could not be checked", error))?;
+    let CheckedPhoto { grid, memory_bytes } = checked?;
+    let result = NewResult {
+        name: name.unwrap_or_else(|| format!("buildings of {}", input.name)),
+        description,
+        asset_type: AssetType::Geojson,
+        grid: Some(grid),
+        placement: ModelPlacement::default(),
+        stored: StoredJob {
+            work: StoredWork::Buildings(work),
             memory_bytes,
         },
     };
@@ -831,13 +897,32 @@ async fn disk_filled_up(data_dir: &Path) -> String {
     }
 }
 
-pub(crate) async fn run_job(
-    data_dir: &Path,
-    request_file: &Path,
-    output_dir: &Path,
-    memory_bytes: u64,
-    cancellation: &CancellationToken,
-) -> Result<(), AssetFailure> {
+pub(crate) struct OpRun<'a> {
+    pub(crate) data_dir: &'a Path,
+    pub(crate) request_file: &'a Path,
+    pub(crate) output_dir: &'a Path,
+    pub(crate) memory_bytes: u64,
+    pub(crate) cancellation: &'a CancellationToken,
+    // also cancelled when the op has to give way
+    pub(crate) stop: &'a CancellationToken,
+    pub(crate) progress: &'a JobProgress,
+}
+
+enum EndedEarly {
+    DiskFull(String),
+    BetweenParts(StoppedBetweenParts),
+}
+
+pub(crate) async fn run_job(op: OpRun<'_>) -> Result<(), AssetFailure> {
+    let OpRun {
+        data_dir,
+        request_file,
+        output_dir,
+        memory_bytes,
+        cancellation,
+        stop,
+        progress,
+    } = op;
     let disk_bytes = disk_for_new_files(data_dir)?;
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = tokio::process::Command::new(program);
@@ -855,24 +940,47 @@ pub(crate) async fn run_job(
     if let StoredWork::Scene(_) = work {
         raw_scenes::run_behind_other_work(&mut command);
     }
+    let finds_buildings = matches!(work, StoredWork::Buildings(_));
+    if finds_buildings {
+        building_jobs::model_from_env()?
+            .ok_or_else(|| building_jobs::NO_MODEL.to_string())?
+            .add_to(&mut command);
+    }
     let limits = ProcessLimits {
         timeout: work.longest_run(),
         // 40 bands and blocks of 4096 x 4096 cells took a third more addresses than memory
         memory_bytes: memory_bytes + memory_bytes / 3 + memory_beside_the_op(),
         file_bytes: LARGEST_RESULT_BYTES.min(disk_bytes),
     };
-    let stop = cancellation.child_token();
+    let watch = PartsWatch {
+        asset_dir: output_dir
+            .parent()
+            .expect("the output is in the directory of the asset"),
+        give_way: stop,
+        progress,
+    };
+    let stop = match finds_buildings {
+        true => cancellation.child_token(),
+        false => stop.child_token(),
+    };
     let mut run = pin!(run_limited(command, limits, &stop));
-    let disk_is_full = tokio::select! {
+    let ended_early = tokio::select! {
         ended = &mut run => {
             return ended.map_err(|failure| run_failure(failure, limits, memory_bytes));
         }
-        reason = disk_filled_up(data_dir) => reason,
+        reason = disk_filled_up(data_dir) => EndedEarly::DiskFull(reason),
+        reason = watch.until_it_has_to_stop(), if finds_buildings => EndedEarly::BetweenParts(reason),
     };
     stop.cancel();
     // the job's files are deleted next, and the process still writes them until it has ended
     let _ = run.await;
-    Err(AssetFailure::Server(disk_is_full))
+    Err(match ended_early {
+        EndedEarly::DiskFull(reason) => AssetFailure::Server(reason),
+        EndedEarly::BetweenParts(StoppedBetweenParts::GaveWay) => AssetFailure::Cancelled,
+        EndedEarly::BetweenParts(StoppedBetweenParts::Stalled) => {
+            AssetFailure::Server(building_jobs::stalled())
+        }
+    })
 }
 
 pub async fn run_request(
@@ -918,6 +1026,7 @@ pub async fn run_request(
             )?;
             imagery::describe_scene(output_dir, scene.colour_bands(), summary)
         }
+        StoredWork::Buildings(work) => work.write(data_dir, output_dir).await,
     }
 }
 

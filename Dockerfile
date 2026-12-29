@@ -3,6 +3,9 @@ ARG MAGO_VERSION=1.16.2
 ARG MAGO_SHA256=d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
 ARG MANBY_VERSION=0.2.20
 ARG MANBY_SHA256=9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
+ARG BUILDINGS_MODEL_SHA256=1995e8c2b4962af5871306ee0cece8188d4a17ad0f1049b75491d5673566b01c
+ARG ONNXRUNTIME_WHEEL_URL=https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl
+ARG ONNXRUNTIME_WHEEL_SHA256=99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8
 ARG CESIUM_VERSION=1.148.1
 ARG CESIUM_SHA256=d78d9b3b1cd245dd8131b754c81b5d70503f0f5c24bde0e7ee9a34be5dd906c0
 
@@ -21,6 +24,24 @@ RUN curl -fsSL -o /tmp/cesium.zip \
     mv /tmp/cesium/Build/Cesium /opt/cesium && \
     mv /tmp/cesium/LICENSE.md /opt/cesium/LICENSE.md && \
     rm -rf /tmp/cesium.zip /tmp/cesium
+
+# find_buildings runs IGN's FLAIR-INC model on ONNX Runtime
+FROM python:3.12-slim-bookworm AS buildings-model
+ARG BUILDINGS_MODEL_SHA256
+ARG ONNXRUNTIME_WHEEL_URL
+ARG ONNXRUNTIME_WHEEL_SHA256
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/buildings
+RUN curl -fsSL -o panoptes-buildings-v2.onnx \
+      https://github.com/GeoLang/panoptes/releases/download/weights-buildings-v2/panoptes-buildings-v2.onnx && \
+    echo "${BUILDINGS_MODEL_SHA256}  panoptes-buildings-v2.onnx" | sha256sum -c -
+RUN curl -fsSL -o /tmp/onnxruntime.whl "$ONNXRUNTIME_WHEEL_URL" && \
+    echo "${ONNXRUNTIME_WHEEL_SHA256}  /tmp/onnxruntime.whl" | sha256sum -c - && \
+    python3 -m zipfile -e /tmp/onnxruntime.whl /tmp/onnxruntime && \
+    cp /tmp/onnxruntime/onnxruntime/capi/libonnxruntime.so.* libonnxruntime.so && \
+    cp /tmp/onnxruntime/onnxruntime/LICENSE /tmp/onnxruntime/onnxruntime/ThirdPartyNotices.txt .
 
 # manby builds vector tilesets
 FROM debian:bookworm-slim AS manby
@@ -97,6 +118,7 @@ COPY --from=builder /app/target/release/tiletopia /usr/local/bin/tiletopia
 COPY --from=dashboard /gui/dist /opt/tiletopia/gui
 COPY --from=cesium /opt/cesium /opt/tiletopia/cesium
 COPY --from=geoid-grids /opt/geoid-grids /opt/tiletopia/geoid-grids
+COPY --from=buildings-model /opt/buildings /opt/tiletopia/buildings
 
 USER tiletopia
 
@@ -107,6 +129,8 @@ ENV TILETOPIA_PORT=3000
 ENV TILETOPIA_GUI_DIR=/opt/tiletopia/gui
 ENV TILETOPIA_CESIUM_DIR=/opt/tiletopia/cesium
 ENV PROJ_DATA=/opt/tiletopia/geoid-grids
+ENV TILETOPIA_BUILDINGS_MODEL=/opt/tiletopia/buildings/panoptes-buildings-v2.onnx
+ENV ORT_DYLIB_PATH=/opt/tiletopia/buildings/libonnxruntime.so
 ENV RUST_LOG=info,tiletopia=debug
 
 EXPOSE 3000

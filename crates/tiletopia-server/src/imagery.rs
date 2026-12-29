@@ -2393,6 +2393,12 @@ pub(crate) fn raster_source(
     Ok(Arc::new(source))
 }
 
+pub(crate) fn stored_format(asset_dir: &FilePath) -> Result<SampleFormat, String> {
+    let manifest = stored_manifest(asset_dir)?;
+    let first = OpenCog::open(asset_dir, &manifest.cogs[0]).map_err(|e| e.to_string())?;
+    Ok(first.reader.levels()[0].sample_format())
+}
+
 pub(crate) struct CellSize {
     pub(crate) width: f64,
     pub(crate) height: f64,

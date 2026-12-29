@@ -21,6 +21,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   MAGO_VERSION: 1.16.2
   MAGO_SHA256: d37e58b634e91d7ce7ca046168b1db2cf950cd9b2ffacb826fd3b10a8d31f7e2
+  ONNXRUNTIME_WHEEL_URL: https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl
+  ONNXRUNTIME_WHEEL_SHA256: 99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8
   MANBY_VERSION: 0.2.20
   MANBY_SHA256: 9626c6f3142c7a546903e2bb0624a2b122acebe74e464fe7d2a6cf63d0158472
 
@@ -76,6 +78,14 @@ jobs:
           mkdir "$RUNNER_TEMP/manby"
           tar -xzf "$archive" -C "$RUNNER_TEMP/manby" --strip-components=1
           echo "$RUNNER_TEMP/manby" >> "$GITHUB_PATH"
+      - name: Install onnxruntime
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/onnxruntime.whl" "$ONNXRUNTIME_WHEEL_URL"
+          echo "$ONNXRUNTIME_WHEEL_SHA256  $RUNNER_TEMP/onnxruntime.whl" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/onnxruntime.whl" "$RUNNER_TEMP/onnxruntime"
+          echo "ORT_DYLIB_PATH=$(echo "$RUNNER_TEMP"/onnxruntime/onnxruntime/capi/libonnxruntime.so.*)" >> "$GITHUB_ENV"
+          echo "TILETOPIA_REQUIRE_ONNX=1" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --all --no-fail-fast --no-default-features --features ml,martin
 

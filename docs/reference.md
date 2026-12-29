@@ -242,7 +242,7 @@ The tiles land at `/api/v1/assets/{id}/tileset.json`. The model is placed by the
 - A queued job starts as soon as its memory is free. Set `TILETOPIA_MEMORY_LIMIT_MIB` to the container's memory limit. Two thirds of 1 GiB are kept for requests that build something in memory, and jobs share the rest, which is 1365 MiB by default. One job gets at most all but 341 MiB of that, so another user's job can start beside it
 - Each job takes its share before it starts, from the point or sample counts in the file headers. An OBJ, glTF or GLB takes 341 MiB, or 548 MiB with KTX2 in the [out-of-core tiler](#reality-capture-meshes). A job in that tiler also takes the memory that is free, up to 96 MiB for each core past the second, or 400 MiB for each past the first with KTX2, and leaves 341 MiB for another job. Any other mesh or IFC takes ten times its files' size and a vector file twenty times, and neither takes less than 341 MiB. A [raster op](#raster-ops) takes what its columns and bands need. A job that needs more than one job gets takes the most one job gets, and fails naming its own limit if the file is past it
 - The user with the fewest running jobs goes next, then the one who has waited longest. One user's second job starts only while 341 MiB stay free for someone else
-- At most 3 raster ops run at once, since they share the processors. A running one is stopped when a user with no running job queues a job that has no room, and stopping ops makes the room. As few ops as possible are stopped. The op is `queued` again, its owner goes to the back of the line, and it starts over later. An op is stopped once at most, and does not stop others after that. It is not stopped for a job that was waiting already when the op started. A photo set that waits for memory after NodeODM also stops ops, those of its own user too. Uploads that are being tiled are not stopped
+- At most 3 raster ops run at once, since they share the processors. A running one is stopped when a user with no running job queues a job that has no room, and stopping ops makes the room. As few ops as possible are stopped. The op is `queued` again, its owner goes to the back of the line, and it starts over later. An op is stopped once at most, and does not stop others after that. `find_buildings` is stopped each time, after the part in work, and goes on with the next one. It is not stopped for a job that was waiting already when the op started. A photo set that waits for memory after NodeODM also stops ops, those of its own user too. Uploads that are being tiled are not stopped
 - `progress` runs from 0 to 1 by points read, triangles, splats, terrain tiles or files done, and is written twice a second. A vector job that goes to mago takes it from the files and tiles mago logs. A photo set reaches 0.9 while NodeODM works
 - `POST /api/v1/jobs/{id}/cancel` cancels a job. It takes the asset's owner or an admin. A queued job answers 200 and is `cancelled`. A running one answers 202 and is `cancelled` once its tiler has stopped and its files are gone. A job that has ended answers 409. Deleting the asset cancels its jobs
 - A tiler stops at its next progress report. Reading one DEM, raster or mesh file is not interrupted
@@ -637,6 +637,7 @@ TILETOPIA_ION_BASE_URL=http://localhost:3000 TILETOPIA_JWT_SECRET=$(openssl rand
 
 - `TILETOPIA_MAGO_JAR`: path to the mago-3d-tiler jar, which tiles polygons that have a `height` attribute and KML that places models. The Docker image sets it. Outside the image, download `mago-3d-tiler-1.16.2.jar` from the Gaia3D releases, point this at it, and put a JDK 21 on `PATH`. Unset, those jobs fail naming the variable. Other vector files and meshes never need it.
 - `TILETOPIA_MEMORY_LIMIT_MIB`: the memory limit of the server's container in MiB, 2048 by default and at least 1600, see [Tiling jobs](#tiling-jobs). Any other value refuses startup.
+- `TILETOPIA_BUILDINGS_MODEL`: path to `panoptes-buildings-v2.onnx` from panoptes' release [weights-buildings-v2](https://github.com/GeoLang/panoptes/releases/tag/weights-buildings-v2), which turns on the raster op [`find_buildings`](#buildings-of-an-aerial-photo). `ORT_DYLIB_PATH` then has to name ONNX Runtime 1.20 or later. The Docker image sets both. A path that is not a file refuses startup. Unset, the op is not listed and answers 501.
 - `TILETOPIA_CESIUM_DIR`: a CesiumJS `Build/Cesium` directory copied into every `offline_viewer` export. The Docker image sets it. Outside the image, unzip `Build/Cesium` from a [CesiumJS release](https://github.com/CesiumGS/cesium/releases), or run `pnpm --dir gui build` and use `gui/dist/cesium`.
 - `TILETOPIA_NODEODM_URL`: base URL of the NodeODM server that reconstructs photo sets, see [Photo sets](#photo-sets). Unset, a zip upload answers 400 naming the variable. A value that is not a URL refuses startup.
 - `TILETOPIA_IDS_CHECK_URL`: base URL of the `sidecars/ids-check` service that checks IFC models against IDS files, see [Model coordination](#model-coordination). Unset, `POST /v1/assets/{id}/ids` answers 503 naming the variable. A value that is not a URL refuses startup, and so does a missing or empty `TILETOPIA_IDS_CHECK_TOKEN`. The sidecar mounts this server's data directory read-only at `/data` and listens on port 8000, and `docker compose up` runs both.
@@ -849,7 +850,7 @@ An op with `x-input` `classes` reads codes that are not averaged at any cell siz
 | 404 | the input is not the caller's |
 | 409 | the input is not ready |
 | 429 | 10 raster ops of the caller are waiting, a stopped one included. Or terrain is being downloaded for another op of the caller |
-| 501 | the server does not run on Linux. Windows and macOS cannot limit the memory of an op |
+| 501 | the server does not run on Linux. Windows and macOS cannot limit the memory of an op. Or it has no model for `find_buildings` |
 | 503 | the heights of the region could not be downloaded, or not in 30 seconds |
 | 507 | the disk is nearly full |
 
@@ -877,6 +878,22 @@ These ops hold their whole area, so their memory grows with the cells. The sizes
 `contours` ends with an error when its lines have more than 500,000 points, `polygonize` past 300,000 and `objects` past 1,000,000, since that depends on the ground. `objects` also ends when the image falls into too many pieces before small ones are joined, 1.7 million with 5 bands.
 
 With 5 processors `land_cover` is accepted up to about 4,100 x 4,100 cells of 5 bands, and `objects` with a radius of 5 up to about 3,000 x 3,000, both for their time.
+
+### Buildings of an aerial photo
+
+`{"kind": "find_buildings"}` is a raster op on an uploaded photo. It writes the outlines of buildings as GeoJSON, each with its `square_metres`. The result is a draft to correct by hand: on six test places in Switzerland, the Netherlands and New Zealand it found 56 % of 6,039 buildings. It joins houses that stand close together, and often misses sheds and dark roofs.
+
+The first three bands have to be red, green and blue with 8 bits, in cells of 0.3 m or less. The most is 25 km². `smallest_square_metres`, 50 by default and at least 10, leaves out smaller results. `cell_size` is refused, since the model reads cells of 0.2 m.
+
+The model is FLAIR-INC by IGN, 9 August 2024, under the Etalab Open Licence 2.0. It was made from photos of France. IGN started from an encoder trained on ImageNet, and the licence of those starting weights is not confirmed.
+
+It runs as other raster ops do, except for these:
+
+- The area is computed in parts of 1.6 km², saved in `<data-dir>/{asset_id}/building-parts` until the job ends. `progress` is the share of finished parts
+- The job can [give way](#tiling-jobs) any number of times, always after the part in work. It and a server that restarts go on with the next part
+- The limit of 1 minute does not apply. 1 km² took 30 seconds on four processors of an ARM server. A part that takes over 3 minutes fails the job
+- One runs for each user at a time. The user's other jobs do not wait for it
+- It takes 1024 MiB of the memory for jobs
 
 ### Raster values
 

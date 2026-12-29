@@ -23,6 +23,7 @@ pub mod auth;
 mod base_terrain;
 pub mod bcf;
 pub(crate) mod bcf_xml;
+pub mod building_jobs;
 pub mod catalog;
 mod cell_types;
 pub mod change_reports;

@@ -403,6 +403,8 @@ async fn main() -> anyhow::Result<()> {
             let ids_check =
                 tiletopia_server::ids_check::sidecar_from_env().map_err(anyhow::Error::msg)?;
 
+            tiletopia_server::building_jobs::check_model_setting().map_err(anyhow::Error::msg)?;
+
             let webhooks = Arc::new(tiletopia_server::webhooks::WebhookQueue::new(
                 Arc::clone(&db),
                 tiletopia_server::webhooks::private_hosts_from_env(),
