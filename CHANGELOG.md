@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- 2026-12-29: a Navisworks file (`.nwc`, `.nwd`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with the ids, storeys and properties of its elements. The levels of a Revit export are its storeys. `TILETOPIA_NAVISWORKS_CONVERTER` names the converter, and the Docker image has it. The server takes 60 bytes of memory for each byte of the file, so by default a file can have 17 MB, and a larger `TILETOPIA_MEMORY_LIMIT_MIB` raises that.
+- 2026-12-29: a Navisworks file (`.nwc`, `.nwd`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with the ids, storeys and properties of its elements. The levels of a Revit export are its storeys, and `elements/source` answers the saved viewpoints. `TILETOPIA_NAVISWORKS_CONVERTER` names the converter, and the Docker image has it. The server takes 60 bytes of memory for each byte of the file, so by default a file can have 17 MB, and a larger `TILETOPIA_MEMORY_LIMIT_MIB` raises that.
 - 2026-12-29: `/api/v1/combined-models` saves a named list of models that are viewed as one building, and answers the newest tiled version of each.
 - 2026-12-29: a grouping can be saved on a combined model. `/quantities` and `/quantities.csv` under it measure the newest version of every model in it, and the CSV opens in Power BI with an API key.
 - 2026-12-29: `asset_id` in the tiles of a model has the 3D Tiles semantic `ID`, so other viewers find the id of a clicked element. Models tiled earlier have to be tiled again.

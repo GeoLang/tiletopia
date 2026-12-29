@@ -11,16 +11,17 @@ try
         case ["check", var source, .. var unit]:
             NavisworksFile.Open(source, NamedUnit(unit), withContent: false);
             return 0;
-        case ["convert", var source, var ifcPath, var notesPath, .. var unit]:
+        case ["convert", var source, var ifcPath, var notesPath, var viewpointsPath, .. var unit]:
             var document = NavisworksFile.Open(source, NamedUnit(unit), withContent: true);
             var scene = NavisworksFile.SceneOf(document, Path.GetFileName(source));
             using (var ifc = new StreamWriter(ifcPath))
             {
                 File.WriteAllLines(notesPath, new IfcModel(document, scene).Write(ifc));
             }
+            File.WriteAllText(viewpointsPath, Viewpoints.JsonOf(scene));
             return 0;
         default:
-            Console.Error.WriteLine("usage: navisworks-to-ifc check <file> [unit] | convert <file> <ifc> <notes> [unit]");
+            Console.Error.WriteLine("usage: navisworks-to-ifc check <file> [unit] | convert <file> <ifc> <notes> <viewpoints> [unit]");
             return 1;
     }
 }

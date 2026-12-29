@@ -27,7 +27,7 @@ static class NavisworksFile
             BuildSceneTree = withContent,
             ReadPropertyRecords = withContent,
             ReadMaterials = withContent,
-            ReadSavedViewpoints = false,
+            ReadSavedViewpoints = withContent,
             ReadSelectionSets = false,
             ReadTimeLiner = false,
             KeepStreamCatalog = false,

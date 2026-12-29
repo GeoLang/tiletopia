@@ -822,6 +822,7 @@ impl JobQueue {
             }
             ConvertedFrom::Navisworks => {
                 navisworks::write_ifc(
+                    asset_dir,
                     &source,
                     &ifc_path,
                     job.placement.units.as_deref(),

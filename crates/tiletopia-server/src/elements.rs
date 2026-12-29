@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::auth::LinkedElementRead;
+use crate::converted_models::ConvertedFrom;
 use crate::converted_models::refuse_converted;
 use crate::dxf_export::mesh_source;
 use crate::edits::{lock_asset_for_edit, replace_file};
@@ -27,7 +28,9 @@ use crate::element_store::{
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
 use crate::model_versions::versions_newest_first;
-use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, past_disconnect, users};
+use crate::{
+    AppState, Asset, AssetStatus, auth, may_modify_asset, navisworks, past_disconnect, users,
+};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
     MAX_TEXT_BYTES, PropertyLiteral, PropertyWriteError, rewrite_property,
@@ -700,7 +703,17 @@ async fn source(
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let asset = viewable_asset(&state, reader, &id).await?;
-    Ok(Json(json!({ "convertedFrom": asset.converted_from })))
+    let viewpoints = match asset.converted_from {
+        Some(ConvertedFrom::Navisworks) => {
+            navisworks::saved_viewpoints(&state.data_dir.join(asset.id.to_string()))
+                .await
+                .map_err(|error| server_failure("the viewpoints could not be read", error))?
+        }
+        Some(ConvertedFrom::Revit) | None => json!([]),
+    };
+    Ok(Json(
+        json!({ "convertedFrom": asset.converted_from, "viewpoints": viewpoints }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

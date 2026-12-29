@@ -2712,6 +2712,7 @@ async fn deleting_every_version_of_a_model_takes_it_out_of_the_combined_model() 
 const NAVISWORKS_WALLS: &[u8] = include_bytes!("fixtures/navisworks/walls.nwc");
 const NAVISWORKS_TWO_MODELS: &[u8] = include_bytes!("fixtures/navisworks/two-models.nwc");
 const NAVISWORKS_REVIT_LEVELS: &[u8] = include_bytes!("fixtures/navisworks/revit-levels.nwc");
+const NAVISWORKS_SAVED_VIEWS: &[u8] = include_bytes!("fixtures/navisworks/saved-views.nwc");
 const NAVISWORKS_WITHOUT_UNIT: &[u8] = include_bytes!("fixtures/navisworks/walls-without-unit.nwc");
 const NAVISWORKS_CHAIR: &[u8] = include_bytes!("fixtures/navisworks/Chair.nwd");
 
@@ -2734,7 +2735,10 @@ async fn a_navisworks_file_is_viewed_with_its_ids_and_is_refused_where_solids_ar
     assert_eq!(model.input_path.file_name().unwrap(), "walls.ifc");
     assert!(!model.input_path.with_extension("nwc").exists());
     let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
-    assert_eq!(source, json!({ "convertedFrom": "navisworks" }));
+    assert_eq!(
+        source,
+        json!({ "convertedFrom": "navisworks", "viewpoints": [] })
+    );
 
     let ifc = std::fs::read_to_string(&model.input_path).unwrap();
     assert_eq!(
@@ -2838,6 +2842,39 @@ async fn levels_of_a_revit_export_are_storeys_with_their_elevation() {
 }
 
 #[tokio::test]
+async fn saved_viewpoints_of_a_navisworks_file_are_in_the_metres_of_its_ifc() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let model = upload_and_tile_file(&state, "house.nwc", NAVISWORKS_SAVED_VIEWS, None).await;
+    let path = format!("/v1/assets/{}/elements/source", model.ion_id);
+    let source = owner_get(&state, &path).await;
+    let viewpoints = source["viewpoints"].as_array().unwrap();
+    let summaries: Vec<_> = viewpoints
+        .iter()
+        .map(|viewpoint| (&viewpoint["name"], &viewpoint["kind"]))
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            (&json!("From above"), &json!("orthogonal")),
+            (&json!("Front door"), &json!("perspective")),
+        ]
+    );
+    let is_near = |field: &str, expected: [f64; 3]| {
+        let vector: [f64; 3] = serde_json::from_value(viewpoints[1][field].clone()).unwrap();
+        for (written, expected) in vector.iter().zip(expected) {
+            assert!((written - expected).abs() < 1e-9, "{field}: {vector:?}");
+        }
+    };
+    // the file has the camera 10 feet in front of the origin, looking along y
+    is_near("cameraViewPoint", [0.0, -3.048, 0.0]);
+    is_near("cameraDirection", [0.0, 1.0, 0.0]);
+    is_near("cameraUpVector", [0.0, 0.0, 1.0]);
+}
+
+#[tokio::test]
 async fn a_navisworks_file_that_cannot_be_converted_is_refused_at_the_upload() {
     if !has_navisworks_converter() {
         return;
@@ -2917,7 +2954,10 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
     assert_eq!(asset["name"], "rooms.rvt");
     assert_eq!(asset["converted_from"], "revit");
     let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
-    assert_eq!(source, json!({ "convertedFrom": "revit" }));
+    assert_eq!(
+        source,
+        json!({ "convertedFrom": "revit", "viewpoints": [] })
+    );
 
     let revit_wall_ids = wall_ids(REVIT_IFC_EXPORT);
     assert_eq!(revit_wall_ids.len(), 6);

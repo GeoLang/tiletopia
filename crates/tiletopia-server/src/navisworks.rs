@@ -13,6 +13,7 @@ pub(crate) const NAVISWORKS_EXTENSIONS: [&str; 2] = ["nwc", "nwd"];
 // files of 14 and 41 MB were converted with 60 bytes a source byte, and one of them ran out with 50
 pub(crate) const NAVISWORKS_PEAK_PER_SOURCE_BYTE: u64 = 60;
 
+const VIEWPOINTS_FILE: &str = "navisworks_viewpoints.json";
 const CONVERTER_VAR: &str = "TILETOPIA_NAVISWORKS_CONVERTER";
 const MOST_NAVISWORKS_BYTES: u64 = 50_000_000;
 const MOST_IFC_BYTES: u64 = 2_000_000_000;
@@ -122,6 +123,7 @@ pub(crate) async fn units_of_version(
 }
 
 pub(crate) async fn write_ifc(
+    asset_dir: &Path,
     navisworks_path: &Path,
     ifc_path: &Path,
     units: Option<&str>,
@@ -134,11 +136,21 @@ pub(crate) async fn write_ifc(
         memory_bytes,
         file_bytes: MOST_IFC_BYTES,
     };
-    let paths = [navisworks_path, ifc_path, &notes_path];
+    let viewpoints_path = asset_dir.join(VIEWPOINTS_FILE);
+    let paths = [navisworks_path, ifc_path, &notes_path, &viewpoints_path];
     run_converter("convert", &paths, units, limits, cancellation).await?;
     let notes = tokio::fs::read_to_string(&notes_path).await?;
     tokio::fs::remove_file(&notes_path).await?;
     Ok(notes.lines().map(str::to_string).collect())
+}
+
+pub(crate) async fn saved_viewpoints(asset_dir: &Path) -> Result<serde_json::Value, String> {
+    let path = asset_dir.join(VIEWPOINTS_FILE);
+    let text = tokio::fs::read(&path)
+        .await
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    serde_json::from_slice(&text)
+        .map_err(|error| format!("{} is not JSON: {error}", path.display()))
 }
 
 #[cfg(test)]
