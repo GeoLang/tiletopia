@@ -601,7 +601,10 @@ mod tests {
 
     #[test]
     fn jobs_of_one_owner_leave_memory_for_the_next_owner() {
-        let schedule = JobSchedule::new(100 * MEBIBYTE);
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(100 * MEBIBYTE)).unwrap()
+        });
         let _first = started(schedule.admit(&queued("many", 0), JobMemory::fixed(30 * MEBIBYTE)));
         let _second = started(schedule.admit(&queued("many", 1), JobMemory::fixed(20 * MEBIBYTE)));
         assert!(matches!(
@@ -737,7 +740,10 @@ mod tests {
 
     #[test]
     fn as_few_ops_as_needed_are_stopped_and_none_when_that_is_too_little() {
-        let schedule = JobSchedule::new(200 * MEBIBYTE);
+        let schedule = Arc::new(JobSchedule {
+            most_tiling_jobs: 8,
+            ..Arc::into_inner(JobSchedule::new(200 * MEBIBYTE)).unwrap()
+        });
         let _tiling = started(schedule.admit(&queued("tiler", 0), mebibytes(50)));
         let ops: Vec<JobPlace> = [("a", 40), ("b", 60), ("c", 50)]
             .map(|(owner, count)| started(schedule.admit(&raster_op(owner, 0), mebibytes(count))))
