@@ -694,6 +694,18 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "accepted_clash",
     },
     AuditedRoute {
+        method: "PUT",
+        template: "/api/v1/combined-models/{id}",
+        action: AuditAction::Update,
+        resource_type: "combined_model",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/combined-models/{id}",
+        action: AuditAction::Delete,
+        resource_type: "combined_model",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v1/assets/compare",
         action: AuditAction::Create,

@@ -154,7 +154,7 @@ where
     .map_err(|error| internal_error("element store task failed", error))?
 }
 
-fn unauthorized(status: StatusCode) -> IonError {
+pub(crate) fn unauthorized(status: StatusCode) -> IonError {
     element_error(
         status,
         "UNAUTHORIZED",

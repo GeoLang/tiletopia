@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-29: `/api/v1/combined-models` saves a named list of models that are viewed as one building, and answers the newest tiled version of each.
 - 2026-12-28: the raster op `find_buildings` finds buildings in an aerial photo with IGN's FLAIR-INC model, as polygons with their area. Up to 25 km² run as one job, which saves its parts and goes on after it gave way to another user or the server restarted. `TILETOPIA_BUILDINGS_MODEL` and `ORT_DYLIB_PATH` turn it on, and the Docker image sets both.
 - 2026-12-28: `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery or a GeoTIFF with RPC numbers, and `POST /api/v1/scenes/{id}/orthorectify` sets an image of it onto the terrain of the server or of the user, as a job. It also takes a Sentinel-1 GRD product, and makes a calibrated radar image in decibels of it with the noise removed.
 - 2026-12-28: raster ops for land cover from example places, the accuracy of a class map and the objects of an image. A raster of classes has names and colours in its summary, later ops keep the names, and the accuracy leaves out the examples that a map was made from.

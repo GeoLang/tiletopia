@@ -34,6 +34,7 @@ mod class_raster;
 mod clip_area;
 pub mod clipping_polygon;
 pub mod coarse_dem;
+mod combined_models;
 pub(crate) mod crs_search;
 mod cut_limits;
 pub mod czml;
@@ -512,6 +513,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(groupings::grouping_routes())
         .merge(schedules::schedule_routes())
         .merge(clash_tests::clash_test_routes())
+        .merge(combined_models::combined_model_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())
         .merge(section::section_routes())

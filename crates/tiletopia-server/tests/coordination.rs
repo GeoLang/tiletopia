@@ -2565,6 +2565,141 @@ async fn a_clash_test_between_two_models_reads_the_newest_one_and_refuses_models
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 }
 
+const COMBINED_MODELS: &str = "/api/v1/combined-models";
+const COMBINED_MODEL_URI: &str = "/api/v1/combined-models/3f0c1b52-9a4e-4c0e-8d3a-2f7f5a6f1c10";
+
+async fn combined_models_of(state: &Arc<AppState>, subject: &str) -> Vec<Value> {
+    let answer = get_as(state, COMBINED_MODELS, subject).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.json());
+    answer.json()["items"].as_array().unwrap().clone()
+}
+
+fn newest_ids(combined: &Value) -> Vec<Option<&str>> {
+    let models = combined["models"].as_array().unwrap();
+    models
+        .iter()
+        .map(|model| model["newest"]["id"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_combined_model_lists_the_newest_ready_version_of_each_model_in_order() {
+    let state = test_state().await;
+    let walls = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let beams = upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_BEAM]), None).await;
+    let body = json!({ "name": "Office", "modelIds": [beams.id, walls.id] });
+    let saved = send_json(&state, "PUT", COMBINED_MODEL_URI, OWNER, &body).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.json());
+
+    let walls_id = walls.id.to_string();
+    let newer = upload_and_tile(&state, &SECOND_REVISION, Some(&walls_id)).await;
+    // a version that is not tiled yet
+    let unfinished = upload(&state, OWNER, &FIRST_REVISION, Some(&walls_id)).await;
+    assert_eq!(unfinished.status, StatusCode::CREATED);
+
+    let listed = combined_models_of(&state, OWNER).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "Office");
+    assert_eq!(
+        newest_ids(&listed[0]),
+        [
+            Some(beams.id.to_string().as_str()),
+            Some(newer.id.to_string().as_str())
+        ]
+    );
+    assert_eq!(
+        listed[0]["models"][1]["otherVersionIds"],
+        json!([walls_id, unfinished.json()["id"]])
+    );
+    assert_eq!(listed[0]["models"][0]["otherVersionIds"], json!([]));
+    let key = &listed[0]["models"][1]["newest"]["tileKey"];
+    let (asset, _) = state
+        .db
+        .get_asset_with_ion_id(newer.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, asset.tile_access.tile_key.as_str());
+
+    let from_a_later_version = json!({ "name": "Office 2", "modelIds": [newer.id] });
+    let saved = send_json(
+        &state,
+        "PUT",
+        COMBINED_MODEL_URI,
+        OWNER,
+        &from_a_later_version,
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT);
+    let listed = combined_models_of(&state, OWNER).await;
+    assert_eq!(listed[0]["name"], "Office 2");
+    assert_eq!(listed[0]["models"][0]["baseAssetId"], walls_id);
+    assert_eq!(listed[0]["models"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_combined_model_is_refused_to_strangers_and_with_a_repeated_model() {
+    let state = test_state().await;
+    let walls = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let walls_id = walls.id.to_string();
+    let newer = upload_and_tile(&state, &SECOND_REVISION, Some(&walls_id)).await;
+    let body = json!({ "name": "Office", "modelIds": [walls.id] });
+
+    let put = async |subject: &str, body: &Value| {
+        send_json(&state, "PUT", COMBINED_MODEL_URI, subject, body)
+            .await
+            .status
+    };
+    assert_eq!(put(STRANGER, &body).await, StatusCode::NOT_FOUND);
+    let same_model_twice = json!({ "name": "Office", "modelIds": [walls.id, newer.id] });
+    assert_eq!(put(OWNER, &same_model_twice).await, StatusCode::BAD_REQUEST);
+    let empty = json!({ "name": "Office", "modelIds": [] });
+    assert_eq!(put(OWNER, &empty).await, StatusCode::BAD_REQUEST);
+    assert!(combined_models_of(&state, OWNER).await.is_empty());
+
+    assert_eq!(put(OWNER, &body).await, StatusCode::NO_CONTENT);
+    assert!(combined_models_of(&state, STRANGER).await.is_empty());
+    let by_viewer = Request::builder()
+        .method("DELETE")
+        .uri(COMBINED_MODEL_URI)
+        .header("authorization", bearer(OWNER, "viewer"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&state, by_viewer).await.status, StatusCode::FORBIDDEN);
+    let delete = async |subject: &str| {
+        send_json(&state, "DELETE", COMBINED_MODEL_URI, subject, &json!({}))
+            .await
+            .status
+    };
+    assert_eq!(delete(STRANGER).await, StatusCode::NOT_FOUND);
+    assert_eq!(combined_models_of(&state, OWNER).await.len(), 1);
+    assert_eq!(delete(OWNER).await, StatusCode::NO_CONTENT);
+    assert!(combined_models_of(&state, OWNER).await.is_empty());
+}
+
+#[tokio::test]
+async fn deleting_every_version_of_a_model_takes_it_out_of_the_combined_model() {
+    let state = test_state().await;
+    let walls = upload_and_tile(&state, &FIRST_REVISION, None).await;
+    let beams = upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_BEAM]), None).await;
+    let body = json!({ "name": "Office", "modelIds": [walls.id, beams.id] });
+    let saved = send_json(&state, "PUT", COMBINED_MODEL_URI, OWNER, &body).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT);
+    let delete = async |model: Uuid| {
+        let asset_uri = format!("/api/v1/assets/{model}");
+        let deleted = send_json(&state, "DELETE", &asset_uri, OWNER, &json!({})).await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    };
+    delete(walls.id).await;
+    let listed = combined_models_of(&state, OWNER).await;
+    assert_eq!(
+        newest_ids(&listed[0]),
+        [Some(beams.id.to_string().as_str())]
+    );
+    delete(beams.id).await;
+    assert!(combined_models_of(&state, OWNER).await.is_empty());
+}
+
 const REVIT_MODEL: &[u8] = include_bytes!("fixtures/revit/rooms-lshape-2020.rvt");
 const REVIT_IFC_EXPORT: &str = include_str!("fixtures/revit/rooms-lshape-2020.ifc");
 const GROUPING_ID: &str = "af5d5bad-6a6a-4f7f-9faa-5e8fc1e26d06";
