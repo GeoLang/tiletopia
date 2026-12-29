@@ -2316,6 +2316,154 @@ async fn the_csv_splits_layers_and_flags_materials_without_shares() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "the share link's key");
 }
 
+const COMBINED_MODEL_URI: &str = "/api/v1/combined-models/3f0c1b52-9a4e-4c0e-8d3a-2f7f5a6f1c10";
+
+async fn save_combined(state: &Arc<AppState>, model_ids: &[Uuid]) {
+    let body = json!({ "name": "Office", "modelIds": model_ids });
+    let owner = token(OWNER, "editor");
+    let (status, body) = send_grouping(state, "PUT", COMBINED_MODEL_URI, &owner, &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+async fn id_of(state: &AppState, ion_id: i64) -> Uuid {
+    let found = state.db.get_asset_by_ion_id(ion_id).await.unwrap();
+    found.unwrap().0.id
+}
+
+#[tokio::test]
+async fn a_combined_grouping_measures_the_newest_version_of_every_model() {
+    let state = test_state().await;
+    let owner = token(OWNER, "editor");
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let layered_ion_id = layered_building(&state).await;
+    let layered_id = id_of(&state, layered_ion_id).await;
+    let (untiled_id, _) = create_asset(&state, Some(OWNER)).await;
+    save_combined(&state, &[layered_id, first_id, untiled_id]).await;
+    let factors = json!({ "factors": [{ "material": "Concrete", "kgCo2ePerCubicMetre": 250.0 }] });
+    let factors_uri = format!("/v1/assets/{layered_ion_id}/carbon-factors");
+    send_grouping(&state, "PUT", &factors_uri, &owner, &factors).await;
+
+    let uri = format!("{COMBINED_MODEL_URI}/groupings/{GROUPING_ID}");
+    let (status, body) = send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let listed = owner_get(&state, &format!("{COMBINED_MODEL_URI}/groupings")).await;
+    let mut expected = walls_by_rating();
+    expected["id"] = json!(GROUPING_ID);
+    assert_eq!(listed, json!({ "items": [expected] }));
+
+    let quantities_uri = format!("{uri}/quantities");
+    let quantities = owner_get(&state, &quantities_uri).await;
+    let models = quantities["models"].as_array().unwrap();
+    let base_ids: Vec<&Value> = models.iter().map(|model| &model["baseAssetId"]).collect();
+    assert_eq!(
+        base_ids,
+        [&json!(layered_id), &json!(first_id), &json!(untiled_id)]
+    );
+    let volumes_and_carbon = |model: &Value| {
+        let rated = &model["quantities"]["groups"][0];
+        [&rated["cubicMetres"], &rated["kgCo2e"]].map(|number| number.as_f64().unwrap())
+    };
+    assert_eq!(volumes_and_carbon(&models[0]), [6.0, 1500.0]);
+    assert_eq!(volumes_and_carbon(&models[1]), [6.0, 0.0]);
+    assert_eq!(models[1]["quantities"]["groups"][1]["cubicMetres"], 4.5);
+    assert_eq!(models[1]["notMeasuredBecause"], Value::Null);
+    assert_eq!(models[2]["quantities"], Value::Null);
+    let reason = models[2]["notMeasuredBecause"].as_str().unwrap();
+    assert!(reason.contains("no tiled version"), "{reason}");
+
+    let second_id = id_of(&state, layered_building(&state).await).await;
+    tiletopia_server::model_versions::add_version(&state.db, second_id, first_id)
+        .await
+        .unwrap();
+    let quantities = owner_get(&state, &quantities_uri).await;
+    let newest_walls = &quantities["models"][1]["quantities"]["groups"][1];
+    assert_eq!(newest_walls["cubicMetres"], 6.0);
+
+    let own_groupings = owner_get(&state, &format!("/v1/assets/{first_ion_id}/groupings")).await;
+    assert_eq!(own_groupings["items"], json!([]));
+}
+
+#[tokio::test]
+async fn the_combined_csv_names_the_model_of_each_row_and_opens_with_a_key() {
+    let state = test_state().await;
+    let owner = token(OWNER, "editor");
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let (untiled_id, _) = create_asset(&state, Some(OWNER)).await;
+    save_combined(&state, &[first_id, untiled_id]).await;
+    let uri = format!("{COMBINED_MODEL_URI}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &uri, &owner, &walls_by_rating()).await;
+    let own_uri = format!("/v1/assets/{first_ion_id}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &own_uri, &owner, &walls_by_rating()).await;
+
+    let bearer = format!("Bearer {owner}");
+    let csv_uri = format!("{uri}/quantities.csv");
+    let (status, csv) = text_as(&state, &csv_uri, Some(("authorization", &bearer))).await;
+    assert_eq!(status, StatusCode::OK, "{csv}");
+    let own_csv_uri = format!("{own_uri}/quantities.csv");
+    let (_, own_csv) = text_as(&state, &own_csv_uri, Some(("authorization", &bearer))).await;
+    let mut own_lines = own_csv.lines();
+    let mut expected = vec![format!("model,model_id,{}", own_lines.next().unwrap())];
+    expected.extend(own_lines.map(|line| format!("small building,{first_id},{line}")));
+    expected.push(format!(",{untiled_id},,,,,Not measured,,,,"));
+    assert_eq!(csv.lines().collect::<Vec<_>>(), expected);
+
+    let api_key = assets_read_key(&state, first_ion_id).await;
+    let with_key = text_as(&state, &format!("{csv_uri}?access_token={api_key}"), None).await;
+    assert_eq!(with_key, (StatusCode::OK, csv));
+}
+
+#[tokio::test]
+async fn combined_groupings_are_closed_to_others_and_go_with_the_combined_model() {
+    let state = test_state().await;
+    let owner = token(OWNER, "editor");
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    save_combined(&state, &[first_id]).await;
+    let uri = format!("{COMBINED_MODEL_URI}/groupings/{GROUPING_ID}");
+    let put = async |bearer: &str| {
+        send_grouping(&state, "PUT", &uri, bearer, &walls_by_rating())
+            .await
+            .0
+    };
+    let stranger = token("someone-else", "editor");
+    assert_eq!(put(&stranger).await, StatusCode::NOT_FOUND);
+    assert_eq!(put(&token(OWNER, "viewer")).await, StatusCode::FORBIDDEN);
+    assert_eq!(put(&owner).await, StatusCode::NO_CONTENT);
+
+    let groupings_uri = format!("{COMBINED_MODEL_URI}/groupings");
+    for read_uri in [
+        groupings_uri.clone(),
+        format!("{uri}/quantities"),
+        format!("{uri}/quantities.csv"),
+    ] {
+        let (status, _) = get_as(&state, &read_uri, Some(&stranger)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{read_uri}");
+        let key = tile_key_of(&state, first_ion_id).await;
+        let (status, _) = text_as(&state, &format!("{read_uri}?tile_key={key}"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{read_uri}");
+    }
+    let (status, _) = send_grouping(&state, "DELETE", &uri, &stranger, &Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let stored = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM combined_model_groupings")
+            .fetch_one(&state.db.pool)
+            .await
+            .unwrap()
+    };
+    let (status, _) =
+        send_grouping(&state, "DELETE", COMBINED_MODEL_URI, &owner, &Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(stored().await, 0);
+
+    save_combined(&state, &[first_id]).await;
+    assert_eq!(owner_get(&state, &groupings_uri).await["items"], json!([]));
+    assert_eq!(put(&owner).await, StatusCode::NO_CONTENT);
+    tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, first_id)
+        .await
+        .unwrap();
+    assert_eq!(stored().await, 0);
+}
+
 #[tokio::test]
 async fn carbon_counts_only_the_volume_with_a_factor() {
     let state = test_state().await;

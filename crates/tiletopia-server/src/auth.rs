@@ -460,6 +460,16 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
             AnyOf(&[Scope::TokensWrite])
         }
 
+        [
+            "api",
+            "v1",
+            "combined-models",
+            _,
+            "groupings",
+            _,
+            "quantities.csv",
+        ] if read_only => AnyOf(&[Scope::AssetsRead]),
+
         // catalog and dataset metadata
         ["api", "v1", "catalog" | "stac", ..] if read_only => AnyOf(&[Scope::CatalogRead]),
 

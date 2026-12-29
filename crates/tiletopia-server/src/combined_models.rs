@@ -44,7 +44,7 @@ fn refusal(message: impl Into<String>) -> IonError {
     element_error(StatusCode::BAD_REQUEST, "INVALID_COMBINED_MODEL", message)
 }
 
-fn not_found(id: Uuid) -> IonError {
+pub(crate) fn not_found(id: Uuid) -> IonError {
     element_error(
         StatusCode::NOT_FOUND,
         "COMBINED_MODEL_NOT_FOUND",
@@ -52,7 +52,7 @@ fn not_found(id: Uuid) -> IonError {
     )
 }
 
-fn read_failure(error: sqlx::Error) -> IonError {
+pub(crate) fn read_failure(error: sqlx::Error) -> IonError {
     server_failure("the combined models could not be read", error)
 }
 
@@ -245,6 +245,7 @@ async fn delete_combined_model(
         return Err(not_found(id));
     }
     for statement in [
+        "DELETE FROM combined_model_groupings WHERE combined_model_id = ?",
         "DELETE FROM combined_model_members WHERE combined_model_id = ?",
         "DELETE FROM combined_models WHERE id = ?",
     ] {

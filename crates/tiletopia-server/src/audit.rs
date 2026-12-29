@@ -706,6 +706,18 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
         resource_type: "combined_model",
     },
     AuditedRoute {
+        method: "PUT",
+        template: "/api/v1/combined-models/{id}/groupings/{grouping_id}",
+        action: AuditAction::Update,
+        resource_type: "quantity_grouping",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/combined-models/{id}/groupings/{grouping_id}",
+        action: AuditAction::Delete,
+        resource_type: "quantity_grouping",
+    },
+    AuditedRoute {
         method: "POST",
         template: "/v1/assets/compare",
         action: AuditAction::Create,

@@ -27,7 +27,7 @@ use crate::element_snap::ModelFrame;
 use crate::element_store::{GeographicPoint, ShapedElement, model_origin, shaped_elements};
 use crate::elements::{
     ElementReader, element_error, newest_viewable_version, open_store_of_asset, permitted_asset,
-    run_past_disconnect, server_failure, store_error, viewable_asset,
+    run_past_disconnect, server_failure, store_error, unauthorized, viewable_asset,
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::groupings::check_name;
@@ -416,7 +416,10 @@ async fn run_test(
     let base_asset_id = base_of(&state, &asset).await?;
     let test = stored_test(&state, &base_asset_id, &test_id).await?;
     let second_asset = match test.second.base_asset_id {
-        Some(second) => Some(newest_viewable_version(&state, reader, second).await?),
+        Some(second) => {
+            let reader = reader.map_err(unauthorized)?;
+            Some(newest_viewable_version(&state, &reader, second).await?)
+        }
         None => None,
     };
     let first_filter = filter_of("first", test.first.filter.as_ref())?;

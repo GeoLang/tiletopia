@@ -241,10 +241,9 @@ pub(crate) async fn viewable_asset(
 
 pub(crate) async fn newest_viewable_version(
     state: &AppState,
-    reader: Result<ElementReader, StatusCode>,
+    reader: &ElementReader,
     base_asset_id: Uuid,
 ) -> Result<Asset, IonError> {
-    let reader = reader.map_err(unauthorized)?;
     let lookup_failed = |error| internal_error("model version lookup failed", error);
     let mut asset_ids: Vec<Uuid> = versions_newest_first(&state.db, base_asset_id)
         .await
