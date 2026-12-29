@@ -24,6 +24,7 @@ use crate::elements::{
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
 use crate::revit::refuse_converted;
+use crate::saved_on::{SavedOn, TableNames};
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const MOST_NAME_CHARACTERS: usize = 200;
@@ -46,39 +47,13 @@ pub(crate) struct Grouping {
     groups: Vec<QuantityGroup>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum GroupingOwner {
-    Model { base_asset_id: Uuid },
-    CombinedModel { id: Uuid },
-}
+const GROUPING_TABLES: TableNames = TableNames {
+    of_models: "quantity_groupings",
+    of_combined_models: "combined_model_groupings",
+};
 
-impl GroupingOwner {
-    fn table(self) -> &'static str {
-        match self {
-            Self::Model { .. } => "quantity_groupings",
-            Self::CombinedModel { .. } => "combined_model_groupings",
-        }
-    }
-
-    fn id_column(self) -> &'static str {
-        match self {
-            Self::Model { .. } => "base_asset_id",
-            Self::CombinedModel { .. } => "combined_model_id",
-        }
-    }
-
-    fn id(self) -> String {
-        match self {
-            Self::Model { base_asset_id: id } | Self::CombinedModel { id } => id.to_string(),
-        }
-    }
-}
-
-async fn owner_of_asset(state: &AppState, asset: &Asset) -> Result<GroupingOwner, IonError> {
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    Ok(GroupingOwner::Model { base_asset_id })
+async fn owner_of_asset(state: &AppState, asset: &Asset) -> Result<SavedOn, IonError> {
+    SavedOn::model_of(state, asset).await.map_err(read_failure)
 }
 
 pub fn grouping_routes() -> Router<Arc<AppState>> {
@@ -167,10 +142,10 @@ fn check_grouping(grouping: &Grouping) -> Result<(), String> {
 
 pub(crate) async fn stored_grouping(
     state: &AppState,
-    owner: GroupingOwner,
+    owner: SavedOn,
     grouping_id: &str,
 ) -> Result<Grouping, IonError> {
-    let (table, id_column) = (owner.table(), owner.id_column());
+    let (table, id_column) = (owner.table(GROUPING_TABLES), owner.id_column());
     let text: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT grouping FROM {table} WHERE {id_column} = ? AND grouping_id = ?"
     )))
@@ -189,9 +164,9 @@ fn parsed(text: &str) -> Result<Grouping, sqlx::Error> {
 
 pub(crate) async fn saved_groupings(
     state: &AppState,
-    owner: GroupingOwner,
+    owner: SavedOn,
 ) -> Result<Vec<serde_json::Value>, IonError> {
-    let (table, id_column) = (owner.table(), owner.id_column());
+    let (table, id_column) = (owner.table(GROUPING_TABLES), owner.id_column());
     let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT grouping_id, grouping FROM {table} WHERE {id_column} = ? ORDER BY rowid"
     )))
@@ -224,7 +199,7 @@ async fn list_groupings(
 
 pub(crate) async fn save_grouping(
     state: &AppState,
-    owner: GroupingOwner,
+    owner: SavedOn,
     grouping_id: &str,
     body: Result<Json<Grouping>, JsonRejection>,
 ) -> Result<StatusCode, IonError> {
@@ -240,7 +215,7 @@ pub(crate) async fn save_grouping(
         )));
     }
 
-    let (table, id_column) = (owner.table(), owner.id_column());
+    let (table, id_column) = (owner.table(GROUPING_TABLES), owner.id_column());
     // sqlite answers a deferred transaction's first write with SQLITE_BUSY while another connection writes, without waiting
     let mut transaction = state
         .db
@@ -288,10 +263,10 @@ async fn put_grouping(
 
 pub(crate) async fn remove_grouping(
     state: &AppState,
-    owner: GroupingOwner,
+    owner: SavedOn,
     grouping_id: &str,
 ) -> Result<StatusCode, IonError> {
-    let (table, id_column) = (owner.table(), owner.id_column());
+    let (table, id_column) = (owner.table(GROUPING_TABLES), owner.id_column());
     let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE {id_column} = ? AND grouping_id = ?"
     )))

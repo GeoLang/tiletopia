@@ -707,6 +707,24 @@ static AUDITED_ROUTES: &[AuditedRoute] = &[
     },
     AuditedRoute {
         method: "PUT",
+        template: "/api/v1/combined-models/{id}/schedule",
+        action: AuditAction::Update,
+        resource_type: "schedule",
+    },
+    AuditedRoute {
+        method: "DELETE",
+        template: "/api/v1/combined-models/{id}/schedule",
+        action: AuditAction::Delete,
+        resource_type: "schedule",
+    },
+    AuditedRoute {
+        method: "PUT",
+        template: "/api/v1/combined-models/{id}/schedule/links",
+        action: AuditAction::Update,
+        resource_type: "schedule_links",
+    },
+    AuditedRoute {
+        method: "PUT",
         template: "/api/v1/combined-models/{id}/groupings/{grouping_id}",
         action: AuditAction::Update,
         resource_type: "quantity_grouping",

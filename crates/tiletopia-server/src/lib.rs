@@ -36,6 +36,7 @@ pub mod clipping_polygon;
 pub mod coarse_dem;
 mod combined_models;
 mod combined_quantities;
+mod combined_schedules;
 pub(crate) mod crs_search;
 mod cut_limits;
 pub mod czml;
@@ -103,6 +104,7 @@ mod revit;
 pub mod rfc3339;
 pub mod s3_client;
 mod s3_import;
+mod saved_on;
 mod scan_ops;
 mod scan_photo;
 pub mod schedule_files;
@@ -516,6 +518,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(clash_tests::clash_test_routes())
         .merge(combined_models::combined_model_routes())
         .merge(combined_quantities::combined_quantity_routes())
+        .merge(combined_schedules::combined_schedule_routes())
         .merge(change_reports::change_report_routes())
         .merge(dxf_export::dxf_export_routes())
         .merge(section::section_routes())

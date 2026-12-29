@@ -14,10 +14,13 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::elements::{element_error, permitted_asset, server_failure, unauthorized};
+use crate::elements::{
+    ElementReader, element_error, permitted_asset, server_failure, unauthorized,
+};
 use crate::groupings::check_name;
-use crate::ion_compat::IonError;
+use crate::ion_compat::{AssetReader, IonError};
 use crate::model_versions::base_asset_id_of;
+use crate::saved_on::SavedOn;
 use crate::{AppState, AssetType, may_modify_asset, may_view_asset, users};
 
 const MOST_MODELS: usize = 50;
@@ -44,7 +47,7 @@ fn refusal(message: impl Into<String>) -> IonError {
     element_error(StatusCode::BAD_REQUEST, "INVALID_COMBINED_MODEL", message)
 }
 
-pub(crate) fn not_found(id: Uuid) -> IonError {
+fn not_found(id: Uuid) -> IonError {
     element_error(
         StatusCode::NOT_FOUND,
         "COMBINED_MODEL_NOT_FOUND",
@@ -52,7 +55,7 @@ pub(crate) fn not_found(id: Uuid) -> IonError {
     )
 }
 
-pub(crate) fn read_failure(error: sqlx::Error) -> IonError {
+fn read_failure(error: sqlx::Error) -> IonError {
     server_failure("the combined models could not be read", error)
 }
 
@@ -246,6 +249,8 @@ async fn delete_combined_model(
     }
     for statement in [
         "DELETE FROM combined_model_groupings WHERE combined_model_id = ?",
+        "DELETE FROM combined_schedules WHERE combined_model_id = ?",
+        "DELETE FROM combined_schedule_links WHERE combined_model_id = ?",
         "DELETE FROM combined_model_members WHERE combined_model_id = ?",
         "DELETE FROM combined_models WHERE id = ?",
     ] {
@@ -257,4 +262,61 @@ async fn delete_combined_model(
     }
     transaction.commit().await.map_err(write_failure)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn permitted_combined_model(
+    state: &AppState,
+    id: Uuid,
+    permits: impl Fn(&str) -> bool,
+) -> Result<SavedOn, IonError> {
+    let owner_id: Option<String> =
+        sqlx::query_scalar("SELECT owner_id FROM combined_models WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&state.db.pool)
+            .await
+            .map_err(read_failure)?;
+    owner_id
+        .filter(|owner_id| permits(owner_id))
+        .map(|_| SavedOn::CombinedModel { id })
+        .ok_or_else(|| not_found(id))
+}
+
+pub(crate) struct CombinedMembers {
+    pub(crate) base_asset_ids: Vec<Uuid>,
+    pub(crate) reader: ElementReader,
+}
+
+pub(crate) async fn open_combined_model(
+    state: &AppState,
+    id: Uuid,
+    reader: Result<AssetReader, StatusCode>,
+) -> Result<(SavedOn, CombinedMembers), IonError> {
+    let reader = reader.map_err(unauthorized)?;
+    let permits = |owner_id: &str| reader.may_view_made_of(owner_id, &[]);
+    let owner = permitted_combined_model(state, id, permits).await?;
+    let texts: Vec<String> = sqlx::query_scalar(
+        "SELECT base_asset_id FROM combined_model_members \
+         WHERE combined_model_id = ? ORDER BY position",
+    )
+    .bind(id.to_string())
+    .fetch_all(&state.db.pool)
+    .await
+    .map_err(read_failure)?;
+    let base_asset_ids = texts
+        .iter()
+        .map(|text| Uuid::parse_str(text))
+        .collect::<Result<_, _>>()
+        .map_err(|error| read_failure(sqlx::Error::Decode(Box::new(error))))?;
+    let members = CombinedMembers {
+        base_asset_ids,
+        reader: ElementReader::Caller(reader),
+    };
+    Ok((owner, members))
+}
+
+pub(crate) fn message_of_refusal((status, Json(body)): IonError) -> Result<String, IonError> {
+    match body["message"].as_str() {
+        Some(message) if status.is_client_error() => Ok(message.to_string()),
+        _ => Err((status, Json(body))),
+    }
 }

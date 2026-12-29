@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -13,7 +13,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::element_query::{ElementFilter, parse_filter};
 use crate::element_store::{elements_with_property, shaped_elements};
@@ -23,11 +22,11 @@ use crate::elements::{
 };
 use crate::groupings::check_name;
 use crate::ion_compat::IonError;
-use crate::model_versions::base_asset_id_of;
+use crate::saved_on::{SavedOn, TableNames};
 use crate::schedule_files::{ScheduleTask, read_schedule};
-use crate::{AppState, may_modify_asset, users};
+use crate::{AppState, Asset, may_modify_asset, users};
 
-const MOST_SCHEDULE_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MOST_SCHEDULE_BYTES: usize = 50 * 1024 * 1024;
 const MOST_LINK_FILTERS: usize = 100;
 const MOST_LINK_CHARACTERS: usize = 65_536;
 
@@ -40,15 +39,15 @@ struct TaskFilter {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ScheduleLinks {
+pub(crate) struct ScheduleLinks {
     task_code_property: Option<String>,
     filters: Vec<TaskFilter>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ScheduleUpload {
-    file_name: String,
+pub(crate) struct ScheduleUpload {
+    pub(crate) file_name: String,
 }
 
 pub fn schedule_routes() -> Router<Arc<AppState>> {
@@ -80,7 +79,7 @@ fn no_schedule() -> IonError {
     element_error(
         StatusCode::NOT_FOUND,
         "SCHEDULE_NOT_FOUND",
-        "this model has no schedule",
+        "no schedule is saved here",
     )
 }
 
@@ -117,16 +116,27 @@ fn check_links(links: &ScheduleLinks) -> Result<(), String> {
     filters_of(links).map(drop)
 }
 
+const SCHEDULE_TABLES: TableNames = TableNames {
+    of_models: "schedules",
+    of_combined_models: "combined_schedules",
+};
+const LINK_TABLES: TableNames = TableNames {
+    of_models: "schedule_links",
+    of_combined_models: "combined_schedule_links",
+};
+
 async fn stored_tasks(
     state: &AppState,
-    base_asset_id: Uuid,
+    owner: SavedOn,
 ) -> Result<Option<(String, Vec<ScheduleTask>)>, IonError> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT file_name, tasks FROM schedules WHERE base_asset_id = ?")
-            .bind(base_asset_id.to_string())
-            .fetch_optional(&state.db.pool)
-            .await
-            .map_err(read_failure)?;
+    let (table, id_column) = (owner.table(SCHEDULE_TABLES), owner.id_column());
+    let row: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT file_name, tasks FROM {table} WHERE {id_column} = ?"
+    )))
+    .bind(owner.id())
+    .fetch_optional(&state.db.pool)
+    .await
+    .map_err(read_failure)?;
     row.map(|(file_name, tasks)| {
         let tasks = serde_json::from_str(&tasks).map_err(undecodable)?;
         Ok((file_name, tasks))
@@ -134,17 +144,34 @@ async fn stored_tasks(
     .transpose()
 }
 
-async fn stored_links(state: &AppState, base_asset_id: Uuid) -> Result<ScheduleLinks, IonError> {
-    let text: Option<String> =
-        sqlx::query_scalar("SELECT links FROM schedule_links WHERE base_asset_id = ?")
-            .bind(base_asset_id.to_string())
-            .fetch_optional(&state.db.pool)
-            .await
-            .map_err(read_failure)?;
+async fn stored_links(state: &AppState, owner: SavedOn) -> Result<ScheduleLinks, IonError> {
+    let (table, id_column) = (owner.table(LINK_TABLES), owner.id_column());
+    let text: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT links FROM {table} WHERE {id_column} = ?"
+    )))
+    .bind(owner.id())
+    .fetch_optional(&state.db.pool)
+    .await
+    .map_err(read_failure)?;
     match text {
         Some(text) => serde_json::from_str(&text).map_err(undecodable),
         None => Ok(ScheduleLinks::default()),
     }
+}
+
+async fn owner_of_asset(state: &AppState, asset: &Asset) -> Result<SavedOn, IonError> {
+    SavedOn::model_of(state, asset).await.map_err(read_failure)
+}
+
+pub(crate) async fn saved_schedule(
+    state: &AppState,
+    owner: SavedOn,
+) -> Result<Json<serde_json::Value>, IonError> {
+    let schedule = stored_tasks(state, owner)
+        .await?
+        .map(|(file_name, tasks)| json!({ "fileName": file_name, "tasks": tasks }));
+    let links = stored_links(state, owner).await?;
+    Ok(Json(json!({ "schedule": schedule, "links": links })))
 }
 
 async fn schedule(
@@ -153,25 +180,17 @@ async fn schedule(
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let asset = viewable_asset(&state, reader, &id).await?;
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    let schedule = stored_tasks(&state, base_asset_id)
-        .await?
-        .map(|(file_name, tasks)| json!({ "fileName": file_name, "tasks": tasks }));
-    let links = stored_links(&state, base_asset_id).await?;
-    Ok(Json(json!({ "schedule": schedule, "links": links })))
+    let owner = owner_of_asset(&state, &asset).await?;
+    saved_schedule(&state, owner).await
 }
 
-async fn put_schedule(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Query(ScheduleUpload { file_name }): Query<ScheduleUpload>,
-    headers: HeaderMap,
+pub(crate) async fn save_schedule(
+    state: &AppState,
+    owner: SavedOn,
+    file_name: &str,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<StatusCode, IonError> {
-    let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
-    check_name("the schedule file", &file_name).map_err(schedule_refusal)?;
+    check_name("the schedule file", file_name).map_err(schedule_refusal)?;
     let file = body.map_err(|rejection| {
         element_error(
             rejection.status(),
@@ -183,19 +202,48 @@ async fn put_schedule(
         .await
         .map_err(|error| server_failure("the schedule reader failed", error))?
         .map_err(schedule_refusal)?;
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    sqlx::query(
-        "INSERT INTO schedules (base_asset_id, file_name, tasks) VALUES (?, ?, ?) \
-         ON CONFLICT (base_asset_id) DO UPDATE SET file_name = excluded.file_name, tasks = excluded.tasks",
-    )
-    .bind(base_asset_id.to_string())
+    let (table, id_column) = (owner.table(SCHEDULE_TABLES), owner.id_column());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} ({id_column}, file_name, tasks) VALUES (?, ?, ?) \
+         ON CONFLICT ({id_column}) DO UPDATE SET file_name = excluded.file_name, tasks = excluded.tasks"
+    )))
+    .bind(owner.id())
     .bind(file_name)
     .bind(json!(tasks).to_string())
     .execute(&state.db.pool)
     .await
     .map_err(write_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_schedule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(ScheduleUpload { file_name }): Query<ScheduleUpload>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<StatusCode, IonError> {
+    let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
+    let owner = owner_of_asset(&state, &asset).await?;
+    save_schedule(&state, owner, &file_name, body).await
+}
+
+pub(crate) async fn remove_schedule(
+    state: &AppState,
+    owner: SavedOn,
+) -> Result<StatusCode, IonError> {
+    let (table, id_column) = (owner.table(SCHEDULE_TABLES), owner.id_column());
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {table} WHERE {id_column} = ?"
+    )))
+    .bind(owner.id())
+    .execute(&state.db.pool)
+    .await
+    .map_err(write_failure)?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(no_schedule());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -205,18 +253,33 @@ async fn delete_schedule(
     headers: HeaderMap,
 ) -> Result<StatusCode, IonError> {
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    let deleted = sqlx::query("DELETE FROM schedules WHERE base_asset_id = ?")
-        .bind(base_asset_id.to_string())
-        .execute(&state.db.pool)
-        .await
-        .map_err(write_failure)?
-        .rows_affected();
-    if deleted == 0 {
-        return Err(no_schedule());
+    let owner = owner_of_asset(&state, &asset).await?;
+    remove_schedule(&state, owner).await
+}
+
+pub(crate) async fn save_links(
+    state: &AppState,
+    owner: SavedOn,
+    body: Result<Json<ScheduleLinks>, JsonRejection>,
+) -> Result<StatusCode, IonError> {
+    let Json(links) = body.map_err(|rejection| links_refusal(rejection.body_text()))?;
+    check_links(&links).map_err(links_refusal)?;
+    let text = json!(links).to_string();
+    if text.chars().count() > MOST_LINK_CHARACTERS {
+        return Err(links_refusal(format!(
+            "the links have more than {MOST_LINK_CHARACTERS} characters"
+        )));
     }
+    let (table, id_column) = (owner.table(LINK_TABLES), owner.id_column());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} ({id_column}, links) VALUES (?, ?) \
+         ON CONFLICT ({id_column}) DO UPDATE SET links = excluded.links"
+    )))
+    .bind(owner.id())
+    .bind(text)
+    .execute(&state.db.pool)
+    .await
+    .map_err(write_failure)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -227,45 +290,72 @@ async fn put_links(
     body: Result<Json<ScheduleLinks>, JsonRejection>,
 ) -> Result<StatusCode, IonError> {
     let (asset, _) = permitted_asset(&state, &headers, &id, may_modify_asset).await?;
-    let Json(links) = body.map_err(|rejection| links_refusal(rejection.body_text()))?;
-    check_links(&links).map_err(links_refusal)?;
-    let text = json!(links).to_string();
-    if text.chars().count() > MOST_LINK_CHARACTERS {
-        return Err(links_refusal(format!(
-            "the links have more than {MOST_LINK_CHARACTERS} characters"
-        )));
-    }
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    sqlx::query(
-        "INSERT INTO schedule_links (base_asset_id, links) VALUES (?, ?) \
-         ON CONFLICT (base_asset_id) DO UPDATE SET links = excluded.links",
-    )
-    .bind(base_asset_id.to_string())
-    .bind(text)
-    .execute(&state.db.pool)
-    .await
-    .map_err(write_failure)?;
-    Ok(StatusCode::NO_CONTENT)
+    let owner = owner_of_asset(&state, &asset).await?;
+    save_links(&state, owner, body).await
 }
 
-async fn linked_elements(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    reader: Result<ElementReader, StatusCode>,
-) -> Result<Json<serde_json::Value>, IonError> {
-    let asset = viewable_asset(&state, reader, &id).await?;
-    let base_asset_id = base_asset_id_of(&state.db, asset.id)
-        .await
-        .map_err(read_failure)?;
-    let (_, tasks) = stored_tasks(&state, base_asset_id)
-        .await?
-        .ok_or_else(no_schedule)?;
-    let links = stored_links(&state, base_asset_id).await?;
+pub(crate) struct LinkedSchedule {
+    tasks: Vec<ScheduleTask>,
+    links: ScheduleLinks,
+    filters: Vec<ElementFilter>,
+}
+
+pub(crate) async fn stored_linked_schedule(
+    state: &AppState,
+    owner: SavedOn,
+) -> Result<LinkedSchedule, IonError> {
+    let (_, tasks) = stored_tasks(state, owner).await?.ok_or_else(no_schedule)?;
+    let links = stored_links(state, owner).await?;
     let filters = filters_of(&links).map_err(links_refusal)?;
-    let property = links.task_code_property.clone();
-    let store = open_store_of_asset(&state, &asset, &id).await?;
+    Ok(LinkedSchedule {
+        tasks,
+        links,
+        filters,
+    })
+}
+
+impl LinkedSchedule {
+    pub(crate) fn tasks_without_elements(&self, linked: &[&LinkedElements]) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .filter(|id| {
+                linked
+                    .iter()
+                    .all(|elements| !elements.elements_by_task.contains_key(*id))
+            })
+            .collect()
+    }
+
+    pub(crate) fn missing_task_ids(&self) -> Vec<&str> {
+        let known: HashSet<&str> = self.tasks.iter().map(|task| task.id.as_str()).collect();
+        let missing: BTreeSet<&str> = self
+            .links
+            .filters
+            .iter()
+            .map(|link| link.task_id.as_str())
+            // new schedules can lack a task that a filter was made for
+            .filter(|id| !known.contains(id))
+            .collect();
+        missing.into_iter().collect()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkedElements {
+    elements_by_task: BTreeMap<String, Vec<String>>,
+    elements_without_task: Vec<String>,
+}
+
+pub(crate) async fn link_elements(
+    state: &AppState,
+    asset: &Asset,
+    schedule: &LinkedSchedule,
+) -> Result<LinkedElements, IonError> {
+    let property = schedule.links.task_code_property.clone();
+    let filters = schedule.filters.clone();
+    let store = open_store_of_asset(state, asset, &asset.id.to_string()).await?;
     let (elements, codes, filtered) =
         run_past_disconnect(store, move |mut connection| async move {
             let elements = shaped_elements(&mut connection, None)
@@ -297,7 +387,7 @@ async fn linked_elements(
             .push(element.id);
     }
     let mut ids_by_task: HashMap<&str, Vec<String>> = HashMap::new();
-    for (link, elements) in links.filters.iter().zip(filtered) {
+    for (link, elements) in schedule.links.filters.iter().zip(filtered) {
         ids_by_task
             .entry(&link.task_id)
             .or_default()
@@ -305,32 +395,40 @@ async fn linked_elements(
     }
 
     let mut linked: HashSet<String> = HashSet::new();
-    let mut elements_by_task = serde_json::Map::new();
-    let mut tasks_without_elements = Vec::new();
-    for task in &tasks {
+    let mut elements_by_task = BTreeMap::new();
+    for task in &schedule.tasks {
         let mut ids = ids_by_code.get(&task.code).cloned().unwrap_or_default();
         ids.extend(ids_by_task.remove(task.id.as_str()).unwrap_or_default());
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
-            tasks_without_elements.push(&task.id);
             continue;
         }
         linked.extend(ids.iter().cloned());
-        elements_by_task.insert(task.id.clone(), json!(ids));
+        elements_by_task.insert(task.id.clone(), ids);
     }
-    let elements_without_task: Vec<&str> = elements
-        .iter()
-        .map(|element| element.id.as_str())
-        .filter(|id| !linked.contains(*id))
+    let elements_without_task = elements
+        .into_iter()
+        .map(|element| element.id)
+        .filter(|id| !linked.contains(id))
         .collect();
-    // a new schedule can lack a task that a filter was made for
-    let mut missing_task_ids: Vec<&str> = ids_by_task.into_keys().collect();
-    missing_task_ids.sort_unstable();
-    Ok(Json(json!({
-        "elementsByTask": elements_by_task,
-        "tasksWithoutElements": tasks_without_elements,
-        "elementsWithoutTask": elements_without_task,
-        "missingTaskIds": missing_task_ids,
-    })))
+    Ok(LinkedElements {
+        elements_by_task,
+        elements_without_task,
+    })
+}
+
+async fn linked_elements(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    reader: Result<ElementReader, StatusCode>,
+) -> Result<Json<serde_json::Value>, IonError> {
+    let asset = viewable_asset(&state, reader, &id).await?;
+    let owner = owner_of_asset(&state, &asset).await?;
+    let schedule = stored_linked_schedule(&state, owner).await?;
+    let linked = link_elements(&state, &asset, &schedule).await?;
+    let mut body = json!(linked);
+    body["tasksWithoutElements"] = json!(schedule.tasks_without_elements(&[&linked]));
+    body["missingTaskIds"] = json!(schedule.missing_task_ids());
+    Ok(Json(body))
 }

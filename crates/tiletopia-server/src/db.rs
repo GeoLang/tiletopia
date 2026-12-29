@@ -776,6 +776,25 @@ impl Database {
         .await?;
 
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS combined_schedules (
+                combined_model_id TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                tasks TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS combined_schedule_links (
+                combined_model_id TEXT PRIMARY KEY,
+                links TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS clash_tests (
                 base_asset_id TEXT NOT NULL,
                 test_id TEXT NOT NULL,
@@ -1092,6 +1111,10 @@ impl Database {
                 "DELETE FROM combined_models \
                  WHERE id NOT IN (SELECT combined_model_id FROM combined_model_members)",
                 "DELETE FROM combined_model_groupings \
+                 WHERE combined_model_id NOT IN (SELECT id FROM combined_models)",
+                "DELETE FROM combined_schedules \
+                 WHERE combined_model_id NOT IN (SELECT id FROM combined_models)",
+                "DELETE FROM combined_schedule_links \
                  WHERE combined_model_id NOT IN (SELECT id FROM combined_models)",
             ] {
                 sqlx::query(statement).execute(&mut *transaction).await?;

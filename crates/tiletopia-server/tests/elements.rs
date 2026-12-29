@@ -2564,9 +2564,24 @@ async fn put_schedule(
     bearer: &str,
     file: String,
 ) -> (StatusCode, Value) {
+    put_schedule_at(
+        state,
+        &format!("/v1/assets/{ion_id}/schedule"),
+        bearer,
+        file,
+    )
+    .await
+}
+
+async fn put_schedule_at(
+    state: &Arc<AppState>,
+    uri: &str,
+    bearer: &str,
+    file: String,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("PUT")
-        .uri(format!("/v1/assets/{ion_id}/schedule?fileName=house.xer"))
+        .uri(format!("{uri}?fileName=house.xer"))
         .header("authorization", format!("Bearer {bearer}"))
         .body(Body::from(file))
         .unwrap();
@@ -2703,4 +2718,82 @@ async fn a_schedule_is_changed_by_the_owner_only_and_checked() {
         owner_get(&state, &uri).await,
         json!({ "schedule": null, "links": { "taskCodeProperty": null, "filters": [] } })
     );
+}
+
+#[tokio::test]
+async fn one_schedule_links_the_elements_of_every_model_of_a_combined_model() {
+    let state = test_state().await;
+    let owner = token(OWNER, "editor");
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let second_id = id_of(&state, layered_building(&state).await).await;
+    let (untiled_id, _) = create_asset(&state, Some(OWNER)).await;
+    save_combined(&state, &[first_id, second_id, untiled_id]).await;
+    let uri = format!("{COMBINED_MODEL_URI}/schedule");
+    let links_uri = format!("{uri}/links");
+    let elements_uri = format!("{uri}/elements");
+    let (status, body) = get_as(&state, &elements_uri, Some(&owner)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "SCHEDULE_NOT_FOUND");
+
+    let file = || primavera_file(&[("D", "Doors"), ("R", "Roof")]);
+    let links = json!({
+        "taskCodeProperty": null,
+        "filters": [
+            { "taskId": "D", "filter": { "@classFullName": "IfcDoor" } },
+            { "taskId": "GONE", "filter": { "@classFullName": "IfcWall" } },
+        ],
+    });
+    for (bearer, expected) in [
+        (token("someone-else", "editor"), StatusCode::NOT_FOUND),
+        (token(OWNER, "viewer"), StatusCode::FORBIDDEN),
+        (owner.clone(), StatusCode::NO_CONTENT),
+    ] {
+        let (status, body) = put_schedule_at(&state, &uri, &bearer, file()).await;
+        assert_eq!(status, expected, "{body}");
+        let (status, body) = send_grouping(&state, "PUT", &links_uri, &bearer, &links).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let stored = owner_get(&state, &uri).await;
+    assert_eq!(stored["links"], links);
+    assert_eq!(stored["schedule"]["tasks"][1]["name"], "Roof");
+    let stranger = token("someone-else", "editor");
+    for read_uri in [&uri, &elements_uri] {
+        let (status, _) = get_as(&state, read_uri, Some(&stranger)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let answer = owner_get(&state, &elements_uri).await;
+    assert_eq!(answer["tasksWithoutElements"], json!(["R"]));
+    assert_eq!(answer["missingTaskIds"], json!(["GONE"]));
+    let models = answer["models"].as_array().unwrap();
+    for (model, asset_id) in models.iter().zip([first_id, second_id]) {
+        assert_eq!(model["assetId"], json!(asset_id));
+        assert_eq!(model["linked"]["elementsByTask"], json!({ "D": [DOOR] }));
+        let without_task = model["linked"]["elementsWithoutTask"].as_array().unwrap();
+        assert_eq!(without_task.len(), 3);
+    }
+    assert_eq!(models[2]["linked"], Value::Null);
+    let reason = models[2]["notLinkedBecause"].as_str().unwrap();
+    assert!(reason.contains("no tiled version"), "{reason}");
+    let own = owner_get(&state, &format!("/v1/assets/{first_ion_id}/schedule")).await;
+    assert_eq!(own["schedule"], Value::Null);
+
+    let (status, _) = send_grouping(&state, "DELETE", &uri, &owner, &Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    put_schedule_at(&state, &uri, &owner, file()).await;
+    let stored_rows = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM combined_schedules) + (SELECT COUNT(*) FROM combined_schedule_links)",
+        )
+        .fetch_one(&state.db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(stored_rows().await, 2);
+    for asset_id in [first_id, second_id, untiled_id] {
+        tiletopia_server::model_versions::delete_asset(&state.db, &state.data_dir, asset_id)
+            .await
+            .unwrap();
+    }
+    assert_eq!(stored_rows().await, 0);
 }
