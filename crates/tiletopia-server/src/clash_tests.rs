@@ -20,6 +20,7 @@ use tiletopia_ingest::ifc_reader::{MapConversionPlacement, for_each_mesh_batch, 
 use uuid::Uuid;
 
 use crate::clash::{ClashKind, ClashLimits, Clearance, ElementShape, ModelBounds, clashing_pairs};
+use crate::converted_models::refuse_converted;
 use crate::db::{Database, JobRecord};
 use crate::dxf_export::mesh_source;
 use crate::element_query::{ElementFilter, parse_filter};
@@ -34,7 +35,6 @@ use crate::groupings::check_name;
 use crate::ion_compat::IonError;
 use crate::job_queue::east_north_up_placement;
 use crate::model_versions::{base_asset_id_of, versions_newest_first};
-use crate::revit::refuse_converted;
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const MOST_TESTS_PER_MODEL: i64 = 100;

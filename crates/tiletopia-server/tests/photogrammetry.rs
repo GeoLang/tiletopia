@@ -575,7 +575,7 @@ async fn a_photo_set_job_without_node_odm_fails_naming_the_variable() {
         tags: vec![],
         owner_id: None,
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     state.db.create_asset(&asset).await.unwrap();
     state
@@ -844,7 +844,7 @@ async fn a_restart_queues_a_job_whose_input_is_there_and_fails_one_whose_input_i
         tags: vec![],
         owner_id: None,
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     state.db.create_asset(&imagery).await.unwrap();
     state

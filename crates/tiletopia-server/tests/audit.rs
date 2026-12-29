@@ -67,7 +67,7 @@ async fn seed_asset(state: &Arc<AppState>, owner: &str) -> Uuid {
         tags: Vec::new(),
         owner_id: Some(owner.to_string()),
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     state.db.create_asset(&asset).await.unwrap();
     asset.id

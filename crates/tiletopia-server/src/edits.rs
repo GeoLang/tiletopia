@@ -22,6 +22,7 @@ use tiletopia_ingest::{IngestError, MeshData};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
+use crate::converted_models::refuse_converted;
 use crate::db::JobRecord;
 use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::element_store::{
@@ -34,7 +35,6 @@ use crate::elements::{
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::past_disconnect::run_past_disconnect;
-use crate::revit::refuse_converted;
 use crate::{AppState, may_modify_asset, may_view_asset, users};
 
 const MAX_PREVIEW_VERTICES: usize = 200_000;

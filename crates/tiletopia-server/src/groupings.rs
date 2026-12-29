@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::converted_models::refuse_converted;
 use crate::element_query::{ElementFilter, parse_filter};
 use crate::element_store::{MaterialPart, MeasuredElement, has_element_column, measured_elements};
 use crate::elements::{
@@ -23,7 +24,6 @@ use crate::elements::{
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
-use crate::revit::refuse_converted;
 use crate::saved_on::{SavedOn, TableNames};
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 

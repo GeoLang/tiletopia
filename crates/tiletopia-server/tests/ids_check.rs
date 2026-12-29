@@ -97,7 +97,7 @@ async fn model_asset(state: &Arc<AppState>, source_file_name: &str) -> Uuid {
             tags: Vec::new(),
             owner_id: Some(OWNER.to_string()),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         })
         .await
         .unwrap();

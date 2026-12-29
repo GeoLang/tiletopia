@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "NwcIO.Scene": {
+        "type": "Direct",
+        "requested": "[0.23.0, 0.23.0]",
+        "resolved": "0.23.0",
+        "contentHash": "ZWJf1IB3dgNiuuShyl3xzvB5SfbDzSI1kKMoMVG9W5HbyhN0T1aWt/sQ+fulRhQoQqzsZUMJrr9jl44RD5qDBg==",
+        "dependencies": {
+          "IOScene": "[0.1.0, 0.2.0-0.0)",
+          "NwcIO": "[0.23.0]"
+        }
+      },
+      "IOScene": {
+        "type": "Transitive",
+        "resolved": "0.1.0",
+        "contentHash": "JuQv6Ea3S+s9e6r0ZSce1hGFOf/8tFw70FoSzXgsJ8spqgSESPq6rk/9F59VmaoVQ/XFbxAEFgYkFsJLIXXjqA=="
+      },
+      "NwcIO": {
+        "type": "Transitive",
+        "resolved": "0.23.0",
+        "contentHash": "YUATuGp4wSHSb3l8qkqdKlmuw4bTosfsxvGAE1jgIrPwWQC7mZiZapaqyWzBILSHigGScUtJTBfu1iwX984L3A=="
+      }
+    },
+    "net10.0/linux-arm64": {},
+    "net10.0/linux-x64": {}
+  }
+}

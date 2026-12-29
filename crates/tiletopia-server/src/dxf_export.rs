@@ -17,6 +17,7 @@ use tiletopia_ingest::landxml_reader;
 use tiletopia_ingest::mesh_section::{Axis, Section, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
 
+use crate::converted_models::refuse_converted;
 use crate::db::JobRecord;
 use crate::drawing::paper;
 use crate::elements::{element_error, invalid_parameter, permitted_asset, server_failure};
@@ -26,7 +27,6 @@ use crate::job_queue::{
     Tiler, east_north_up_placement, job_with_input_in_asset_dir, read_model, tiler_of_input,
 };
 use crate::landxml_placement::{self, is_landxml};
-use crate::revit::refuse_converted;
 use crate::section::{
     MAX_SECTION_POINTS, not_ifc_section, parsed_axis, parsed_position, section_of_batches,
 };

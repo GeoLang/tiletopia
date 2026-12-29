@@ -2310,7 +2310,7 @@ mod tests {
                 tags: vec![],
                 owner_id: None,
                 tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-                converted_from_revit: false,
+                converted_from: None,
             })
             .await
             .unwrap();
@@ -3018,7 +3018,7 @@ mod tests {
                 tags: Vec::new(),
                 owner_id: Some(editor_id),
                 tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-                converted_from_revit: false,
+                converted_from: None,
             })
             .await
             .unwrap();
@@ -3690,7 +3690,7 @@ mod tests {
             tags: vec![],
             owner_id: None,
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         };
         state.db.create_asset(&asset).await.unwrap();
 
@@ -3798,7 +3798,7 @@ mod tests {
             tags: vec![],
             owner_id: None,
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         };
         state.db.create_asset(&legacy).await.unwrap();
         let legacy_id = legacy.id.to_string();
@@ -4195,7 +4195,7 @@ mod tests {
             tags: vec!["survey".into(), "2026".into()],
             owner_id: Some("user-a".into()),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         };
         let job = JobRecord {
             id: uuid::Uuid::new_v4(),
@@ -4289,7 +4289,7 @@ mod tests {
             tags: vec![],
             owner_id: Some("user-a".into()),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         };
         state.db.create_asset(&asset).await.unwrap();
 
@@ -6060,7 +6060,7 @@ f 1 2 4\nf 1 3 2\n";
                 tags: vec![],
                 owner_id: Some(uid),
                 tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-                converted_from_revit: false,
+                converted_from: None,
             })
             .await
             .unwrap();

@@ -318,7 +318,7 @@ async fn create_clipping_polygon(
         tags: Vec::new(),
         owner_id: Some(caller.claims().sub.clone()),
         tile_access: TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     let job = JobRecord {
         id: Uuid::new_v4(),

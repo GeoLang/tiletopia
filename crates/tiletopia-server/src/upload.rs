@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tiletopia_core::glb_writer::MeshCompression;
 use uuid::Uuid;
 
+use crate::asset_failure::AssetFailure;
 use crate::asset_tiles::TileAccess;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
+use crate::converted_models::ConvertedFrom;
 use crate::db::ModelPlacement;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::hosted_documents;
@@ -26,9 +28,10 @@ use crate::imagery::{self, ImageryForm, PreparedUpload};
 use crate::job_queue::{Tiler, stored_input_path, tiler_for};
 use crate::landxml_placement::is_landxml;
 use crate::model_versions;
+use crate::navisworks;
 use crate::past_disconnect::run_past_disconnect;
 use crate::photogrammetry::{self, NODE_ODM_URL_ENV, PhotogrammetryPreset};
-use crate::revit::{self, REVIT_EXTENSION};
+use crate::revit;
 use crate::scratch_files::UploadDir;
 use crate::source_options::{HeightReference, SourceOptions};
 use crate::source_sets;
@@ -41,7 +44,7 @@ use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, xml and landxml of a LandXML file, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, nwc, nwd, xml and landxml of a LandXML file, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
      jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -315,11 +318,13 @@ async fn store_upload(
     ) {
         return Err(bad_request(format!("{asset_name}: {refusal}")));
     }
+    let converted_from = ConvertedFrom::of_extension(&extension);
     let tiles_natively = matches!(tiler_for(&extension), Ok(Tiler::Native { .. }));
     if crs.is_some() && tiles_natively {
-        if extension == REVIT_EXTENSION {
+        if let Some(converted_from) = converted_from {
             return Err(bad_request(format!(
-                "{asset_name}: crs does not apply to a Revit file, which is placed by longitude and latitude"
+                "{asset_name}: crs does not apply to a {} file, which is placed by longitude and latitude",
+                converted_from.program()
             )));
         }
         if extension == "ifc" || extension == "ifczip" {
@@ -353,9 +358,12 @@ async fn store_upload(
             "{asset_name}: voxel_variables and time_step apply to nc and nc4 uploads"
         )));
     }
-    if units.is_some() && !is_drawing(&extension) {
+    if units.is_some()
+        && !is_drawing(&extension)
+        && converted_from != Some(ConvertedFrom::Navisworks)
+    {
         return Err(bad_request(format!(
-            "{asset_name}: units applies to dxf and dwg uploads"
+            "{asset_name}: units applies to dxf, dwg, nwc and nwd uploads"
         )));
     }
     let chooses_hosting = hosted_documents::may_host(&extension)
@@ -392,7 +400,34 @@ async fn store_upload(
         input_path
     };
 
-    if extension == REVIT_EXTENSION {
+    let mut unit_name = units.map(|unit| unit.name.to_string());
+    if converted_from == Some(ConvertedFrom::Navisworks) {
+        let checked = match (&unit_name, &base_asset) {
+            (None, Some(base_asset)) => {
+                let earlier_jobs = state
+                    .db
+                    .list_jobs_for_asset(base_asset.id)
+                    .await
+                    .map_err(|_| server_error("could not read the earlier version"))?;
+                let earlier_units = earlier_jobs
+                    .iter()
+                    .find_map(|job| job.placement.units.as_deref());
+                navisworks::units_of_version(&input_path, earlier_units).await
+            }
+            _ => navisworks::check_file(&input_path, unit_name.as_deref())
+                .await
+                .map(|()| unit_name),
+        };
+        unit_name = checked.map_err(|failure| match failure {
+            AssetFailure::UploadedData(reason) => bad_request(format!("{asset_name}: {reason}")),
+            failure => {
+                tracing::error!("checking a Navisworks upload failed: {failure}");
+                server_error("this server could not read the Navisworks file")
+            }
+        })?;
+    }
+
+    if converted_from == Some(ConvertedFrom::Revit) {
         let revit_path = input_path.clone();
         tokio::task::spawn_blocking(move || revit::check_file(&revit_path))
             .await
@@ -415,7 +450,7 @@ async fn store_upload(
         latitude,
         ellipsoid_height: height,
         crs,
-        units: units.map(|unit| unit.name.to_string()),
+        units: unit_name,
         source_options: SourceOptions {
             height_reference,
             ..SourceOptions::default()
@@ -475,7 +510,7 @@ async fn store_upload(
         tags: vec![],
         owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
         tile_access: TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
 
     if state.db.create_asset(&asset).await.is_err() {
@@ -892,8 +927,10 @@ pub(crate) fn detect_asset_type(name: &str) -> Option<AssetType> {
         "tif" | "tiff" | "hgt" | "dt0" | "dt1" | "dt2" | "asc" | "flt" | "img" => {
             Some(AssetType::Terrain)
         }
-        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | REVIT_EXTENSION | "dae" | "dxf"
-        | "dwg" | "zip" => Some(AssetType::Model),
+        "gltf" | "glb" | "obj" | "fbx" | "ifc" | "ifczip" | "dae" | "dxf" | "dwg" | "zip" => {
+            Some(AssetType::Model)
+        }
+        extension if ConvertedFrom::of_extension(extension).is_some() => Some(AssetType::Model),
         extension if is_landxml(extension) => Some(AssetType::Model),
         "geojson" | "json" | "topojson" | "gpkg" | "kml" | "kmz" | "gml" | "shp" | "gdb" => {
             Some(AssetType::Vector)
@@ -1120,8 +1157,8 @@ mod tests {
             );
         }
         for ext in [
-            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "dae", "dxf", "dwg", "zip", "xml",
-            "landxml",
+            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "nwc", "nwd", "dae", "dxf", "dwg",
+            "zip", "xml", "landxml",
         ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),

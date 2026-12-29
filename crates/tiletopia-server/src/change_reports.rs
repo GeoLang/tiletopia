@@ -19,6 +19,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::audit::AuditedResource;
+use crate::converted_models::refuse_converted;
 use crate::db::Database;
 use crate::element_store::{
     ComparableElement, ElementsInGlobalIdOrder, Location, has_element_column, open_immutable_file,
@@ -30,7 +31,6 @@ use crate::elements::{
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::version_of;
-use crate::revit::refuse_converted;
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const REPORTS_DIR: &str = "change_reports";
@@ -348,7 +348,7 @@ async fn create_report(
         )));
     }
 
-    if from_asset.converted_from_revit != to_asset.converted_from_revit {
+    if from_asset.converted_from != to_asset.converted_from {
         for asset in [&from_asset, &to_asset] {
             refuse_converted(asset, "it is not compared with a version from an IFC")?;
         }

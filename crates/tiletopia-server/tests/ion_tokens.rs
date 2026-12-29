@@ -119,7 +119,7 @@ async fn asset_of(state: &Arc<AppState>, owner: Uuid, name: &str) -> (Uuid, i64)
         tags: Vec::new(),
         owner_id: Some(owner.to_string()),
         tile_access: TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     let ion_id = state.db.create_asset(&asset).await.unwrap();
     let directory = common::seed_live_tiling(state, id).await;

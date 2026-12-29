@@ -15,6 +15,7 @@ use tiletopia_ingest::{IngestError, MeshData};
 
 use crate::alignment::placed_alignments;
 use crate::asset_failure::AssetFailure;
+use crate::converted_models::refuse_converted;
 use crate::db::JobRecord;
 use crate::dxf_export::{MeshSource, TilesetMeshes, mesh_source};
 use crate::earthworks::{
@@ -32,7 +33,6 @@ use crate::elevation::JOB_BUDGET_BYTES;
 use crate::ion_compat::IonError;
 use crate::job_queue::{job_with_input_in_asset_dir, source_points_of_ifc};
 use crate::landxml_placement::{self, is_landxml};
-use crate::revit::refuse_converted;
 use crate::scratch_files::UploadDir;
 use crate::source_options::SourceOptions;
 use crate::terrain_earthworks::{Survey, earthworks_between, square_metres_not_covered};

@@ -923,7 +923,7 @@ async fn upload(state: &Arc<AppState>, owner: &Account) -> Uuid {
         tags: vec![],
         owner_id: Some(owner.id.to_string()),
         tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     state.db.create_asset(&asset).await.unwrap();
     asset.id

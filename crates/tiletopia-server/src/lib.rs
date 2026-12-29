@@ -37,6 +37,7 @@ pub mod coarse_dem;
 mod combined_models;
 mod combined_quantities;
 mod combined_schedules;
+mod converted_models;
 pub(crate) mod crs_search;
 mod cut_limits;
 pub mod czml;
@@ -83,6 +84,7 @@ pub mod mail;
 pub mod map_tiles;
 mod mcp;
 pub mod model_versions;
+pub mod navisworks;
 mod netcdf_grid;
 pub mod offline_export;
 pub mod oidc;
@@ -266,7 +268,7 @@ pub struct Asset {
     #[serde(flatten)]
     pub tile_access: TileAccess,
     #[serde(default)]
-    pub converted_from_revit: bool,
+    pub converted_from: Option<converted_models::ConvertedFrom>,
 }
 
 pub fn may_modify_asset(claims: &auth::Claims, owner_id: Option<&str>) -> bool {

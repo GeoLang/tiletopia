@@ -209,10 +209,19 @@ async fn upload_file(
     file: &[u8],
     base_asset_id: Option<&str>,
 ) -> Answer {
+    let base = base_asset_id.map(|base_asset_id| ("base_asset_id", base_asset_id));
+    upload_file_with(state, subject, file_name, file, base).await
+}
+
+async fn upload_file_with(
+    state: &Arc<AppState>,
+    subject: &str,
+    file_name: &str,
+    file: &[u8],
+    field: Option<(&str, &str)>,
+) -> Answer {
     let mut fields = vec![("longitude", "10"), ("latitude", "20")];
-    if let Some(base_asset_id) = base_asset_id {
-        fields.push(("base_asset_id", base_asset_id));
-    }
+    fields.extend(field);
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/assets")
@@ -1330,7 +1339,7 @@ async fn model_row(state: &Arc<AppState>, status: AssetStatus) -> Uuid {
             tags: Vec::new(),
             owner_id: Some(OWNER.to_string()),
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         })
         .await
         .unwrap();
@@ -1529,7 +1538,7 @@ async fn a_version_of_an_ownerless_model_has_no_owner() {
             tags: Vec::new(),
             owner_id: None,
             tile_access: tiletopia_server::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         })
         .await
         .unwrap();
@@ -2700,6 +2709,151 @@ async fn deleting_every_version_of_a_model_takes_it_out_of_the_combined_model() 
     assert!(combined_models_of(&state, OWNER).await.is_empty());
 }
 
+const NAVISWORKS_WALLS: &[u8] = include_bytes!("fixtures/navisworks/walls.nwc");
+const NAVISWORKS_TWO_MODELS: &[u8] = include_bytes!("fixtures/navisworks/two-models.nwc");
+const NAVISWORKS_WITHOUT_UNIT: &[u8] = include_bytes!("fixtures/navisworks/walls-without-unit.nwc");
+const NAVISWORKS_CHAIR: &[u8] = include_bytes!("fixtures/navisworks/Chair.nwd");
+
+fn has_navisworks_converter() -> bool {
+    let is_set = std::env::var_os("TILETOPIA_NAVISWORKS_CONVERTER").is_some();
+    let is_required = std::env::var("TILETOPIA_REQUIRE_NAVISWORKS").as_deref() == Ok("1");
+    assert!(is_set || !is_required, "no Navisworks converter is set");
+    is_set
+}
+
+#[tokio::test]
+async fn a_navisworks_file_is_viewed_with_its_ids_and_is_refused_where_solids_are_needed() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let model = upload_and_tile_file(&state, "walls.nwc", NAVISWORKS_WALLS, None).await;
+    let ion_id = model.ion_id;
+
+    assert_eq!(model.input_path.file_name().unwrap(), "walls.ifc");
+    assert!(!model.input_path.with_extension("nwc").exists());
+    let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
+    assert_eq!(source, json!({ "convertedFrom": "navisworks" }));
+
+    let ifc = std::fs::read_to_string(&model.input_path).unwrap();
+    assert_eq!(
+        wall_ids(&ifc),
+        ["0Wall10000000000000000", "0Wall20000000000000000"]
+    );
+    let wall = "0Wall20000000000000000";
+    let element = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/{wall}")).await;
+    let text = element.to_string();
+    for expected in ["Wall 2", "Brick 200", "FireRating", "60"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+
+    for path in ["dxf".to_string(), format!("elements/{wall}/volume")] {
+        let answer = get_as(&state, &format!("/v1/assets/{ion_id}/{path}"), OWNER).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(answer.json()["code"], "CONVERTED_MODEL", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn elements_without_ids_keep_the_same_ids_in_a_renamed_navisworks_file() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let first = upload_and_tile_file(&state, "chair.nwd", NAVISWORKS_CHAIR, None).await;
+    let renamed = upload_and_tile_file(&state, "chair-2.nwd", NAVISWORKS_CHAIR, None).await;
+    let [ids, renamed_ids] = [&first, &renamed].map(|model| {
+        let ifc = std::fs::read_to_string(&model.input_path).unwrap();
+        ifc.lines()
+            .filter(|line| line.contains("=IFCBUILDINGELEMENTPROXY"))
+            .map(|line| line.split('\'').nth(1).unwrap().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert!(ids.len() > 5, "{ids:?}");
+    assert_eq!(ids, renamed_ids);
+}
+
+#[tokio::test]
+async fn models_that_repeat_a_storey_in_a_navisworks_file_share_it() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let model = upload_and_tile_file(&state, "project.nwd", NAVISWORKS_TWO_MODELS, None).await;
+    let ifc = std::fs::read_to_string(&model.input_path).unwrap();
+    let ids_of = |class: &str| {
+        ifc.lines()
+            .filter(|line| line.contains(&format!("={class}(")))
+            .map(|line| line.split('\'').nth(1).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids_of("IFCBUILDINGSTOREY"), ["0Storey00000000000000A"]);
+    let walls = ids_of("IFCWALL");
+    assert_eq!(walls.len(), 4, "{walls:?}");
+    for original in [
+        "0WallShared0000000000A",
+        "0WallArchitect0000000A",
+        "0WallStructure0000000A",
+    ] {
+        assert_eq!(walls.iter().filter(|id| **id == original).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_navisworks_file_that_cannot_be_converted_is_refused_at_the_upload() {
+    if !has_navisworks_converter() {
+        return;
+    }
+    let state = test_state().await;
+    let cut = &NAVISWORKS_CHAIR[..NAVISWORKS_CHAIR.len() / 2];
+    let too_large = vec![0; 50_000_001];
+    let refused = [
+        (NAVISWORKS_WITHOUT_UNIT, None, "units=millimetres"),
+        (
+            NAVISWORKS_WALLS,
+            Some(("units", "metres")),
+            "length unit is feet",
+        ),
+        (
+            NAVISWORKS_WITHOUT_UNIT,
+            Some(("units", "parsecs")),
+            "can be inches, feet",
+        ),
+        (cut, None, "could not be read"),
+        (&b"not a Navisworks file"[..], None, "#LcUStream"),
+        (&too_large[..], None, "up to 50 MB, this one has 51 MB"),
+    ];
+    for (file, field, reason) in refused {
+        let answer = upload_file_with(&state, OWNER, "walls.nwc", file, field).await;
+        let message = String::from_utf8(answer.bytes).unwrap();
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+    let accepted = upload_file_with(
+        &state,
+        OWNER,
+        "walls.nwc",
+        NAVISWORKS_WITHOUT_UNIT,
+        Some(("units", "millimetres")),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::CREATED);
+
+    let base = accepted.json()["id"].as_str().unwrap().to_string();
+    let version = upload_file(
+        &state,
+        OWNER,
+        "walls-2.nwc",
+        NAVISWORKS_WITHOUT_UNIT,
+        Some(&base),
+    )
+    .await;
+    assert_eq!(version.status, StatusCode::CREATED, "{}", version.json());
+    let version_id = Uuid::parse_str(version.json()["id"].as_str().unwrap()).unwrap();
+    let jobs = state.db.list_jobs_for_asset(version_id).await.unwrap();
+    assert_eq!(jobs[0].placement.units.as_deref(), Some("millimetres"));
+}
+
 const REVIT_MODEL: &[u8] = include_bytes!("fixtures/revit/rooms-lshape-2020.rvt");
 const REVIT_IFC_EXPORT: &str = include_str!("fixtures/revit/rooms-lshape-2020.ifc");
 const GROUPING_ID: &str = "af5d5bad-6a6a-4f7f-9faa-5e8fc1e26d06";
@@ -2723,9 +2877,9 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
     assert!(!model.input_path.with_extension("rvt").exists());
     let asset = owner_get(&state, &format!("/api/v1/assets/{}", model.id)).await;
     assert_eq!(asset["name"], "rooms.rvt");
-    assert_eq!(asset["converted_from_revit"], true);
+    assert_eq!(asset["converted_from"], "revit");
     let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
-    assert_eq!(source, json!({ "convertedFromRevit": true }));
+    assert_eq!(source, json!({ "convertedFrom": "revit" }));
 
     let revit_wall_ids = wall_ids(REVIT_IFC_EXPORT);
     assert_eq!(revit_wall_ids.len(), 6);
@@ -2754,7 +2908,7 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
     for path in refused_reads {
         let answer = get_as(&state, &format!("/v1/assets/{ion_id}/{path}"), OWNER).await;
         assert_eq!(answer.status, StatusCode::CONFLICT, "{path}");
-        assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT", "{path}");
+        assert_eq!(answer.json()["code"], "CONVERTED_MODEL", "{path}");
     }
     let refused_writes = [
         (
@@ -2777,7 +2931,7 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
         let uri = format!("/v1/assets/{ion_id}/{path}");
         let answer = send_json(&state, method, &uri, OWNER, &body).await;
         assert_eq!(answer.status, StatusCode::CONFLICT, "{path}");
-        assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT", "{path}");
+        assert_eq!(answer.json()["code"], "CONVERTED_MODEL", "{path}");
     }
 
     let other = upload_and_tile_ifc(&state, &boxes_ifc(&[CLASH_WALL]), None).await;
@@ -2789,7 +2943,7 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
     );
     let answer = send_json(&state, "POST", &uri, OWNER, &json!({})).await;
     assert_eq!(answer.status, StatusCode::CONFLICT);
-    assert_eq!(answer.json()["code"], "CONVERTED_FROM_REVIT");
+    assert_eq!(answer.json()["code"], "CONVERTED_MODEL");
 }
 
 #[tokio::test]
@@ -2805,14 +2959,14 @@ async fn revits_ifc_export_as_the_next_version_has_quantities_and_the_same_walls
         .as_array()
         .unwrap()
         .iter()
-        .map(|version| &version["convertedFromRevit"])
+        .map(|version| &version["convertedFrom"])
         .collect();
-    assert_eq!(marks, [&json!(false), &json!(true)]);
+    assert_eq!(marks, [&Value::Null, &json!("revit")]);
 
     let pair = json!({ "fromAssetId": converted.ion_id, "toAssetId": exported.ion_id });
     let compared = send_json(&state, "POST", "/v1/assets/compare", OWNER, &pair).await;
     assert_eq!(compared.status, StatusCode::CONFLICT);
-    assert_eq!(compared.json()["code"], "CONVERTED_FROM_REVIT");
+    assert_eq!(compared.json()["code"], "CONVERTED_MODEL");
 
     let materials = owner_get(
         &state,

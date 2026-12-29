@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-29: a Navisworks file (`.nwc`, `.nwd`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with the ids, storeys and properties of its elements. `TILETOPIA_NAVISWORKS_CONVERTER` names the converter, and the Docker image has it.
 - 2026-12-29: `/api/v1/combined-models` saves a named list of models that are viewed as one building, and answers the newest tiled version of each.
 - 2026-12-29: a grouping can be saved on a combined model. `/quantities` and `/quantities.csv` under it measure the newest version of every model in it, and the CSV opens in Power BI with an API key.
 - 2026-12-29: `asset_id` in the tiles of a model has the 3D Tiles semantic `ID`, so other viewers find the id of a clicked element. Models tiled earlier have to be tiled again.
@@ -51,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-29: `converted_from` and `convertedFrom` replace `converted_from_revit` and `convertedFromRevit`, with `revit`, `navisworks` or null. The error code `CONVERTED_FROM_REVIT` is `CONVERTED_MODEL`. A database made by an earlier build of this release has to be made again.
 - 2026-12-28: clips and clipping polygons run one at a time, with one turn per account, and stop after 10 minutes. A clip of a mesh stops at 7,000,000 corners. An outline of over 1,000,000 cell edges gets a coarser grid.
 - 2026-12-27: `flow_direction`, `flow_accumulation`, `watershed` and `stream_order` of `POST /api/v1/analysis/terrain` cut through depressions, so flow goes through dams and road embankments. They filled depressions before, and their output changes.
 

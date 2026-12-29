@@ -18,12 +18,12 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::bcf::remove_dir_if_present;
+use crate::converted_models::refuse_converted;
 use crate::db::Database;
 use crate::elements::{element_error, permitted_asset, server_failure};
 use crate::ion_compat::IonError;
 use crate::job_queue::job_with_input_in_asset_dir;
 use crate::model_versions;
-use crate::revit::refuse_converted;
 use crate::upload::{lowercase_extension, slash_separated, write_field};
 use crate::{AppState, Asset, AssetStatus, may_modify_asset, may_view_asset, scratch_files, users};
 
@@ -599,7 +599,7 @@ async fn start_check_of_ready_asset(
     let Some(asset) = asset else {
         return Ok(());
     };
-    if !matches!(asset.status, AssetStatus::Ready) || asset.converted_from_revit {
+    if !matches!(asset.status, AssetStatus::Ready) || asset.converted_from.is_some() {
         return Ok(());
     }
     let checked: Option<String> =

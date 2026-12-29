@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::auth::LinkedElementRead;
+use crate::converted_models::refuse_converted;
 use crate::dxf_export::mesh_source;
 use crate::edits::{lock_asset_for_edit, replace_file};
 use crate::element_query::{parse_aggregation_keys, parse_filter, parse_group_by, parse_search};
@@ -26,7 +27,6 @@ use crate::element_store::{
 };
 use crate::ion_compat::{AssetReader, IonError, resolve_asset};
 use crate::model_versions::versions_newest_first;
-use crate::revit::refuse_converted;
 use crate::{AppState, Asset, AssetStatus, auth, may_modify_asset, past_disconnect, users};
 use std::path::PathBuf;
 use tiletopia_ingest::ifc_property_write::{
@@ -700,9 +700,7 @@ async fn source(
     reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let asset = viewable_asset(&state, reader, &id).await?;
-    Ok(Json(
-        json!({ "convertedFromRevit": asset.converted_from_revit }),
-    ))
+    Ok(Json(json!({ "convertedFrom": asset.converted_from })))
 }
 
 #[derive(Debug, Deserialize)]

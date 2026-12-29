@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use tiletopia_ingest::mesh_section::{Axis, section_of};
 use tiletopia_ingest::{IngestError, MeshData};
 
+use crate::converted_models::refuse_converted;
 use crate::dxf_export::{TilesetMeshes, mesh_read_failure, mesh_source};
 use crate::elements::{invalid_parameter, permitted_asset, server_failure};
 use crate::elevation::JOB_BUDGET_BYTES;
-use crate::revit::refuse_converted;
 use crate::section::{append_section, not_ifc_section, parsed_axis, parsed_position};
 use crate::{AppState, may_view_asset};
 

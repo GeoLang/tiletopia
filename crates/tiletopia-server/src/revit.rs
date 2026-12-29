@@ -2,7 +2,6 @@ use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use axum::http::StatusCode;
 use rvt::RevitFile;
 use rvt::control::{CancelToken, WalkerControl};
 use rvt::ifc::step_writer::{StepOptions, write_step_to};
@@ -10,10 +9,7 @@ use rvt::ifc::{ExportOptions, run_export_with_limits_and_control};
 use rvt::walker::WalkerLimits;
 use tokio_util::sync::CancellationToken;
 
-use crate::Asset;
 use crate::asset_failure::AssetFailure;
-use crate::elements::element_error;
-use crate::ion_compat::IonError;
 
 pub(crate) const REVIT_EXTENSION: &str = "rvt";
 
@@ -107,18 +103,4 @@ pub(crate) fn write_ifc(
     write_step_to(&export.model, &StepOptions::default(), &mut ifc)?;
     ifc.flush()?;
     Ok(left_out)
-}
-
-pub(crate) fn refuse_converted(asset: &Asset, action: &str) -> Result<(), IonError> {
-    if !asset.converted_from_revit {
-        return Ok(());
-    }
-    Err(element_error(
-        StatusCode::CONFLICT,
-        "CONVERTED_FROM_REVIT",
-        format!(
-            "asset {} was converted from a Revit file, and some of its walls and doors can be tens of centimetres off, so {action}. Upload Revit's IFC export as a new version",
-            asset.id
-        ),
-    ))
 }

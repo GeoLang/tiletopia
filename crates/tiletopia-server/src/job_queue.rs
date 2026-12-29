@@ -13,6 +13,7 @@ use crate::asset_files::files_below;
 use crate::base_terrain::TerrainAccess;
 use crate::building_jobs::{self, BUILDINGS_FORMAT};
 use crate::citygml_tiling;
+use crate::converted_models::ConvertedFrom;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
@@ -21,6 +22,7 @@ use crate::image_periods::{self, IMAGE_PERIOD_FORMAT};
 use crate::ion_upload::remove_dir_if_present;
 use crate::job_schedule::{Admission, JobMemory, JobPlace, JobSchedule, QueuePass};
 use crate::landxml_placement::{self, LandXmlPlacement, is_landxml};
+use crate::navisworks;
 use crate::photogrammetry::placement::convert_metres_to_units_of;
 use crate::photogrammetry::{
     self, DELETED_ASSET_ERROR, NODE_ODM_URL_ENV, NodeOdm, PhotogrammetryPreset,
@@ -574,7 +576,10 @@ impl JobQueue {
             let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
             self.write_progress_during(job.id, &progress, work).await
         } else {
-            match self.convert_revit_input(&mut job, &asset_dir, &place).await {
+            match self
+                .convert_input(&mut job, &asset_dir, &place, memory_bytes)
+                .await
+            {
                 Ok(left_out) => {
                     let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
                     let tiled = self.write_progress_during(job.id, &progress, work).await;
@@ -787,42 +792,56 @@ impl JobQueue {
         Ok(tiling.is_some() || has_finished_layer(&self.data_dir, asset_id))
     }
 
-    async fn convert_revit_input(
+    async fn convert_input(
         &self,
         job: &mut JobRecord,
         asset_dir: &Path,
         place: &JobPlace,
+        memory_bytes: u64,
     ) -> Result<Vec<String>, AssetFailure> {
-        let revit_path = asset_dir.join(&job.input_path);
-        if lowercase_extension(&revit_path) != revit::REVIT_EXTENSION {
+        let source = asset_dir.join(&job.input_path);
+        let Some(converted_from) = ConvertedFrom::of_extension(&lowercase_extension(&source))
+        else {
             return Ok(Vec::new());
-        }
-        let ifc_path = revit_path.with_extension("ifc");
-        let (source, output) = (revit_path.clone(), ifc_path.clone());
-        let cancellation = place.cancellation.clone();
-        let left_out = self
-            .run_tiler(move || {
-                // rvt reads nested records on the calling thread, and a stack overflow aborts the server
-                let pool = ifc_lite_processing::geometry_pool_builder()
-                    .num_threads(1)
-                    .build()
-                    .map_err(|error| format!("could not start the conversion thread: {error}"))?;
-                pool.install(|| revit::write_ifc(&source, &output, &cancellation))
-            })
-            .await?;
+        };
+        let ifc_path = source.with_extension("ifc");
+        let left_out = match converted_from {
+            ConvertedFrom::Revit => {
+                let (source, cancellation) = (source.clone(), place.cancellation.clone());
+                self.run_tiler(move || {
+                    // rvt reads nested records on the calling thread, and a stack overflow aborts the server
+                    let pool = ifc_lite_processing::geometry_pool_builder()
+                        .num_threads(1)
+                        .build()
+                        .map_err(|error| {
+                            format!("could not start the conversion thread: {error}")
+                        })?;
+                    pool.install(|| revit::write_ifc(&source, &ifc_path, &cancellation))
+                })
+                .await?
+            }
+            ConvertedFrom::Navisworks => {
+                navisworks::write_ifc(
+                    &source,
+                    &ifc_path,
+                    job.placement.units.as_deref(),
+                    memory_bytes,
+                    &place.cancellation,
+                )
+                .await?
+            }
+        };
         job.input_path = Path::new(&job.input_path)
             .with_extension("ifc")
             .to_string_lossy()
             .into_owned();
         self.db
-            .record_revit_conversion(job)
+            .record_conversion(job, converted_from)
             .await
-            .map_err(|error| {
-                format!("recording the conversion of the Revit file failed: {error}")
-            })?;
-        tokio::fs::remove_file(&revit_path)
+            .map_err(|error| format!("recording the conversion of the file failed: {error}"))?;
+        tokio::fs::remove_file(&source)
             .await
-            .map_err(|error| format!("removing {} failed: {error}", revit_path.display()))?;
+            .map_err(|error| format!("removing {} failed: {error}", source.display()))?;
         Ok(left_out)
     }
 
@@ -1188,12 +1207,12 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
             JOB_BUDGET_BYTES
         }
         AssetType::Model => {
-            let peak_per_source_byte =
-                if lowercase_extension(Path::new(&job.input_path)) == revit::REVIT_EXTENSION {
-                    revit::REVIT_PEAK_PER_SOURCE_BYTE
-                } else {
-                    MODEL_PEAK_PER_SOURCE_BYTE
-                };
+            let extension = lowercase_extension(Path::new(&job.input_path));
+            let peak_per_source_byte = match ConvertedFrom::of_extension(&extension) {
+                Some(ConvertedFrom::Revit) => revit::REVIT_PEAK_PER_SOURCE_BYTE,
+                Some(ConvertedFrom::Navisworks) => navisworks::NAVISWORKS_PEAK_PER_SOURCE_BYTE,
+                None => MODEL_PEAK_PER_SOURCE_BYTE,
+            };
             JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(peak_per_source_byte))
         }
         AssetType::Imagery | AssetType::Voxels => JOB_BUDGET_BYTES,
@@ -1397,7 +1416,8 @@ pub(crate) enum Tiler {
 pub(crate) fn tiler_for(extension: &str) -> Result<Tiler, String> {
     let mesh = |source_is_z_up| Ok(Tiler::Native { source_is_z_up });
     match extension {
-        "ifc" | "ifczip" | revit::REVIT_EXTENSION => mesh(true),
+        "ifc" | "ifczip" => mesh(true),
+        extension if ConvertedFrom::of_extension(extension).is_some() => mesh(true),
         "gltf" | "glb" => mesh(false),
         "obj" => mesh(false),
         // the reader turns the file's GlobalSettings UpAxis into y up itself
@@ -2601,7 +2621,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             owner_id: None,
             tile_access: crate::asset_tiles::TileAccess::private(),
-            converted_from_revit: false,
+            converted_from: None,
         };
         queue.db.create_asset(&asset).await.unwrap();
         let input_dir = data_dir.join(asset.id.to_string()).join("input");

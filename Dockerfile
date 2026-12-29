@@ -66,6 +66,12 @@ RUN cut -d ' ' -f 3 /tmp/geoid-grids.sha256 | sed 's|.*|url = "https://cdn.proj.
       curl -fsSL --retry 3 --remote-name-all --config - && \
     sha256sum -c /tmp/geoid-grids.sha256
 
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS navisworks
+WORKDIR /converter
+COPY converters/navisworks/ ./
+RUN dotnet publish -c Release -r linux-x64 -p:RestoreLockedMode=true -o /opt/navisworks && \
+    cp LICENSE-NwcIO LICENSE-IOScene /usr/share/dotnet/LICENSE.txt /usr/share/dotnet/ThirdPartyNotices.txt /opt/navisworks/
+
 FROM node:22-bookworm-slim AS dashboard
 WORKDIR /gui
 RUN corepack enable
@@ -119,6 +125,7 @@ COPY --from=dashboard /gui/dist /opt/tiletopia/gui
 COPY --from=cesium /opt/cesium /opt/tiletopia/cesium
 COPY --from=geoid-grids /opt/geoid-grids /opt/tiletopia/geoid-grids
 COPY --from=buildings-model /opt/buildings /opt/tiletopia/buildings
+COPY --from=navisworks /opt/navisworks /opt/tiletopia/navisworks
 
 USER tiletopia
 
@@ -131,6 +138,7 @@ ENV TILETOPIA_CESIUM_DIR=/opt/tiletopia/cesium
 ENV PROJ_DATA=/opt/tiletopia/geoid-grids
 ENV TILETOPIA_BUILDINGS_MODEL=/opt/tiletopia/buildings/panoptes-buildings-v2.onnx
 ENV ORT_DYLIB_PATH=/opt/tiletopia/buildings/libonnxruntime.so
+ENV TILETOPIA_NAVISWORKS_CONVERTER=/opt/tiletopia/navisworks/navisworks-to-ifc
 ENV RUST_LOG=info,tiletopia=debug
 
 EXPOSE 3000

@@ -404,6 +404,7 @@ async fn main() -> anyhow::Result<()> {
                 tiletopia_server::ids_check::sidecar_from_env().map_err(anyhow::Error::msg)?;
 
             tiletopia_server::building_jobs::check_model_setting().map_err(anyhow::Error::msg)?;
+            tiletopia_server::navisworks::check_converter_setting().map_err(anyhow::Error::msg)?;
 
             let webhooks = Arc::new(tiletopia_server::webhooks::WebhookQueue::new(
                 Arc::clone(&db),

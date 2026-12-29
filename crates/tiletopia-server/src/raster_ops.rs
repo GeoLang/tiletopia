@@ -780,7 +780,7 @@ pub(crate) async fn submit(
         tags: vec![RASTER_OP_TAG.to_string()],
         owner_id: Some(owner),
         tile_access: TileAccess::private(),
-        converted_from_revit: false,
+        converted_from: None,
     };
     let asset_dir = state.data_dir.join(asset.id.to_string());
     let not_stored =
