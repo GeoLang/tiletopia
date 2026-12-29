@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2026-12-28: a viewshed ends at the horizon. The ground drops with distance by the curvature of the earth, less 1/7 for refraction: 0.6 m at 3 km and 168 m at 50 km. Ground past the horizon was visible.
 - 2026-12-28: when an op gives way to the op of another user, the place it leaves goes to that op. A later op in the queue could take it, and then an op of a third user was stopped too.
 - 2026-12-28: an elevation profile over more than four cells of one degree answered that there is no elevation data. It takes up to 16 cells now, and more answer 400.
 - 2026-12-28: reading DEM files for terrain and heights no longer holds up the requests of other users.

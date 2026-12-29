@@ -2423,7 +2423,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#92c2428de4f635ab0f8f612cd9077af5d5549d4a"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#e93464d6331edc04459531bed10cc81de72c9d05"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2476,7 +2476,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#92c2428de4f635ab0f8f612cd9077af5d5549d4a"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#e93464d6331edc04459531bed10cc81de72c9d05"
 dependencies = [
  "axum",
  "clap",
@@ -7410,7 +7410,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#b64cc26df2a4a08ffb31aad03bd4d0a9fefbc34b"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#ffeeb9f4e2aa8d4ab0a21f1b1dabc7b057a335a7"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
