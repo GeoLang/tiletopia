@@ -2423,7 +2423,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#34fbecee7cffcf29bf2443689b62b020c13ab045"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3b3b47de33268e02b3c413276e1ef4cd73289284"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2477,7 +2477,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#34fbecee7cffcf29bf2443689b62b020c13ab045"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3b3b47de33268e02b3c413276e1ef4cd73289284"
 dependencies = [
  "axum",
  "clap",
