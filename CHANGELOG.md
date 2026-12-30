@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 2026-12-29: a MicroStation file (`.dgn`, V7 and V8) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with its solids, surfaces and meshes, their levels, colours and element ids. `longitude` and `latitude` place a file with coordinates of its own, and `crs` one with map coordinates.
-- 2026-12-29: a new version of a Revit or DGN model without a place takes the place of the version it names in `base_asset_id`. Its job failed before.
+- 2026-12-29: a new version of a model without a place takes the place given for the version it names in `base_asset_id`. Its job failed before, or an IFC with a site position moved there.
 - 2026-12-29: a Navisworks file (`.nwc`, `.nwd`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with the ids, storeys and properties of its elements. The levels of a Revit export are its storeys, and `elements/source` answers the saved viewpoints. `TILETOPIA_NAVISWORKS_CONVERTER` names the converter, and the Docker image has it. The server takes 60 bytes of memory for each byte of the file, so by default a file can have 17 MB, and a larger `TILETOPIA_MEMORY_LIMIT_MIB` raises that.
 - 2026-12-29: `/api/v1/combined-models` saves a named list of models that are viewed as one building, and answers the newest tiled version of each.
 - 2026-12-29: a grouping can be saved on a combined model. `/quantities` and `/quantities.csv` under it measure the newest version of every model in it, and the CSV opens in Power BI with an API key.

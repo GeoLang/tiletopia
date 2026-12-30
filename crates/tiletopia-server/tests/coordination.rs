@@ -3242,6 +3242,38 @@ async fn a_file_that_is_not_a_dgn_or_too_large_is_refused_at_the_upload() {
     }
 }
 
+fn ifc_with_site_position() -> String {
+    let without_position = model_ifc(&FIRST_REVISION);
+    let ifc = without_position.replace(
+        "'Plot',$,$,$,$,$,.ELEMENT.,$,$,$,$,$)",
+        "'Plot',$,$,$,$,$,.ELEMENT.,(45,27,0),(12,21,0),0.,$,$)",
+    );
+    assert_ne!(ifc, without_position);
+    ifc
+}
+
+#[tokio::test]
+async fn an_ifc_after_a_dgn_in_map_coordinates_has_the_place_of_its_site() {
+    let state = test_state().await;
+    let on_a_map = dgn_file(&[dgn_box(41, [1.0; 3], [500_000.0, 5_000_000.0, 0.0])]);
+    let crs = [("crs", "EPSG:32632")];
+    let first = upload_file_with_fields(&state, OWNER, "site.dgn", &on_a_map, &crs).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.json());
+    let base = first.json()["id"].as_str().unwrap().to_string();
+
+    let ifc = ifc_with_site_position();
+    let fields = [("base_asset_id", base.as_str())];
+    let second = upload_file_with_fields(&state, OWNER, "site.ifc", ifc.as_bytes(), &fields).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.json());
+    let id = Uuid::parse_str(second.json()["id"].as_str().unwrap()).unwrap();
+    let job = finished_job(&state, id).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+    let (_, ion_id) = state.db.get_asset_with_ion_id(id).await.unwrap().unwrap();
+    let location = located_elements(&state, ion_id).await[0]["location"].clone();
+    let longitude = location["center"]["longitude"].as_f64().unwrap();
+    assert!((longitude - 12.35).abs() < 1e-3, "{location}");
+}
+
 #[tokio::test]
 async fn a_version_without_a_place_takes_the_place_of_the_earlier_one() {
     let state = test_state().await;
@@ -3249,11 +3281,20 @@ async fn a_version_without_a_place_takes_the_place_of_the_earlier_one() {
     let crs = [("crs", "EPSG:32632")];
     let near_its_origin = dgn_file(&[dgn_box(41, [1.0; 3], [0.0; 3])]);
     let point = [("longitude", "10"), ("latitude", "20"), ("height", "7")];
-    for (name, file, place) in [
+    let without_site_position = boxes_ifc(&[CLASH_WALL]);
+    let with_site_position = ifc_with_site_position();
+    let mut models = vec![
         ("site.dgn", &on_a_map[..], &crs[..]),
         ("house.dgn", &near_its_origin[..], &point[..]),
         ("rooms.rvt", REVIT_MODEL, &point[..]),
-    ] {
+        ("walls.ifc", without_site_position.as_bytes(), &point[..]),
+        ("plot.ifc", with_site_position.as_bytes(), &point[..]),
+        ("own-place.ifc", with_site_position.as_bytes(), &point[..0]),
+    ];
+    if has_navisworks_converter() {
+        models.push(("walls.nwc", NAVISWORKS_WALLS, &point[..]));
+    }
+    for (name, file, place) in models {
         let first = upload_file_with_fields(&state, OWNER, name, file, place).await;
         assert_eq!(first.status, StatusCode::CREATED, "{}", first.json());
         let base = first.json()["id"].as_str().unwrap().to_string();

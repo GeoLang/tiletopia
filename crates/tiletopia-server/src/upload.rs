@@ -402,7 +402,7 @@ async fn store_upload(
     };
 
     let earlier_jobs = match &base_asset {
-        Some(base_asset) if converted_from.is_some() => state
+        Some(base_asset) if tiles_natively => state
             .db
             .list_jobs_for_asset(base_asset.id)
             .await
@@ -458,14 +458,14 @@ async fn store_upload(
         checked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
+    let takes_crs = match converted_from {
+        Some(converted_from) => converted_from == ConvertedFrom::Dgn,
+        None => extension != "ifc" && extension != "ifczip",
+    };
     let earlier_place = earlier_jobs
         .into_iter()
         .map(|job| job.placement)
-        .find(|earlier| match converted_from {
-            Some(ConvertedFrom::Revit) => earlier.position().is_some(),
-            Some(ConvertedFrom::Dgn) => earlier.position().is_some() || earlier.crs.is_some(),
-            Some(ConvertedFrom::Navisworks) | None => false,
-        })
+        .find(|earlier| earlier.position().is_some() || (takes_crs && earlier.crs.is_some()))
         .filter(|_| longitude.is_none() && crs.is_none());
     let (longitude, latitude, ellipsoid_height, crs) = match earlier_place {
         Some(earlier) => (
