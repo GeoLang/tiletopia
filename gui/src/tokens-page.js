@@ -23,8 +23,6 @@ const SCOPES = [
   ['exports:write', 'Export assets'],
   ['catalog:read', 'Read the catalog, STAC and COGs'],
   ['elevation:read', 'Read elevations'],
-  ['analysis:run', 'Run analyses'],
-  ['renders:read', 'Download maps and rendered analyses'],
 ];
 
 function checkbox(label, checked) {

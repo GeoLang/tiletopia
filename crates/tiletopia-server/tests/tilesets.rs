@@ -42,11 +42,7 @@ fn manby_installed() -> bool {
 }
 
 async fn state_with_builder() -> (Arc<AppState>, tokio::task::JoinHandle<()>) {
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
     let worker = builder_for(&state).start();
     (state, worker)
 }
@@ -350,11 +346,7 @@ async fn a_build_whose_row_was_deleted_leaves_no_archive_or_source() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     // no worker runs, so the build is driven by hand after the row is gone,
     // which is the delete-during-build race without having to win it
@@ -373,11 +365,7 @@ async fn a_build_whose_row_was_deleted_leaves_no_archive_or_source() {
 #[tokio::test]
 async fn an_extension_manby_cannot_read_is_refused_before_any_build() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let (status, _) = upload(&state, &editor, "roads.shp", "shapefile bytes").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -389,11 +377,7 @@ async fn an_extension_manby_cannot_read_is_refused_before_any_build() {
 #[tokio::test]
 async fn an_upload_past_the_default_body_limit_is_taken() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     // axum refuses a body over 2 MB unless the route raises the limit, and no
     // file worth tiling is smaller than that
@@ -428,11 +412,7 @@ async fn an_upload_past_the_default_body_limit_is_taken() {
 #[tokio::test]
 async fn a_viewer_may_read_the_list_but_not_upload_or_delete() {
     let viewer = common::token("tileset-viewer", "viewer");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let (status, _) = upload(&state, &viewer, "roads.geojson", FIXTURE_GEOJSON).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -454,11 +434,7 @@ async fn a_viewer_may_read_the_list_but_not_upload_or_delete() {
 async fn another_editor_cannot_read_or_delete_someone_elses_tileset() {
     let owner = common::token("tileset-owner", "editor");
     let stranger = common::token("tileset-stranger", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     // no builder is started, so the row stays in 'building' and the test is
     // about who may see it, not about manby
@@ -498,11 +474,7 @@ async fn another_editor_cannot_read_or_delete_someone_elses_tileset() {
 #[tokio::test]
 async fn the_tileset_routes_refuse_a_tokenless_request() {
     common::signing_secret();
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let response = router(Arc::clone(&state))
         .oneshot(
@@ -585,11 +557,7 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
         return;
     }
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     // no worker runs, so the row is claimed by hand and left the way a restart
     // finds one: claimed, its input still on disk and a fragment of the archive
@@ -623,11 +591,7 @@ async fn a_build_a_restart_interrupted_finishes_when_it_is_queued_again() {
 
 #[tokio::test]
 async fn a_failed_build_leaves_no_half_written_archive() {
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let id = uuid::Uuid::new_v4();
     let archive = state.tileset_dir.join(format!("{id}.pmtiles"));
@@ -664,11 +628,7 @@ async fn a_failed_build_leaves_no_half_written_archive() {
 #[tokio::test]
 async fn a_name_past_the_cap_is_refused_and_never_stored() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let longest = "n".repeat(MAX_NAME_CHARS);
     let (status, accepted) = upload_named(
@@ -708,11 +668,7 @@ async fn the_catalog_shows_an_operator_archive_to_everyone_and_a_tileset_to_its_
     let owner = common::token("catalog-owner", "editor");
     let stranger = common::token("catalog-stranger", "editor");
     let admin = common::token("catalog-admin", "admin");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let owned = register_tileset(&state, "catalog-owner", "owned roads").await;
     let others = register_tileset(&state, "catalog-stranger", "other roads").await;
@@ -844,11 +800,7 @@ async fn await_running_build(state: &Arc<AppState>, id: uuid::Uuid) {
 #[tokio::test]
 async fn deleting_a_building_tileset_kills_the_build_instead_of_waiting_it_out() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let record = queue_build(&state, "tileset-editor", |_| {
         vec!["sleep".to_string(), CANCELLED_BUILD_SLEEP.to_string()]
@@ -876,11 +828,7 @@ async fn deleting_a_building_tileset_kills_the_build_instead_of_waiting_it_out()
 #[tokio::test]
 async fn deleting_a_tileset_that_is_not_building_leaves_the_running_build_alone() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     let other = register_tileset(&state, "tileset-editor", "other roads").await;
     let record = queue_build(&state, "tileset-editor", |_| {
@@ -927,11 +875,7 @@ async fn deleting_a_tileset_that_is_not_building_leaves_the_running_build_alone(
 #[tokio::test]
 async fn a_finished_build_leaves_the_slot_empty_so_a_later_delete_cancels_nothing() {
     let editor = common::token("tileset-editor", "editor");
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
 
     // a build that writes a real archive, which is a whole successful run
     // without needing manby

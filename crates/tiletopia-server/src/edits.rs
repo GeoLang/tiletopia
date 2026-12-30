@@ -215,7 +215,7 @@ async fn get_volume(
         return Err(not_ifc(&id, &source.extension));
     }
     let job = source.job;
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let asked_for = element_id.clone();
     let ElementTriangles { positions, indices } = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
@@ -260,7 +260,7 @@ async fn post_edit(
     let path = PathBuf::from(&source.job.input_path);
     let job = source.job.clone();
     let source_path = path.clone();
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let (previous, mut applied) = tokio::task::spawn_blocking(move || {
         let previous = std::fs::read(&source_path).map_err(EditFailure::Io)?;
         let applied = apply_edit(

@@ -50,7 +50,7 @@ Each item below says whether it is done or still open.
 - **Left**: an IFC upload that names `crs` answers 400. Its placement stays the map conversion or longitude and latitude
 
 ### 2.2 DEM tile download & caching
-- **Done**: `/api/v1/terrain/` reads DEM files under `<data-dir>/dem` first, then downloads and caches SRTM tiles. A failed download answers 503 naming the tile rather than a flat mesh. Analysis tiles can read Copernicus GLO-30 over STAC instead, see `TILETOPIA_ANALYSIS_DEM_BBOX`. A DEM upload is tiled to quantized-mesh tiles, served under the asset id
+- **Done**: `/api/v1/terrain/` reads DEM files under `<data-dir>/dem` first, then downloads and caches SRTM tiles. A failed download answers 503 naming the tile rather than a flat mesh. A DEM upload is tiled to quantized-mesh tiles, served under the asset id
 - **Done**: `/api/v1/terrain/global/` serves the whole Earth from Copernicus GLO-30 COGs read by `Range`, with ellipsoidal heights through a geoid grid and a capped disk cache, the counterpart of Cesium World Terrain
 - **Done**: levels 0 to 6 read `TILETOPIA_GLOBAL_TERRAIN_COARSE_URL` when it names the file `tiletopia build-coarse-dem` writes, and carry the geoid alone when it is unset
 - **Done**: vertex normals, water mask, the coarse DEM builder and a bathymetry layer
@@ -151,7 +151,7 @@ with terrain, in Docker. Local disk is the only store.
 
 ## What Tiletopia Already Does Better Than Ion
 
-1. **Self-hosted**: runs on your own machine. Air-gapped needs staged DEM files under `<data-dir>/dem`, since terrain otherwise downloads SRTM tiles, and the ndvi analysis layer always reads an upstream STAC API
+1. **Self-hosted**: runs on your own machine. Air-gapped needs staged DEM files under `<data-dir>/dem`, since terrain otherwise downloads SRTM tiles, and Satellite images reads an upstream STAC API
 2. **Open source (AGPL-3.0)**
 3. **Multiple viewer engines**: CesiumJS, deck.gl and MapLibre, where Ion's viewer is CesiumJS
 4. **More input formats**: E57, PLY, FBX, DXF and GeoPackage tile, and DTED and HGT upload as terrain assets with a quantized-mesh bundle. Ion also tiles IFC and GeoTIFF

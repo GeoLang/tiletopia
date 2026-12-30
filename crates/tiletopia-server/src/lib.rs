@@ -7,8 +7,6 @@ pub mod admin;
 mod admin_storage;
 pub mod alignment;
 pub mod allowed_urls;
-pub mod analysis;
-pub mod analysis_tiles;
 pub mod api_keys;
 pub mod archives;
 mod asset_clip;
@@ -102,6 +100,7 @@ mod raster_values;
 pub mod raw_scenes;
 pub mod reality_capture;
 pub mod realtime;
+pub mod render_slots;
 pub(crate) mod request_limits;
 mod revit;
 pub mod rfc3339;
@@ -200,9 +199,8 @@ pub struct AppState {
     /// [`job_queue::JobQueue`] the routes use, so a scheduled re-tile lands on
     /// the same queue an uploader's does.
     pub scheduler: Arc<scheduler::Scheduler>,
-    /// Shared, so the analysis tile engines can sample it from their own graph.
-    pub elevation_store: Arc<elevation::DemStore>,
-    pub analysis_engines: analysis_tiles::AnalysisEngines,
+    pub build_slots: elevation::BuildSlots,
+    pub render_slots: render_slots::RenderSlots,
     pub imagery_layers: imagery::ImageryLayers,
     pub global_terrain: global_terrain::GlobalTerrain,
     pub osm_buildings: osm_buildings::OsmBuildings,
@@ -222,10 +220,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The DEM stores every elevation query reads, in the order it reads them.
     pub fn elevation_sources(&self) -> elevation::ElevationSources {
         elevation::ElevationSources::new(
-            Arc::clone(&self.elevation_store),
+            self.build_slots.clone(),
             self.data_dir.clone(),
             self.srtm_base_url.clone(),
         )
@@ -499,8 +496,6 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(photogrammetry::photogrammetry_routes())
         .merge(premium_routes::stac_routes())
         .merge(premium_routes::elevation_routes())
-        .merge(analysis::analysis_routes())
-        .merge(analysis_tiles::analysis_tile_routes())
         .merge(raster_ops::raster_op_routes())
         .merge(raster_values::raster_value_routes())
         .merge(surfaces::surface_routes())

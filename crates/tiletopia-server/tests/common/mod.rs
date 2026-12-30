@@ -249,11 +249,7 @@ pub fn texture_png() -> Vec<u8> {
 
 pub async fn test_state() -> Arc<AppState> {
     signing_secret();
-    build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await
+    build_state(None).await
 }
 
 /// Delay before a failed webhook delivery's second attempt in the test state.
@@ -305,12 +301,8 @@ fn stage_fixture_dem(data_dir: &std::path::Path) {
 
 /// An `AppState` backed by a per-test temp directory and a private in-memory
 /// database, so cases running in parallel cannot see each other's rows.
-pub async fn build_state(
-    analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines,
-    external_tiler_jar: Option<std::path::PathBuf>,
-) -> Arc<AppState> {
+pub async fn build_state(external_tiler_jar: Option<std::path::PathBuf>) -> Arc<AppState> {
     build_state_with_account_limits(
-        analysis_engines,
         external_tiler_jar,
         None,
         tiletopia_server::users::AccountLimits::default(),
@@ -326,7 +318,6 @@ pub async fn state_with_node_odm(
 ) -> Arc<AppState> {
     signing_secret();
     build_state_with_account_limits(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
         None,
         Some(node_odm),
         tiletopia_server::users::AccountLimits::default(),
@@ -341,7 +332,6 @@ pub async fn test_state_with_account_limits(
     account_limits: tiletopia_server::users::AccountLimits,
 ) -> Arc<AppState> {
     build_state_with_account_limits(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
         None,
         None,
         account_limits,
@@ -364,7 +354,6 @@ pub async fn test_state_with_global_layers(
 ) -> Arc<AppState> {
     signing_secret();
     build_state_with_account_limits(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
         None,
         None,
         tiletopia_server::users::AccountLimits::default(),
@@ -380,7 +369,6 @@ pub async fn test_state_with_ids_check(
 ) -> Arc<AppState> {
     signing_secret();
     build_state_with_account_limits(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
         None,
         None,
         tiletopia_server::users::AccountLimits::default(),
@@ -474,7 +462,6 @@ pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::Global
 const TILING_MEMORY_BYTES: u64 = 4 * (1024 * 1024 * 1024 / 3);
 
 async fn build_state_with_account_limits(
-    analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines,
     external_tiler_jar: Option<std::path::PathBuf>,
     node_odm: Option<tiletopia_server::photogrammetry::NodeOdm>,
     account_limits: tiletopia_server::users::AccountLimits,
@@ -515,7 +502,7 @@ async fn build_state_with_account_limits(
         platform_webhook::PrivateHosts::AllowedForTestReceiver,
     ));
 
-    let elevation_store = Arc::new(tiletopia_server::elevation::DemStore::new());
+    let build_slots = tiletopia_server::elevation::BuildSlots::default();
 
     let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
         Arc::clone(&db),
@@ -523,7 +510,7 @@ async fn build_state_with_account_limits(
         external_tiler_jar,
         node_odm,
         Arc::clone(&webhooks),
-        Arc::clone(&elevation_store),
+        build_slots.clone(),
         ids_check.clone(),
         TILING_MEMORY_BYTES,
         global_terrain.ground(),
@@ -565,8 +552,8 @@ async fn build_state_with_account_limits(
         webhooks,
         export_engine,
         scheduler,
-        elevation_store,
-        analysis_engines,
+        build_slots,
+        render_slots: Default::default(),
         imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),
         global_terrain,
         osm_buildings,

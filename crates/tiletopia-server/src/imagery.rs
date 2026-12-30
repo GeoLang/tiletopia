@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use axum::{
     Extension, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Json, Response},
     routing::get,
@@ -40,10 +40,6 @@ use uuid::Uuid;
 mod mosaic;
 pub(crate) use mosaic::{MOST_MERGED_RASTERS, merge_rasters};
 
-use crate::analysis::{category_color, ramp};
-use crate::analysis_tiles::{
-    CHUNK_BUDGET_BYTES, MAX_ZOOM, MERCATOR_MAX_LAT, WEB_MERCATOR_EXTENT, mercator_x, mercator_y,
-};
 use crate::asset_files::refuse_full_disk;
 use crate::asset_tiles::LinkKey;
 use crate::cell_types::{as_cell_type, cell_type};
@@ -57,6 +53,20 @@ use crate::raster_files;
 use crate::terrain_api::Refusal;
 use crate::users::to_hex;
 use crate::{AppState, AssetType};
+
+const CHUNK_BUDGET_BYTES: usize = 64 << 20;
+// a pixel of zoom 22 is 4 cm wide
+const MAX_ZOOM: u8 = 22;
+pub(crate) const MERCATOR_MAX_LAT: f64 = 85.05112878;
+pub(crate) const WEB_MERCATOR_EXTENT: f64 = 20037508.342789244;
+
+pub(crate) fn mercator_x(lon: f64) -> f64 {
+    lon / 180.0 * WEB_MERCATOR_EXTENT
+}
+
+pub(crate) fn mercator_y(lat: f64) -> f64 {
+    lat.to_radians().tan().asinh() / std::f64::consts::PI * WEB_MERCATOR_EXTENT
+}
 
 const MANIFEST_FILE: &str = "imagery/manifest.json";
 const SOURCE_COG_FILE: &str = "imagery/source.tif";
@@ -182,9 +192,11 @@ pub(crate) struct ImageryManifest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum BandColors {
+pub(crate) enum BandColors {
     Grey,
     Ramp,
+    // colours from the lowest value to the highest, at equal distances
+    Between(Vec<[u8; 3]>),
     Hues,
     // brown for a fall and green for a rise
     FallAndRise,
@@ -2487,9 +2499,11 @@ fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Resu
     let mut layers = Vec::new();
     let value_kind = match manifest.colors {
         BandColors::Hues | BandColors::Table(_) => ValueKind::Categorical,
-        BandColors::Grey | BandColors::Ramp | BandColors::FallAndRise | BandColors::CutAndFill => {
-            ValueKind::Continuous
-        }
+        BandColors::Grey
+        | BandColors::Ramp
+        | BandColors::Between(_)
+        | BandColors::FallAndRise
+        | BandColors::CutAndFill => ValueKind::Continuous,
     };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
         let source = cog_source(asset_dir, &cogs, &manifest.bands, value_kind)?;
@@ -2586,6 +2600,51 @@ impl ImageryLayers {
     }
 }
 
+pub(crate) fn category_color(v: f64) -> [u8; 4] {
+    // the golden angle, so that classes with numbers in a row differ most
+    const HUE_STEP: f64 = 137.5;
+    let [r, g, b] = hsv_to_rgb(v * HUE_STEP, 0.75, 0.95);
+    [r, g, b, 255]
+}
+
+// blue, cyan, green, yellow and red
+const RAMP: [[u8; 3]; 5] = [
+    [0, 0, 128],
+    [0, 153, 255],
+    [0, 204, 77],
+    [255, 255, 0],
+    [255, 51, 0],
+];
+
+fn color_between(stops: &[[u8; 3]], share: f64) -> [u8; 3] {
+    let place = share * (stops.len() - 1) as f64;
+    let below = (place as usize).min(stops.len() - 2);
+    std::array::from_fn(|channel| {
+        let [from, to] = [stops[below], stops[below + 1]].map(|stop| f64::from(stop[channel]));
+        (from + (to - from) * (place - below as f64)).round() as u8
+    })
+}
+
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
+    let c = v * s;
+    let hp = (h.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [
+        ((r + m) * 255.0) as u8,
+        ((g + m) * 255.0) as u8,
+        ((b + m) * 255.0) as u8,
+    ]
+}
+
 fn fall_or_rise_color(share_of_darkest: f64) -> [u8; 3] {
     const NO_CHANGE: [f64; 3] = [245.0, 245.0, 235.0];
     const FALL: [f64; 3] = [140.0, 81.0, 10.0];
@@ -2613,6 +2672,7 @@ pub(crate) fn encode_png(image: &RgbaImage) -> Vec<u8> {
 fn paint(
     chunk: &RasterChunk,
     manifest: &ImageryManifest,
+    colors: &BandColors,
     [cols, rows]: [u32; 2],
 ) -> geoplumb::Result<RgbaImage> {
     let bands = &manifest.bands;
@@ -2646,7 +2706,7 @@ fn paint(
             continue;
         }
         // ground without a change shows the map under it
-        if manifest.colors == BandColors::CutAndFill && color[0][index] == 0.0 {
+        if *colors == BandColors::CutAndFill && color[0][index] == 0.0 {
             continue;
         }
         let opacity = alpha.map_or(255, |band| to_channel(band[index], 0.0, bands.opaque_alpha));
@@ -2659,9 +2719,10 @@ fn paint(
                 opacity,
             ]),
             _ => {
-                let [red, green, blue] = match &manifest.colors {
+                let [red, green, blue] = match colors {
                     BandColors::Grey => [first; 3],
-                    BandColors::Ramp => ramp(f64::from(first) / 255.0),
+                    BandColors::Ramp => color_between(&RAMP, f64::from(first) / 255.0),
+                    BandColors::Between(stops) => color_between(stops, f64::from(first) / 255.0),
                     BandColors::FallAndRise => {
                         fall_or_rise_color(f64::from(first) / 255.0 * 2.0 - 1.0)
                     }
@@ -2669,7 +2730,7 @@ fn paint(
                         let [red, green, blue, _] = category_color(color[0][index]);
                         [red, green, blue]
                     }
-                    BandColors::Table(colors) => colors[color[0][index] as usize],
+                    BandColors::Table(palette) => palette[color[0][index] as usize],
                     BandColors::CutAndFill => {
                         let share_of_largest = color[0][index] / manifest.value_high;
                         let Rgba([red, green, blue, _]) =
@@ -2695,6 +2756,7 @@ async fn render_layer(
     layer: &ImageryLayer,
     of_one_crs: &LayerOfOneCrs,
     window: &PixelWindow,
+    colors: &BandColors,
 ) -> geoplumb::Result<Option<RgbaImage>> {
     let resolution = window.resolution;
     // bilinear resampling reads one pixel past the footprint edge
@@ -2727,26 +2789,31 @@ async fn render_layer(
         window.rows as usize,
         value_kinds,
     )?;
-    paint(&chunk, &layer.manifest, [window.cols, window.rows]).map(Some)
+    paint(&chunk, &layer.manifest, colors, [window.cols, window.rows]).map(Some)
 }
 
-async fn render_tile_png(layer: &ImageryLayer, tile: XyzTile) -> geoplumb::Result<Vec<u8>> {
+async fn render_tile_png(
+    layer: &ImageryLayer,
+    tile: XyzTile,
+    colors: &BandColors,
+) -> geoplumb::Result<Vec<u8>> {
     let window = PixelWindow {
         bounds: tile.bbox(),
         resolution: tile.resolution(),
         cols: TILE_PX as u32,
         rows: TILE_PX as u32,
     };
-    render_window_png(layer, &window).await
+    render_window_png(layer, &window, colors).await
 }
 
 async fn render_window_png(
     layer: &ImageryLayer,
     window: &PixelWindow,
+    colors: &BandColors,
 ) -> geoplumb::Result<Vec<u8>> {
     let mut image = RgbaImage::new(window.cols, window.rows);
     for of_one_crs in &layer.layers {
-        let Some(below) = render_layer(layer, of_one_crs, window).await? else {
+        let Some(below) = render_layer(layer, of_one_crs, window, colors).await? else {
             continue;
         };
         for (pixel, below) in image.pixels_mut().zip(below.pixels()) {
@@ -2790,7 +2857,7 @@ pub(crate) async fn window_picture(
         cols,
         rows,
     };
-    let png = render_window_png(&layer, &window)
+    let png = render_window_png(&layer, &window, &layer.manifest.colors)
         .await
         .map_err(|error| format!("imagery of asset {asset_id} failed: {error}"))?;
     Ok(WindowPicture { png, cols, rows })
@@ -2838,11 +2905,11 @@ pub(crate) async fn write_tms_tiles(
             for y in limits.min_row..=limits.max_row {
                 let png = {
                     let _slot = loop {
-                        if let Some(slot) = state.analysis_engines.render_slot().await {
+                        if let Some(slot) = state.render_slots.take().await {
                             break slot;
                         }
                     };
-                    render_tile_png(&layer, XyzTile { z, x, y })
+                    render_tile_png(&layer, XyzTile { z, x, y }, &layer.manifest.colors)
                         .await
                         .map_err(|error| format!("imagery tile {z}/{x}/{y} failed: {error}"))?
                 };
@@ -2881,10 +2948,35 @@ pub(crate) fn server_error(context: &str, error: impl std::fmt::Display) -> Resp
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
+#[derive(Deserialize)]
+struct TileColors {
+    // such as 440154,21918c,fde725, from the lowest value to the highest
+    colors: Option<String>,
+}
+
+fn parse_colors(text: &str) -> Option<BandColors> {
+    const MOST_COLORS: usize = 16;
+    let stops = text
+        .split(',')
+        .map(|color| {
+            let is_hex = color.len() == 6 && color.bytes().all(|digit| digit.is_ascii_hexdigit());
+            let [_, red, green, blue] = u32::from_str_radix(color, 16).ok()?.to_be_bytes();
+            is_hex.then_some([red, green, blue])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (2..=MOST_COLORS)
+        .contains(&stops.len())
+        .then_some(BandColors::Between(stops))
+}
+
 async fn imagery_tile(
     State(state): State<Arc<AppState>>,
     Path((id, z, x, y)): Path<(Uuid, u8, u32, String)>,
+    Query(TileColors { colors }): Query<TileColors>,
 ) -> Result<Response, Refusal> {
+    let colors = colors
+        .map(|text| parse_colors(&text).ok_or(StatusCode::BAD_REQUEST.into_response()))
+        .transpose()?;
     let y: u32 = y
         .strip_suffix(".png")
         .and_then(|digits| digits.parse().ok())
@@ -2904,15 +2996,16 @@ async fn imagery_tile(
     if asset.is_none() {
         return Err(no_imagery(id).into());
     }
-    tile_png_response(&state, id, XyzTile { z, x, y }).await
+    tile_png_response(&state, id, XyzTile { z, x, y }, colors).await
 }
 
 pub(crate) async fn tile_png_response(
     state: &AppState,
     id: Uuid,
     tile: XyzTile,
+    wanted_colors: Option<BandColors>,
 ) -> Result<Response, Refusal> {
-    let Some(_slot) = state.analysis_engines.render_slot().await else {
+    let Some(_slot) = state.render_slots.take().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
@@ -2926,7 +3019,12 @@ pub(crate) async fn tile_png_response(
         .await
         .map_err(|e| server_error("imagery layer open failed", e))?
         .ok_or_else(|| no_imagery(id))?;
-    let png = render_tile_png(&layer, tile)
+    let stored_colors = &layer.manifest.colors;
+    let colors = match (stored_colors, &wanted_colors) {
+        (BandColors::Grey | BandColors::Ramp, Some(wanted)) => wanted,
+        _ => stored_colors,
+    };
+    let png = render_tile_png(&layer, tile, colors)
         .await
         .map_err(|e| server_error("imagery tile render failed", e))?;
     let headers = [
@@ -3293,7 +3391,9 @@ mod tests {
             cols: 60,
             rows: (bounds.height() / bounds.width() * 60.0) as u32,
         };
-        let png = render_window_png(layer, &window).await.unwrap();
+        let png = render_window_png(layer, &window, &layer.manifest.colors)
+            .await
+            .unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         image
             .pixels()

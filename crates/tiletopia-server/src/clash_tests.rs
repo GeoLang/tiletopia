@@ -478,7 +478,7 @@ async fn run_test(
     let limits = test.limits();
     let is_one_model = second_asset.is_none();
     tokio::spawn(async move {
-        let build_slot = state.elevation_store.build_slot().await;
+        let build_slot = state.build_slots.take().await;
         let found = tokio::task::spawn_blocking(move || {
             let _build_slot = build_slot;
             clashes_between(first, second, is_one_model, &limits)

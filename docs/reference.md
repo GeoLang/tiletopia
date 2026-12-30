@@ -272,16 +272,10 @@ Several main files in one Ion upload:
 - Prebuilt terrain bundles: serve a `ctb-tile` directory as a Cesium terrain source with no Ion token
 - `/api/v1/terrain/` reads the DEM file of each one-degree cell under `<data-dir>/dem`, and the SRTM tile of a cell that has none. A request over more than four cells reads only the DEM files. A failed download or a DEM file that cannot be read answers 503 rather than a flat mesh
 - `/api/v1/terrain/global/` serves the whole Earth from Copernicus DEM GLO-30, generated on request and cached on disk (see [Global terrain](#global-terrain))
-- `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` renders hillshade, slope or ndvi tiles from the same DEM the elevation routes read, or from Copernicus GLO-30 (see [Analysis tiles](#analysis-tiles))
 - `/api/v1/elevation/point?lat=&lon=` and `/api/v1/elevation/profile?path=lon,lat;lon,lat` read the same DEM and report which store answered. Ground no DEM covers is a 404. A profile takes 2 to 512 points in at most 16 cells of one degree, and more cells answer 400
-- `POST /api/v1/analysis/terrain` runs slope, aspect, hillshade, contours, flow direction, flow accumulation, watershed or stream order over a bbox. Each request builds a geoplumb graph: the analysis DEM, reprojected into the UTM zone of the bbox centre, the op there, then a reproject back onto a lon/lat grid that is resampled to `resolution` cells a side. The hydrology ops compute once over the bbox's UTM envelope, whose edge is their outlet. `flow_accumulation` paints the contributing area, the cell included, as a count of cells of the grid it ran on. `stream_order` takes `params.threshold`, the contributing area in square metres where a stream starts, 1% of the envelope by default. A bbox whose UTM grid would hold more than 16 times the output cells, near the poles, answers 400
-- `POST /api/v1/analysis/viewshed` casts rays from an observer over the same UTM graph, with the curvature of the earth and a refraction of 1/7, and returns the visible cells
-- `POST /api/v1/analysis/flood` returns the cells under a water level as GeoJSON, with their count and area
-- `POST /api/v1/analysis/solar` renders clear-sky irradiance at solar noon for a date over a bbox, with slope and aspect from the same UTM graph
 - `POST /api/v1/raster-ops` runs one of 61 ops over a raster you uploaded or over the terrain the elevation routes read: relief, streams, basins and floods, visible ground, sunlight, contours, walking time and cheapest paths, filters, band math and classes. It gives a map layer and a GeoTIFF, or GeoJSON (see [Raster ops](#raster-ops))
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
 - `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery, a GeoTIFF with RPC numbers or a Sentinel-1 GRD product, and `POST /api/v1/scenes/{id}/orthorectify` sets one of its images onto the terrain as a map layer and a GeoTIFF (see [Raw satellite scenes](#raw-satellite-scenes))
-- `GET /api/v1/analysis/export/{op}?bbox=west,south,east,north&resolution=<m/px>` runs one analysis op over a bbox and returns a web mercator COG. The COG is written through geoplumb one 512 px tile at a time into a temp file under the data directory, with overviews pulled from the engine at coarser resolutions. The grid, padded to whole 512 px tiles, is capped at 16384x16384 pixels. It needs a token, unlike the tile route
 
 Storage is the local filesystem.
 
@@ -754,7 +748,7 @@ cargo install --locked manby@0.2.20
 
 `POST /api/v1/assets` turns a georeferenced GeoTIFF, COG, JPEG, PNG, JPEG 2000, Erdas Imagine (`.img`), Arc/Info ASCII grid (`.asc`) or floating point raster (`.flt` with `.hdr`, zipped) into a tile layer. The last three need `asset_type=imagery` when they have one band, since a single band is a DEM otherwise.
 
-- `GET /api/v1/assets/{id}/imagery/{z}/{x}/{y}.png` answers a 256 px web mercator tile. Ground the image does not cover is transparent. Zooms run to 22, and past the image's own detail the tiles enlarge it
+- `GET /api/v1/assets/{id}/imagery/{z}/{x}/{y}.png` answers a 256 px web mercator tile. `?colors=440154,21918c,fde725` draws a layer of one grey or ramp band in 2 to 16 colours, from its lowest value to its highest, and other layers keep theirs. Ground the image does not cover is transparent. Zooms run to 22, and past the image's own detail the tiles enlarge it
 - `GET /api/v1/assets/{id}/imagery/tilejson.json` answers TileJSON 3.0 with the bounds, `minzoom` 0, a `maxzoom` matching the image's pixel size, and a root-relative tile URL
 - `GET /v1/assets/{id}/endpoint` answers `externalType: URL_TEMPLATE` for an imagery asset, which `IonImageryProvider.fromAssetId` loads with the `Authorization` header described under [Cesium Ion compatibility](#cesium-ion-compatibility). Set `TILETOPIA_ION_BASE_URL` to the address clients reach, since the URL in that answer is absolute
 - `GET /api/v1/assets/{id}/imagery/wmts?SERVICE=WMTS&REQUEST=GetCapabilities` and `GET /api/v1/assets/{id}/imagery/wmts/1.0.0/WMTSCapabilities.xml` answer OGC WMTS 1.0.0 capabilities for QGIS, ArcGIS Pro and other WMTS clients. The one layer is named after the asset id, in the `GoogleMapsCompatible` tile matrix set from zoom 0 to the TileJSON `maxzoom`, with `TileMatrixSetLimits` around the image. `REQUEST=GetTile` on the same URL answers the XYZ tile, and the RESTful `ResourceURL` is the XYZ route itself
@@ -779,20 +773,9 @@ Three bands or more are red, green and blue. One or two bands are grey. A TIFF w
 
 A `.tif` that holds several bands becomes an `imagery` asset, and one that cannot be tiled is refused with the reason. So does one with a colour table. Any other single band `.tif` is a `terrain` asset with a quantized-mesh job and no imagery tiles, unless the upload sends `asset_type=imagery`. The `asset_type` field, `imagery` or `terrain`, overrides the band count. `world_file` or `bounds` on a `.tif` that ends up `terrain` answers 400, since the terrain job ignores them. A JPEG, PNG or JPEG 2000 file is always `imagery`, and any other `asset_type` on one answers 400. A file that is not a TIFF at all stays a `terrain` asset whose job fails naming the reason.
 
-A tiled little-endian COG with deflate, LZW or no compression, and with a level no wider than 4096 px, is read in place. A TIFF with a colour table has to be such a file with square cells, and any other one is refused with the `gdalwarp` command that makes it one. Anything else is decoded once at upload into a deflate COG under `<data-dir>/{id}/imagery/`, in its own sample type. TIFFs decode one strip or tile at a time and PNGs one row at a time into a raw scratch file in the same directory, which is deleted once the COG is written, so memory stays flat as the image grows and the disk briefly holds about three times the decoded size. The limits are 65,535 pixels a side, 2 GiB of decoded samples, and 64 MiB for one TIFF strip or tile. JPEG 2000 decodes in windows of whole tile rows, each at most 64 MiB of 32 bit samples, under the same 65,535 pixel and 2 GiB limits. Its code-block tables are limited to 256 MiB, which an untiled image of 32 pixel code-blocks reaches near 36,000 pixels a side, and a file to 262,144 tile-parts. A file that is damaged or cut short is refused. 8 bit unsigned JPEG 2000 samples stay 8 bit, and any other precision up to 16 bits is stored as 16 bit and stretched. Palettes, subsampled components, mixed sample types and the sYCC, eYCC, CMYK and CIE Lab colour spaces are refused. JPEG and interlaced PNG decode whole, so they are limited to 119,304,647 decoded bytes, about 6300x6300 RGB. The decode takes one of the two slots the SRTM terrain builds share, each a third of the 1 GiB task, and waits while both are in use. Past a limit the upload is refused, naming the `gdal_translate` command that makes a COG this server can read. Tiles render on demand from the COG's overviews, through a geoplumb graph with a 64 MiB chunk cache for each of the 8 most recently opened layers, under the same render slots as the analysis tiles.
+A tiled little-endian COG with deflate, LZW or no compression, and with a level no wider than 4096 px, is read in place. A TIFF with a colour table has to be such a file with square cells, and any other one is refused with the `gdalwarp` command that makes it one. Anything else is decoded once at upload into a deflate COG under `<data-dir>/{id}/imagery/`, in its own sample type. TIFFs decode one strip or tile at a time and PNGs one row at a time into a raw scratch file in the same directory, which is deleted once the COG is written, so memory stays flat as the image grows and the disk briefly holds about three times the decoded size. The limits are 65,535 pixels a side, 2 GiB of decoded samples, and 64 MiB for one TIFF strip or tile. JPEG 2000 decodes in windows of whole tile rows, each at most 64 MiB of 32 bit samples, under the same 65,535 pixel and 2 GiB limits. Its code-block tables are limited to 256 MiB, which an untiled image of 32 pixel code-blocks reaches near 36,000 pixels a side, and a file to 262,144 tile-parts. A file that is damaged or cut short is refused. 8 bit unsigned JPEG 2000 samples stay 8 bit, and any other precision up to 16 bits is stored as 16 bit and stretched. Palettes, subsampled components, mixed sample types and the sYCC, eYCC, CMYK and CIE Lab colour spaces are refused. JPEG and interlaced PNG decode whole, so they are limited to 119,304,647 decoded bytes, about 6300x6300 RGB. The decode takes one of the two slots the SRTM terrain builds share, each a third of the 1 GiB task, and waits while both are in use. Past a limit the upload is refused, naming the `gdal_translate` command that makes a COG this server can read. Tiles render on demand from the COG's overviews, through a geoplumb graph with a 64 MiB chunk cache for each of the 8 most recently opened layers. As many tiles are drawn at once as the server has cores. One that waits longer than two seconds answers 503.
 
 A COG read in place has its internal mask applied. Any other TIFF with an internal transparency mask answers 400 naming the mask, because the decode path does not apply one. `gdal_translate -b 1 -b 2 -b 3 -b mask -colorinterp red,green,blue,alpha` turns it into an alpha band, which is served. An image that crosses the antimeridian is refused, so split it at 180 degrees first. An image around a pole is served as far as web mercator reaches, about 85 degrees.
-
-### Analysis tiles
-
-`/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` renders from the server's own DEM by default, the same stores the elevation routes read. Slope and hillshade use distances on the ground, which are cos(latitude) times the web mercator ones. Two variables switch it to Copernicus GLO-30:
-
-- `TILETOPIA_ANALYSIS_DEM_BBOX`: `west,south,east,north` in degrees. Setting it switches the analysis tiles to Copernicus GLO-30 COGs, read over STAC as each tile needs them.
-- `TILETOPIA_ANALYSIS_STAC_API`: STAC API root, `https://earth-search.aws.element84.com/v1` by default.
-
-The bbox only anchors the raster grid on its most recent item. Tiles anywhere resolve through per-window STAC searches, cached in two-degree blocks. Each source keeps at most 256 searches and 8192 item references, and evicts the least recently used search past either limit. A tile that needs more than 32 uncached block searches fails, so below about zoom 6 the layer answers 500. A malformed bbox refuses startup, and a failed search answers 500 rather than serving other terrain.
-
-The `ndvi` op reads Sentinel-2 L2A red and nir over the same STAC API and takes the per-pixel median of the last month's items. Pixels whose scene classification (`scl`) is not vegetation, bare soil or water are left out of each item before the median, so clouds, cloud shadow and snow are dropped. It has no fallback: without the bbox variable, ndvi tiles answer 500. The one-month window is fixed when the op is first used and holds until restart. An uncached tile reads every item behind the median, a few dozen COGs, so it is slow. A tile already in the chunk cache returns at once.
 
 ### Raster ops
 
@@ -1479,8 +1462,6 @@ tiletopia/
 | `GET` | `/api/v1/terrain/bundles/{name}/{z}/{x}/{y}.terrain` | A bundle's quantized-mesh tile |
 | `GET` | `/api/v1/terrain/rgb/{z}/{x}/{y}.png` | Terrain-RGB tile for MapLibre |
 | `WS` | `/api/v1/realtime/{room}` | Presence, cursors, chat and view sync |
-| `GET` | `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | Hillshade, slope or ndvi tile |
-| `GET` | `/api/v1/analysis/export/{op}` | One analysis op over a bbox as a web mercator COG |
 | `GET` | `/api/v1/raster-ops` | The [raster ops](#raster-ops) and their settings |
 | `POST` | `/api/v1/raster-ops` | Run a raster op as a job |
 | `POST` | `/api/v1/surfaces` | Make a [surface from points](#surfaces-from-points) as a job |
@@ -1603,7 +1584,6 @@ These are all the `GET` routes that take no token:
 | `/api/v1/terrain/bundles` | anyone. No token lists the bundles not named after an asset |
 | `/api/v1/terrain/layer.json`, `/{z}/{x}/{y}`, `/rgb/...`, `/global/...`, `/bathymetry/...` | anyone |
 | `/api/v1/buildings/osm/tileset.json`, `/subtrees/...`, `/content/...` | anyone |
-| `/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png` | anyone. The rest of `/api/v1/analysis/` needs a token |
 | `/v1/assets/{id}/endpoint` for world terrain, imagery and buildings | anyone, for the ids below and no other |
 | `/api/v1/health` | anyone |
 | `/api/v1/stories/share/{token}`, `/images/{image_id}` | whoever has the story's token |
@@ -1703,10 +1683,8 @@ curl -X POST https://tiles.example.com/v2/tokens \
 | `geocode` | `/v1/geocode/...` and `/v1/coordinate-reference-system` |
 | `catalog:read` | `/api/v1/catalog` and `/stac` |
 | `elevation:read` | `/api/v1/elevation` |
-| `analysis:run` | `/api/v1/analysis` |
-| `renders:read` | `/api/v1/analysis/export` |
 
-The last four are this server's and not Ion's. No scope opens an admin route.
+The last two are this server's and not Ion's. No scope opens an admin route.
 
 - A token does what its account may do at the time of the request. When the account loses the editor role its `assets:write` stops, and when the account is removed its tokens answer 401
 - `assetIds` limits every asset route and the tiles. Without it a token covers the assets its account owns, not every asset an admin may see. A token with `assetIds` creates no assets
@@ -1743,7 +1721,7 @@ The server sets `user_id` on every collaboration message to the sender's JWT `su
 | NetCDF voxels | A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables | Tiled to 3D Tiles |
 | Gaussian splats | PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels | PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones |
 | Snapping | To the edges, arcs and faces of an IFC element, through CesiumJS's experimental `IonSnapService`, see [Snapping](#snapping) | The experimental route `IonSnapService` calls |
-| Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
+| Outputs | 3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, PMTiles vector tiles with the `martin` feature | 3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB |
 | Tiling options | Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88 | The same, and simplification of vector features |
 | Tile compression | meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures, meshopt on point clouds | Includes Draco, meshopt, KTX2 |
 | Accounts | Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML | Teams with owners and members. SAML when self-hosted |

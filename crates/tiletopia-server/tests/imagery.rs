@@ -857,6 +857,51 @@ async fn single_band_samples_stretch_and_nodata_is_transparent() {
 }
 
 #[tokio::test]
+async fn one_band_is_drawn_in_the_colours_of_the_request() {
+    let state = test_state().await;
+    let data = gray16_quadrants([100, 1100, 600, 0]);
+    let file = stripped_lzw_tiff::<Gray16>(60, &data, Some(&ALPS), None, Some("0"));
+    let parts: [Part; 2] = [
+        ("file", Some("pan.tif"), file),
+        ("asset_type", None, b"imagery".to_vec()),
+    ];
+    let id = asset_id(&upload_created(&state, &parts).await);
+    let (x, y, _, _) = tile_and_pixel_holding_point(7.1, 46.9, 12);
+    let tile = format!("/api/v1/assets/{id}/imagery/12/{x}/{y}.png");
+    for (colors, lowest) in [
+        ("0a141e,ffffff", [10, 20, 30, 255]),
+        ("ff0000,00ff00,0000ff", [255, 0, 0, 255]),
+    ] {
+        let (status, png) = fetch(&state, &format!("{tile}?colors={colors}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(pixels.get_pixel(128, 128).0, lowest);
+    }
+    for colors in ["ffffff", "red,blue", "+12345,ffffff", ""] {
+        let (status, _) = fetch(&state, &format!("{tile}?colors={colors}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{colors}");
+    }
+}
+
+#[tokio::test]
+async fn a_tile_waits_for_a_render_slot_and_is_refused_without_one() {
+    let mut state = test_state().await;
+    let wait = std::time::Duration::from_millis(100);
+    Arc::get_mut(&mut state).unwrap().render_slots =
+        tiletopia_server::render_slots::RenderSlots::new(0, wait);
+    let file = stripped_lzw_tiff::<Gray16>(60, &gray16_quadrants([1; 4]), Some(&ALPS), None, None);
+    let parts: [Part; 2] = [
+        ("file", Some("pan.tif"), file),
+        ("asset_type", None, b"imagery".to_vec()),
+    ];
+    let id = asset_id(&upload_created(&state, &parts).await);
+    let started = std::time::Instant::now();
+    let (status, _) = fetch(&state, &format!("/api/v1/assets/{id}/imagery/0/0/0.png")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() >= wait);
+}
+
+#[tokio::test]
 async fn a_64_bit_integer_tiff_serves_tiles_with_nodata_transparent() {
     let state = test_state().await;
     let data: Vec<i64> = gray16_quadrants([100, 1100, 600, 0])

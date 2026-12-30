@@ -10,23 +10,7 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_state() -> Arc<AppState> {
-        state_with_engines(tiletopia_server::analysis_tiles::AnalysisEngines::new()).await
-    }
-
-    async fn state_with_engines(
-        analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines,
-    ) -> Arc<AppState> {
-        build_state(analysis_engines, None).await
-    }
-
-    async fn state_with_external_tiler(
-        external_tiler_jar: Option<std::path::PathBuf>,
-    ) -> Arc<AppState> {
-        build_state(
-            tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-            external_tiler_jar,
-        )
-        .await
+        build_state(None).await
     }
 
     #[tokio::test]
@@ -646,43 +630,6 @@ mod tests {
         );
     }
 
-    async fn post_json(
-        uri: &str,
-        body: serde_json::Value,
-    ) -> (StatusCode, Option<String>, Vec<u8>) {
-        post_json_with(&test_state().await, uri, body).await
-    }
-
-    async fn post_json_with(
-        state: &Arc<AppState>,
-        uri: &str,
-        body: serde_json::Value,
-    ) -> (StatusCode, Option<String>, Vec<u8>) {
-        let app = router(Arc::clone(state));
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec();
-        (status, ct, bytes)
-    }
-
     // -- elevation --
 
     async fn get_body(uri: &str) -> (StatusCode, Vec<u8>) {
@@ -772,789 +719,6 @@ mod tests {
             let (status, _) = get_body(uri).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
         }
-    }
-
-    // -- analysis --
-
-    /// One square per visible cell, so the shape of what is seen survives.
-    #[tokio::test]
-    async fn analysis_viewshed_returns_the_visible_cells() {
-        let (status, ct, bytes) = post_json(
-            "/api/v1/analysis/viewshed",
-            serde_json::json!({ "observer": [7.42, 43.73], "height_m": 2.0, "radius_m": 1000.0 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(ct.unwrap().contains("json"));
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["type"], "FeatureCollection");
-        let feature = &v["features"][0];
-        assert_eq!(feature["geometry"]["type"], "MultiPolygon");
-        let cells = feature["properties"]["visible_cells"].as_u64().unwrap();
-        assert!(cells > 0);
-        assert_eq!(
-            feature["geometry"]["coordinates"].as_array().unwrap().len() as u64,
-            cells
-        );
-        assert!(feature["properties"]["visible_area_m2"].as_f64().unwrap() > 0.0);
-    }
-
-    /// Ground the staged DEM does not reach is refused, not answered from a
-    /// model of what the terrain might look like.
-    #[tokio::test]
-    async fn analysis_over_unstaged_ground_is_refused() {
-        let (status, _, bytes) = post_json(
-            "/api/v1/analysis/terrain",
-            serde_json::json!({ "op": "slope", "bbox": [10.0, 10.0, 10.05, 10.05] }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let message = String::from_utf8_lossy(&bytes);
-        assert!(message.contains("no elevation data staged"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn analysis_flood_grows_with_level() {
-        // the staged tile runs from ~320 m to ~515 m across this box
-        let bbox = [7.40, 43.72, 7.45, 43.75];
-        let count_at = |level: f64| async move {
-            let (status, _, bytes) = post_json(
-                "/api/v1/analysis/flood",
-                serde_json::json!({ "level_m": level, "bbox": bbox, "resolution": 48 }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            v["features"][0]["properties"]["flooded_cells"]
-                .as_u64()
-                .unwrap_or(0)
-        };
-        let low = count_at(350.0).await;
-        let high = count_at(450.0).await;
-        assert!(low > 0, "some ground sits below 350 m");
-        assert!(high > low, "high {high} should exceed low {low}");
-    }
-
-    #[tokio::test]
-    async fn analysis_terrain_serves_the_hydrology_ops() {
-        for op in [
-            "flow_direction",
-            "flow_accumulation",
-            "watershed",
-            "stream_order",
-        ] {
-            let (status, ct, bytes) = post_json(
-                "/api/v1/analysis/terrain",
-                serde_json::json!({ "op": op, "bbox": [7.40, 43.72, 7.45, 43.75], "resolution": 48 }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{op}");
-            assert_eq!(ct.unwrap(), "image/png", "{op}");
-            let img = image::load_from_memory(&bytes).expect("valid png");
-            assert_eq!((img.width(), img.height()), (48, 48), "{op}");
-            if op == "watershed" {
-                assert!(
-                    img.to_rgba8().pixels().all(|p| p.0[3] == 255),
-                    "watershed left a cell of the fixture box, which drains through one south edge cell, without a basin"
-                );
-            } else {
-                assert!(distinct_pixels(&img) > 1, "{op} painted one flat colour");
-            }
-        }
-
-        let state = test_state().await;
-        let ridge_lon = (PLANE_BBOX[0] + PLANE_BBOX[2]) / 2.0;
-        let ridge_to_valley_floor = (PLANE_BBOX[2] - PLANE_BBOX[0]) / 4.0;
-        stage_dem_tile(&state, PLANE_TILE, 121, |lat, lon| {
-            let from_valley_floor = ((lon - ridge_lon).abs() - ridge_to_valley_floor).abs();
-            (1000.0 * (lat - PLANE_TILE.0 as f64) + 2000.0 * from_valley_floor) as f32
-        });
-        let img = plane_png(&state, "watershed", serde_json::json!({})).await;
-        let mut basins: Vec<[u8; 4]> = img.pixels().map(|p| p.0).filter(|p| p[3] > 0).collect();
-        basins.sort_unstable();
-        basins.dedup();
-        assert!(
-            basins.len() >= 2,
-            "two valleys either side of a ridge to the south edge painted {} basin colours",
-            basins.len()
-        );
-    }
-
-    const BOWL_SIDE: usize = 9;
-
-    fn bowl_elevation(row: usize, col: usize) -> f32 {
-        let last = BOWL_SIDE - 1;
-        let middle = BOWL_SIDE / 2;
-        if (row, col) == (last, middle) {
-            return 20.0;
-        }
-        if row == 0 || col == 0 || row == last || col == last {
-            return 100.0;
-        }
-        let ring = row.abs_diff(middle).max(col.abs_diff(middle));
-        10.0 + 5.0 * ring as f32
-    }
-
-    #[tokio::test]
-    async fn analysis_flow_accumulation_crosses_a_bowl_to_its_outlet() {
-        let state = test_state().await;
-        let mut staged = Vec::with_capacity(BOWL_SIDE * BOWL_SIDE * 4);
-        // staged dem tiles hold their rows south first
-        for row in (0..BOWL_SIDE).rev() {
-            for col in 0..BOWL_SIDE {
-                staged.extend_from_slice(&bowl_elevation(row, col).to_le_bytes());
-            }
-        }
-        std::fs::write(state.data_dir.join("dem/46_7.bin"), staged).unwrap();
-
-        let resp = router(state)
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/analysis/terrain")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "op": "flow_accumulation",
-                            "bbox": [7.0, 46.0, 8.0, 47.0],
-                            "resolution": BOWL_SIDE,
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let img = image::load_from_memory(&bytes)
-            .expect("valid png")
-            .to_rgba8();
-
-        let red = |cells: f64| tiletopia_server::analysis::accumulation_color(cells)[0];
-        let (bbox_red, region_red) = (red(117.0), red(140.0));
-        let outlet_red = img.get_pixel(BOWL_SIDE as u32 / 2, BOWL_SIDE as u32 - 1).0[0];
-        assert!(
-            (bbox_red..=region_red).contains(&outlet_red),
-            "outlet red {outlet_red}, expected from {bbox_red} for the bbox's 117 utm cells \
-             to {region_red} for the region's 140, since the bowl drains through the outlet"
-        );
-    }
-
-    #[tokio::test]
-    async fn analysis_terrain_rejects_an_unknown_op() {
-        let (status, _, bytes) = post_json(
-            "/api/v1/analysis/terrain",
-            serde_json::json!({ "op": "wetness", "bbox": [7.40, 43.72, 7.45, 43.75] }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let message = String::from_utf8_lossy(&bytes);
-        assert!(message.contains("flow_accumulation"), "{message}");
-    }
-
-    fn stage_dem_tile(
-        state: &AppState,
-        (lat, lon): (i32, i32),
-        samples: usize,
-        elevation: impl Fn(f64, f64) -> f32,
-    ) {
-        let last = (samples - 1) as f64;
-        let mut staged = Vec::with_capacity(samples * samples * 4);
-        // staged dem tiles hold their rows south first, with samples on both edges of the degree
-        for row in 0..samples {
-            for col in 0..samples {
-                let sample = elevation(
-                    lat as f64 + row as f64 / last,
-                    lon as f64 + col as f64 / last,
-                );
-                staged.extend_from_slice(&sample.to_le_bytes());
-            }
-        }
-        std::fs::write(state.data_dir.join(format!("dem/{lat}_{lon}.bin")), staged).unwrap();
-    }
-
-    // utm zone 32's central meridian is 9 degrees east, where its grid runs true north
-    const PLANE_TILE: (i32, i32) = (46, 9);
-    // 0.14 degrees of latitude is about 0.2 degrees of longitude on the ground at 46.5 degrees north
-    const PLANE_BBOX: [f64; 4] = [9.0, 46.43, 9.2, 46.57];
-    const PLANE_SIDE: u32 = 32;
-
-    async fn state_with_a_plane_falling_south() -> Arc<AppState> {
-        let state = test_state().await;
-        stage_dem_tile(&state, PLANE_TILE, 121, |lat, _| {
-            1000.0 * (lat - PLANE_TILE.0 as f64) as f32
-        });
-        state
-    }
-
-    async fn plane_png(
-        state: &Arc<AppState>,
-        op: &str,
-        params: serde_json::Value,
-    ) -> image::RgbaImage {
-        let (status, _, bytes) = post_json_with(
-            state,
-            "/api/v1/analysis/terrain",
-            serde_json::json!({
-                "op": op,
-                "bbox": PLANE_BBOX,
-                "resolution": PLANE_SIDE,
-                "params": params,
-            }),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-        let img = image::load_from_memory(&bytes)
-            .expect("valid png")
-            .to_rgba8();
-        assert_eq!(img.dimensions(), (PLANE_SIDE, PLANE_SIDE));
-        img
-    }
-
-    #[tokio::test]
-    async fn analysis_flow_accumulation_counts_the_cells_a_plane_drains() {
-        let state = state_with_a_plane_falling_south().await;
-        let img = plane_png(&state, "flow_accumulation", serde_json::json!({})).await;
-        let middle = PLANE_SIDE / 2;
-        // the ramp's green climbs from 1 to 100 cells
-        let green = |cells: f64| tiletopia_server::analysis::accumulation_color(cells)[1];
-        let top = img.get_pixel(middle, 0).0[1];
-        // terrano routes the south border row along the edge, as pysheds does
-        let above_the_border_row = img.get_pixel(middle, PLANE_SIDE - 2).0[1];
-        assert!(top < green(4.0), "top green {top}");
-        // the box is as tall on the ground as it is wide
-        assert!(
-            (green(24.0)..=green(44.0)).contains(&above_the_border_row),
-            "green above the border row {above_the_border_row}, expected {}..={}",
-            green(24.0),
-            green(44.0)
-        );
-        let column: Vec<u8> = (0..PLANE_SIDE)
-            .map(|row| img.get_pixel(middle, row).0[1])
-            .collect();
-        assert!(
-            column.windows(2).all(|pair| pair[0] <= pair[1]),
-            "{column:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn analysis_stream_order_takes_its_threshold_as_an_area() {
-        let state = state_with_a_plane_falling_south().await;
-        let first_order = tiletopia_server::analysis::category_color(1.0);
-
-        let img = plane_png(&state, "stream_order", serde_json::json!({})).await;
-        let opaque: Vec<[u8; 4]> = img.pixels().map(|p| p.0).filter(|p| p[3] > 0).collect();
-        assert!(!opaque.is_empty(), "the default threshold leaves streams");
-        assert!(
-            opaque.len() < (PLANE_SIDE * PLANE_SIDE) as usize,
-            "and ground off them"
-        );
-        // parallel columns never merge, so every stream is first order
-        assert!(opaque.iter().all(|p| *p == first_order));
-
-        let img = plane_png(
-            &state,
-            "stream_order",
-            serde_json::json!({ "threshold": 1e12 }),
-        )
-        .await;
-        assert!(
-            img.pixels().all(|p| p.0[3] == 0),
-            "no cell drains a million square kilometres"
-        );
-
-        let (status, _, _) = post_json_with(
-            &state,
-            "/api/v1/analysis/terrain",
-            serde_json::json!({
-                "op": "stream_order",
-                "bbox": PLANE_BBOX,
-                "params": { "threshold": -1.0 },
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn analysis_viewshed_squares_sit_around_the_observer() {
-        let (observer, radius_m, side) = ([7.42_f64, 43.73], 1000.0, 64usize);
-        let (status, _, bytes) = post_json(
-            "/api/v1/analysis/viewshed",
-            serde_json::json!({ "observer": observer, "height_m": 2.0, "radius_m": radius_m, "resolution": side }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let feature = &v["features"][0];
-        let squares = feature["geometry"]["coordinates"].as_array().unwrap();
-        let metres_per_lon =
-            tiletopia_server::elevation::METERS_PER_DEG_LAT * observer[1].to_radians().cos();
-        let cell_m = 2.0 * radius_m / side as f64;
-        let mut holds_the_observer = false;
-        for square in squares {
-            let ring = square[0].as_array().unwrap();
-            let corner = |i: usize| [ring[i][0].as_f64().unwrap(), ring[i][1].as_f64().unwrap()];
-            let ([west, south], [east, north]) = (corner(0), corner(2));
-            let east_m = ((west + east) / 2.0 - observer[0]) * metres_per_lon;
-            let north_m = ((south + north) / 2.0 - observer[1])
-                * tiletopia_server::elevation::METERS_PER_DEG_LAT;
-            assert!(
-                east_m.hypot(north_m) <= radius_m + cell_m * std::f64::consts::SQRT_2,
-                "a visible cell {} m from the observer",
-                east_m.hypot(north_m)
-            );
-            holds_the_observer |=
-                (west..=east).contains(&observer[0]) && (south..=north).contains(&observer[1]);
-        }
-        assert!(
-            holds_the_observer,
-            "the observer sees the ground it stands on"
-        );
-        let cells = feature["properties"]["visible_cells"].as_f64().unwrap();
-        let area = feature["properties"]["visible_area_m2"].as_f64().unwrap();
-        assert!(
-            (area - cells * cell_m * cell_m).abs() < 1e-6 * area,
-            "{area} m2 over {cells} cells of {cell_m} m"
-        );
-    }
-
-    #[tokio::test]
-    async fn analysis_terrain_refuses_a_box_utm_cannot_hold() {
-        let (status, _, bytes) = post_json(
-            "/api/v1/analysis/terrain",
-            serde_json::json!({ "op": "slope", "bbox": [0.0, 89.0, 1.0, 89.99] }),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
-
-    #[tokio::test]
-    async fn analysis_terrain_hillshade_png_decodes() {
-        let (status, ct, bytes) = post_json(
-            "/api/v1/analysis/terrain",
-            serde_json::json!({ "op": "hillshade", "bbox": [7.40, 43.72, 7.45, 43.75], "resolution": 48 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(ct.unwrap(), "image/png");
-        let img = image::load_from_memory(&bytes).expect("valid png");
-        assert_eq!(img.width(), 48);
-    }
-
-    #[tokio::test]
-    async fn analysis_terrain_contours_returns_lines() {
-        let (status, ct, bytes) = post_json(
-            "/api/v1/analysis/terrain",
-            serde_json::json!({ "op": "contours", "bbox": [7.40, 43.72, 7.45, 43.75], "resolution": 64 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(ct.unwrap().contains("json"));
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["type"], "FeatureCollection");
-        let feats = v["features"].as_array().unwrap();
-        assert!(!feats.is_empty());
-        for feature in feats {
-            assert_eq!(feature["geometry"]["type"], "LineString");
-            assert!(feature["properties"]["level"].is_number(), "{feature}");
-            for point in feature["geometry"]["coordinates"].as_array().unwrap() {
-                let (lon, lat) = (point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
-                // clipped endpoints on the box edge are computed in floating point
-                let inside =
-                    |value: f64, low: f64, high: f64| (low - 1e-9..=high + 1e-9).contains(&value);
-                assert!(
-                    inside(lon, 7.40, 7.45) && inside(lat, 43.72, 43.75),
-                    "({lon}, {lat}) lies outside the box"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn analysis_solar_returns_png() {
-        let (status, ct, bytes) = post_json(
-            "/api/v1/analysis/solar",
-            serde_json::json!({ "bbox": [7.40, 43.72, 7.45, 43.75], "date": "2026-06-21", "resolution": 48 }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(ct.unwrap(), "image/png");
-        image::load_from_memory(&bytes).expect("valid png");
-    }
-
-    #[tokio::test]
-    async fn analysis_solar_takes_slopes_from_ground_distances_at_60_north() {
-        let state = test_state().await;
-        // a degree of latitude at 60.5 north is 111,421 m, so this plane faces south at 29.873 degrees
-        stage_dem_tile(&state, (60, 9), 121, |lat, _| {
-            64_000.0 * (lat - 60.0) as f32
-        });
-        let (status, _, bytes) = post_json_with(
-            &state,
-            "/api/v1/analysis/solar",
-            serde_json::json!({
-                "bbox": [9.0, 60.43, 9.2, 60.57],
-                "date": "2026-12-21",
-                "resolution": PLANE_SIDE,
-            }),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-        let img = image::load_from_memory(&bytes)
-            .expect("valid png")
-            .to_rgba8();
-        let [red, _, _, alpha] = img.get_pixel(PLANE_SIDE / 2, PLANE_SIDE / 2).0;
-        assert_eq!(alpha, 255);
-        // the sun is 83.95 degrees off the zenith, so 586.7 W/m2, which the ramp paints with red 88
-        assert!(red.abs_diff(88) <= 3, "red {red}");
-    }
-
-    // -- analysis xyz tiles --
-
-    /// A tile over the shared state, so repeat calls hit the same engine.
-    async fn get_tile_bytes(state: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
-        let resp = router(Arc::clone(state))
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec();
-        (status, bytes)
-    }
-
-    fn distinct_pixels(img: &image::DynamicImage) -> usize {
-        let mut seen: Vec<[u8; 4]> = img.to_rgba8().pixels().map(|p| p.0).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        seen.len()
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_hillshade_tile_is_a_256_png() {
-        let state = test_state().await;
-        let (status, bytes) =
-            get_tile_bytes(&state, "/api/v1/analysis/xyz/hillshade/12/2132/1493.png").await;
-        assert_eq!(status, StatusCode::OK);
-        let img = image::load_from_memory(&bytes).expect("valid png");
-        assert_eq!((img.width(), img.height()), (256, 256));
-        // a flat tile would mean the pull never reached the terrain
-        assert!(distinct_pixels(&img) > 8);
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_slope_tile_renders() {
-        let state = test_state().await;
-        let (status, bytes) =
-            get_tile_bytes(&state, "/api/v1/analysis/xyz/slope/12/2132/1493.png").await;
-        assert_eq!(status, StatusCode::OK);
-        let img = image::load_from_memory(&bytes).expect("valid png");
-        assert_eq!(img.width(), 256);
-        assert!(distinct_pixels(&img) > 8);
-    }
-
-    /// The second call comes off the engine's chunk cache, so it has to render
-    /// the same tile, not merely another valid one.
-    #[tokio::test]
-    async fn analysis_xyz_repeat_tile_is_identical() {
-        let state = test_state().await;
-        let uri = "/api/v1/analysis/xyz/hillshade/12/2132/1493.png";
-        let (first_status, first) = get_tile_bytes(&state, uri).await;
-        let (second_status, second) = get_tile_bytes(&state, uri).await;
-        assert_eq!(first_status, StatusCode::OK);
-        assert_eq!(second_status, StatusCode::OK);
-        assert_eq!(first, second);
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_azimuth_changes_the_tile() {
-        let state = test_state().await;
-        let (_, east) = get_tile_bytes(
-            &state,
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=90",
-        )
-        .await;
-        let (_, west) = get_tile_bytes(
-            &state,
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=270",
-        )
-        .await;
-        assert!(!east.is_empty());
-        assert_ne!(east, west);
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_unknown_op_is_rejected() {
-        let state = test_state().await;
-        let (status, _) =
-            get_tile_bytes(&state, "/api/v1/analysis/xyz/viewshed/12/2132/1493.png").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_out_of_range_tile_is_not_found() {
-        let state = test_state().await;
-        let (status, _) = get_tile_bytes(&state, "/api/v1/analysis/xyz/slope/2/9/1.png").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    /// A turn of azimuth is the same sun, so the second call has to come off the
-    /// first one's engine rather than build a second one.
-    #[tokio::test]
-    async fn analysis_xyz_wrapped_azimuth_is_the_same_tile() {
-        let state = test_state().await;
-        let (plain_status, plain) = get_tile_bytes(
-            &state,
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=15",
-        )
-        .await;
-        let (wrapped_status, wrapped) = get_tile_bytes(
-            &state,
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=375",
-        )
-        .await;
-        assert_eq!(plain_status, StatusCode::OK);
-        assert_eq!(wrapped_status, StatusCode::OK);
-        assert_eq!(plain, wrapped);
-    }
-
-    #[tokio::test]
-    async fn analysis_xyz_non_finite_params_are_rejected() {
-        let state = test_state().await;
-        for uri in [
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=nan",
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?azimuth=inf",
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png?altitude=-inf",
-            "/api/v1/analysis/xyz/slope/12/2132/1493.png?azimuth=NaN",
-        ] {
-            let (status, _) = get_tile_bytes(&state, uri).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
-        }
-    }
-
-    // -- analysis export --
-
-    /// The export of the same terrain the tile tests render, verified by
-    /// reading the bytes back as a COG: web mercator, whole-pixel dims
-    /// anchored north-west, real values everywhere on the synthetic source.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn analysis_export_answers_a_web_mercator_cog() {
-        let state = test_state().await;
-        let resp = router(Arc::clone(&state))
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/analysis/export/hillshade?bbox=7.30,43.50,7.32,43.51&resolution=200")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok()),
-            Some("image/tiff")
-        );
-        assert_eq!(
-            resp.headers()
-                .get("content-disposition")
-                .and_then(|v| v.to_str().ok()),
-            Some("attachment; filename=\"hillshade.tif\"")
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec();
-
-        let reader = terrano_core::CogReader::open(&bytes[..]).expect("valid cog");
-        let meta = reader.meta().unwrap();
-        assert_eq!(meta.geo_keys.epsg(), Some(3857));
-        assert_eq!(meta.pixel_width, 200.0);
-        assert_eq!(meta.pixel_height, 200.0);
-        // 0.02 x 0.01 degrees at 43.5N is 2226 x 1535 mercator meters, so 200
-        // m/px snaps up to 12 x 8 whole pixels
-        let level0 = &reader.levels()[0];
-        assert_eq!((level0.width, level0.height), (12, 8));
-        assert_eq!(level0.samples, 1);
-        let banded = reader.read_window_bands(0, 0, 0, 12, 8).expect("window");
-        let band = banded.band(0).expect("one band");
-        assert!(band.data().iter().all(|v| v.is_finite()));
-        // a flat export would mean the pull never reached the terrain
-        let (min, max) = band
-            .data()
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(*v), hi.max(*v))
-            });
-        assert!(max > min);
-    }
-
-    async fn export_bytes(state: &Arc<AppState>, uri: &str) -> Vec<u8> {
-        let (status, bytes) = get_tile_bytes(state, uri).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&bytes)
-        );
-        bytes
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn analysis_export_measures_slopes_on_the_ground_at_60_north() {
-        let state = test_state().await;
-        stage_dem_tile(&state, (60, 9), 121, |lat, _| {
-            64_000.0 * (lat - 60.0) as f32
-        });
-        // a degree of latitude is 111,319.49 m, so the plane falls south at 29.896 degrees.
-        // gdaldem's grey for that slope is 1 + 254 (sin 45 cos s + cos 45 sin s cos(315 - 180))
-        for (op, expected, tolerance) in [("slope", 29.896, 0.05), ("hillshade", 93.4, 1.0)] {
-            let bytes = export_bytes(
-                &state,
-                &format!("/api/v1/analysis/export/{op}?bbox=9.4,60.45,9.6,60.55&resolution=500"),
-            )
-            .await;
-            let cog = terrano_core::CogReader::open(&bytes[..]).expect("valid cog");
-            let (cols, rows) = (cog.levels()[0].width, cog.levels()[0].height);
-            let window = cog.read_window_bands(0, 0, 0, cols, rows).expect("window");
-            let band = window.band(0).expect("one band");
-            let middle = band.data()[rows / 2 * cols + cols / 2];
-            assert!((middle - expected).abs() <= tolerance, "{op} {middle}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn analysis_export_tiles_agree_with_a_smaller_export() {
-        let state = test_state().await;
-        let whole_bytes = export_bytes(
-            &state,
-            "/api/v1/analysis/export/hillshade?bbox=7.2,43.3,7.8,43.7&resolution=100",
-        )
-        .await;
-        let corner_bytes = export_bytes(
-            &state,
-            "/api/v1/analysis/export/hillshade?bbox=7.2,43.5,7.5,43.7&resolution=100",
-        )
-        .await;
-        let whole = terrano_core::CogReader::open(&whole_bytes[..]).expect("valid cog");
-        let corner = terrano_core::CogReader::open(&corner_bytes[..]).expect("valid cog");
-
-        let levels: Vec<(usize, usize)> = whole
-            .levels()
-            .iter()
-            .map(|level| (level.width, level.height))
-            .collect();
-        assert_eq!(levels, vec![(668, 614), (334, 307)]);
-        let (cols, rows) = (corner.levels()[0].width, corner.levels()[0].height);
-        assert_eq!((cols, rows), (334, 308));
-
-        let whole_band = whole
-            .read_window_bands(0, 0, 0, cols, rows)
-            .expect("window");
-        let corner_band = corner
-            .read_window_bands(0, 0, 0, cols, rows)
-            .expect("window");
-        let (whole_values, corner_values) = (
-            whole_band.band(0).expect("one band").data(),
-            corner_band.band(0).expect("one band").data(),
-        );
-        assert!(whole_values.iter().all(|v| v.is_finite()));
-        for (index, (a, b)) in whole_values.iter().zip(corner_values).enumerate() {
-            assert!((a - b).abs() < 1e-6, "pixel {index}: {a} against {b}");
-        }
-
-        let overview = whole
-            .read_window_bands(1, 0, 0, 334, 307)
-            .expect("overview");
-        let overview = overview.band(0).expect("one band").data();
-        assert!(overview.iter().all(|v| v.is_finite()));
-        let (min, max) = overview
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(*v), hi.max(*v))
-            });
-        assert!(max > min, "the overview holds one flat value");
-    }
-
-    #[tokio::test]
-    async fn analysis_export_refuses_bad_requests() {
-        let state = test_state().await;
-        for (uri, needle) in [
-            (
-                "/api/v1/analysis/export/hillshade?bbox=-180,-85,180,85&resolution=1",
-                "export cap",
-            ),
-            (
-                "/api/v1/analysis/export/hillshade?bbox=8,46,7,47&resolution=100",
-                "bbox",
-            ),
-            (
-                "/api/v1/analysis/export/hillshade?bbox=7,45,8,46&resolution=0",
-                "resolution",
-            ),
-            (
-                "/api/v1/analysis/export/hillshade?bbox=7,45,8,46&resolution=100&azimuth=nan",
-                "finite",
-            ),
-            (
-                "/api/v1/analysis/export/contour?bbox=7,45,8,46&resolution=100",
-                "unknown op",
-            ),
-        ] {
-            let (status, bytes) = get_tile_bytes(&state, uri).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
-            let body = String::from_utf8_lossy(&bytes);
-            assert!(body.contains(needle), "{uri}: {body}");
-        }
-    }
-
-    /// A tile waits for a render slot, and is refused once the wait runs out.
-    /// Shedding past that is what keeps an anonymous caller from pinning every
-    /// core. The wait is short here, the served one is two seconds.
-    #[tokio::test]
-    async fn analysis_xyz_refuses_a_tile_when_renders_stay_saturated() {
-        let wait = std::time::Duration::from_millis(100);
-        let state = state_with_engines(
-            tiletopia_server::analysis_tiles::AnalysisEngines::with_render_limits(0, wait),
-        )
-        .await;
-        let started = std::time::Instant::now();
-        let resp = router(Arc::clone(&state))
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/analysis/xyz/hillshade/12/2132/1493.png")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
-        // it queued for the slot rather than refusing on the spot
-        assert!(started.elapsed() >= wait);
     }
 
     // -- role management --
@@ -4556,7 +3720,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
             return;
         };
 
-        let state = state_with_external_tiler(Some(jar.into())).await;
+        let state = build_state(Some(jar.into())).await;
         let token = bootstrap_editor(&state, "mago-geojson-editor@example.com").await;
 
         let (status, body) =
@@ -4602,7 +3766,7 @@ f 1 2 3 4\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
         use tiletopia_server::AssetStatus;
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "mago-nojar-editor@example.com").await;
 
         let (status, body) =
@@ -4704,7 +3868,7 @@ END-ISO-10303-21;
     async fn ifc_upload_is_tiled_natively_and_placed_from_the_upload() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-editor@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -4762,7 +3926,7 @@ END-ISO-10303-21;
     async fn ifc_tiles_carry_the_element_ids_as_feature_metadata() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "twin-boxes-editor@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -4818,7 +3982,7 @@ END-ISO-10303-21;
     async fn ifc_tiles_of_every_mesh_compression_carry_cad_edges() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "cad-edges-editor@example.com").await;
 
         for (filename, contents, mesh_compression, expected) in [
@@ -4871,7 +4035,7 @@ END-ISO-10303-21;
     async fn an_ifc_with_no_coordinates_anywhere_fails() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-nocoords@example.com").await;
 
         let (status, body) = upload_with_fields(&state, &token, "wall.ifc", WALL_IFC, &[]).await;
@@ -4891,7 +4055,7 @@ END-ISO-10303-21;
     async fn an_ifc_without_an_upload_placement_falls_back_to_its_site() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-site@example.com").await;
 
         let (status, body) =
@@ -4988,7 +4152,7 @@ END-ISO-10303-21;
     async fn an_ifc_map_conversion_places_and_turns_the_model() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-mapped@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5023,7 +4187,7 @@ END-ISO-10303-21;
     async fn upload_coordinates_outrank_a_map_conversion_and_keep_its_rotation() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-mapped-upload@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5058,7 +4222,7 @@ END-ISO-10303-21;
     async fn an_ifczip_is_unpacked_and_tiled_from_its_single_ifc() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifczip@example.com").await;
         let ifczip = crate::common::zip_of(&[("nested/model.ifc", WALL_ON_A_SITE_IFC.as_bytes())]);
 
@@ -5107,7 +4271,7 @@ END-ISO-10303-21;
 
     #[tokio::test]
     async fn an_ifczip_without_exactly_one_ifc_is_refused() {
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifczip-refused@example.com").await;
         let two_models = crate::common::zip_of(&[
             ("a.ifc", WALL_IFC.as_bytes()),
@@ -5134,7 +4298,7 @@ END-ISO-10303-21;
     async fn an_ifc_element_that_fails_to_convert_is_reported_on_the_finished_job() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-ifc-dropped@example.com").await;
         let with_a_broken_wall = WALL_IFC.replace(
             "ENDSEC;\nEND-ISO",
@@ -5169,7 +4333,7 @@ END-ISO-10303-21;
         use tiletopia_server::db::JobStatus;
 
         // never run: an OBJ does not reach the external tiler any more
-        let state = state_with_external_tiler(Some("/nonexistent/mago.jar".into())).await;
+        let state = build_state(Some("/nonexistent/mago.jar".into())).await;
         let token = bootstrap_editor(&state, "native-obj-editor@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5223,7 +4387,7 @@ END-ISO-10303-21;
     async fn an_obj_with_no_placement_fails_naming_longitude_and_latitude() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-obj-nocoords@example.com").await;
 
         let (status, body) = upload_with_fields(&state, &token, "cube.obj", CUBE_OBJ, &[]).await;
@@ -5241,7 +4405,7 @@ END-ISO-10303-21;
     async fn a_dae_upload_is_tiled_natively_at_its_placement() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(Some("/nonexistent/mago.jar".into())).await;
+        let state = build_state(Some("/nonexistent/mago.jar".into())).await;
         let token = bootstrap_editor(&state, "dae-editor@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5292,7 +4456,7 @@ END-ISO-10303-21;
     async fn a_dae_upload_with_no_placement_fails_naming_longitude_and_latitude() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "dae-nocoords@example.com").await;
 
         let (status, body) =
@@ -5311,7 +4475,7 @@ END-ISO-10303-21;
     async fn a_malformed_dae_upload_fails_naming_collada() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "dae-editor@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5336,7 +4500,7 @@ END-ISO-10303-21;
     async fn a_collada_1_5_upload_fails_naming_the_version() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "dae-15@example.com").await;
 
         let (status, body) = upload_with_fields(
@@ -5420,7 +4584,7 @@ END-ISO-10303-21;
 
     #[tokio::test]
     async fn an_upload_tiles_with_the_mesh_compression_it_names_and_meshopt_otherwise() {
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "mesh-compression-editor@example.com").await;
         let placement = [("longitude", "10"), ("latitude", "20")];
 
@@ -5491,7 +4655,7 @@ END-ISO-10303-21;
         use tiletopia_core::glb_writer::MeshCompression;
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "retile-mesh-editor@example.com").await;
         let (status, body) = upload_with_fields(
             &state,
@@ -5557,7 +4721,7 @@ END-ISO-10303-21;
     async fn a_re_tile_after_the_data_directory_moves_reads_the_assets_current_input() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "retile-moved-editor@example.com").await;
         let (status, body) = upload_with_fields(
             &state,
@@ -5658,7 +4822,7 @@ f 1 2 4\nf 1 3 2\n";
     async fn a_native_mesh_upload_with_a_crs_is_placed_on_that_crs() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-crs-placed@example.com").await;
 
         for (file_name, contents) in [
@@ -5714,7 +4878,7 @@ f 1 2 4\nf 1 3 2\n";
     async fn a_native_mesh_upload_with_a_crs_that_is_not_an_epsg_code_fails_the_job() {
         use tiletopia_server::db::JobStatus;
 
-        let state = state_with_external_tiler(None).await;
+        let state = test_state().await;
         let token = bootstrap_editor(&state, "native-crs-bad@example.com").await;
 
         let (status, body) =

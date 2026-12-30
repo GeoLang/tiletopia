@@ -78,11 +78,7 @@ async fn state_serving_fixture(fixture: &TempDir) -> std::sync::Arc<tiletopia_se
     std::fs::create_dir_all(&nested).unwrap();
     write_archive(&nested, "buried");
 
-    let state = common::build_state(
-        tiletopia_server::analysis_tiles::AnalysisEngines::new(),
-        None,
-    )
-    .await;
+    let state = common::build_state(None).await;
     unsafe {
         std::env::set_var(PMTILES_DIR_ENV, fixture.path());
     }

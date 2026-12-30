@@ -2246,7 +2246,7 @@ async fn reads_and_writes_of_the_whole_model_wait_for_a_build_slot() {
     let mut held_slots = Vec::new();
     while let Ok(slot) = tokio::time::timeout(
         std::time::Duration::from_millis(100),
-        state.elevation_store.build_slot(),
+        state.build_slots.take(),
     )
     .await
     {

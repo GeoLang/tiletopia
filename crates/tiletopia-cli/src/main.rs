@@ -356,8 +356,6 @@ async fn main() -> anyhow::Result<()> {
             // checked before anything else: serving with no JWT secret would
             // leave every endpoint open, so refuse to start instead
             tiletopia_server::auth::startup_check().map_err(anyhow::Error::msg)?;
-            // a bbox typo would otherwise only show up as failing analysis tiles
-            tiletopia_server::analysis_tiles::startup_check().map_err(anyhow::Error::msg)?;
             let sign_in =
                 tiletopia_server::sign_in::SignIn::from_env().map_err(anyhow::Error::msg)?;
             let ion_base_url = tiletopia_server::ion_compat::ion_base_url_from_env()
@@ -415,7 +413,7 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             tiletopia_server::job_schedule::return_large_buffers_when_freed();
 
-            let elevation_store = Arc::new(tiletopia_server::elevation::DemStore::new());
+            let build_slots = tiletopia_server::elevation::BuildSlots::default();
 
             let global_terrain = tiletopia_server::global_terrain::GlobalTerrain::new(
                 tiletopia_server::global_terrain::GlobalTerrainSettings::from_env()
@@ -428,7 +426,7 @@ async fn main() -> anyhow::Result<()> {
                 external_tiler_jar,
                 node_odm,
                 Arc::clone(&webhooks),
-                Arc::clone(&elevation_store),
+                build_slots.clone(),
                 ids_check.clone(),
                 tiletopia_server::job_schedule::tiling_memory_from_env()
                     .map_err(anyhow::Error::msg)?,
@@ -560,8 +558,8 @@ async fn main() -> anyhow::Result<()> {
                 webhooks,
                 export_engine,
                 scheduler,
-                elevation_store,
-                analysis_engines: tiletopia_server::analysis_tiles::AnalysisEngines::new(),
+                build_slots,
+                render_slots: Default::default(),
                 imagery_layers: tiletopia_server::imagery::ImageryLayers::new(),
                 global_terrain,
                 osm_buildings,

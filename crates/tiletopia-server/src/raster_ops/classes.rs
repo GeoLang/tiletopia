@@ -5,8 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{REQUEST_FILE, StoredInput, StoredJob, StoredWork};
-use crate::analysis::category_color;
-use crate::imagery;
+use crate::imagery::{self, category_color};
 
 // of a summary with the area of each class, as the tiles are drawn
 pub(super) fn add_colors(summary: &mut Value) {

@@ -165,7 +165,7 @@ async fn a_key_without_the_scope_for_a_route_class_is_forbidden() {
     let state = common::test_state().await;
     let (status, created) = create_key(
         &state,
-        serde_json::json!({ "name": "analyst", "scopes": ["analysis:run"], "tier": "free" }),
+        serde_json::json!({ "name": "analyst", "scopes": ["geocode"], "tier": "free" }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");

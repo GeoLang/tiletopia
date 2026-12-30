@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::asset_files::{files_below, refuse_full_disk};
 use crate::audit::AuditedResource;
 use crate::past_disconnect::run_past_disconnect;
+use crate::photogrammetry::placement::utm_epsg_at;
 use crate::raster_ops::{BusyUsers, OnlyTurnOfUser, Refusal};
 use crate::scratch_files::UploadDir;
 use crate::upload::{
@@ -351,7 +352,7 @@ async fn store_scene(
     file_names: Vec<String>,
 ) -> Result<StoredScene, Refusal> {
     // headers of the images are read into memory
-    let _build_slot = state.elevation_store.build_slot().await;
+    let _build_slot = state.build_slots.take().await;
     let upload_path = upload.path().to_path_buf();
     let now = Timestamp::now();
     let scene = tokio::task::spawn_blocking(move || {
@@ -594,8 +595,7 @@ fn described_image(files: &Path, candidate: &Candidate) -> Result<SceneImage, St
             "its middle is at {longitude}, {latitude}, and scenes are set onto the ground between 80 degrees south and 84 north"
         ));
     }
-    let zone = (((longitude + 180.0) / 6.0) as u32 + 1).min(60);
-    let epsg = zone + if latitude >= 0.0 { 32600 } else { 32700 };
+    let epsg = utm_epsg_at(longitude, latitude);
     let crs = Crs::from_epsg(epsg).map_err(reason_of)?;
     let footprint = scene.footprint(&crs).map_err(reason_of)?;
     let extent = footprint.extent;

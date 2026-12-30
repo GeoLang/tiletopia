@@ -17,7 +17,7 @@ use crate::converted_models::ConvertedFrom;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
 use crate::dgn;
 use crate::element_store;
-use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
+use crate::elevation::{BuildSlots, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
 use crate::image_periods::{self, IMAGE_PERIOD_FORMAT};
 use crate::ion_upload::remove_dir_if_present;
@@ -103,7 +103,7 @@ pub struct JobQueue {
     node_odm: Option<NodeOdm>,
     schedule: Arc<JobSchedule>,
     webhooks: Arc<WebhookQueue>,
-    elevation_store: Arc<DemStore>,
+    build_slots: BuildSlots,
     ids_check: Option<crate::ids_check::IdsCheckSidecar>,
     global_ground: Option<GlobalGround>,
     #[cfg(test)]
@@ -222,7 +222,7 @@ impl JobQueue {
         external_tiler_jar: Option<PathBuf>,
         node_odm: Option<NodeOdm>,
         webhooks: Arc<WebhookQueue>,
-        elevation_store: Arc<DemStore>,
+        build_slots: BuildSlots,
         ids_check: Option<crate::ids_check::IdsCheckSidecar>,
         tiling_memory_bytes: u64,
         global_ground: Option<GlobalGround>,
@@ -234,7 +234,7 @@ impl JobQueue {
             node_odm,
             schedule: JobSchedule::new(tiling_memory_bytes),
             webhooks,
-            elevation_store,
+            build_slots,
             ids_check,
             global_ground,
             #[cfg(test)]
@@ -331,7 +331,7 @@ impl JobQueue {
             )
         })?;
         // check_photo_set budgets the in-memory photos of for_each_photo with a build slot too
-        let photo_transfer_slot = self.elevation_store.build_slot().await;
+        let photo_transfer_slot = self.build_slots.take().await;
 
         let job_with_input = job_with_input_in_asset_dir(job, &asset_dir);
         let download_dir = asset_dir.clone();
@@ -2664,7 +2664,7 @@ pub(crate) mod tests {
                 db,
                 platform_webhook::PrivateHosts::Refused,
             )),
-            Arc::new(DemStore::new()),
+            BuildSlots::default(),
             None,
             tiling_memory_bytes,
             None,

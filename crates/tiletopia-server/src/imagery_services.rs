@@ -15,9 +15,8 @@ use quick_xml::escape::escape;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::analysis_tiles::WEB_MERCATOR_EXTENT;
 use crate::asset_tiles::LinkKey;
-use crate::imagery::{self, ImageryManifest};
+use crate::imagery::{self, ImageryManifest, WEB_MERCATOR_EXTENT};
 use crate::terrain_api::Refusal;
 use crate::{AppState, Asset};
 
@@ -284,7 +283,7 @@ async fn wmts_kvp(
         }
         "GetTile" => {
             let tile = request.requested_tile(id, &manifest)?;
-            imagery::tile_png_response(&state, id, tile).await
+            imagery::tile_png_response(&state, id, tile, None).await
         }
         other => Err(WmtsException {
             code: ExceptionCode::OperationNotSupported,
@@ -545,7 +544,7 @@ async fn tms_tile_response(
             .into_response()
             .into());
     };
-    imagery::tile_png_response(state, id, tile).await
+    imagery::tile_png_response(state, id, tile, None).await
 }
 
 #[cfg(test)]

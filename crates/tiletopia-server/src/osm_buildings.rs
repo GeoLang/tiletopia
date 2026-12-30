@@ -418,7 +418,7 @@ async fn build_content(
         Origin::Overpass(overpass) => overpass.buildings(bounds).await?,
         Origin::Extract(_) => Vec::new(),
     };
-    let _build_slot = state.elevation_store.build_slot().await;
+    let _build_slot = state.build_slots.take().await;
     let state = Arc::clone(state);
     let source = Arc::clone(source);
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TileFailure> {

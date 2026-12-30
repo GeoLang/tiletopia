@@ -433,7 +433,7 @@ async fn cached_or_built_tile(
     if let Some(bytes) = source.cache_of(layer).read(tile_address(&coord)).await? {
         return Ok(bytes);
     }
-    let _build_slot = state.elevation_store.build_slot().await;
+    let _build_slot = state.build_slots.take().await;
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TileFailure> {
         let bytes = match layer {
             GlobalLayer::Terrain => source.build_tile(&coord)?,

@@ -366,7 +366,7 @@ async fn written_polygon(
 ) -> Result<u64, AssetFailure> {
     let terrain = state.terrain_access(&source.source_options()).await?;
     let read_tilings = [source.tiling(), terrain.base_tiling.clone()];
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let written = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         write_document(&source, &terrain, options, &name, &directory)

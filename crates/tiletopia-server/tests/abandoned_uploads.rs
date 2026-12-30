@@ -87,8 +87,8 @@ async fn a_tileset_upload_cut_off_by_its_client_leaves_no_file() {
 async fn an_upload_whose_client_leaves_after_the_last_byte_becomes_an_asset() {
     let state = common::test_state().await;
     let slots = [
-        state.elevation_store.build_slot().await,
-        state.elevation_store.build_slot().await,
+        state.build_slots.take().await,
+        state.build_slots.take().await,
     ];
     let mut body = file_field_start("sent.png").into_bytes();
     body.extend_from_slice(&common::texture_png());

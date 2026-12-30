@@ -839,8 +839,8 @@ async fn a_clip_of_a_model_that_is_tiled_again_meanwhile_fails() {
     let state = test_state().await;
     let ion_id = tiled_plate(&state).await;
     let build_slots = [
-        state.elevation_store.build_slot().await,
-        state.elevation_store.build_slot().await,
+        state.build_slots.take().await,
+        state.build_slots.take().await,
     ];
     let [west, south] = degrees_at(-10.0, -10.0).map(f64::to_radians);
     let [east, north] = degrees_at(10.0, 10.0).map(f64::to_radians);

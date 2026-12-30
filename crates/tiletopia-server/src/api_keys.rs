@@ -148,8 +148,6 @@ scopes! {
     ExportsWrite => "exports:write",
     CatalogRead => "catalog:read",
     ElevationRead => "elevation:read",
-    AnalysisRun => "analysis:run",
-    RendersRead => "renders:read",
 }
 
 impl Scope {

@@ -480,7 +480,7 @@ async fn get_drawing(
     if source.extension != "ifc" {
         return Err(not_ifc_section(&id, &source.extension));
     }
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let drawing = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         let mut meshes = TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?;

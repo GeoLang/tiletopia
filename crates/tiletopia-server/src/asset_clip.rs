@@ -14,7 +14,6 @@ use tiletopia_ingest::splat_reader;
 use tiletopia_ingest::{IngestError, Material, MeshData, Texture};
 use uuid::Uuid;
 
-use crate::analysis_tiles::{mercator_x, mercator_y};
 use crate::asset_failure::AssetFailure;
 use crate::asset_files::zip_files;
 use crate::base_terrain::TerrainAccess;
@@ -25,7 +24,7 @@ use crate::db::{JobRecord, ModelPlacement};
 use crate::dxf_export::{MeshSource, TilesetMeshes, mesh_source};
 use crate::elements::element_error;
 use crate::elevation::JOB_BUDGET_BYTES;
-use crate::imagery::{self, WindowPicture};
+use crate::imagery::{self, WindowPicture, mercator_x, mercator_y};
 use crate::ion_compat::IonError;
 use crate::job_queue::{
     MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_crs,
@@ -656,7 +655,7 @@ pub(crate) async fn write_clip(
         }
         _ => None,
     };
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let db = std::sync::Arc::clone(&state.db);
     let terrain = state.terrain_access(&source.source_options()).await?;
     let read_tilings = [source.tiling(), terrain.base_tiling.clone()];

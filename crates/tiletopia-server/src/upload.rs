@@ -174,7 +174,7 @@ pub(crate) async fn prepare_input(
     let extension = lowercase_extension(input_path);
     let is_photo_set = photogrammetry::is_photo_set(input_path);
     let _build_slot = if imagery::takes_imagery_form(&extension) || is_photo_set {
-        Some(state.elevation_store.build_slot().await)
+        Some(state.build_slots.take().await)
     } else {
         None
     };

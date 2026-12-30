@@ -14,13 +14,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use terrano_core::{CogParams, Compression, GeoKeyDirectory, Raster, SampleFormat, write_cog};
+use tiletopia_core::crs::{Coord3D, CrsDef, Transformer};
 
-use crate::analysis::Utm;
 use crate::audit::AuditedResource;
 use crate::db::ModelPlacement;
 use crate::elevation::on_the_globe;
 use crate::kriging::{BATCH, Kriging, Variogram, VariogramSummary};
 use crate::past_disconnect::run_past_disconnect;
+use crate::photogrammetry::placement::utm_epsg_at;
 use crate::raster_ops::{
     LONGEST_ESTIMATED_RUN, NewResult, Refusal, ResultGrid, StartedOp, StoredJob, StoredWork,
     checked_name, refuse_other_systems, submit,
@@ -262,13 +263,18 @@ impl Surface {
                 "A surface is computed in a UTM zone, and these end at 80 degrees south and 84 degrees north.",
             ));
         }
+        let epsg = utm_epsg_at((west + east) / 2.0, (south + north) / 2.0);
         let unprojected = |_| refuse("The points could not be converted to metres.");
-        let utm = Utm::at_centre_of([west, south, east, north]).map_err(unprojected)?;
+        let to_utm = Transformer::new(CrsDef::Epsg(4326), CrsDef::Epsg(epsg))
+            .route()
+            .map_err(unprojected)?;
         let mut points = points
             .into_iter()
-            .map(|[longitude, latitude, value]| {
-                let (x, y) = utm.project(longitude, latitude).map_err(unprojected)?;
-                Ok([x, y, value])
+            .map(|[x, y, value]| {
+                let placed = to_utm
+                    .apply(Coord3D { x, y, z: 0.0 })
+                    .map_err(unprojected)?;
+                Ok([placed.x, placed.y, value])
             })
             .collect::<Result<Vec<_>, Refusal>>()?;
         let [[west, east], [south, north]] = bounds(&points);
@@ -324,7 +330,7 @@ impl Surface {
             method,
             points,
             averaged_points: averaged,
-            epsg: utm.epsg,
+            epsg,
             west,
             south,
             cell_size,

@@ -1191,6 +1191,43 @@ fn users_run_ops_on_the_heights_that_a_click_shows() {
     }
 }
 
+#[test]
+fn the_ground_below_a_water_level_is_measured() {
+    let server = Server::start();
+    let owner = editor("owner");
+    stage_terrain(&server, 46, 7);
+    let region = [7.25, 46.5, 7.35, 46.6];
+    let below = |metres: f64| {
+        let classes = json!([{ "min": -12000, "max": metres, "value": 1 }]);
+        json!({ "kind": "reclassify", "classes": classes })
+    };
+    let heights = json!({ "kind": "bandmath", "expr": "b0" });
+    let heights = StartedOp::of(server.run_on_terrain(&owner, heights, region));
+    server.done(&owner, &heights);
+    let mut heights = server
+        .downloaded_raster(&owner, &heights.asset)
+        .data()
+        .to_vec();
+    heights.sort_by(f64::total_cmp);
+    let middle = (heights[heights.len() / 2 - 1] + heights[heights.len() / 2]) / 2.0;
+
+    let [half, nothing] = [middle, heights[0] - 1.0].map(|level| {
+        let started = StartedOp::of(server.run_on_terrain(&owner, below(level), region));
+        server.done(&owner, &started);
+        server.summary_of_raster(&owner, &started.asset)
+    });
+    assert_eq!(half["areas"][0]["value"], 1.0, "{half}");
+    let flooded = half["areas"][0]["square_metres"].as_f64().unwrap();
+    // 0.1 degrees of longitude and latitude at 46.55 degrees north
+    let region_square_metres = 7_673.0 * 11_117.0;
+    assert!(
+        (flooded / region_square_metres - 0.5).abs() < 0.01,
+        "{flooded}"
+    );
+    assert_eq!(nothing["kind"], "classes");
+    assert_eq!(nothing["areas"], json!([]));
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Bucket {
     Missing,

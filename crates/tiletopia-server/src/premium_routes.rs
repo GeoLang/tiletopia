@@ -438,7 +438,7 @@ async fn create_export(
             .acquire()
             .await
             .expect("the export semaphore is never closed");
-        let _build_slot = worker_state.elevation_store.build_slot().await;
+        let _build_slot = worker_state.build_slots.take().await;
         if let Err(reason) = worker_state
             .export_engine
             .execute_export(job_id, &worker_state.db, &worker_state.data_dir)

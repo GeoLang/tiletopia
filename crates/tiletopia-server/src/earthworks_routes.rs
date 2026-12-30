@@ -589,7 +589,7 @@ async fn earthworks_from(
     let scratch = UploadDir::new(&state.data_dir)
         .await
         .map_err(|error| server_failure("a scratch directory could not be made", error))?;
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         measured(&design, &ground, asked, scratch.path())

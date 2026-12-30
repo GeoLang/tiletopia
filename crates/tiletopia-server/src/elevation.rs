@@ -1,15 +1,3 @@
-//! Elevation lookups over the DEM data this server holds.
-//!
-//! Two stores, read in this order: grids loaded into [`DemStore`], then the
-//! one-degree tiles staged under `<data-dir>/dem/`, and behind those the SRTM
-//! cache. Every elevation route, the terrain meshes and the analysis endpoints
-//! read the same two, so a point, a profile and a hillshade of the same ground
-//! agree.
-//!
-//! Nothing is invented. A query no DEM covers answers
-//! [`ElevationGap::NoCoverage`] naming the location, and a tile that should be
-//! there but cannot be read answers [`ElevationGap::Unreadable`].
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -31,12 +19,9 @@ use geoplumb::chunk::{Chunk, RasterChunk};
 use geoplumb::element::Source;
 use geoplumb::window::{Bbox, GridSpec, WindowReq};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use terrano_core::{SampleGrid, TypedBand};
 use tiletopia_terrain::dem_cache::{DemCache, srtm_tile_name};
 use tiletopia_terrain::global_dem::{BetweenSamples, DemTile, required_dem_tiles};
-
-use crate::users::to_hex;
 
 /// Metres per degree of latitude, and per degree of longitude at the equator.
 pub const METERS_PER_DEG_LAT: f64 = 111_320.0;
@@ -53,8 +38,7 @@ const SRTM_KEPT_BYTES_PER_TILE: u64 = SRTM1_SAMPLES * 4;
 // one tile at a time is decoded through its raw i16 bytes and an f64 heightmap
 const SRTM_DECODE_BYTES: u64 = SRTM1_SAMPLES * (2 + 8);
 
-/// Ladder anchor when no grid is loaded: one arc-second, the spacing of the
-/// SRTM tiles the store falls back to.
+// one arc-second, the spacing of the SRTM tiles
 pub(crate) const SRTM_RESOLUTION_DEG: f64 = 1.0 / 3600.0;
 
 fn srtm_build_bytes(tiles: usize) -> u64 {
@@ -86,10 +70,6 @@ pub struct ElevationProfile {
     pub max_elevation_m: f64,
 }
 
-/// Which store an elevation came from.
-///
-/// Only what the server can actually serve: a grid or staged file an operator
-/// put on disk, or a tile downloaded from the SRTM bucket.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum ElevationSource {
     Srtm30m,
@@ -99,7 +79,6 @@ pub enum ElevationSource {
 /// Why a DEM query has no answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElevationGap {
-    /// No loaded grid, no staged tile and no cached tile covers the query.
     NoCoverage(String),
     /// The DEM this query needs could not be read or fetched.
     Unreadable(String),
@@ -136,119 +115,21 @@ fn no_coverage(latitude: f64, longitude: f64) -> ElevationGap {
     ))
 }
 
-/// A loaded DEM grid for elevation lookups.
-pub struct DemGrid {
-    pub bounds: [f64; 4], // [west, south, east, north]
-    pub width: usize,
-    pub height: usize,
-    pub cell_size_x: f64,
-    pub cell_size_y: f64,
-    pub elevations: Vec<f64>, // row-major, [height][width]
-    pub nodata: f64,
-}
+#[derive(Clone)]
+pub struct BuildSlots(Arc<Semaphore>);
 
-impl DemGrid {
-    /// Bilinear interpolation at (lat, lon).
-    pub fn sample(&self, lat: f64, lon: f64) -> Option<f64> {
-        let col_f = (lon - self.bounds[0]) / self.cell_size_x;
-        let row_f = (self.bounds[3] - lat) / self.cell_size_y; // north-down
-
-        if col_f < 0.0 || row_f < 0.0 {
-            return None;
-        }
-
-        let col0 = col_f.floor() as usize;
-        let row0 = row_f.floor() as usize;
-        if col0 + 1 >= self.width || row0 + 1 >= self.height {
-            return None;
-        }
-
-        let fx = col_f - col0 as f64;
-        let fy = row_f - row0 as f64;
-
-        let v00 = self.elevations[row0 * self.width + col0];
-        let v10 = self.elevations[row0 * self.width + col0 + 1];
-        let v01 = self.elevations[(row0 + 1) * self.width + col0];
-        let v11 = self.elevations[(row0 + 1) * self.width + col0 + 1];
-
-        // Skip nodata cells
-        for v in [v00, v10, v01, v11] {
-            if (v - self.nodata).abs() < 1e-10 {
-                return None;
-            }
-        }
-
-        let val = v00 * (1.0 - fx) * (1.0 - fy)
-            + v10 * fx * (1.0 - fy)
-            + v01 * (1.0 - fx) * fy
-            + v11 * fx * fy;
-        Some(val)
-    }
-
-    /// Sample spacing in metres, the coarser of the two axes.
-    fn resolution_m(&self) -> f64 {
-        self.cell_size_x.max(self.cell_size_y) * METERS_PER_DEG_LAT
-    }
-}
-
-/// Store of loaded DEM grids for elevation lookup.
-pub struct DemStore {
-    grids: Vec<DemGrid>,
-    build_slots: Arc<Semaphore>,
-}
-
-impl Default for DemStore {
+impl Default for BuildSlots {
     fn default() -> Self {
-        Self::new()
+        BuildSlots(Arc::new(Semaphore::new(CONCURRENT_BUILDS)))
     }
 }
 
-impl DemStore {
-    pub fn new() -> Self {
-        Self {
-            grids: Vec::new(),
-            build_slots: Arc::new(Semaphore::new(CONCURRENT_BUILDS)),
-        }
-    }
-
-    pub async fn build_slot(&self) -> OwnedSemaphorePermit {
-        Arc::clone(&self.build_slots)
+impl BuildSlots {
+    pub async fn take(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.0)
             .acquire_owned()
             .await
             .expect("the build semaphore is never closed")
-    }
-
-    pub fn grids(&self) -> &[DemGrid] {
-        &self.grids
-    }
-
-    pub fn add_grid(&mut self, grid: DemGrid) {
-        self.grids.push(grid);
-    }
-
-    /// The best-resolution grid loaded, whatever it covers. Callers that need a
-    /// grid to anchor a pixel ladder on use this; point lookups go through
-    /// `find_grid`, which also checks coverage.
-    pub fn finest_grid(&self) -> Option<&DemGrid> {
-        self.grids.iter().min_by(|a, b| {
-            let res_a = a.cell_size_x * a.cell_size_y;
-            let res_b = b.cell_size_x * b.cell_size_y;
-            res_a.partial_cmp(&res_b).unwrap()
-        })
-    }
-
-    /// Find the grid containing this point, preferring the best (smallest cell) resolution.
-    fn find_grid(&self, lat: f64, lon: f64) -> Option<&DemGrid> {
-        self.grids
-            .iter()
-            .filter(|g| {
-                lon >= g.bounds[0] && lon <= g.bounds[2] && lat >= g.bounds[1] && lat <= g.bounds[3]
-            })
-            .min_by(|a, b| {
-                let res_a = a.cell_size_x * a.cell_size_y;
-                let res_b = b.cell_size_x * b.cell_size_y;
-                res_a.partial_cmp(&res_b).unwrap()
-            })
     }
 }
 
@@ -272,13 +153,9 @@ async fn off_the_async_threads<T: Send + 'static>(
         .map_err(|error| ElevationGap::Unreadable(format!("reading a DEM file stopped: {error}")))?
 }
 
-/// The DEM stores the server reads, in the order it reads them.
-///
-/// Cheap to clone, so an analysis engine can hold one for as long as it lives
-/// rather than borrowing the application state.
 #[derive(Clone)]
 pub struct ElevationSources {
-    grids: Arc<DemStore>,
+    build_slots: BuildSlots,
     data_dir: PathBuf,
     /// Where the SRTM fallback downloads from. Empty turns the fallback off, so
     /// an air-gapped server answers no coverage instead of a fetch failure.
@@ -286,32 +163,22 @@ pub struct ElevationSources {
 }
 
 impl ElevationSources {
-    pub fn new(grids: Arc<DemStore>, data_dir: PathBuf, srtm_base_url: String) -> Self {
+    pub fn new(build_slots: BuildSlots, data_dir: PathBuf, srtm_base_url: String) -> Self {
         ElevationSources {
-            grids,
+            build_slots,
             data_dir,
             srtm_base_url,
         }
-    }
-
-    /// The loaded grids, for callers that anchor a resolution ladder on one.
-    pub fn grids(&self) -> &Arc<DemStore> {
-        &self.grids
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
 
-    pub fn srtm_base_url(&self) -> &str {
-        &self.srtm_base_url
-    }
-
     /// Elevation over `bounds`, resolved once so a whole raster can then be
     /// sampled from memory.
     pub async fn field(&self, bounds: [f64; 4]) -> Result<ElevationField, ElevationGap> {
         Ok(ElevationField {
-            grids: Arc::clone(&self.grids),
             coverage: self.dem_tiles(bounds).await?,
         })
     }
@@ -388,7 +255,7 @@ impl ElevationSources {
         let srtm_build_slot = if fetched.is_empty() {
             None
         } else {
-            Some(self.grids.build_slot().await)
+            Some(self.build_slots.take().await)
         };
         for (lat, lon, name, hgt_path) in fetched {
             let read = move || {
@@ -470,24 +337,12 @@ pub struct DemCoverage {
 
 /// Elevation over one area, resolved once and then sampled per point.
 pub struct ElevationField {
-    grids: Arc<DemStore>,
     coverage: DemCoverage,
 }
 
 impl ElevationField {
     /// Elevation at one point, `None` where no DEM covers it.
     pub fn sample(&self, latitude: f64, longitude: f64) -> Option<ElevationPoint> {
-        if let Some(grid) = self.grids.find_grid(latitude, longitude)
-            && let Some(elevation_m) = grid.sample(latitude, longitude)
-        {
-            return Some(ElevationPoint {
-                latitude,
-                longitude,
-                elevation_m,
-                resolution_m: grid.resolution_m(),
-                source: ElevationSource::LocalDem,
-            });
-        }
         let mut tiles = self.coverage.tiles.iter().enumerate();
         tiles.find_map(|(index, tile)| {
             let elevation_m = tile.sample(latitude, longitude)? as f64;
@@ -804,18 +659,15 @@ fn heights_of_files(
     Ok(heights)
 }
 
-/// geoplumb source over the server's DEM stores: every pixel is an
-/// [`ElevationField`] sample, so loaded grids, staged tiles and the SRTM cache
-/// all serve, exactly as they do for the one-shot handlers.
 pub(crate) struct DemSource {
-    heights: Heights,
+    data_dir: PathBuf,
+    files: Vec<DemFile>,
+    lowest_metres: Option<f64>,
     origin_x: f64,
     origin_y: f64,
-    base_resolution: f64,
     extent: Bbox,
 }
 
-// ElevationSources::field resolves any window on the globe, and skadi's SRTM tiles cover the poles
 const WHOLE_EARTH: Bbox = Bbox {
     min_x: -180.0,
     min_y: -90.0,
@@ -823,48 +675,14 @@ const WHOLE_EARTH: Bbox = Bbox {
     max_y: 90.0,
 };
 
-enum Heights {
-    OfEveryStore(ElevationSources),
-    OfFiles {
-        data_dir: PathBuf,
-        files: Vec<DemFile>,
-        lowest_metres: Option<f64>,
-    },
-}
-
 impl DemSource {
-    /// The grid anchors the resolution ladder on the finest loaded DEM when
-    /// there is one, so its cells land on ladder level 0 instead of between two
-    /// levels. With no grid loaded it is a whole-world WGS84 grid at the SRTM
-    /// spacing the store falls back to.
-    pub(crate) fn new(elevation: ElevationSources) -> DemSource {
-        let (origin_x, origin_y, base_resolution) = match elevation.grids().finest_grid() {
-            Some(g) => (
-                g.bounds[0],
-                g.bounds[3],
-                g.cell_size_x.min(g.cell_size_y).max(f64::MIN_POSITIVE),
-            ),
-            None => (-180.0, 90.0, SRTM_RESOLUTION_DEG),
-        };
-        DemSource {
-            heights: Heights::OfEveryStore(elevation),
-            origin_x,
-            origin_y,
-            base_resolution,
-            extent: WHOLE_EARTH,
-        }
-    }
-
     pub(crate) fn of_files(data_dir: PathBuf, files: Vec<DemFile>) -> DemSource {
         DemSource {
-            heights: Heights::OfFiles {
-                data_dir,
-                files,
-                lowest_metres: None,
-            },
-            origin_x: -180.0,
-            origin_y: 90.0,
-            base_resolution: SRTM_RESOLUTION_DEG,
+            data_dir,
+            files,
+            lowest_metres: None,
+            origin_x: WHOLE_EARTH.min_x,
+            origin_y: WHOLE_EARTH.max_y,
             extent: WHOLE_EARTH,
         }
     }
@@ -877,64 +695,25 @@ impl DemSource {
     ) -> DemSource {
         let to_the_corner = SRTM_RESOLUTION_DEG / 2.0;
         DemSource {
+            data_dir,
+            files,
+            lowest_metres,
             origin_x: WHOLE_EARTH.min_x - to_the_corner,
             origin_y: WHOLE_EARTH.max_y + to_the_corner,
             extent: WHOLE_EARTH.expand(to_the_corner),
-            heights: Heights::OfFiles {
-                data_dir,
-                files,
-                lowest_metres,
-            },
-            base_resolution: SRTM_RESOLUTION_DEG,
         }
     }
 }
 
 impl Source for DemSource {
     fn identity(&self) -> String {
-        let elevation = match &self.heights {
-            Heights::OfEveryStore(elevation) => elevation,
-            Heights::OfFiles {
-                data_dir,
-                files,
-                lowest_metres,
-            } => {
-                return format!(
-                    "DemSource data_dir={data_dir:?} files={files:?} lowest_metres={lowest_metres:?}"
-                );
-            }
-        };
-        // the loaded grids never change after startup, so their cells stand
-        // in for the content, and the srtm fallback is named by where it reads
-        let mut digest = Sha256::new();
-        let grids = elevation.grids().grids();
-        for grid in grids {
-            digest.update(
-                format!(
-                    "{:?} {} {} {:?} {:?} {:?}",
-                    grid.bounds,
-                    grid.width,
-                    grid.height,
-                    grid.cell_size_x,
-                    grid.cell_size_y,
-                    grid.nodata
-                )
-                .as_bytes(),
-            );
-            for v in &grid.elevations {
-                digest.update(v.to_le_bytes());
-            }
-        }
-        format!(
-            "DemSource grids={} origin_x={:?} origin_y={:?} base_resolution={:?} srtm_dir={:?} srtm_base_url={:?} content={}",
-            grids.len(),
-            self.origin_x,
-            self.origin_y,
-            self.base_resolution,
-            elevation.data_dir(),
-            elevation.srtm_base_url(),
-            to_hex(&digest.finalize())
-        )
+        let DemSource {
+            data_dir,
+            files,
+            lowest_metres,
+            ..
+        } = self;
+        format!("DemSource data_dir={data_dir:?} files={files:?} lowest_metres={lowest_metres:?}")
     }
 
     fn constraint(&self) -> Constraint {
@@ -942,7 +721,7 @@ impl Source for DemSource {
             dtypes: SetField::one(BandDtypes::from(Dtype::F32)),
             bands: SetField::one(1),
             crs: SetField::one(Crs::wgs84()),
-            resolution: ResRange::at_least(self.base_resolution),
+            resolution: ResRange::at_least(SRTM_RESOLUTION_DEG),
             chunk_px: SetField::Any,
             value_kinds: SetField::one(BandKinds::from(ValueKind::Continuous)),
             masked: SetField::one(false),
@@ -953,7 +732,7 @@ impl Source for DemSource {
         GridSpec {
             origin_x: self.origin_x,
             origin_y: self.origin_y,
-            base_resolution: self.base_resolution,
+            base_resolution: SRTM_RESOLUTION_DEG,
             chunk_px: 256,
             chunk_px_halving_levels: 0,
         }
@@ -964,48 +743,22 @@ impl Source for DemSource {
     }
 
     fn read<'a>(&'a self, req: &'a WindowReq) -> BoxFuture<'a, geoplumb::Result<Chunk>> {
+        let centres = CellCentres::of(req);
+        let (data_dir, files) = (self.data_dir.clone(), self.files.clone());
+        let lowest = self.lowest_metres.map(|metres| metres as f32);
         Box::pin(async move {
-            let unreadable = |gap: ElevationGap| geoplumb::Error::Source(gap.message().to_string());
-            let centres = CellCentres::of(req);
-            let elevation = match &self.heights {
-                Heights::OfEveryStore(elevation) => elevation,
-                Heights::OfFiles {
-                    data_dir,
-                    files,
-                    lowest_metres,
-                } => {
-                    let (data_dir, files) = (data_dir.clone(), files.clone());
-                    let lowest = lowest_metres.map(|metres| metres as f32);
-                    return tokio::task::spawn_blocking(move || {
-                        let mut heights = heights_of_files(&data_dir, &files, &centres)?;
-                        if let Some(lowest) = lowest {
-                            for height in heights.iter_mut().filter(|height| **height < lowest) {
-                                *height = lowest;
-                            }
-                        }
-                        Ok(Chunk::Raster(centres.chunk(heights)))
-                    })
-                    .await
-                    .expect("reading DEM files panicked")
-                    .map_err(unreadable);
+            tokio::task::spawn_blocking(move || {
+                let mut heights = heights_of_files(&data_dir, &files, &centres)?;
+                if let Some(lowest) = lowest {
+                    for height in heights.iter_mut().filter(|height| **height < lowest) {
+                        *height = lowest;
+                    }
                 }
-            };
-            let bbox = req.bbox;
-            let field = elevation
-                .field([bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y])
-                .await
-                .map_err(unreadable)?;
-            // ground without a DEM stays NaN, the chunk's nodata
-            let heights = (0..centres.rows)
-                .flat_map(|row| (0..centres.columns).map(move |column| (row, column)))
-                .map(|(row, column)| {
-                    let (latitude, longitude) = (centres.latitude(row), centres.longitude(column));
-                    field
-                        .elevation_at(latitude, longitude)
-                        .map_or(f32::NAN, |metres| metres as f32)
-                })
-                .collect();
-            Ok(Chunk::Raster(centres.chunk(heights)))
+                Ok(Chunk::Raster(centres.chunk(heights)))
+            })
+            .await
+            .expect("reading DEM files panicked")
+            .map_err(|gap: ElevationGap| geoplumb::Error::Source(gap.message().to_string()))
         })
     }
 }
@@ -1043,7 +796,7 @@ mod tests {
         /// Sources over this directory with the SRTM fallback off, so a test
         /// never reaches the network.
         fn sources(&self) -> ElevationSources {
-            ElevationSources::new(Arc::new(DemStore::new()), self.path.clone(), String::new())
+            ElevationSources::new(BuildSlots::default(), self.path.clone(), String::new())
         }
     }
 
@@ -1105,8 +858,7 @@ mod tests {
         std::fs::write(cache.join("N43E008.hgt"), hgt(100)).unwrap();
         std::fs::write(cache.join("N44E008.hgt"), hgt(-300)).unwrap();
         let unreachable = "http://127.0.0.1:9".to_string();
-        let sources =
-            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), unreachable);
         let window = WindowReq {
             bbox: Bbox::new(7.0, 43.0, 9.0, 45.0),
             resolution: 1.0 / 32.0,
@@ -1157,8 +909,7 @@ mod tests {
             .collect();
         std::fs::write(cache.join("N43E008.hgt"), samples).unwrap();
         let unreachable = "http://127.0.0.1:9".to_string();
-        let sources =
-            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), unreachable);
         let files = sources.dem_files(&Bbox::new(8.1, 43.1, 8.2, 43.2));
         let terrain = DemSource::on_srtm_samples(dir.path.clone(), files, Some(-3.0));
         let grid = geoplumb::elements::sensor_heights::DemGrid::of_source(&terrain).unwrap();
@@ -1194,7 +945,7 @@ mod tests {
         let globe = Bbox::new(-200.0, -100.0, 200.0, 100.0);
         assert_eq!(dir.sources().dem_files(&globe), [DemFile::staged(43, 7)]);
         let downloads = "http://127.0.0.1:9".to_string();
-        let sources = ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), downloads);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), downloads);
         let past_the_edge = Bbox::new(179.5, 89.5, 180.5, 90.5);
         assert_eq!(sources.dem_files(&past_the_edge).len(), 1);
     }
@@ -1263,25 +1014,6 @@ mod tests {
         assert!(gap.message().contains("17 cells"), "{gap:?}");
     }
 
-    #[tokio::test]
-    async fn a_loaded_grid_wins_over_the_staged_tile() {
-        let dir = StagedDir::new("grid_first");
-        dir.stage(43, 7, 3);
-        let mut store = DemStore::new();
-        store.add_grid(DemGrid {
-            bounds: [7.0, 43.0, 8.0, 44.0],
-            width: 2,
-            height: 2,
-            cell_size_x: 1.0,
-            cell_size_y: 1.0,
-            elevations: vec![777.0; 4],
-            nodata: -9999.0,
-        });
-        let sources = ElevationSources::new(Arc::new(store), dir.path.clone(), String::new());
-        let field = sources.field([7.0, 43.0, 8.0, 44.0]).await.unwrap();
-        assert_eq!(field.point(43.5, 7.5).unwrap().elevation_m, 777.0);
-    }
-
     #[test]
     fn a_zero_width_box_still_names_its_degree_cell() {
         assert_eq!(
@@ -1319,8 +1051,7 @@ mod tests {
         let dir = StagedDir::new("over-budget");
         // nothing listens here, so any download attempt answers Unreadable
         let unreachable = "http://127.0.0.1:9".to_string();
-        let sources =
-            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), unreachable);
 
         let wide = sources.dem_tiles([0.0, 40.0, 4.0, 44.0]).await.unwrap();
         assert!(wide.tiles.is_empty());
@@ -1335,7 +1066,7 @@ mod tests {
         let dir = StagedDir::new("stalled-downloads");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bucket = format!("http://{}", listener.local_addr().unwrap());
-        let sources = ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), bucket);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), bucket);
 
         let mut stalled = Vec::new();
         for south in [43.2, 45.2] {
@@ -1348,7 +1079,7 @@ mod tests {
         }
 
         let five_seconds = std::time::Duration::from_secs(5);
-        let free_slot = tokio::time::timeout(five_seconds, sources.grids().build_slot()).await;
+        let free_slot = tokio::time::timeout(five_seconds, sources.build_slots.take()).await;
         assert!(free_slot.is_ok(), "a stalled download has a build slot");
         for (request, _connection) in stalled {
             assert!(!request.is_finished());
@@ -1395,8 +1126,7 @@ mod tests {
         std::fs::write(cache.join("N43E008.hgt"), flat_at_512_metres).unwrap();
         // nothing listens here, so only the cached tile can answer
         let unreachable = "http://127.0.0.1:9".to_string();
-        let sources =
-            ElevationSources::new(Arc::new(DemStore::new()), dir.path.clone(), unreachable);
+        let sources = ElevationSources::new(BuildSlots::default(), dir.path.clone(), unreachable);
 
         let field = sources.field([7.2, 43.2, 8.8, 43.8]).await.unwrap();
 
@@ -1435,58 +1165,5 @@ mod tests {
             tile.sample(43.03, 7.4).unwrap() < 100.0,
             "south edge must stay coast"
         );
-    }
-
-    /// Build a 3x3 DEM grid and verify bilinear interpolation.
-    #[test]
-    fn dem_grid_interpolates_bilinearly() {
-        // 3x3 grid covering [0,0] to [2,2] in lon/lat
-        // Elevations:
-        //   row0 (north=2): 100  200  300
-        //   row1 (lat=1):   400  500  600
-        //   row2 (south=0): 700  800  900
-        let grid = DemGrid {
-            bounds: [0.0, 0.0, 2.0, 2.0], // [west, south, east, north]
-            width: 3,
-            height: 3,
-            cell_size_x: 1.0,
-            cell_size_y: 1.0,
-            elevations: vec![
-                100.0, 200.0, 300.0, // row 0 (north)
-                400.0, 500.0, 600.0, // row 1
-                700.0, 800.0, 900.0, // row 2 (south)
-            ],
-            nodata: -9999.0,
-        };
-
-        // Centre of grid at lat=1.0, lon=1.0 → row_f=1.0, col_f=1.0 → exactly cell [1][1]=500
-        let v = grid.sample(1.0, 1.0).unwrap();
-        assert!((v - 500.0).abs() < 1e-9);
-
-        // Midpoint between cells (0,0)=100 and (0,1)=200 at lat=2.0 (top row), lon=0.5
-        // row_f = (2-2)/1 = 0.0, col_f = 0.5, fx=0.5, fy=0.0
-        // = 100*0.5*1 + 200*0.5*1 + 400*0.5*0 + 500*0.5*0 = 150
-        let v = grid.sample(2.0, 0.5).unwrap();
-        assert!((v - 150.0).abs() < 1e-9);
-
-        // Out-of-bounds should return None
-        assert!(grid.sample(3.0, 1.0).is_none());
-    }
-
-    #[test]
-    fn dem_grid_nodata_returns_none() {
-        let grid = DemGrid {
-            bounds: [0.0, 0.0, 2.0, 2.0],
-            width: 3,
-            height: 3,
-            cell_size_x: 1.0,
-            cell_size_y: 1.0,
-            elevations: vec![
-                100.0, -9999.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0,
-            ],
-            nodata: -9999.0,
-        };
-        // Interpolation touching the nodata cell should return None
-        assert!(grid.sample(2.0, 0.5).is_none());
     }
 }

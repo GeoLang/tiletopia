@@ -3,9 +3,19 @@ use tiletopia_core::spatial::enu_to_ecef_matrix;
 use tiletopia_ingest::crs_detect::{WGS84_GEOGRAPHIC_3D_EPSG, parse_epsg_code, reproject_to_ecef};
 use tiletopia_ingest::{IngestError, MeshData};
 
-pub(crate) const UTM_NORTH_EPSG_BASE: u32 = 32600;
-pub(crate) const UTM_SOUTH_EPSG_BASE: u32 = 32700;
-pub(crate) const UTM_ZONES: std::ops::RangeInclusive<u32> = 1..=60;
+const UTM_NORTH_EPSG_BASE: u32 = 32600;
+const UTM_SOUTH_EPSG_BASE: u32 = 32700;
+const UTM_ZONES: std::ops::RangeInclusive<u32> = 1..=60;
+
+pub(crate) fn utm_epsg_at(longitude: f64, latitude: f64) -> u32 {
+    let zone = (((longitude + 180.0) / 6.0) as u32 + 1).min(*UTM_ZONES.end());
+    let base = if latitude >= 0.0 {
+        UTM_NORTH_EPSG_BASE
+    } else {
+        UTM_SOUTH_EPSG_BASE
+    };
+    base + zone
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Georeference {
@@ -229,6 +239,15 @@ pub(crate) fn place_in_east_north_up(
 mod tests {
     use super::*;
     use tiletopia_core::spatial::WGS84_A;
+
+    #[test]
+    fn a_utm_zone_is_the_one_under_the_place() {
+        assert_eq!(utm_epsg_at(7.5, 46.5), 32632);
+        assert_eq!(utm_epsg_at(12.1, 46.5), 32633);
+        assert_eq!(utm_epsg_at(151.25, -33.75), 32756);
+        assert_eq!(utm_epsg_at(-179.75, 10.5), 32601);
+        assert_eq!(utm_epsg_at(180.0, 10.5), 32660);
+    }
 
     #[test]
     fn coords_name_a_utm_zone_and_an_offset() {

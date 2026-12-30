@@ -116,9 +116,7 @@
 <li>Quantized-mesh from DEM files</li>
 <li>Prebuilt ctb-tile bundles</li>
 <li>SRTM fallback, 503 on failed download</li>
-<li>Hillshade / slope / ndvi analysis tiles</li>
 <li>42 raster ops over uploaded rasters or the server's terrain, with GeoTIFF or GeoJSON download</li>
-<li>One op over a bbox as a COG download</li>
 </ul>
 </div>
 <div class="card">
@@ -146,7 +144,7 @@
 <section id="comparison">
 <div class="container">
 <h2>Compared with Cesium Ion</h2>
-<p style="color:var(--muted);margin-bottom:20px">What this server does today. Also working and not in the table: STAC search, webhook delivery, scheduled jobs, kriging, elevation, terrain analysis and API keys.</p>
+<p style="color:var(--muted);margin-bottom:20px">What this server does today. Also working and not in the table: STAC search, webhook delivery, scheduled jobs, kriging, elevation and API keys.</p>
 <div aria-label="Compared with Cesium Ion" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Capability</th><th>TileTopia</th><th>Cesium Ion</th></tr>
@@ -160,7 +158,7 @@
 <tr><td>NetCDF voxels</td><td>A grid with levels of height, depth, or pressure with geopotential. One time step an asset, up to 8 variables</td><td>Tiled to 3D Tiles</td></tr>
 <tr><td>Gaussian splats</td><td>PLY, compressed PLY and SPZ upload, tiled to SPZ glTF with merged coarser levels</td><td>PLY upload through the REST API, and splats reconstructed from photos as a tech preview, tiled to SPZ glTF, with LODs for reconstructed ones</td></tr>
 <tr><td>Snapping</td><td>To the edges, arcs and faces of an IFC element, through CesiumJS's experimental <code>IonSnapService</code></td><td>The experimental route <code>IonSnapService</code> calls</td></tr>
-<tr><td>Outputs</td><td>3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, DEM analysis PNG tiles, PMTiles vector tiles with the <code>martin</code> feature</td><td>3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB</td></tr>
+<tr><td>Outputs</td><td>3D Tiles 1.1, quantized-mesh, terrain-RGB, imagery PNG tiles as XYZ, TMS and WMTS, PMTiles vector tiles with the <code>martin</code> feature</td><td>3D Tiles 1.x, and 2.0 as a tech preview, TMS and WMTS, quantized-mesh, GLB</td></tr>
 <tr><td>Tiling options</td><td>Position with height, input CRS as code, WKT or PROJ string, clamping of CityGML and KML models to a terrain, a DEM on top of a base terrain, sea level heights, a water mask from the DEM, DEM heights converted from the vertical CRS in the file, with geoid grids for EGM2008, EGM96 and NAVD88</td><td>The same, and simplification of vector features</td></tr>
 <tr><td>Tile compression</td><td>meshopt, Draco or quantization on mesh geometry, KTX2 on mesh textures, meshopt on point clouds</td><td>Includes Draco, meshopt, KTX2</td></tr>
 <tr><td>Accounts</td><td>Organizations with owners, members and invitation links, OpenID Connect sign-on. Members do not share assets. No SAML</td><td>Teams with owners and members. SAML when self-hosted</td></tr>
@@ -268,7 +266,6 @@
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/layer.json</code></td><td>Quantized-mesh layer metadata</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/{z}/{x}/{y}.terrain</code></td><td>Quantized-mesh tile</td></tr>
 <tr><td><code>GET</code></td><td><code>/api/v1/terrain/bundles</code></td><td>Prebuilt terrain bundles</td></tr>
-<tr><td><code>GET</code></td><td><code>/api/v1/analysis/xyz/{op}/{z}/{x}/{y}.png</code></td><td>Hillshade, slope or ndvi tiles</td></tr>
 </table></div>
 <h3>Additional API services</h3>
 <ul>

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use tiletopia_server::analysis_tiles::AnalysisEngines;
 use tiletopia_server::db::{JobRecord, JobStatus};
 use tiletopia_server::{AppState, AssetStatus, router};
 use tower::ServiceExt;
@@ -80,7 +79,7 @@ async fn state_with_stub_tiler() -> StubTiler {
     put_stub_tiler_on_path();
     let jar_dir = tempfile::tempdir().unwrap();
     let jar = jar_dir.path().join("mago.jar");
-    let state = common::build_state(AnalysisEngines::new(), Some(jar.clone())).await;
+    let state = common::build_state(Some(jar.clone())).await;
     StubTiler {
         _jar_dir: jar_dir,
         jar,

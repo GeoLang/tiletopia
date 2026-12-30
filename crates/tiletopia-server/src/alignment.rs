@@ -82,7 +82,7 @@ async fn get_alignments(
         )));
     }
     let job = source.job;
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let alignments = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         // ifc-lite-geometry recurses on nested placements, and a stack overflow aborts the server

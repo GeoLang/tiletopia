@@ -243,10 +243,6 @@ pub fn is_public_read(method: &Method, path: &str) -> bool {
         // asset_tiles::require_tile_access checks a bundle named after an asset
         ["api", "v1", "terrain", rest @ ..] => !rest.is_empty(),
 
-        // the op, z, x and y segments are all matched, so the POST compute
-        // routes under /api/v1/analysis/ stay gated
-        ["api", "v1", "analysis", "xyz", _, _, _, _] => true,
-
         // the list of satellite image collections and indices
         ["api", "v1", "image-periods"] => true,
 
@@ -402,7 +398,6 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
 
     let segments = path_segments(path);
     let read_only = matches!(*method, Method::GET | Method::HEAD);
-    let computes = matches!(*method, Method::GET | Method::POST);
 
     match segments.as_slice() {
         ["v1", "me"] if read_only => RouteAccess::AnyKey,
@@ -515,15 +510,9 @@ pub fn route_access(method: &Method, path: &str) -> RouteAccess {
         // catalog and dataset metadata
         ["api", "v1", "catalog" | "stac", ..] if read_only => AnyOf(&[Scope::CatalogRead]),
 
-        // rendered output a caller downloads. the export arm consumes the path
-        // whatever the method, so the analysis compute arm below cannot claim a
-        // write to it
-        ["api", "v1", "analysis", "export", ..] if read_only => AnyOf(&[Scope::RendersRead]),
-        ["api", "v1", "analysis", "export", ..] => RouteAccess::None,
-
-        ["api", "v1", "elevation", ..] if computes => AnyOf(&[Scope::ElevationRead]),
-
-        ["api", "v1", "analysis", ..] if computes => AnyOf(&[Scope::AnalysisRun]),
+        ["api", "v1", "elevation", ..] if matches!(*method, Method::GET | Method::POST) => {
+            AnyOf(&[Scope::ElevationRead])
+        }
 
         _ => RouteAccess::None,
     }
@@ -1104,18 +1093,6 @@ mod tests {
     #[test]
     fn non_tile_reads_stay_gated() {
         assert!(!is_public_read(&Method::GET, "/api/v1/elevation/point"));
-        // the analysis compute routes, next to the public analysis tiles
-        assert!(!is_public_read(&Method::GET, "/api/v1/analysis/terrain"));
-        assert!(!is_public_read(&Method::GET, "/api/v1/analysis/xyz"));
-        assert!(!is_public_read(
-            &Method::GET,
-            "/api/v1/analysis/xyz/hillshade/12/2132"
-        ));
-        // an export is one request costing millions of pixels, never anonymous
-        assert!(!is_public_read(
-            &Method::GET,
-            "/api/v1/analysis/export/hillshade"
-        ));
         // an asset's jobs sit under the same prefix as its public tiles
         assert!(!is_public_read(&Method::GET, "/api/v1/assets/abc/jobs"));
         // the realtime websocket needs a token like any other non-tile route
@@ -1152,8 +1129,6 @@ mod tests {
             "/api/v1/terrain/layer.json",
             "/api/v1/terrain/12/2200/1400",
             "/api/v1/terrain/rgb/12/2200/1400",
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png",
-            "/api/v1/analysis/xyz/slope/12/2132/1493.png",
         ] {
             assert!(is_public_read(&Method::GET, path), "GET {path}");
         }
@@ -1342,7 +1317,6 @@ mod tests {
             "/api/v1/assets/8d1f/imagery/wmts",
             "/api/v1/assets/8d1f/imagery/tms/12/2132/2602.png",
             "/api/v1/terrain/12/2200/1400",
-            "/api/v1/analysis/xyz/hillshade/12/2132/1493.png",
             "/v1/assets/42",
         ] {
             for method in [
@@ -1372,16 +1346,6 @@ mod tests {
             ),
             (Method::GET, "/api/v1/stac/collections", Scope::CatalogRead),
             (Method::GET, "/api/v1/elevation/point", Scope::ElevationRead),
-            (
-                Method::POST,
-                "/api/v1/analysis/viewshed",
-                Scope::AnalysisRun,
-            ),
-            (
-                Method::GET,
-                "/api/v1/analysis/export/hillshade",
-                Scope::RendersRead,
-            ),
         ] {
             let RouteAccess::AnyOf(scopes) = route_access(&method, path) else {
                 panic!("no key reaches {method} {path}");
@@ -1446,11 +1410,7 @@ mod tests {
     /// so a write cannot ride a read class.
     #[test]
     fn a_write_never_rides_a_key_route_class() {
-        for path in [
-            "/api/v1/catalog",
-            "/api/v1/stac/search",
-            "/api/v1/analysis/export/slope",
-        ] {
+        for path in ["/api/v1/catalog", "/api/v1/stac/search"] {
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 assert_eq!(
                     route_access(&method, path),

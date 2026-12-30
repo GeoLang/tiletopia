@@ -848,7 +848,7 @@ async fn update_property(
     let path = PathBuf::from(source.job.input_path);
     let source_path = path.clone();
     let key = update.key.clone();
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let rewritten = tokio::task::spawn_blocking(move || {
         let previous = std::fs::read(&source_path).map_err(WriteFailure::Io)?;
         let next = rewrite_property(&previous, express_id, &key, &literal)

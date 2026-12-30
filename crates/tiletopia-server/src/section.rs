@@ -165,7 +165,7 @@ async fn get_section(
         None => HashMap::new(),
     };
 
-    let build_slot = state.elevation_store.build_slot().await;
+    let build_slot = state.build_slots.take().await;
     let section = tokio::task::spawn_blocking(move || {
         let _build_slot = build_slot;
         let mut meshes = TilesetMeshes::open(&source.job, &source.extension, JOB_BUDGET_BYTES)?;
