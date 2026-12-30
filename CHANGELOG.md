@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-30: raster ops for streams as lines with their basins and the path of a raindrop, suitability maps and the best areas in them, wet ground and the rain at which soil slides, hollows that hold water, slope position, smoother terrain, open water in satellite images, tasseled cap and the water plants use.
+- 2026-12-30: the colours of a result with several bands end at the value 98 % of its first band stay under, so a few wild cells no longer make the rest pale.
 - 2026-12-30: each account stores 10 GiB at most, `TILETOPIA_STORAGE_LIMIT_GIB` changes it. Uploads and results that do not fit are refused with the used and allowed amount.
 - 2026-12-30: `GET /api/v1/storage` and `DELETE /api/v1/exports/{id}`. A restart deletes export files.
 - 2026-12-30: imagery tiles take `?colors=`.

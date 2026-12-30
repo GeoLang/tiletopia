@@ -1582,7 +1582,7 @@ fn first_band_range(
         values.iter_mut().for_each(|value| *value = value.abs());
     }
     values.sort_by(f64::total_cmp);
-    let (Some(lowest), Some(highest)) = (values.first(), values.last()) else {
+    let Some(lowest) = values.first() else {
         // a trend that is significant nowhere draws nothing
         return Ok((0.0, 1.0));
     };
@@ -1591,7 +1591,7 @@ fn first_band_range(
     let darkest = values[((values.len() - 1) as f64 * SHARE_BELOW_THE_DARKEST) as usize];
     Ok(match falls_and_rises {
         true => (-darkest, darkest),
-        false => (*lowest, *highest),
+        false => (*lowest, darkest),
     })
 }
 
@@ -3497,6 +3497,20 @@ mod tests {
         write_result(nowhere.path(), SampleFormat::F32, &bands);
         let layer = described_layer(nowhere.path(), false, None, summary);
         assert!(colors_drawn(&layer).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_wild_cell_leaves_the_colours_of_a_rising_first_band() {
+        let climb = |row: usize, column: usize| match (row, column) {
+            (0, 0) => 1e6,
+            (_, column) => column as f64,
+        };
+        let summary = serde_json::json!({ "kind": "values", "first_band_drawn_as": "values" });
+        let directory = tempfile::tempdir().unwrap();
+        write_result(directory.path(), SampleFormat::F32, &[&climb, &|_, _| 1.0]);
+        let layer = described_layer(directory.path(), false, None, summary);
+        let drawn = colors_drawn(&layer).await;
+        assert!(drawn.len() > 100, "{} colours", drawn.len());
     }
 
     #[test]
