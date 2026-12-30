@@ -21,6 +21,7 @@ use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::converted_models::ConvertedFrom;
 use crate::db::ModelPlacement;
+use crate::dgn;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
@@ -44,7 +45,7 @@ use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
-     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, nwc, nwd, xml and landxml of a LandXML file, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
+     asc, img, gltf, glb, obj, fbx, dae, dxf, dwg, ifc, ifczip, rvt, nwc, nwd, dgn, xml and landxml of a LandXML file, geojson, json, topojson, gpkg, kml, kmz, gml, czml, \
      jpg, jpeg, png, jp2, j2k, nc, nc4, and zip of a photo set, a shapefile, a file geodatabase, or an asc, flt or img raster";
 
 /// Largest upload the server takes, on the asset and tileset routes alike.
@@ -321,7 +322,7 @@ async fn store_upload(
     let converted_from = ConvertedFrom::of_extension(&extension);
     let tiles_natively = matches!(tiler_for(&extension), Ok(Tiler::Native { .. }));
     if crs.is_some() && tiles_natively {
-        if let Some(converted_from) = converted_from {
+        if let Some(converted_from) = converted_from.filter(|from| *from != ConvertedFrom::Dgn) {
             return Err(bad_request(format!(
                 "{asset_name}: crs does not apply to a {} file, which is placed by longitude and latitude",
                 converted_from.program()
@@ -400,16 +401,19 @@ async fn store_upload(
         input_path
     };
 
+    let earlier_jobs = match &base_asset {
+        Some(base_asset) if converted_from.is_some() => state
+            .db
+            .list_jobs_for_asset(base_asset.id)
+            .await
+            .map_err(|_| server_error("could not read the earlier version"))?,
+        _ => Vec::new(),
+    };
     let mut unit_name = units.map(|unit| unit.name.to_string());
     if converted_from == Some(ConvertedFrom::Navisworks) {
         let most_job_bytes = state.job_queue.most_bytes_of_a_job();
         let checked = match (&unit_name, &base_asset) {
-            (None, Some(base_asset)) => {
-                let earlier_jobs = state
-                    .db
-                    .list_jobs_for_asset(base_asset.id)
-                    .await
-                    .map_err(|_| server_error("could not read the earlier version"))?;
+            (None, Some(_)) => {
                 let earlier_units = earlier_jobs
                     .iter()
                     .find_map(|job| job.placement.units.as_deref());
@@ -436,6 +440,14 @@ async fn store_upload(
             .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
+    if converted_from == Some(ConvertedFrom::Dgn) {
+        let dgn_path = input_path.clone();
+        tokio::task::spawn_blocking(move || dgn::check_file(&dgn_path))
+            .await
+            .expect("DGN file check task panicked")
+            .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
+    }
+
     if is_drawing(&extension) {
         let drawing_path = input_path.clone();
         let checked = tokio::task::spawn_blocking(move || {
@@ -446,10 +458,28 @@ async fn store_upload(
         checked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
     }
 
+    let earlier_place = earlier_jobs
+        .into_iter()
+        .map(|job| job.placement)
+        .find(|earlier| match converted_from {
+            Some(ConvertedFrom::Revit) => earlier.position().is_some(),
+            Some(ConvertedFrom::Dgn) => earlier.position().is_some() || earlier.crs.is_some(),
+            Some(ConvertedFrom::Navisworks) | None => false,
+        })
+        .filter(|_| longitude.is_none() && crs.is_none());
+    let (longitude, latitude, ellipsoid_height, crs) = match earlier_place {
+        Some(earlier) => (
+            earlier.longitude,
+            earlier.latitude,
+            earlier.ellipsoid_height,
+            earlier.crs,
+        ),
+        None => (longitude, latitude, height, crs),
+    };
     let placement = ModelPlacement {
         longitude,
         latitude,
-        ellipsoid_height: height,
+        ellipsoid_height,
         crs,
         units: unit_name,
         source_options: SourceOptions {
@@ -1158,8 +1188,8 @@ mod tests {
             );
         }
         for ext in [
-            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "nwc", "nwd", "dae", "dxf", "dwg",
-            "zip", "xml", "landxml",
+            "gltf", "glb", "obj", "fbx", "ifc", "ifczip", "rvt", "nwc", "nwd", "dgn", "dae", "dxf",
+            "dwg", "zip", "xml", "landxml",
         ] {
             assert_eq!(
                 detect_asset_type(&format!("a.{ext}")),

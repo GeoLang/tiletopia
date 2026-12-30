@@ -1006,7 +1006,10 @@ pub(crate) fn strip_one_ref(list: &[u8], id: u32) -> Option<Vec<u8>> {
 const IFC_BASE64: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
 
 pub(crate) fn ifc_guid() -> String {
-    let value = uuid::Uuid::new_v4().as_u128();
+    ifc_guid_of(uuid::Uuid::new_v4().as_u128())
+}
+
+pub fn ifc_guid_of(value: u128) -> String {
     // IFC GlobalIds have two bits in the first character and six in each of the other 21
     (0..22)
         .map(|place| IFC_BASE64[((value >> (6 * (21 - place))) & 63) as usize] as char)

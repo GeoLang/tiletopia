@@ -43,6 +43,7 @@ mod cut_limits;
 pub mod czml;
 pub mod dashboard_files;
 pub mod db;
+mod dgn;
 pub mod drawing;
 pub mod dxf_export;
 pub mod earthworks;

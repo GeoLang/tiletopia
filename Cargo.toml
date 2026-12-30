@@ -91,6 +91,10 @@ ifc-lite-geometry = "35.0"
 # rvt 0.31.0 places walls of Revit 2018 to 2022 files worse than this later commit
 rvt = { git = "https://github.com/DrunkOnJava/rvt-rs.git", rev = "eb968d76b9783f2d5960b40751aa65dfee9ca034" }
 
+# DGN reading, our copy of OpenAEC's reader
+dgn-read = { git = "https://github.com/GeoLang/microstation-dll.git", rev = "543bc70" }
+dgn-export = { git = "https://github.com/GeoLang/microstation-dll.git", rev = "543bc70" }
+
 # XML parsing (CityGML, KML)
 quick-xml = "0.41"
 encoding_rs = "0.8"

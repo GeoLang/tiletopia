@@ -302,7 +302,7 @@ impl Database {
                 tile_key TEXT NOT NULL CHECK (length(tile_key) = 32),
                 org_id TEXT,
                 tiling_id TEXT,
-                converted_from TEXT CHECK (converted_from IN ('revit', 'navisworks'))
+                converted_from TEXT CHECK (converted_from IN ('revit', 'navisworks', 'dgn'))
             )",
         )
         .execute(&self.pool)

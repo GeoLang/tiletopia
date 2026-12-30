@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{test_state, texture_png, token, zip_of};
 use serde_json::{Value, json};
-use tiletopia_server::db::JobStatus;
+use tiletopia_server::db::{JobRecord, JobStatus};
 use tiletopia_server::element_store::store_path;
 use tiletopia_server::{AppState, Asset, AssetStatus, AssetType, model_versions, router};
 use tower::ServiceExt;
@@ -222,6 +222,16 @@ async fn upload_file_with(
 ) -> Answer {
     let mut fields = vec![("longitude", "10"), ("latitude", "20")];
     fields.extend(field);
+    upload_file_with_fields(state, subject, file_name, file, &fields).await
+}
+
+async fn upload_file_with_fields(
+    state: &Arc<AppState>,
+    subject: &str,
+    file_name: &str,
+    file: &[u8],
+    fields: &[(&str, &str)],
+) -> Answer {
     let request = Request::builder()
         .method("POST")
         .uri("/api/v1/assets")
@@ -230,7 +240,7 @@ async fn upload_file_with(
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
         .header("authorization", bearer(subject, "editor"))
-        .body(Body::from(multipart_body(&fields, file_name, file)))
+        .body(Body::from(multipart_body(fields, file_name, file)))
         .unwrap();
     send(state, request).await
 }
@@ -266,7 +276,18 @@ async fn upload_and_tile_file(
     let answer = upload_file(state, OWNER, file_name, file, base_asset_id).await;
     assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.json());
     let id = Uuid::parse_str(answer.json()["id"].as_str().unwrap()).unwrap();
+    let job = finished_job(state, id).await;
+    assert_eq!(job.status, JobStatus::Done, "error: {:?}", job.error);
 
+    let (_, ion_id) = state.db.get_asset_with_ion_id(id).await.unwrap().unwrap();
+    UploadedModel {
+        id,
+        ion_id,
+        input_path: state.data_dir.join(id.to_string()).join(job.input_path),
+    }
+}
+
+async fn finished_job(state: &Arc<AppState>, id: Uuid) -> JobRecord {
     let worker = Arc::clone(&state.job_queue).start().await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let job = loop {
@@ -282,14 +303,7 @@ async fn upload_and_tile_file(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     worker.abort();
-    assert_eq!(job.status, JobStatus::Done, "error: {:?}", job.error);
-
-    let (_, ion_id) = state.db.get_asset_with_ion_id(id).await.unwrap().unwrap();
-    UploadedModel {
-        id,
-        ion_id,
-        input_path: state.data_dir.join(id.to_string()).join(job.input_path),
-    }
+    job
 }
 
 async fn import_bcf(state: &Arc<AppState>, ion_id: i64, subject: &str, bytes: &[u8]) -> Answer {
@@ -3088,5 +3102,165 @@ async fn a_revit_file_that_cannot_be_converted_is_refused_at_the_upload() {
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{message}");
         assert!(message.contains(reason), "{message}");
         assert!(!message.contains("coordination_scratch"), "{message}");
+    }
+}
+
+const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+const DGN_UNITS_PER_METRE: f64 = 1000.0;
+
+fn dgn_box(id: u64, metres: [f64; 3], place: [f64; 3]) -> Vec<Vec<u8>> {
+    use dgn_read::synth::{v8, xt};
+    let body = v8::body_elements(&xt::cuboid(xt::Schema::S12006, metres), usize::MAX);
+    let mut cell = v8::smart_solid_cell(
+        5,
+        body.len() as u32,
+        IDENTITY,
+        place.map(|value| value * DGN_UNITS_PER_METRE),
+        0.0,
+    );
+    cell[0x10..0x18].copy_from_slice(&id.to_le_bytes());
+    [vec![cell], body].concat()
+}
+
+fn dgn_file(boxes: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    use dgn_read::synth::v8;
+    let mut file = v8::File::new(DGN_UNITS_PER_METRE, 1.0, 1.0, [0.0; 3]);
+    file.header = v8::model_header_stream_of_solids(DGN_UNITS_PER_METRE, 1e6);
+    file.table(v8::level_entry(5, "Walls Brick"));
+    for element in boxes.iter().flatten() {
+        file.graphic(element.clone());
+    }
+    let line = v8::doubles(&[0.0, 0.0, 0.0, 1000.0, 0.0, 0.0]);
+    file.graphic(v8::element(3, 0x1000, 5, v8::shown(0x0800, 0), &line, &[]));
+    file.bytes()
+}
+
+async fn located_elements(state: &Arc<AppState>, ion_id: i64) -> Vec<Value> {
+    let page = owner_get(state, &format!("/v1/assets/{ion_id}/elements")).await;
+    let items = page["items"].as_array().unwrap().clone();
+    items
+        .into_iter()
+        .filter(|item| !item["location"].is_null())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dgn_file_is_viewed_with_its_levels_and_keeps_its_ids_in_the_next_version() {
+    let state = test_state().await;
+    let (wall, beam) = (
+        dgn_box(41, [2.0, 3.0, 4.0], [0.0; 3]),
+        dgn_box(42, [1.0; 3], [10.0, 0.0, 0.0]),
+    );
+    let first = dgn_file(std::slice::from_ref(&wall));
+    let model = upload_and_tile_file(&state, "walls.dgn", &first, None).await;
+    let ion_id = model.ion_id;
+
+    assert_eq!(model.input_path.file_name().unwrap(), "walls.ifc");
+    assert!(!model.input_path.with_extension("dgn").exists());
+    let source = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/source")).await;
+    assert_eq!(source, json!({ "convertedFrom": "dgn", "viewpoints": [] }));
+    let jobs = state.db.list_jobs_for_asset(model.id).await.unwrap();
+    let note = jobs[0].error.as_deref().unwrap_or_default();
+    assert!(
+        note.contains("Lines, texts and dimensions were left out: 1."),
+        "{note}"
+    );
+
+    let elements = located_elements(&state, ion_id).await;
+    assert_eq!(elements.len(), 1, "{elements:?}");
+    let wall_id = elements[0]["id"].as_str().unwrap();
+    let element = owner_get(&state, &format!("/v1/assets/{ion_id}/elements/{wall_id}")).await;
+    let text = element.to_string();
+    for expected in ["Smart Solid", "Walls Brick", "41"] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let volume = get_as(
+        &state,
+        &format!("/v1/assets/{ion_id}/elements/{wall_id}/volume"),
+        OWNER,
+    )
+    .await;
+    assert_eq!(volume.status, StatusCode::CONFLICT);
+    assert_eq!(volume.json()["code"], "CONVERTED_MODEL");
+
+    let base = model.id.to_string();
+    let second = dgn_file(&[beam, wall]);
+    let version = upload_and_tile_file(&state, "walls-2.dgn", &second, Some(&base)).await;
+    let ids: Vec<Value> = located_elements(&state, version.ion_id)
+        .await
+        .into_iter()
+        .map(|element| element["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&elements[0]["id"]), "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_dgn_file_in_map_coordinates_is_placed_by_its_crs_and_not_by_a_point() {
+    let state = test_state().await;
+    // 500 km east is the central meridian of zone 32, 9 degrees east
+    let file = dgn_file(&[dgn_box(41, [2.0, 3.0, 4.0], [500_000.0, 5_000_000.0, 0.0])]);
+
+    let at_a_point = upload_file(&state, OWNER, "site.dgn", &file, None).await;
+    assert_eq!(at_a_point.status, StatusCode::CREATED);
+    let id = Uuid::parse_str(at_a_point.json()["id"].as_str().unwrap()).unwrap();
+    let job = finished_job(&state, id).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    let reason = job.error.unwrap();
+    assert!(reason.contains("Upload it with their crs"), "{reason}");
+
+    let crs = [("crs", "EPSG:32632")];
+    let placed = upload_file_with_fields(&state, OWNER, "site.dgn", &file, &crs).await;
+    assert_eq!(placed.status, StatusCode::CREATED, "{}", placed.json());
+    let id = Uuid::parse_str(placed.json()["id"].as_str().unwrap()).unwrap();
+    let job = finished_job(&state, id).await;
+    assert_eq!(job.status, JobStatus::Done, "error: {:?}", job.error);
+    let (_, ion_id) = state.db.get_asset_with_ion_id(id).await.unwrap().unwrap();
+    let location = located_elements(&state, ion_id).await[0]["location"].clone();
+    let text = location.to_string();
+    let longitude = location["center"]["longitude"].as_f64().expect(&text);
+    let latitude = location["center"]["latitude"].as_f64().expect(&text);
+    assert!((longitude - 9.0).abs() < 1e-4, "{text}");
+    assert!((latitude - 45.153_4).abs() < 1e-3, "{text}");
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_a_dgn_or_too_large_is_refused_at_the_upload() {
+    let state = test_state().await;
+    let too_large = vec![0; 50_000_001];
+    for (file, reason) in [
+        (&b"not a DGN file"[..], "this is not a DGN file"),
+        (&too_large[..], "up to 50 MB, this one has 51 MB"),
+    ] {
+        let answer = upload_file(&state, OWNER, "walls.dgn", file, None).await;
+        let message = String::from_utf8(answer.bytes).unwrap();
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_version_without_a_place_takes_the_place_of_the_earlier_one() {
+    let state = test_state().await;
+    let on_a_map = dgn_file(&[dgn_box(41, [1.0; 3], [500_000.0, 5_000_000.0, 0.0])]);
+    let crs = [("crs", "EPSG:32632")];
+    let near_its_origin = dgn_file(&[dgn_box(41, [1.0; 3], [0.0; 3])]);
+    let point = [("longitude", "10"), ("latitude", "20"), ("height", "7")];
+    for (name, file, place) in [
+        ("site.dgn", &on_a_map[..], &crs[..]),
+        ("house.dgn", &near_its_origin[..], &point[..]),
+        ("rooms.rvt", REVIT_MODEL, &point[..]),
+    ] {
+        let first = upload_file_with_fields(&state, OWNER, name, file, place).await;
+        assert_eq!(first.status, StatusCode::CREATED, "{}", first.json());
+        let base = first.json()["id"].as_str().unwrap().to_string();
+        let first_job = finished_job(&state, Uuid::parse_str(&base).unwrap()).await;
+        let fields = [("base_asset_id", base.as_str())];
+        let second = upload_file_with_fields(&state, OWNER, name, file, &fields).await;
+        assert_eq!(second.status, StatusCode::CREATED, "{}", second.json());
+        let id = Uuid::parse_str(second.json()["id"].as_str().unwrap()).unwrap();
+        let job = finished_job(&state, id).await;
+        assert_eq!(job.status, JobStatus::Done, "{name}: {:?}", job.error);
+        assert_eq!(job.placement, first_job.placement, "{name}");
     }
 }

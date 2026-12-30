@@ -1665,6 +1665,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dgn-export"
+version = "0.1.0"
+source = "git+https://github.com/GeoLang/microstation-dll.git?rev=543bc70#543bc709b238761a8c7b10e6e7dffe993fdd6821"
+dependencies = [
+ "dgn-model",
+ "earcutr",
+ "glam 0.30.10",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dgn-model"
+version = "0.1.0"
+source = "git+https://github.com/GeoLang/microstation-dll.git?rev=543bc70#543bc709b238761a8c7b10e6e7dffe993fdd6821"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "dgn-read"
+version = "0.1.0"
+source = "git+https://github.com/GeoLang/microstation-dll.git?rev=543bc70#543bc709b238761a8c7b10e6e7dffe993fdd6821"
+dependencies = [
+ "dgn-model",
+ "flate2",
+ "glam 0.30.10",
+ "vwx-xt",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7675,6 +7706,8 @@ dependencies = [
  "chrono",
  "cron",
  "csscolorparser",
+ "dgn-export",
+ "dgn-read",
  "earcutr",
  "encoding_rs",
  "excalibur",
@@ -8461,6 +8494,15 @@ checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
 dependencies = [
  "arrayvec",
  "memchr",
+]
+
+[[package]]
+name = "vwx-xt"
+version = "0.1.0"
+source = "git+https://github.com/OpenAEC-Foundation/vwx-dll?rev=f63a4cf5580c54987d1e5af4d93d9493d6b34f54#f63a4cf5580c54987d1e5af4d93d9493d6b34f54"
+dependencies = [
+ "earcutr",
+ "spade",
 ]
 
 [[package]]

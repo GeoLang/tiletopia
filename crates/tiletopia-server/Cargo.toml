@@ -14,6 +14,8 @@ parry3d-f64 = { workspace = true }
 tiletopia-capture = { path = "../tiletopia-capture" }
 ifc-lite-geometry = { workspace = true }
 ifc-lite-processing = { workspace = true }
+dgn-export = { workspace = true }
+dgn-read = { workspace = true }
 rvt = { workspace = true }
 geo = { workspace = true }
 earcutr = { workspace = true }
@@ -93,6 +95,7 @@ martin = ["martin-core", "martin-tile-utils", "tilejson", "object_store"]
 # keys the stand-in sign-in provider of the tests signs with
 aws-lc-rs = "1"
 terrano-core = { workspace = true }
+dgn-read = { workspace = true, features = ["synth"] }
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 futures = { workspace = true }

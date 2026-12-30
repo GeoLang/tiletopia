@@ -15,6 +15,7 @@ use crate::building_jobs::{self, BUILDINGS_FORMAT};
 use crate::citygml_tiling;
 use crate::converted_models::ConvertedFrom;
 use crate::db::{Database, JobRecord, JobStatus, ModelPlacement, QueuedJob};
+use crate::dgn;
 use crate::element_store;
 use crate::elevation::{DemStore, JOB_BUDGET_BYTES};
 use crate::global_terrain::GlobalGround;
@@ -806,17 +807,23 @@ impl JobQueue {
         };
         let ifc_path = source.with_extension("ifc");
         let left_out = match converted_from {
-            ConvertedFrom::Revit => {
+            ConvertedFrom::Revit | ConvertedFrom::Dgn => {
                 let (source, cancellation) = (source.clone(), place.cancellation.clone());
+                let crs = job.placement.crs.clone();
                 self.run_tiler(move || {
-                    // rvt reads nested records on the calling thread, and a stack overflow aborts the server
+                    // rvt and dgn-read read nested records on the calling thread, and a stack overflow aborts the server
                     let pool = ifc_lite_processing::geometry_pool_builder()
                         .num_threads(1)
                         .build()
                         .map_err(|error| {
                             format!("could not start the conversion thread: {error}")
                         })?;
-                    pool.install(|| revit::write_ifc(&source, &ifc_path, &cancellation))
+                    pool.install(|| match converted_from {
+                        ConvertedFrom::Dgn => {
+                            dgn::write_ifc(&source, &ifc_path, crs.as_deref(), &cancellation)
+                        }
+                        _ => revit::write_ifc(&source, &ifc_path, &cancellation),
+                    })
                 })
                 .await?
             }
@@ -1212,6 +1219,7 @@ fn memory_needed(asset_type: &AssetType, job: &JobRecord) -> JobMemory {
             let peak_per_source_byte = match ConvertedFrom::of_extension(&extension) {
                 Some(ConvertedFrom::Revit) => revit::REVIT_PEAK_PER_SOURCE_BYTE,
                 Some(ConvertedFrom::Navisworks) => navisworks::NAVISWORKS_PEAK_PER_SOURCE_BYTE,
+                Some(ConvertedFrom::Dgn) => dgn::DGN_PEAK_PER_SOURCE_BYTE,
                 None => MODEL_PEAK_PER_SOURCE_BYTE,
             };
             JOB_BUDGET_BYTES.max(stored_bytes(&files).saturating_mul(peak_per_source_byte))

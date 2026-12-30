@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::Asset;
+use crate::dgn::DGN_EXTENSION;
 use crate::elements::element_error;
 use crate::ion_compat::IonError;
 use crate::navisworks::NAVISWORKS_EXTENSIONS;
@@ -13,6 +14,7 @@ use crate::revit::REVIT_EXTENSION;
 pub enum ConvertedFrom {
     Revit,
     Navisworks,
+    Dgn,
 }
 
 impl ConvertedFrom {
@@ -21,6 +23,8 @@ impl ConvertedFrom {
             Some(Self::Revit)
         } else if NAVISWORKS_EXTENSIONS.contains(&extension) {
             Some(Self::Navisworks)
+        } else if extension == DGN_EXTENSION {
+            Some(Self::Dgn)
         } else {
             None
         }
@@ -30,6 +34,7 @@ impl ConvertedFrom {
         match self {
             Self::Revit => "Revit",
             Self::Navisworks => "Navisworks",
+            Self::Dgn => "DGN",
         }
     }
 }
@@ -43,6 +48,10 @@ pub(crate) fn refuse_converted(asset: &Asset, action: &str) -> Result<(), IonErr
         ),
         Some(ConvertedFrom::Navisworks) => (
             "it has the surfaces of its elements but not their solids",
+            "an IFC of the model",
+        ),
+        Some(ConvertedFrom::Dgn) => (
+            "its shapes were not checked against another program and parts can be missing",
             "an IFC of the model",
         ),
     };

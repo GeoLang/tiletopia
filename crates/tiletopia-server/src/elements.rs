@@ -709,7 +709,7 @@ async fn source(
                 .await
                 .map_err(|error| server_failure("the viewpoints could not be read", error))?
         }
-        Some(ConvertedFrom::Revit) | None => json!([]),
+        Some(ConvertedFrom::Revit | ConvertedFrom::Dgn) | None => json!([]),
     };
     Ok(Json(
         json!({ "convertedFrom": asset.converted_from, "viewpoints": viewpoints }),

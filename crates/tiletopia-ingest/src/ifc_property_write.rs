@@ -922,7 +922,7 @@ fn real_token(number: f64) -> String {
     }
 }
 
-fn step_string(text: &str) -> String {
+pub fn step_string(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len() + 2);
     encoded.push('\'');
     let mut wide = String::new();
