@@ -1953,7 +1953,7 @@ dependencies = [
 [[package]]
 name = "excalibur"
 version = "0.1.5"
-source = "git+https://github.com/GeoLang/excalibur.git?branch=master#e5aff54c07ec207f943566780da810c6d3469059"
+source = "git+https://github.com/GeoLang/excalibur.git?branch=master#8aad5d438c111f7576f222ae8acb244d93d9e605"
 dependencies = [
  "libc",
  "memmap2 0.9.12",
@@ -2454,7 +2454,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3b3b47de33268e02b3c413276e1ef4cd73289284"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#f8a0409431eb5b822a860daaaa7d3f80086636b8"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2508,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#3b3b47de33268e02b3c413276e1ef4cd73289284"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#f8a0409431eb5b822a860daaaa7d3f80086636b8"
 dependencies = [
  "axum",
  "clap",
@@ -3778,7 +3778,7 @@ dependencies = [
 [[package]]
 name = "jung-core"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#c644eae119e63b6e70f8c635015da83ba59ebc5d"
 dependencies = [
  "jung-mvt",
  "jung-style",
@@ -3791,7 +3791,7 @@ dependencies = [
 [[package]]
 name = "jung-mvt"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#c644eae119e63b6e70f8c635015da83ba59ebc5d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3799,7 +3799,7 @@ dependencies = [
 [[package]]
 name = "jung-style"
 version = "0.2.0"
-source = "git+https://github.com/GeoLang/jung.git?branch=master#ad9defa2b20f3c333545e42d882a66d08209351c"
+source = "git+https://github.com/GeoLang/jung.git?branch=master#c644eae119e63b6e70f8c635015da83ba59ebc5d"
 dependencies = [
  "color",
  "serde",
@@ -4787,7 +4787,7 @@ dependencies = [
 [[package]]
 name = "nubis-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/nubis.git?branch=master#80f410603c247525dbe331f2b297955cd1f33821"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#21b336a9435ed003d062869f7290ac9f27216eb4"
 dependencies = [
  "las 0.11.3",
  "rayon",
@@ -7446,7 +7446,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#ffeeb9f4e2aa8d4ab0a21f1b1dabc7b057a335a7"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#f58dbdf8f16aba2888ea1a8c57711bb169fe7bcb"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
@@ -8080,7 +8080,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "topoi-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/topoi.git?branch=master#fdfa1a3c4a7a75874b5752f23bb5deff2d998ad4"
+source = "git+https://github.com/GeoLang/topoi.git?branch=master#270fdcfe4d54df8aa63efb6fdc5c02a81a5ef9eb"
 dependencies = [
  "i_overlay 9.3.0",
  "serde",

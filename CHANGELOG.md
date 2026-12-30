@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2026-12-30: each account stores 10 GiB at most, `TILETOPIA_STORAGE_LIMIT_GIB` changes it. Uploads and results that do not fit are refused with the used and allowed amount.
+- 2026-12-30: `GET /api/v1/storage` and `DELETE /api/v1/exports/{id}`. A restart deletes export files.
+- 2026-12-30: imagery tiles take `?colors=`.
 - 2026-12-29: a MicroStation file (`.dgn`, V7 and V8) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with its solids, surfaces and meshes, their levels, colours and element ids. `longitude` and `latitude` place a file with coordinates of its own, and `crs` one with map coordinates.
 - 2026-12-29: a new version of a model without a place takes the place given for the version it names in `base_asset_id`. Its job failed before, or an IFC with a site position moved there.
 - 2026-12-29: a Navisworks file (`.nwc`, `.nwd`) of up to 50 MB can be uploaded for viewing. It is converted to an IFC with the ids, storeys and properties of its elements. The levels of a Revit export are its storeys, and `elements/source` answers the saved viewpoints. `TILETOPIA_NAVISWORKS_CONVERTER` names the converter, and the Docker image has it. The server takes 60 bytes of memory for each byte of the file, so by default a file can have 17 MB, and a larger `TILETOPIA_MEMORY_LIMIT_MIB` raises that.
@@ -61,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- 2026-12-30: `/api/v1/analysis/*`, the scopes `analysis:run` and `renders:read`, `TILETOPIA_ANALYSIS_DEM_BBOX` and `TILETOPIA_ANALYSIS_STAC_API`. The raster ops replace them.
+- 2026-12-30: `max_storage_bytes` and `max_assets` of organizations, and the 64 GiB limit on archives.
 - 2026-12-29: `/api/v1/geoprocessing/*`, `/api/v1/static-map/*` and `/api/v1/cog/*` with `TILETOPIA_COG_SOURCES`. No client called them. The viewer's toolbox, print layout and raster values do the same.
 - 2026-12-29: from tiletopia-core the modules `classify`, `diff_viz` and `spatial_query`, the functions `colorize_from_camera` and `merge_colors`, and the feature `ml`. Nothing called them.
 

@@ -101,7 +101,6 @@ pub struct Organization {
     pub name: String,
     #[serde(serialize_with = "crate::rfc3339::serialize")]
     pub created_at: Timestamp,
-    pub max_assets: u32,
     pub sso_required: bool,
 }
 
@@ -132,7 +131,6 @@ pub struct UpdateUserRequest {
 #[derive(Debug, Deserialize)]
 pub struct CreateOrgRequest {
     pub name: String,
-    pub max_assets: Option<u32>,
 }
 
 pub const MAX_USERS_ENV: &str = "TILETOPIA_MAX_USERS";
@@ -819,7 +817,6 @@ pub async fn create_org(
         id: Uuid::new_v4(),
         name: checked_org_name(&req.name)?,
         created_at: Timestamp::now(),
-        max_assets: req.max_assets.unwrap_or(100),
         sso_required: false,
     };
 

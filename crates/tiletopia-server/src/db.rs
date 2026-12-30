@@ -578,7 +578,6 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                max_assets INTEGER DEFAULT 100,
                 sso_required INTEGER NOT NULL DEFAULT 0 CHECK (sso_required IN (0, 1))
             )",
         )
@@ -2351,13 +2350,12 @@ impl Database {
         let created_at = rfc3339::format(org.created_at);
 
         sqlx::query(
-            "INSERT INTO organizations (id, name, created_at, max_assets, sso_required)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO organizations (id, name, created_at, sso_required)
+             VALUES (?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&org.name)
         .bind(&created_at)
-        .bind(org.max_assets as i64)
         .bind(org.sso_required)
         .execute(&self.pool)
         .await?;
@@ -2367,7 +2365,7 @@ impl Database {
 
     pub async fn list_orgs(&self) -> Result<Vec<Organization>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, name, created_at, max_assets, sso_required FROM organizations ORDER BY created_at DESC",
+            "SELECT id, name, created_at, sso_required FROM organizations ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2377,7 +2375,7 @@ impl Database {
 
     pub async fn get_org(&self, id: Uuid) -> Result<Option<Organization>, sqlx::Error> {
         let row = sqlx::query(
-            "SELECT id, name, created_at, max_assets, sso_required FROM organizations WHERE id = ?",
+            "SELECT id, name, created_at, sso_required FROM organizations WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -2914,7 +2912,6 @@ fn row_to_org(row: &sqlx::sqlite::SqliteRow) -> Organization {
         id: Uuid::parse_str(&id_str).unwrap_or_default(),
         name: row.get("name"),
         created_at: parse_datetime(&created_at_str),
-        max_assets: row.get::<i64, _>("max_assets") as u32,
         sso_required: row.get("sso_required"),
     }
 }
