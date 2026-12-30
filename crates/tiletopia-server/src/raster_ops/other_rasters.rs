@@ -136,7 +136,7 @@ impl StoredRasters {
 }
 
 // the corners of an outline do not fit in a description
-pub(super) fn described_op(op: &Value) -> Value {
+pub(crate) fn described_op(op: &Value) -> Value {
     const MOST_CHARACTERS: usize = 200;
     let mut described = op.clone();
     for setting in described

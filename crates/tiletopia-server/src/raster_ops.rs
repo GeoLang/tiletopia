@@ -56,7 +56,8 @@ use crate::surfaces::Surface;
 use crate::tiling_output::JobProgress;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
-use other_rasters::{StoredRasters, described_op};
+use other_rasters::StoredRasters;
+pub(crate) use other_rasters::described_op;
 
 // uploads can never choose a job's output format, and a file name could
 pub(crate) const RASTER_OP_FORMAT: &str = "raster-op";
@@ -68,7 +69,7 @@ pub(crate) const SUMMARY_DOCUMENT: &str = "summary.json";
 const MOST_WAITING_OPS_PER_USER: usize = 10;
 const MOST_NAME_CHARACTERS: usize = 200;
 // 100000 corners of an outline with 15 digits each take 4 MB
-const MOST_REQUEST_BYTES: usize = 8 << 20;
+pub(crate) const MOST_REQUEST_BYTES: usize = 8 << 20;
 // ops at once share the processors, and the estimate is for a server with nothing else to do
 pub(crate) const MOST_OPS_AT_ONCE: usize = 3;
 pub(crate) const LONGEST_ESTIMATED_RUN: Duration = Duration::from_secs(60);

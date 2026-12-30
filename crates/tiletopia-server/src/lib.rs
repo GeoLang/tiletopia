@@ -108,6 +108,7 @@ pub mod s3_client;
 mod s3_import;
 mod saved_on;
 mod scan_ops;
+mod scan_outline;
 mod scan_photo;
 pub mod schedule_files;
 pub mod scheduler;

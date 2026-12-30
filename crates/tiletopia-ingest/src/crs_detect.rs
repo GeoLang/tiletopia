@@ -265,10 +265,13 @@ pub fn geo_keys_epsg(keys: &[u16]) -> Option<u32> {
     (code != 0 && code != USER_DEFINED_GEO_KEY).then_some(u32::from(code))
 }
 
-fn parse_geo_key_directory(data: &[u8]) -> DetectedCrs {
+fn numbers_of_geo_keys(data: &[u8]) -> Vec<u16> {
     let (pairs, _) = data.as_chunks::<2>();
-    let keys: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-    geo_keys_epsg(&keys).map_or(DetectedCrs::Unknown, classify_epsg)
+    pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect()
+}
+
+fn parse_geo_key_directory(data: &[u8]) -> DetectedCrs {
+    geo_keys_epsg(&numbers_of_geo_keys(data)).map_or(DetectedCrs::Unknown, classify_epsg)
 }
 
 pub fn detect_crs_from_geotiff(path: &Path) -> DetectedCrs {
@@ -310,6 +313,28 @@ fn height_axis_of_geotiff_keys(path: &Path) -> Result<Option<HeightAxis>, Ingest
         .get_tag_ascii_string(tiff::tags::Tag::GeoAsciiParamsTag)
         .unwrap_or_default();
     Ok(HeightAxis::from_geo_keys(&keys, &ascii_parameters)?)
+}
+
+pub fn height_axis_of_las_keys(path: &Path) -> Result<Option<HeightAxis>, IngestError> {
+    const GEO_KEY_DIRECTORY: u16 = 34735;
+    const ASCII_PARAMETERS: u16 = 34737;
+    let reader = las_reader::open(path)?;
+    let record = |id: u16| {
+        reader
+            .header()
+            .all_vlrs()
+            .find(|record| record.user_id == "LASF_Projection" && record.record_id == id)
+    };
+    let Some(directory) = record(GEO_KEY_DIRECTORY) else {
+        return Ok(None);
+    };
+    let ascii_parameters = record(ASCII_PARAMETERS)
+        .map(|record| String::from_utf8_lossy(&record.data).into_owned())
+        .unwrap_or_default();
+    Ok(HeightAxis::from_geo_keys(
+        &numbers_of_geo_keys(&directory.data),
+        &ascii_parameters,
+    )?)
 }
 
 fn height_axis_of_prj(path: &Path) -> Result<Option<HeightAxis>, IngestError> {
@@ -584,6 +609,31 @@ mod tests {
             detect_crs_from_las_header(&header),
             DetectedCrs::Epsg(26918)
         );
+    }
+
+    #[test]
+    fn the_height_axis_of_a_las_file_comes_from_its_vertical_keys() {
+        let axis_of = |keys: &[u16]| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scan.las");
+            let mut builder = las::Builder::from((1, 2));
+            builder.vlrs.push(las::Vlr {
+                user_id: "LASF_Projection".to_string(),
+                record_id: 34735,
+                description: String::new(),
+                data: keys.iter().flat_map(|value| value.to_le_bytes()).collect(),
+            });
+            let header = builder.into_header().unwrap();
+            let mut writer = las::Writer::from_path(&path, header).unwrap();
+            writer.write_point(Default::default()).unwrap();
+            writer.close().unwrap();
+            height_axis_of_las_keys(&path).unwrap()
+        };
+        assert!(axis_of(&GEOGRAPHIC_AND_PROJECTED_KEYS).is_none());
+        // NAVD88 height in US survey feet
+        let navd88 = axis_of(&[1, 1, 0, 2, 3072, 0, 1, 26918, 4096, 0, 1, 6360]).unwrap();
+        assert!((navd88.metres_per_unit - 0.304_800_6).abs() < 1e-7);
+        assert_eq!(navd88.vertical_crs_name(), Some("NAVD88 height (ftUS)"));
     }
 
     #[test]
