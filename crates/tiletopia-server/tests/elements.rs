@@ -2412,12 +2412,127 @@ async fn the_combined_csv_names_the_model_of_each_row_and_opens_with_a_key() {
     assert_eq!(with_key, (StatusCode::OK, csv));
 }
 
+const UNKNOWN_COMBINED_MODEL_URI: &str =
+    "/api/v1/combined-models/00000000-9a4e-4c0e-8d3a-2f7f5a6f1c10";
+
+#[tokio::test]
+async fn a_guest_with_the_key_of_every_model_reads_their_combined_model() {
+    let state = test_state().await;
+    let owner = token(OWNER, "editor");
+    let (first_id, first_ion_id) = measured_building(&state).await;
+    let second_ion_id = layered_building(&state).await;
+    let second_id = id_of(&state, second_ion_id).await;
+    save_combined(&state, &[second_id, first_id]).await;
+    let grouping_uri = format!("{COMBINED_MODEL_URI}/groupings/{GROUPING_ID}");
+    send_grouping(&state, "PUT", &grouping_uri, &owner, &walls_by_rating()).await;
+    let schedule_uri = format!("{COMBINED_MODEL_URI}/schedule");
+    put_schedule_at(
+        &state,
+        &schedule_uri,
+        &owner,
+        primavera_file(&[("D", "Doors")]),
+    )
+    .await;
+
+    let first_key = tile_key_of(&state, first_ion_id).await;
+    let second_key = tile_key_of(&state, second_ion_id).await;
+    let both_keys = format!("tile_key={first_key}&tile_key={second_key}");
+    let list_uri = "/api/v1/combined-models";
+    let guest_get =
+        async |uri: &str, keys: &str| get_as(&state, &format!("{uri}?{keys}"), None).await;
+    let (status, listed) = guest_get(list_uri, &both_keys).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed, owner_get(&state, list_uri).await);
+
+    let reads = [
+        format!("{COMBINED_MODEL_URI}/groupings"),
+        format!("{grouping_uri}/quantities"),
+        schedule_uri.clone(),
+        format!("{schedule_uri}/elements"),
+    ];
+    let mut owner_answers = Vec::new();
+    for uri in &reads {
+        let answer = owner_get(&state, uri).await;
+        assert_eq!(
+            guest_get(uri, &both_keys).await,
+            (StatusCode::OK, answer.clone()),
+            "{uri}"
+        );
+        let stranger = token("someone-else", "editor");
+        let with_keys = get_as(&state, &format!("{uri}?{both_keys}"), Some(&stranger)).await;
+        assert_eq!(with_keys, (StatusCode::OK, answer.clone()), "{uri}");
+        owner_answers.push(answer);
+    }
+
+    let unrelated_key = tile_key_of(&state, small_building(&state).await).await;
+    for keys in [
+        format!("tile_key={first_key}"),
+        format!("tile_key={first_key}&tile_key={first_key}"),
+        format!("tile_key={second_key}&tile_key={unrelated_key}"),
+    ] {
+        let (_, listed) = guest_get(list_uri, &keys).await;
+        assert_eq!(listed, json!({ "items": [] }), "{keys}");
+        for uri in &reads {
+            let (status, _) = guest_get(uri, &keys).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {keys}");
+        }
+    }
+    let unknown_uri = format!("{UNKNOWN_COMBINED_MODEL_URI}/schedule");
+    assert_eq!(
+        guest_get(&unknown_uri, &both_keys).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_as(&state, list_uri, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let csv_uri = format!("{grouping_uri}/quantities.csv?{both_keys}");
+    assert_eq!(
+        text_as(&state, &csv_uri, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (method, uri) in [
+        ("PUT", &grouping_uri),
+        ("DELETE", &grouping_uri),
+        ("DELETE", &schedule_uri),
+    ] {
+        let with_keys = format!("{uri}?{both_keys}");
+        let (status, _) = send_grouping(
+            &state,
+            method,
+            &with_keys,
+            "an-ended-session",
+            &walls_by_rating(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+
+    let newer_id = id_of(&state, layered_building(&state).await).await;
+    tiletopia_server::model_versions::add_version(&state.db, newer_id, first_id)
+        .await
+        .unwrap();
+    assert_ne!(owner_get(&state, &reads[1]).await, owner_answers[1]);
+    let shared_version = guest_get(&reads[1], &both_keys).await;
+    assert_eq!(shared_version, (StatusCode::OK, owner_answers[1].clone()));
+    let (_, listed) = guest_get(list_uri, &both_keys).await;
+    assert_eq!(
+        listed["items"][0]["models"][1]["newest"]["id"],
+        json!(first_id)
+    );
+    assert!(
+        !listed.to_string().contains(&newer_id.to_string()),
+        "{listed}"
+    );
+}
+
 #[tokio::test]
 async fn combined_groupings_are_closed_to_others_and_go_with_the_combined_model() {
     let state = test_state().await;
     let owner = token(OWNER, "editor");
     let (first_id, first_ion_id) = measured_building(&state).await;
-    save_combined(&state, &[first_id]).await;
+    let second_id = id_of(&state, layered_building(&state).await).await;
+    save_combined(&state, &[first_id, second_id]).await;
     let uri = format!("{COMBINED_MODEL_URI}/groupings/{GROUPING_ID}");
     let put = async |bearer: &str| {
         send_grouping(&state, "PUT", &uri, bearer, &walls_by_rating())

@@ -15,13 +15,13 @@ use uuid::Uuid;
 use crate::combined_models::{
     CombinedMembers, message_of_refusal, open_combined_model, permitted_combined_model,
 };
-use crate::elements::{newest_viewable_version, unauthorized};
+use crate::elements::{ElementReader, newest_viewable_version, unauthorized};
 use crate::groupings::{
     CSV_HEADER, Grouping, csv_response, push_csv_row, push_rows_of_asset, quantities_of_asset,
     remove_grouping, save_grouping, saved_groupings, stored_grouping,
 };
-use crate::ion_compat::{AssetReader, IonError};
-use crate::{AppState, may_modify_asset, may_view_asset, users};
+use crate::ion_compat::IonError;
+use crate::{AppState, may_modify_asset, users};
 
 pub fn combined_quantity_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -48,11 +48,9 @@ pub fn combined_quantity_routes() -> Router<Arc<AppState>> {
 async fn list_groupings(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    headers: HeaderMap,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
-    let claims = users::claims_from_headers(&headers).map_err(unauthorized)?;
-    let permits = |owner_id: &str| may_view_asset(&claims, Some(owner_id));
-    let owner = permitted_combined_model(&state, id, permits).await?;
+    let (owner, _) = open_combined_model(&state, id, reader).await?;
     let items = saved_groupings(&state, owner).await?;
     Ok(Json(json!({ "items": items })))
 }
@@ -89,7 +87,7 @@ async fn open_combined_grouping(
     state: &AppState,
     id: Uuid,
     grouping_id: &str,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<CombinedGrouping, IonError> {
     let (owner, members) = open_combined_model(state, id, reader).await?;
     let grouping = stored_grouping(state, owner, grouping_id).await?;
@@ -99,7 +97,7 @@ async fn open_combined_grouping(
 async fn quantities(
     State(state): State<Arc<AppState>>,
     Path((id, grouping_id)): Path<(Uuid, String)>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let combined = open_combined_grouping(&state, id, &grouping_id, reader).await?;
     let mut models = Vec::with_capacity(combined.members.base_asset_ids.len());
@@ -129,7 +127,7 @@ async fn quantities(
 async fn quantities_csv(
     State(state): State<Arc<AppState>>,
     Path((id, grouping_id)): Path<(Uuid, String)>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Response, IonError> {
     let combined = open_combined_grouping(&state, id, &grouping_id, reader).await?;
     let mut csv = format!("model,model_id,{CSV_HEADER}");

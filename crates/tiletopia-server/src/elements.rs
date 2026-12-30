@@ -187,7 +187,7 @@ impl ElementReader {
     fn may_view(&self, asset: &Asset, ion_id: i64) -> bool {
         match self {
             Self::Caller(caller) => caller.may_view(asset, ion_id),
-            Self::Link(link) => link.asset_id == asset.id,
+            Self::Link(link) => link.asset_ids.contains(&asset.id),
         }
     }
 }
@@ -197,7 +197,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ElementReader {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
         match parts.extensions.get::<LinkedElementRead>() {
-            Some(link) => Ok(Self::Link(*link)),
+            Some(link) => Ok(Self::Link(link.clone())),
             None => AssetReader::from_request_parts(parts, state)
                 .await
                 .map(Self::Caller),

@@ -17,6 +17,8 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::allowed_urls::referer_is_allowed;
 use crate::api_keys::{ApiKey, KEY_PREFIX, KeyCaller, RateLimitResult, Scope, hash_presented_key};
+use crate::asset_tiles::presented_tile_keys;
+use crate::combined_models::combined_models_opened_by;
 use crate::ion_compat::resolve_asset;
 use crate::{key_usage, users};
 use tiletopia_core::mesh_tiler::MESH_BATCH_DIRECTORY;
@@ -291,9 +293,9 @@ pub fn is_asset_tile_read(method: &Method, path: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct LinkedElementRead {
-    pub(crate) asset_id: Uuid,
+    pub(crate) asset_ids: Vec<Uuid>,
 }
 
 fn asset_of_element_read<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
@@ -315,11 +317,49 @@ fn asset_of_element_read<'a>(method: &Method, path: &'a str) -> Option<&'a str> 
     }
 }
 
+fn combined_model_of_read(method: &Method, path: &str) -> Option<Uuid> {
+    if *method != Method::GET {
+        return None;
+    }
+    match path_segments(path).as_slice() {
+        ["api", "v1", "combined-models", id, "groupings"]
+        | [
+            "api",
+            "v1",
+            "combined-models",
+            id,
+            "groupings",
+            _,
+            "quantities",
+        ]
+        | ["api", "v1", "combined-models", id, "schedule"]
+        | ["api", "v1", "combined-models", id, "schedule", "elements"] => Uuid::parse_str(id).ok(),
+        _ => None,
+    }
+}
+
+fn lists_combined_models_of_link(method: &Method, uri: &Uri) -> bool {
+    *method == Method::GET
+        && path_segments(uri.path()) == ["api", "v1", "combined-models"]
+        && !presented_tile_keys(uri).is_empty()
+}
+
 async fn linked_element_read(
     state: &AppState,
     method: &Method,
     uri: &Uri,
 ) -> Result<Option<LinkedElementRead>, StatusCode> {
+    if let Some(id) = combined_model_of_read(method, uri.path()) {
+        let opened = combined_models_opened_by(state, &presented_tile_keys(uri), Some(id))
+            .await
+            .map_err(|error| {
+                tracing::error!("reading combined model {id} for a link failed: {error}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        return Ok(opened.first().map(|combined| LinkedElementRead {
+            asset_ids: combined.models.iter().map(|model| model.asset_id).collect(),
+        }));
+    }
     let Some(id) = asset_of_element_read(method, uri.path()) else {
         return Ok(None);
     };
@@ -329,7 +369,9 @@ async fn linked_element_read(
     })?;
     Ok(found
         .filter(|(asset, _)| asset.tile_access.is_opened_by(uri))
-        .map(|(asset, _)| LinkedElementRead { asset_id: asset.id }))
+        .map(|(asset, _)| LinkedElementRead {
+            asset_ids: vec![asset.id],
+        }))
 }
 
 // axum never matches a route with an empty segment, so dropping them keeps a
@@ -731,6 +773,12 @@ impl IntoResponse for RefusedWithReason {
     }
 }
 
+fn not_stored(mut response: Response) -> Response {
+    let no_store = HeaderValue::from_static("no-store");
+    response.headers_mut().insert(CACHE_CONTROL, no_store);
+    response
+}
+
 /// Auth middleware — validates the JWT in the Authorization header, or the API
 /// key `presented_api_key` finds.
 ///
@@ -780,10 +828,10 @@ pub async fn auth_middleware(
 
     if let Some(link) = linked_element_read(&state, request.method(), request.uri()).await? {
         request.extensions_mut().insert(link);
-        let mut response = next.run(request).await;
-        let no_store = HeaderValue::from_static("no-store");
-        response.headers_mut().insert(CACHE_CONTROL, no_store);
-        return Ok(response);
+        return Ok(not_stored(next.run(request).await));
+    }
+    if lists_combined_models_of_link(request.method(), request.uri()) {
+        return Ok(not_stored(next.run(request).await));
     }
 
     // a key is the credential for the request that sends it: a bad key is

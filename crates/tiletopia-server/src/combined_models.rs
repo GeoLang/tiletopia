@@ -5,7 +5,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::{
     Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     middleware,
     response::Json,
     routing::{get, put},
@@ -14,11 +14,12 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::asset_tiles::{TileKey, presented_tile_keys};
 use crate::elements::{
     ElementReader, element_error, permitted_asset, server_failure, unauthorized,
 };
 use crate::groupings::check_name;
-use crate::ion_compat::{AssetReader, IonError};
+use crate::ion_compat::IonError;
 use crate::model_versions::base_asset_id_of;
 use crate::saved_on::SavedOn;
 use crate::{AppState, AssetType, may_modify_asset, may_view_asset, users};
@@ -80,10 +81,108 @@ struct NewestModel {
     tile_key: Option<String>,
 }
 
+pub(crate) struct OpenedModel {
+    base_asset_id: String,
+    pub(crate) asset_id: Uuid,
+    name: String,
+    tile_key: TileKey,
+}
+
+pub(crate) struct OpenedCombinedModel {
+    id: String,
+    name: String,
+    pub(crate) models: Vec<OpenedModel>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReadyVersion {
+    id: String,
+    name: String,
+    model_count: i64,
+    base_asset_id: String,
+    asset_id: String,
+    asset_name: String,
+    tile_key: String,
+}
+
+pub(crate) async fn combined_models_opened_by(
+    state: &AppState,
+    presented_keys: &[String],
+    id: Option<Uuid>,
+) -> Result<Vec<OpenedCombinedModel>, sqlx::Error> {
+    if presented_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut versions: Vec<ReadyVersion> = sqlx::query_as(
+        "SELECT c.id, c.name, m.base_asset_id, a.id AS asset_id, a.name AS asset_name, a.tile_key, \
+             (SELECT COUNT(*) FROM combined_model_members WHERE combined_model_id = c.id) AS model_count \
+         FROM combined_models c \
+         JOIN combined_model_members m ON m.combined_model_id = c.id \
+         JOIN assets a ON a.status = 'ready' AND (a.id = m.base_asset_id OR a.id IN \
+             (SELECT asset_id FROM asset_versions WHERE base_asset_id = m.base_asset_id)) \
+         LEFT JOIN asset_versions v ON v.asset_id = a.id \
+         WHERE ?1 IS NULL OR c.id = ?1 \
+         ORDER BY c.name, c.id, m.position, v.version_number DESC",
+    )
+    .bind(id.map(|id| id.to_string()))
+    .fetch_all(&state.db.pool)
+    .await?;
+    versions.retain(|version| TileKey::stored(version.tile_key.clone()).is_one_of(presented_keys));
+    versions.dedup_by(|older, newer| {
+        older.id == newer.id && older.base_asset_id == newer.base_asset_id
+    });
+    versions
+        .chunk_by(|one, next| one.id == next.id)
+        .filter(|models| models.len() as i64 == models[0].model_count)
+        .map(|models| {
+            Ok(OpenedCombinedModel {
+                id: models[0].id.clone(),
+                name: models[0].name.clone(),
+                models: models.iter().map(opened_model).collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
+fn opened_model(version: &ReadyVersion) -> Result<OpenedModel, sqlx::Error> {
+    let asset_id =
+        Uuid::parse_str(&version.asset_id).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    Ok(OpenedModel {
+        base_asset_id: version.base_asset_id.clone(),
+        asset_id,
+        name: version.asset_name.clone(),
+        tile_key: TileKey::stored(version.tile_key.clone()),
+    })
+}
+
+fn opened_item(combined: &OpenedCombinedModel) -> serde_json::Value {
+    let models: Vec<serde_json::Value> = combined
+        .models
+        .iter()
+        .map(|model| {
+            json!({
+                "baseAssetId": model.base_asset_id,
+                "newest": { "id": model.asset_id, "name": model.name, "tileKey": model.tile_key },
+                "otherVersionIds": [],
+            })
+        })
+        .collect();
+    json!({ "id": combined.id, "name": combined.name, "models": models })
+}
+
 async fn list_combined_models(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, IonError> {
+    let presented_keys = presented_tile_keys(&uri);
+    if !presented_keys.is_empty() {
+        let opened = combined_models_opened_by(&state, &presented_keys, None)
+            .await
+            .map_err(read_failure)?;
+        let items: Vec<serde_json::Value> = opened.iter().map(opened_item).collect();
+        return Ok(Json(json!({ "items": items })));
+    }
     let claims = users::claims_from_headers(&headers).map_err(unauthorized)?;
     let combined: Vec<ListedCombinedModel> =
         sqlx::query_as("SELECT id, name, owner_id FROM combined_models ORDER BY name, id")
@@ -289,11 +388,16 @@ pub(crate) struct CombinedMembers {
 pub(crate) async fn open_combined_model(
     state: &AppState,
     id: Uuid,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<(SavedOn, CombinedMembers), IonError> {
     let reader = reader.map_err(unauthorized)?;
-    let permits = |owner_id: &str| reader.may_view_made_of(owner_id, &[]);
-    let owner = permitted_combined_model(state, id, permits).await?;
+    let owner = match &reader {
+        ElementReader::Caller(caller) => {
+            let permits = |owner_id: &str| caller.may_view_made_of(owner_id, &[]);
+            permitted_combined_model(state, id, permits).await?
+        }
+        ElementReader::Link(_) => SavedOn::CombinedModel { id },
+    };
     let texts: Vec<String> = sqlx::query_scalar(
         "SELECT base_asset_id FROM combined_model_members \
          WHERE combined_model_id = ? ORDER BY position",
@@ -309,7 +413,7 @@ pub(crate) async fn open_combined_model(
         .map_err(|error| read_failure(sqlx::Error::Decode(Box::new(error))))?;
     let members = CombinedMembers {
         base_asset_ids,
-        reader: ElementReader::Caller(reader),
+        reader,
     };
     Ok((owner, members))
 }

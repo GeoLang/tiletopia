@@ -14,8 +14,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::combined_models::{message_of_refusal, open_combined_model, permitted_combined_model};
-use crate::elements::{newest_viewable_version, unauthorized};
-use crate::ion_compat::{AssetReader, IonError};
+use crate::elements::{ElementReader, newest_viewable_version, unauthorized};
+use crate::ion_compat::IonError;
 use crate::saved_on::SavedOn;
 use crate::schedules::{
     MOST_SCHEDULE_BYTES, ScheduleLinks, ScheduleUpload, link_elements, remove_schedule, save_links,
@@ -52,7 +52,7 @@ async fn changeable(state: &AppState, headers: &HeaderMap, id: Uuid) -> Result<S
 async fn schedule(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let (owner, _) = open_combined_model(&state, id, reader).await?;
     saved_schedule(&state, owner).await
@@ -91,7 +91,7 @@ async fn put_links(
 async fn linked_elements(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    reader: Result<AssetReader, StatusCode>,
+    reader: Result<ElementReader, StatusCode>,
 ) -> Result<Json<serde_json::Value>, IonError> {
     let (owner, members) = open_combined_model(&state, id, reader).await?;
     let schedule = stored_linked_schedule(&state, owner).await?;

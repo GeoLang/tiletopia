@@ -46,7 +46,11 @@ impl TileKey {
     }
 
     pub(crate) fn is_in_query(&self, uri: &Uri) -> bool {
-        presented_tile_keys(uri)
+        self.is_one_of(&presented_tile_keys(uri))
+    }
+
+    pub(crate) fn is_one_of(&self, presented_keys: &[String]) -> bool {
+        presented_keys
             .iter()
             .any(|presented| self.0.as_bytes().ct_eq(presented.as_bytes()).into())
     }
@@ -58,7 +62,7 @@ impl TileKey {
 }
 
 // loaders.gl adds the tileset url's query to a tile url that already has it, so the key can be there twice
-fn presented_tile_keys(uri: &Uri) -> Vec<String> {
+pub(crate) fn presented_tile_keys(uri: &Uri) -> Vec<String> {
     let Ok(Query(parameters)) = Query::<Vec<(String, String)>>::try_from_uri(uri) else {
         return Vec::new();
     };
