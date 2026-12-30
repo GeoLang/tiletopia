@@ -2964,6 +2964,9 @@ async fn a_revit_file_is_viewed_as_an_ifc_and_is_refused_where_its_shapes_have_t
     assert_eq!(model.input_path.file_name().unwrap(), "rooms.ifc");
     assert!(model.input_path.is_file());
     assert!(!model.input_path.with_extension("rvt").exists());
+    let converted = std::fs::read_to_string(&model.input_path).unwrap();
+    assert!(converted.contains("'RevitClass'"));
+    assert!(!converted.contains("'SourceStream'"));
     let asset = owner_get(&state, &format!("/api/v1/assets/{}", model.id)).await;
     assert_eq!(asset["name"], "rooms.rvt");
     assert_eq!(asset["converted_from"], "revit");

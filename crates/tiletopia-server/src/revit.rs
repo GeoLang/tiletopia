@@ -4,6 +4,8 @@ use std::path::Path;
 
 use rvt::RevitFile;
 use rvt::control::{CancelToken, WalkerControl};
+use rvt::ifc::element_diff::FILE_LOCATION_PROPERTIES;
+use rvt::ifc::entities::IfcEntity;
 use rvt::ifc::step_writer::{StepOptions, write_step_to};
 use rvt::ifc::{ExportOptions, run_export_with_limits_and_control};
 use rvt::walker::WalkerLimits;
@@ -74,7 +76,7 @@ pub(crate) fn write_ifc(
         .with_revit_property_sets(true)
         .with_no_base_quantities(true);
     let mut file = RevitFile::open(revit_path).map_err(failure_of)?;
-    let export =
+    let mut export =
         run_export_with_limits_and_control(&mut file, &options, WalkerLimits::default(), &control)
             .map_err(failure_of)?;
     drop(file);
@@ -97,6 +99,18 @@ pub(crate) fn write_ifc(
             "Parts of the Revit file were left out, these readers reached their limit: {}.",
             readers.join(", ")
         ));
+    }
+
+    for entity in &mut export.model.entities {
+        if let IfcEntity::BuildingElement {
+            property_set: Some(set),
+            ..
+        } = entity
+        {
+            // revit stores an unchanged element in another stream of the file when it is saved again
+            set.properties
+                .retain(|property| !FILE_LOCATION_PROPERTIES.contains(&property.name.as_str()));
+        }
     }
 
     let mut ifc = std::io::BufWriter::new(std::fs::File::create(ifc_path)?);
