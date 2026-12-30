@@ -740,7 +740,7 @@ mod tests {
 
         let mut reader = las::Reader::from_path(&out).unwrap();
         assert!(!reader.header().point_format().is_compressed);
-        assert_eq!(reader.points().count(), 3);
+        assert_eq!(reader.read_all().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -770,7 +770,7 @@ mod tests {
             reader.header().point_format().is_compressed,
             "laz compressed"
         );
-        assert_eq!(reader.points().count(), 2);
+        assert_eq!(reader.read_all().unwrap().len(), 2);
     }
 
     #[tokio::test]

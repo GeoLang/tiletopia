@@ -3,7 +3,7 @@
 //! Detects coordinate reference systems from LAS VLRs, GeoTIFF tags,
 //! and .prj sidecar files, then reprojects to WGS84 when needed.
 
-use crate::IngestError;
+use crate::{IngestError, las_reader};
 use std::path::Path;
 use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, ReprojError, Transformer};
 use tiletopia_core::height_axis::HeightAxis;
@@ -221,7 +221,7 @@ fn well_known_text_crs(text: &str) -> Option<DetectedCrs> {
 /// Reads the WKT record when the header says the CRS is WKT, otherwise the
 /// GeoKeyDirectoryTag VLR (user_id "LASF_Projection", record_id 34735).
 pub fn detect_crs_from_las(path: &Path) -> DetectedCrs {
-    match las::Reader::from_path(path) {
+    match las_reader::open(path) {
         Ok(reader) => detect_crs_from_las_header(reader.header()),
         Err(_) => DetectedCrs::Unknown,
     }

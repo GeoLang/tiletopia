@@ -72,21 +72,23 @@ fn las(points: &[Point]) -> Vec<u8> {
 }
 
 impl Server {
-    fn upload_scan(&self, bearer: &str, points: &[Point], crs: Option<&str>) -> String {
-        let mut form = multipart::Form::new().text("name", "scan.las").part(
-            "file",
-            multipart::Part::bytes(las(points)).file_name("scan.las"),
-        );
+    fn send_las(&self, bearer: &str, file: Vec<u8>, crs: Option<&str>) -> Response {
+        let mut form = multipart::Form::new()
+            .text("name", "scan.las")
+            .part("file", multipart::Part::bytes(file).file_name("scan.las"));
         if let Some(crs) = crs {
             form = form.text("crs", crs.to_string());
         }
-        let response = self
-            .http
+        self.http
             .post(format!("{}/api/v1/assets", self.address))
             .bearer_auth(bearer)
             .multipart(form)
             .send()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn upload_scan(&self, bearer: &str, points: &[Point], crs: Option<&str>) -> String {
+        let response = self.send_las(bearer, las(points), crs);
         let asset = body(response, StatusCode::CREATED);
         asset["id"].as_str().unwrap().to_string()
     }
@@ -251,4 +253,27 @@ fn a_scan_op_that_cannot_work_is_refused_with_a_reason() {
     let dem = server.upload_dem(&owner, 32);
     let (not_a_scan, _) = reason(&dem, surface, 1.0);
     assert!(not_a_scan.contains("not a point cloud"), "{not_a_scan}");
+}
+
+#[test]
+fn a_scan_whose_record_claims_more_than_the_file_is_refused_at_the_upload() {
+    let server = Server::start();
+    let owner = editor("owner");
+    // the header of LAS 1.4, and one extended record of 70 TB behind it
+    const HEADER_BYTES: usize = 375;
+    let mut file = vec![0u8; HEADER_BYTES + 60];
+    let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"LASF");
+    put(24, &[1, 4]);
+    put(94, &(HEADER_BYTES as u16).to_le_bytes());
+    put(96, &(HEADER_BYTES as u32).to_le_bytes());
+    put(105, &20u16.to_le_bytes());
+    put(235, &(HEADER_BYTES as u64).to_le_bytes());
+    put(243, &1u32.to_le_bytes());
+    put(HEADER_BYTES + 20, &(70u64 << 40).to_le_bytes());
+    let response = server.send_las(&owner, file, Some("EPSG:32632"));
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let refusal = response.text().unwrap();
+    assert!(refusal.contains("past the end of the file"), "{refusal}");
+    server.upload_scan(&owner, &house(UNCLASSIFIED), Some("EPSG:32632"));
 }

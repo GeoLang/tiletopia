@@ -604,7 +604,7 @@ pub fn open_scan(
         .zip(lengths)
         .zip(read_slices)
         .map(|((name, length), read_slice)| {
-            match las::Reader::new(SlicedFile::new(read_slice, length as u64)) {
+            match las_reader::checked_reader(SlicedFile::new(read_slice, length as u64)) {
                 Ok(reader) => Ok(ScanFile { name, reader }),
                 Err(error) => Err(failed(format!("{name}: {error}"))),
             }

@@ -41,6 +41,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3827,21 +3828,6 @@ dependencies = [
 
 [[package]]
 name = "las"
-version = "0.9.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c2594be0d2ec4f04c944f5cb5160625cd1a69451db14de73b990065f97fb84"
-dependencies = [
- "byteorder",
- "chrono",
- "laz 0.12.2",
- "log",
- "num-traits",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "las"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62f1a1abaa9217530731d35a08a5e37828b2f6158196cdd61252c017bbdace95"
@@ -4787,7 +4773,7 @@ dependencies = [
 [[package]]
 name = "nubis-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/nubis.git?branch=master#66616ebbc7a79a0049a9ab884145061cf7f2fdb9"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#c8602486c38bf3919521f69efb14d5ee6ecee4fb"
 dependencies = [
  "las 0.11.3",
  "rayon",
@@ -7427,7 +7413,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7654,7 +7640,7 @@ dependencies = [
  "ifc-lite-geometry",
  "ifc-lite-processing",
  "image",
- "las 0.9.11",
+ "las 0.11.3",
  "memmap2 0.9.12",
  "opendwg",
  "percent-encoding",
@@ -7682,7 +7668,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
- "las 0.9.11",
+ "las 0.11.3",
  "serde",
  "serde_json",
  "tempfile",
@@ -7727,7 +7713,7 @@ dependencies = [
  "jsonwebtoken",
  "kamadak-exif",
  "ktx2",
- "las 0.9.11",
+ "las 0.11.3",
  "lettre",
  "libc",
  "martin-core",

@@ -26,7 +26,7 @@ use crate::elevation::JOB_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
 use crate::imagery::{self, ImageryForm, PreparedUpload};
-use crate::job_queue::{Tiler, stored_input_path, tiler_for};
+use crate::job_queue::{Tiler, main_files, stored_input_path, tiler_for};
 use crate::landxml_placement::is_landxml;
 use crate::model_versions;
 use crate::navisworks;
@@ -42,6 +42,7 @@ use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_core::point_cloud_tiler::PointCompression;
+use tiletopia_ingest::IngestError;
 use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
@@ -165,6 +166,20 @@ pub(crate) fn slash_separated(path: &Path) -> String {
         .join("/")
 }
 
+fn refuse_damaged_scan(file: &Path) -> Result<(), String> {
+    if !matches!(lowercase_extension(file).as_str(), "las" | "laz") {
+        return Ok(());
+    }
+    let mut opened = std::io::BufReader::new(
+        std::fs::File::open(file).map_err(|error| format!("could not be read: {error}"))?,
+    );
+    match tiletopia_ingest::las_reader::check_extended_records(&mut opened) {
+        Err(IngestError::PointCloudRefused(reason)) => Err(reason),
+        // other errors fail the tiling job
+        _ => Ok(()),
+    }
+}
+
 pub(crate) async fn prepare_input(
     state: &AppState,
     input_path: &Path,
@@ -184,6 +199,12 @@ pub(crate) async fn prepare_input(
     tokio::task::spawn_blocking(move || {
         if is_photo_set {
             photogrammetry::check_photo_set(&input_path)?;
+        }
+        if detected_type == AssetType::PointCloud {
+            main_files(&input_path)
+                .map_err(|error| error.to_string())?
+                .iter()
+                .try_for_each(|file| refuse_damaged_scan(file))?;
         }
         imagery::prepare_upload(&input_path, &asset_dir, detected_type, &imagery_form)
     })
