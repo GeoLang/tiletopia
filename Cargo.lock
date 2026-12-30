@@ -41,7 +41,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2455,7 +2454,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#40c03aed466590e30aa1df308277ddd761258308"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#dc73f4f2c6f0dd64a9376bc70a4150022c722a01"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2509,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#40c03aed466590e30aa1df308277ddd761258308"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#dc73f4f2c6f0dd64a9376bc70a4150022c722a01"
 dependencies = [
  "axum",
  "clap",
@@ -7413,7 +7412,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7432,7 +7431,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#8b95302ea1a1664adeec8f1dd5872cae31ee6943"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#8319e8c1077e3c1a09cb901a6d576dbc55d529a7"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
