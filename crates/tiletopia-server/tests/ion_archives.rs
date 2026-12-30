@@ -960,8 +960,9 @@ async fn an_export_of_an_asset_that_is_tiled_again_meanwhile_fails() {
             .create_export(uuid::Uuid::new_v4(), asset_id, format.clone(), None)
             .await;
         let (db, data_dir) = (Arc::clone(&state.db), state.data_dir.clone());
+        let claim = state.storage.claim("editor");
         let export =
-            tokio::spawn(async move { engine.execute_export(job.id, &db, &data_dir).await });
+            tokio::spawn(async move { engine.execute_export(job.id, &db, &data_dir, claim).await });
         let held_read = hold_the_next_read(&fifo).await;
         tile_again(&state, ion_id).await;
         drop(held_read);

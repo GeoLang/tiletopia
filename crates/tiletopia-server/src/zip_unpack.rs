@@ -106,7 +106,11 @@ struct UnpackLimits {
     least_free_disk_bytes: u64,
 }
 
-pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<UnpackedZip, AssetFailure> {
+pub(crate) fn unpack_zip(
+    zip_path: &Path,
+    destination: &Path,
+    on_bytes_unpacked: impl FnMut(u64) -> Result<(), AssetFailure>,
+) -> Result<UnpackedZip, AssetFailure> {
     unpack_within(
         zip_path,
         destination,
@@ -114,6 +118,7 @@ pub(crate) fn unpack_zip(zip_path: &Path, destination: &Path) -> Result<Unpacked
             most_bytes: MAX_UPLOAD_BYTES as u64,
             least_free_disk_bytes: LEAST_FREE_DISK_BYTES,
         },
+        on_bytes_unpacked,
     )
 }
 
@@ -121,6 +126,7 @@ fn unpack_within(
     zip_path: &Path,
     destination: &Path,
     limits: &UnpackLimits,
+    mut on_bytes_unpacked: impl FnMut(u64) -> Result<(), AssetFailure>,
 ) -> Result<UnpackedZip, AssetFailure> {
     let mut archive = open_zip(zip_path)
         .map_err(AssetFailure::UploadedData)?
@@ -181,6 +187,7 @@ fn unpack_within(
                     limits.most_bytes
                 )));
             }
+            on_bytes_unpacked(copied)?;
             if copied == 0 {
                 break;
             }
@@ -224,8 +231,13 @@ mod tests {
         assert!(zip_path.metadata().unwrap().len() * 900 < unpacked_bytes as u64);
 
         let within = directory.path().join("within");
-        let unpacked =
-            unpack_within(&zip_path, &within, &limits_of(unpacked_bytes as u64)).unwrap();
+        let unpacked = unpack_within(
+            &zip_path,
+            &within,
+            &limits_of(unpacked_bytes as u64),
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(unpacked.total_bytes, unpacked_bytes as u64);
         assert_eq!(
             std::fs::read(within.join("zeros.tif")).unwrap(),
@@ -233,10 +245,15 @@ mod tests {
         );
 
         let past = directory.path().join("past");
-        let refusal = unpack_within(&zip_path, &past, &limits_of(unpacked_bytes as u64 - 1))
-            .err()
-            .unwrap()
-            .to_string();
+        let refusal = unpack_within(
+            &zip_path,
+            &past,
+            &limits_of(unpacked_bytes as u64 - 1),
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(refusal.contains("unpacks to more than"), "{refusal}");
     }
 
@@ -258,7 +275,7 @@ mod tests {
         std::fs::write(&zip_path, bytes).unwrap();
 
         let destination = directory.path().join("unpacked");
-        assert!(unpack_within(&zip_path, &destination, &limits_of(1000)).is_err());
+        assert!(unpack_within(&zip_path, &destination, &limits_of(1000), |_| Ok(())).is_err());
         let written = destination.join("zeros.tif").metadata().unwrap().len();
         assert!(written <= 1001, "{written}");
     }
@@ -276,6 +293,7 @@ mod tests {
                 most_bytes: 1000,
                 least_free_disk_bytes: u64::MAX,
             },
+            |_| Ok(()),
         )
         .err()
         .unwrap();

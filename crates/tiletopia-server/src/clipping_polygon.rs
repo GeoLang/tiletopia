@@ -33,6 +33,7 @@ use crate::ion_upload::refuse_limited_token;
 use crate::job_queue::{main_files, point_cloud_upload_crs};
 use crate::photogrammetry::placement::to_east_north_up;
 use crate::tilings::refuse_replaced_tiling;
+use crate::user_storage::{MeasuredFiles, measure};
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
 
 const DEFAULT_GRID_SIZE: f64 = 4096.0;
@@ -305,6 +306,8 @@ async fn create_clipping_polygon(
     // GLTF is the format splats are refused for, and they have no outline here either
     let source = clip_source_of_tileset(&state, &source_asset, ClipFormat::Gltf).await?;
 
+    state.storage.refuse_when_full(&caller.claims().sub).await?;
+
     let created_at = Timestamp::now();
     let asset = Asset {
         id: Uuid::new_v4(),
@@ -389,7 +392,20 @@ async fn run_clipping_polygon(
     let _place = CutPlace::of_owner(asset.owner_id.as_deref().unwrap_or_default()).await;
     let asset_dir: PathBuf = state.data_dir.join(asset.id.to_string());
     let directory = asset_dir.join(DOCUMENT_DIRECTORY);
-    let written = written_polygon(&state, source, options, asset.name.clone(), directory).await;
+    let claim = state
+        .storage
+        .claim(asset.owner_id.as_deref().unwrap_or_default());
+    let written = async {
+        let name = asset.name.clone();
+        let bytes = written_polygon(&state, source, options, name, directory.clone()).await?;
+        if let Err(full) = claim.make_room(bytes).await {
+            crate::ion_upload::remove_dir_if_present(&directory).await?;
+            return Err(full.into());
+        }
+        Ok::<u64, AssetFailure>(bytes)
+    }
+    .await;
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
 
     job.completed_at = Some(Timestamp::now());
     match written {

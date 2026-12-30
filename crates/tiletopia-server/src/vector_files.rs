@@ -371,7 +371,7 @@ fn places_models(kml: &[u8]) -> bool {
 }
 
 fn unpacked_kml(kmz: &Path, unpacked_dir: &Path) -> Result<PathBuf, AssetFailure> {
-    let unpacked = unpack_zip(kmz, unpacked_dir)?;
+    let unpacked = unpack_zip(kmz, unpacked_dir, |_| Ok(()))?;
     // the kmz specification reads the first .kml of the archive
     let kml = unpacked
         .relative_paths

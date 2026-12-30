@@ -55,6 +55,7 @@ fn builder_for(state: &Arc<AppState>) -> Arc<TilesetBuilder> {
             state.tileset_dir.clone(),
             state.martin_backend.clone(),
             state.current_tileset_build.clone(),
+            Arc::clone(&state.storage),
         )
         .unwrap(),
     )

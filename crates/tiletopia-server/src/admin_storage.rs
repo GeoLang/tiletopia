@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -18,7 +19,8 @@ struct OwnerStorage {
     owner_id: Option<String>,
     email: Option<String>,
     asset_count: i64,
-    size_bytes: i64,
+    #[sqlx(skip)]
+    size_bytes: u64,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -44,24 +46,43 @@ pub fn admin_storage_routes() -> Router<Arc<AppState>> {
 }
 
 async fn get_storage(State(state): State<Arc<AppState>>) -> Result<Json<Storage>, StatusCode> {
-    storage(&state.db).await.map(Json).map_err(|error| {
-        tracing::error!("reading the storage totals failed: {error}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    let used_bytes = state
+        .storage
+        .used_bytes_by_owner()
+        .await
+        .map_err(|error| error.status())?;
+    storage(&state.db, used_bytes)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!("reading the storage totals failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
-async fn storage(db: &Database) -> Result<Storage, sqlx::Error> {
-    let owners = sqlx::query_as(
-        "SELECT assets.owner_id, users.email, COUNT(*) AS asset_count, SUM(assets.size_bytes) AS size_bytes
-         FROM assets LEFT JOIN users ON users.id = assets.owner_id
-         GROUP BY assets.owner_id ORDER BY size_bytes DESC",
+async fn storage(
+    db: &Database,
+    used_bytes: BTreeMap<Option<String>, u64>,
+) -> Result<Storage, sqlx::Error> {
+    let mut owners: Vec<OwnerStorage> = sqlx::query_as(
+        "SELECT owners.owner_id, users.email,
+            (SELECT COUNT(*) FROM assets WHERE assets.owner_id IS owners.owner_id) AS asset_count
+         FROM (SELECT DISTINCT value AS owner_id FROM json_each(?)) AS owners
+         LEFT JOIN users ON users.id = owners.owner_id",
     )
+    .bind(serde_json::json!(used_bytes.keys().collect::<Vec<_>>()).to_string())
     .fetch_all(&db.pool)
     .await?;
+    for owner in &mut owners {
+        owner.size_bytes = used_bytes[&owner.owner_id];
+    }
+    owners.sort_by_key(|owner| std::cmp::Reverse(owner.size_bytes));
     let largest_assets = sqlx::query_as(
-        "SELECT assets.id, assets.name, assets.asset_type, assets.owner_id, users.email, assets.size_bytes
+        "SELECT assets.id, assets.name, assets.asset_type, assets.owner_id, users.email,
+            COALESCE(SUM(stored_files.bytes), 0) AS size_bytes
          FROM assets LEFT JOIN users ON users.id = assets.owner_id
-         ORDER BY assets.size_bytes DESC, assets.id LIMIT ?",
+         LEFT JOIN stored_files ON stored_files.asset_id = assets.id
+         GROUP BY assets.id ORDER BY size_bytes DESC, assets.id LIMIT ?",
     )
     .bind(MOST_ASSETS_LISTED)
     .fetch_all(&db.pool)

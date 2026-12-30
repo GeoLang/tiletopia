@@ -36,6 +36,7 @@ use crate::revit;
 use crate::scratch_files::UploadDir;
 use crate::source_options::{HeightReference, SourceOptions};
 use crate::source_sets;
+use crate::user_storage::{MeasuredFiles, StorageClaim, bytes_below, measure};
 use crate::voxels::{self, VoxelOptions};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, Asset, AssetStatus, AssetType, users};
@@ -199,11 +200,12 @@ pub async fn upload_asset(
     // the route sits behind require_editor, so a valid token is always present
     let claims = users::claims_from_headers(&headers).map_err(|status| (status, String::new()))?;
 
+    let claim = state.storage.claim_for_body(&claims.sub, &headers).await?;
     let upload_dir = UploadDir::new(&state.data_dir)
         .await
         .map_err(|_| server_error("could not create the upload directory"))?;
-    let fields = read_fields(&mut multipart, upload_dir.path()).await?;
-    run_past_disconnect(store_upload(state, claims, upload_dir, fields)).await
+    let fields = read_fields(&mut multipart, upload_dir.path(), &claim).await?;
+    run_past_disconnect(store_upload(state, claims, upload_dir, fields, claim)).await
 }
 
 async fn store_upload(
@@ -211,6 +213,7 @@ async fn store_upload(
     claims: Claims,
     upload_dir: UploadDir,
     fields: UploadFields,
+    claim: Arc<StorageClaim>,
 ) -> Result<(StatusCode, Extension<AuditedResource>, Json<UploadResponse>), UploadError> {
     let UploadFields {
         name,
@@ -385,18 +388,23 @@ async fn store_upload(
     let input_path = if extension == "ifczip" {
         let zip_path = input_path;
         let scratch_dir = upload_dir.path().join("ifczip_unpacked");
-        let unpacked =
-            tokio::task::spawn_blocking(move || unpack_single_ifc(&zip_path, &scratch_dir))
-                .await
-                .expect("IFC zip unpack task panicked");
-        unpacked.map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
+        let unpack_claim = Arc::clone(&claim);
+        let unpacked = tokio::task::spawn_blocking(move || {
+            unpack_single_ifc(&zip_path, &scratch_dir, &unpack_claim)
+        })
+        .await
+        .expect("IFC zip unpack task panicked");
+        unpacked.map_err(|failure| refused_upload(&asset_name, failure))?
     } else if zipped_extension.is_some() {
         let zip_path = input_path;
         let scratch_dir = upload_dir.path().join("zip_unpacked");
-        tokio::task::spawn_blocking(move || source_sets::unpack_sources(&zip_path, &scratch_dir))
-            .await
-            .expect("source zip unpack task panicked")
-            .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?
+        let unpack_claim = Arc::clone(&claim);
+        let unpacked = tokio::task::spawn_blocking(move || {
+            source_sets::unpack_sources(&zip_path, &scratch_dir, &unpack_claim)
+        })
+        .await
+        .expect("source zip unpack task panicked");
+        unpacked.map_err(|failure| refused_upload(&asset_name, failure))?
     } else {
         input_path
     };
@@ -518,6 +526,10 @@ async fn store_upload(
         )));
     }
 
+    let owner_id = model_versions::owner_of_upload(base_asset.as_ref(), claims.sub);
+    let stored_bytes = bytes_below(upload_dir.path()).await?;
+    let claim = claim.charged_to(owner_id.as_deref(), stored_bytes).await?;
+
     let id = Uuid::new_v4();
     let asset_dir = state.data_dir.join(id.to_string());
     upload_dir
@@ -539,7 +551,7 @@ async fn store_upload(
         size_bytes,
         description: String::new(),
         tags: vec![],
-        owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
+        owner_id,
         tile_access: TileAccess::private(),
         converted_from: None,
     };
@@ -556,6 +568,8 @@ async fn store_upload(
         }
         return Err(discard(&asset_dir, server_error("could not record the new version")).await);
     }
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
+    drop(claim);
 
     let job_id = if !tiles_ready {
         let job = state
@@ -587,6 +601,13 @@ async fn store_upload(
         Extension(AuditedResource(asset.id.to_string())),
         Json(UploadResponse { asset, job_id }),
     ))
+}
+
+fn refused_upload(asset_name: &str, failure: AssetFailure) -> UploadError {
+    match failure {
+        AssetFailure::StorageFull(reason) => (StatusCode::INSUFFICIENT_STORAGE, reason),
+        failure => bad_request(format!("{asset_name}: {failure}")),
+    }
 }
 
 struct PhotoSetForm {
@@ -645,6 +666,7 @@ struct UploadFields {
 async fn read_fields(
     multipart: &mut UploadMultipart,
     asset_dir: &Path,
+    claim: &StorageClaim,
 ) -> Result<UploadFields, UploadError> {
     let mut fields = UploadFields {
         name: None,
@@ -773,7 +795,7 @@ async fn read_fields(
                 // the bytes land before a `name` field that may still be coming
                 // can rename them
                 let path = asset_dir.join("input").join(&file_name);
-                write_field(&mut field, &path).await?;
+                write_field(&mut field, &path, claim).await?;
                 fields.streamed_path = Some(path);
             }
             "ids" => {
@@ -799,6 +821,7 @@ async fn read_fields(
                     }
                     specification.extend_from_slice(&chunk);
                 }
+                claim.make_room_for_more(specification.len() as u64).await?;
                 let ids_dir = asset_dir.join(IDS_DIR);
                 tokio::fs::create_dir_all(&ids_dir)
                     .await
@@ -874,6 +897,7 @@ pub(crate) fn checked_file_name(name: &str) -> Result<String, UploadError> {
 pub(crate) async fn write_field(
     field: &mut axum::extract::multipart::Field<'_>,
     path: &Path,
+    claim: &StorageClaim,
 ) -> Result<(), UploadError> {
     use tokio::io::AsyncWriteExt;
 
@@ -889,6 +913,7 @@ pub(crate) async fn write_field(
         .await
         .map_err(|_| bad_request("could not read the uploaded file"))?
     {
+        claim.make_room_for_more(chunk.len() as u64).await?;
         file.write_all(&chunk)
             .await
             .map_err(|_| server_error("could not write the uploaded file"))?;
@@ -913,18 +938,24 @@ async fn finish_input(streamed_path: &Path, input_path: &Path) -> Result<u64, Up
     Ok(metadata.len())
 }
 
-fn unpack_single_ifc(zip_path: &Path, scratch_dir: &Path) -> Result<PathBuf, String> {
-    let unpacked = unpack_zip(zip_path, scratch_dir).map_err(|failure| failure.to_string())?;
+fn unpack_single_ifc(
+    zip_path: &Path,
+    scratch_dir: &Path,
+    claim: &StorageClaim,
+) -> Result<PathBuf, AssetFailure> {
+    let unpacked = unpack_zip(zip_path, scratch_dir, |bytes| {
+        Ok(claim.make_room_for_more_blocking(bytes)?)
+    })?;
     let ifc_entries: Vec<&PathBuf> = unpacked
         .relative_paths
         .iter()
         .filter(|path| lowercase_extension(path) == "ifc")
         .collect();
     let [ifc_entry] = ifc_entries.as_slice() else {
-        return Err(format!(
+        return Err(AssetFailure::UploadedData(format!(
             "an ifczip holds one .ifc, this one holds {}",
             ifc_entries.len()
-        ));
+        )));
     };
     let ifc_path = zip_path.with_extension("ifc");
     std::fs::rename(scratch_dir.join(ifc_entry), &ifc_path)
@@ -978,6 +1009,8 @@ mod tests {
     use super::*;
 
     use axum::http::Request;
+
+    use crate::user_storage::claim_in;
 
     const FIELD_HEAD: &[u8] = b"--bound\r\nContent-Disposition: form-data; name=\"crs\"\r\n\r\n";
 
@@ -1125,7 +1158,8 @@ mod tests {
             .unwrap();
         let asset_dir = tempfile::tempdir().unwrap();
 
-        let Err(refusal) = read_fields(&mut multipart, asset_dir.path()).await else {
+        let claim = claim_in(asset_dir.path()).await;
+        let Err(refusal) = read_fields(&mut multipart, asset_dir.path(), &claim).await else {
             panic!("an ids field past 16 MiB was accepted");
         };
 
@@ -1147,7 +1181,8 @@ mod tests {
         let mut multipart = multipart_limited_to(Body::from(body), MAX_BYTES_AWAITING_FIELD).await;
         let upload_dir = tempfile::tempdir().unwrap();
 
-        let Err(refusal) = read_fields(&mut multipart, upload_dir.path()).await else {
+        let claim = claim_in(upload_dir.path()).await;
+        let Err(refusal) = read_fields(&mut multipart, upload_dir.path(), &claim).await else {
             panic!("a base_asset_id past 64 KiB was accepted");
         };
 

@@ -8,7 +8,8 @@
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
@@ -17,11 +18,13 @@ use tiletopia_ingest::{IngestError, PointsForExport, UploadCrs};
 use crate::asset_files::{files_below, zip_files};
 use crate::db::Database;
 use crate::elevation::BUILD_BUDGET_BYTES;
+use crate::ion_upload::remove_dir_if_present;
 use crate::job_queue::{MERGED_FILES_LIST, main_files};
 use crate::offline_export::tileset_files;
 use crate::terrain_bundle::LAYER_JSON;
 use crate::tiling_output::TILESET_FILE;
 use crate::tilings::{LiveTiling, live_tiling, refuse_replaced_tiling};
+use crate::user_storage::{StorageClaim, bytes_below};
 
 /// Export format options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -144,6 +147,7 @@ pub struct ExportJob {
 pub struct ExportEngine {
     jobs: Arc<RwLock<Vec<ExportJob>>>,
     pub export_slots: Semaphore,
+    claims: Mutex<HashMap<Uuid, Arc<StorageClaim>>>,
 }
 
 impl Default for ExportEngine {
@@ -157,6 +161,7 @@ impl ExportEngine {
         Self {
             jobs: Arc::new(RwLock::new(Vec::new())),
             export_slots: Semaphore::new(1),
+            claims: Mutex::default(),
         }
     }
 
@@ -203,6 +208,30 @@ impl ExportEngine {
         }
     }
 
+    fn lock_claims(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<StorageClaim>>> {
+        self.claims.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) async fn remove_files(
+        &self,
+        data_dir: &std::path::Path,
+        id: Uuid,
+    ) -> Result<(), String> {
+        remove_dir_if_present(&exports_dir(data_dir).join(id.to_string())).await?;
+        self.lock_claims().remove(&id);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_export(
+        &self,
+        data_dir: &std::path::Path,
+        id: Uuid,
+    ) -> Result<(), String> {
+        self.remove_files(data_dir, id).await?;
+        self.jobs.write().await.retain(|job| job.id != id);
+        Ok(())
+    }
+
     /// Move a job's expiry. Nothing on a route path calls this: it is how a test
     /// reaches the expired paths without waiting a week.
     pub async fn set_expires_at(&self, id: Uuid, at: Timestamp) {
@@ -234,6 +263,7 @@ impl ExportEngine {
         job_id: Uuid,
         db: &Database,
         data_dir: &std::path::Path,
+        claim: Arc<StorageClaim>,
     ) -> Result<std::path::PathBuf, String> {
         // Mark as processing
         {
@@ -250,9 +280,23 @@ impl ExportEngine {
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| format!("Failed to create output dir: {e}"))?;
 
-        let output_path = match Self::encode_live_tiles(&job, &output_dir, db, data_dir).await {
+        let encoded = async {
+            let path = Self::encode_live_tiles(&job, &output_dir, db, data_dir).await?;
+            let bytes = bytes_below(&output_dir)
+                .await
+                .map_err(|error| error.to_string())?;
+            claim
+                .make_room(bytes)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(path)
+        };
+        let output_path = match encoded.await {
             Ok(path) => path,
             Err(reason) => {
+                if let Err(error) = remove_dir_if_present(&output_dir).await {
+                    tracing::error!("export {job_id}: {error}");
+                }
                 let mut jobs = self.jobs.write().await;
                 if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
                     j.status = ExportStatus::Failed(reason.clone());
@@ -266,6 +310,7 @@ impl ExportEngine {
             .map(|m| m.len())
             .unwrap_or(0);
 
+        self.lock_claims().insert(job_id, claim);
         // Mark as ready
         {
             let mut jobs = self.jobs.write().await;
@@ -602,6 +647,7 @@ fn zip_tree(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String>
 mod tests {
     use super::*;
     use crate::tilings::seeded;
+    use crate::user_storage::claim_in;
 
     #[tokio::test]
     async fn test_create_export() {
@@ -672,7 +718,10 @@ mod tests {
         let job = engine
             .create_export(Uuid::new_v4(), asset_id, format, upload_crs)
             .await;
-        engine.execute_export(job.id, &db, data_dir).await.unwrap()
+        engine
+            .execute_export(job.id, &db, data_dir, claim_in(data_dir).await)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -793,7 +842,7 @@ mod tests {
             .create_export(Uuid::new_v4(), asset_id, format, None)
             .await;
         let reason = engine
-            .execute_export(job.id, &db, data_dir)
+            .execute_export(job.id, &db, data_dir, claim_in(data_dir).await)
             .await
             .unwrap_err();
         assert_eq!(
@@ -951,7 +1000,7 @@ mod tests {
             .await;
 
         let reason = engine
-            .execute_export(job.id, &db, tmp.path())
+            .execute_export(job.id, &db, tmp.path(), claim_in(tmp.path()).await)
             .await
             .unwrap_err();
         assert!(reason.contains("no tiles to view"), "{reason}");
@@ -967,7 +1016,9 @@ mod tests {
             .create_export(Uuid::new_v4(), asset_id, ExportFormat::Las, None)
             .await;
 
-        let result = engine.execute_export(job.id, &db, tmp.path()).await;
+        let result = engine
+            .execute_export(job.id, &db, tmp.path(), claim_in(tmp.path()).await)
+            .await;
         assert!(result.is_err());
 
         let updated = engine.get_export(job.id).await.unwrap();
@@ -988,7 +1039,7 @@ mod tests {
             .create_export(tenant, asset_id, ExportFormat::Obj, None)
             .await;
         engine
-            .execute_export(job.id, &db, tmp.path())
+            .execute_export(job.id, &db, tmp.path(), claim_in(tmp.path()).await)
             .await
             .unwrap();
         assert_eq!(

@@ -139,6 +139,7 @@ pub mod tilings;
 pub(crate) mod tokens;
 pub mod topojson;
 pub mod upload;
+pub mod user_storage;
 pub mod users;
 mod vector_files;
 mod vertical_crs_warning;
@@ -168,6 +169,7 @@ use uuid::Uuid;
 pub struct AppState {
     pub db: Arc<db::Database>,
     pub data_dir: std::path::PathBuf,
+    pub storage: Arc<user_storage::UserStorage>,
     /// Where the terrain routes fetch SRTM tiles from, see
     /// [`tiletopia_terrain::dem_cache::srtm_base_url_from_env`].
     pub srtm_base_url: String,
@@ -478,6 +480,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(realtime_routes)
         .merge(admin_routes)
         .merge(admin_storage::admin_storage_routes())
+        .merge(user_storage::user_storage_routes())
         .merge(org_routes)
         .merge(organizations::organization_routes())
         .merge(sign_in::account_routes())
@@ -813,13 +816,14 @@ async fn start_tiling(
         return Err((StatusCode::FORBIDDEN, String::new()));
     }
 
-    let job = scheduler::submit_retile_job(&state.db, &state.data_dir, &state.job_queue, id)
+    let job = scheduler::submit_retile_job(&state.db, &state.data_dir, &state.job_queue, &asset)
         .await
         .map_err(|error| match error {
             scheduler::RetileError::NoUploadedInput => (
                 StatusCode::NOT_FOUND,
                 format!("asset {id} has no uploaded input to tile"),
             ),
+            scheduler::RetileError::Storage(error) => error.into(),
             scheduler::RetileError::ReadingJobs(_)
             | scheduler::RetileError::ReadingInput(_)
             | scheduler::RetileError::Submitting(_) => {

@@ -606,7 +606,7 @@ async fn earthworks_from(
             "TERRAIN_NOT_READABLE",
             reason,
         ),
-        Failure::Terrain(AssetFailure::Server(reason)) => {
+        Failure::Terrain(AssetFailure::Server(reason) | AssetFailure::StorageFull(reason)) => {
             server_failure("the terrain could not be read", reason)
         }
         Failure::Terrain(AssetFailure::Cancelled) => {

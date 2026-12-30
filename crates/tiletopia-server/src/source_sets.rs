@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::asset_failure::AssetFailure;
 use crate::ion_upload::named_files;
 use crate::job_queue::{MERGED_FILES_LIST, list_main_files};
 use crate::upload::lowercase_extension;
+use crate::user_storage::StorageClaim;
 use crate::zip_unpack::{open_zip, unpack_zip};
 
 const RASTER_EXTENSIONS: [&str; 3] = ["asc", "flt", "img"];
@@ -68,8 +70,14 @@ pub(crate) fn zipped_source_extension(zip_path: &Path) -> Result<Option<String>,
         .map(|path| lowercase_extension(path)))
 }
 
-pub(crate) fn unpack_sources(zip_path: &Path, scratch_dir: &Path) -> Result<PathBuf, String> {
-    let unpacked = unpack_zip(zip_path, scratch_dir).map_err(|failure| failure.to_string())?;
+pub(crate) fn unpack_sources(
+    zip_path: &Path,
+    scratch_dir: &Path,
+    claim: &StorageClaim,
+) -> Result<PathBuf, AssetFailure> {
+    let unpacked = unpack_zip(zip_path, scratch_dir, |bytes| {
+        Ok(claim.make_room_for_more_blocking(bytes)?)
+    })?;
     let main_files = main_files(unpacked.relative_paths);
     let main_path = match main_files.as_slice() {
         [main_file] => scratch_dir.join(main_file),
@@ -78,15 +86,14 @@ pub(crate) fn unpack_sources(zip_path: &Path, scratch_dir: &Path) -> Result<Path
                 .iter()
                 .any(|path| RASTER_EXTENSIONS.contains(&lowercase_extension(path).as_str()))
             {
-                return Err(format!(
+                return Err(AssetFailure::UploadedData(format!(
                     "a zip holds one raster, this one holds {}: {}",
                     several.len(),
                     named_files(several)
-                ));
+                )));
             }
             let names: Vec<&Path> = several.iter().map(PathBuf::as_path).collect();
-            list_main_files(scratch_dir, MERGED_FILES_LIST, &names)
-                .map_err(|failure| failure.to_string())?;
+            list_main_files(scratch_dir, MERGED_FILES_LIST, &names)?;
             scratch_dir.join(MERGED_FILES_LIST)
         }
     };

@@ -742,6 +742,7 @@ pub(crate) async fn submit(
 ) -> Result<StartedOp, Refusal> {
     refuse_full_disk(&state.data_dir)
         .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
+    state.storage.refuse_when_full(&owner).await?;
     let _submitting = SUBMITTING.lock().await;
     let waiting = state
         .db

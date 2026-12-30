@@ -302,10 +302,26 @@ fn stage_fixture_dem(data_dir: &std::path::Path) {
 /// An `AppState` backed by a per-test temp directory and a private in-memory
 /// database, so cases running in parallel cannot see each other's rows.
 pub async fn build_state(external_tiler_jar: Option<std::path::PathBuf>) -> Arc<AppState> {
-    build_state_with_account_limits(
+    build_state_with_limits(
         external_tiler_jar,
         None,
-        tiletopia_server::users::AccountLimits::default(),
+        TestLimits::default(),
+        unconfigured_global_terrain(),
+        unconfigured_osm_buildings(),
+        None,
+    )
+    .await
+}
+
+pub async fn test_state_with_storage_limit(storage_bytes: u64) -> Arc<AppState> {
+    signing_secret();
+    build_state_with_limits(
+        None,
+        None,
+        TestLimits {
+            storage_bytes,
+            ..TestLimits::default()
+        },
         unconfigured_global_terrain(),
         unconfigured_osm_buildings(),
         None,
@@ -317,10 +333,10 @@ pub async fn state_with_node_odm(
     node_odm: tiletopia_server::photogrammetry::NodeOdm,
 ) -> Arc<AppState> {
     signing_secret();
-    build_state_with_account_limits(
+    build_state_with_limits(
         None,
         Some(node_odm),
-        tiletopia_server::users::AccountLimits::default(),
+        TestLimits::default(),
         unconfigured_global_terrain(),
         unconfigured_osm_buildings(),
         None,
@@ -331,10 +347,13 @@ pub async fn state_with_node_odm(
 pub async fn test_state_with_account_limits(
     account_limits: tiletopia_server::users::AccountLimits,
 ) -> Arc<AppState> {
-    build_state_with_account_limits(
+    build_state_with_limits(
         None,
         None,
-        account_limits,
+        TestLimits {
+            accounts: account_limits,
+            ..TestLimits::default()
+        },
         unconfigured_global_terrain(),
         unconfigured_osm_buildings(),
         None,
@@ -353,10 +372,10 @@ pub async fn test_state_with_global_layers(
     osm_buildings: tiletopia_server::osm_buildings::OsmBuildings,
 ) -> Arc<AppState> {
     signing_secret();
-    build_state_with_account_limits(
+    build_state_with_limits(
         None,
         None,
-        tiletopia_server::users::AccountLimits::default(),
+        TestLimits::default(),
         global_terrain,
         osm_buildings,
         None,
@@ -368,10 +387,10 @@ pub async fn test_state_with_ids_check(
     sidecar: tiletopia_server::ids_check::IdsCheckSidecar,
 ) -> Arc<AppState> {
     signing_secret();
-    build_state_with_account_limits(
+    build_state_with_limits(
         None,
         None,
-        tiletopia_server::users::AccountLimits::default(),
+        TestLimits::default(),
         unconfigured_global_terrain(),
         unconfigured_osm_buildings(),
         Some(sidecar),
@@ -461,10 +480,24 @@ pub fn unconfigured_global_terrain() -> tiletopia_server::global_terrain::Global
 // what a server has for its tiling jobs by default
 const TILING_MEMORY_BYTES: u64 = 4 * (1024 * 1024 * 1024 / 3);
 
-async fn build_state_with_account_limits(
+struct TestLimits {
+    accounts: tiletopia_server::users::AccountLimits,
+    storage_bytes: u64,
+}
+
+impl Default for TestLimits {
+    fn default() -> Self {
+        Self {
+            accounts: Default::default(),
+            storage_bytes: tiletopia_server::user_storage::DEFAULT_STORAGE_LIMIT_BYTES,
+        }
+    }
+}
+
+async fn build_state_with_limits(
     external_tiler_jar: Option<std::path::PathBuf>,
     node_odm: Option<tiletopia_server::photogrammetry::NodeOdm>,
-    account_limits: tiletopia_server::users::AccountLimits,
+    limits: TestLimits,
     global_terrain: tiletopia_server::global_terrain::GlobalTerrain,
     osm_buildings: tiletopia_server::osm_buildings::OsmBuildings,
     ids_check: Option<tiletopia_server::ids_check::IdsCheckSidecar>,
@@ -504,9 +537,16 @@ async fn build_state_with_account_limits(
 
     let build_slots = tiletopia_server::elevation::BuildSlots::default();
 
+    let storage = Arc::new(tiletopia_server::user_storage::UserStorage::new(
+        Arc::clone(&db),
+        dir.clone(),
+        limits.storage_bytes,
+    ));
+
     let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
         Arc::clone(&db),
         dir.clone(),
+        Arc::clone(&storage),
         external_tiler_jar,
         node_odm,
         Arc::clone(&webhooks),
@@ -532,6 +572,7 @@ async fn build_state_with_account_limits(
     Arc::new(AppState {
         db,
         data_dir: dir,
+        storage,
         // empty turns the SRTM download fallback off: a case reads the staged
         // fixture or gets an explicit gap, never the network
         srtm_base_url: String::new(),
@@ -547,7 +588,7 @@ async fn build_state_with_account_limits(
         api_key_rate_limiter: tiletopia_server::api_keys::RateLimiter::new(),
         key_usage: Default::default(),
         geocoder: None,
-        account_limits,
+        account_limits: limits.accounts,
         sign_in: Default::default(),
         webhooks,
         export_engine,

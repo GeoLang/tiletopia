@@ -11,6 +11,7 @@ use crate::ion_s3_endpoint::stays_in_its_upload;
 use crate::ion_upload::{IonTiling, staging_dir, tile_staged_files};
 use crate::s3_client::{AwsCredentials, BucketAddress, S3Bucket, S3Object};
 use crate::upload::MAX_UPLOAD_BYTES;
+use crate::user_storage::{MeasuredFiles, StorageClaim, measure};
 use crate::zip_unpack::MOST_ZIP_ENTRIES;
 use crate::{AppState, Asset, AssetStatus};
 
@@ -143,8 +144,16 @@ async fn listed_objects(import: &S3Import) -> Result<Vec<S3Object>, String> {
     Ok(objects)
 }
 
-async fn download_objects(import: &S3Import, staging: &Path) -> Result<(), String> {
+async fn download_objects(
+    import: &S3Import,
+    staging: &Path,
+    claim: &StorageClaim,
+) -> Result<(), String> {
     let objects = listed_objects(import).await?;
+    claim
+        .make_room(bytes_of_all(&objects))
+        .await
+        .map_err(|error| error.to_string())?;
     let directory_length = shared_directory(&objects).len();
     for object in &objects {
         let relative_key = &object.key[directory_length..];
@@ -174,7 +183,10 @@ pub(crate) async fn run_import(
         .expect("the import semaphore is never closed");
     let asset_id = asset.id;
     let staging = staging_dir(&state.data_dir, asset_id);
-    let download = download_objects(&import, &staging);
+    let claim = state
+        .storage
+        .claim(asset.owner_id.as_deref().unwrap_or_default());
+    let download = download_objects(&import, &staging, &claim);
     let downloaded = tokio::time::timeout(LONGEST_DOWNLOAD, download)
         .await
         .unwrap_or_else(|_| {
@@ -183,6 +195,8 @@ pub(crate) async fn run_import(
                 LONGEST_DOWNLOAD.as_secs() / 3600
             ))
         });
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset_id)).await;
+    drop(claim);
     let failure = match downloaded {
         Err(reason) => {
             crate::ion_upload::record_failed_upload(&state, asset, AssetStatus::Error).await;

@@ -33,6 +33,7 @@ use crate::raster_ops::{
     StoredJob, StoredWork, checked_name, refuse_other_systems, submit,
 };
 use crate::tiling_output::JobProgress;
+use crate::user_storage::StorageClaim;
 use crate::{AppState, AssetType, users};
 
 pub(crate) const IMAGE_PERIOD_FORMAT: &str = "image-period";
@@ -410,8 +411,16 @@ async fn plan_and_submit(
 
 const IMAGES_DIRECTORY: &str = "images";
 
-fn images_dir(asset_dir: &Path) -> PathBuf {
+pub(crate) fn images_dir(asset_dir: &Path) -> PathBuf {
     asset_dir.join("input").join(IMAGES_DIRECTORY)
+}
+
+pub(crate) fn downloaded_bytes(asset_dir: &Path) -> std::io::Result<u64> {
+    match std::fs::read_to_string(downloaded_mark(asset_dir)) {
+        Ok(bytes) => bytes.parse().map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 fn downloaded_mark(asset_dir: &Path) -> PathBuf {
@@ -557,10 +566,11 @@ async fn download_all(
     request_file: &Path,
     progress: &JobProgress,
     cancellation: &CancellationToken,
-) -> Result<(), String> {
+    claim: &StorageClaim,
+) -> Result<(), AssetFailure> {
     use futures::{StreamExt, TryStreamExt};
     let StoredWork::ImagePeriod(plan) = StoredJob::read(request_file)?.work else {
-        return Err("the request has no image period".to_string());
+        return Err("the request has no image period".to_string().into());
     };
     let plan = Arc::<PeriodPlan>::from(plan);
     let access = FileAccess::of(&plan.collection).await?;
@@ -593,8 +603,10 @@ async fn download_all(
             "the images are {} MiB, and one run takes {} MiB here: choose a larger cell size, a smaller region or a shorter period",
             all_bytes.div_ceil(1 << 20),
             most_bytes >> 20
-        ));
+        )
+        .into());
     }
+    claim.make_room(all_bytes).await?;
     let downloaded = DownloadedBytes {
         so_far: AtomicU64::new(0),
         all: all_bytes,
@@ -610,9 +622,9 @@ async fn download_all(
         .try_collect::<()>()
         .await?;
     refuse_full_disk(data_dir)?;
-    tokio::fs::write(downloaded_mark(asset_dir), b"")
+    tokio::fs::write(downloaded_mark(asset_dir), all_bytes.to_string())
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string().into())
 }
 
 pub(crate) async fn download(
@@ -621,14 +633,23 @@ pub(crate) async fn download(
     request_file: &Path,
     progress: &JobProgress,
     cancellation: &CancellationToken,
+    claim: &StorageClaim,
 ) -> Result<(), AssetFailure> {
-    let work = download_all(data_dir, asset_dir, request_file, progress, cancellation);
+    let work = download_all(
+        data_dir,
+        asset_dir,
+        request_file,
+        progress,
+        cancellation,
+        claim,
+    );
     tokio::select! {
         () = cancellation.cancelled() => Err(AssetFailure::Cancelled),
         downloaded = tokio::time::timeout(LONGEST_DOWNLOAD, work) => {
             let reason = match downloaded {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(reason)) => reason,
+                Ok(Err(full @ AssetFailure::StorageFull(_))) => return Err(full),
+                Ok(Err(failure)) => failure.to_string(),
                 Err(_) => format!("it took more than {} minutes", LONGEST_DOWNLOAD.as_secs() / 60),
             };
             Err(AssetFailure::Server(format!("the images could not be downloaded: {reason}")))

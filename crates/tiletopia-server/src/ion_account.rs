@@ -211,16 +211,15 @@ async fn profile(
         Err(_) => None,
     };
     if let Some(user) = user {
-        let used: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM assets WHERE owner_id = ?",
-        )
-        .bind(subject)
-        .fetch_one(&state.db.pool)
-        .await
-        .map_err(database_failed)?;
+        let used = state.storage.used_bytes(subject).await?;
+        let total = state.storage.limit_bytes();
         answer["username"] = json!(user.name);
         answer["email"] = json!(user.email);
-        answer["storage"] = json!({ "used": used });
+        answer["storage"] = json!({
+            "used": used,
+            "available": total.saturating_sub(used),
+            "total": total,
+        });
     }
     Ok(Json(answer))
 }

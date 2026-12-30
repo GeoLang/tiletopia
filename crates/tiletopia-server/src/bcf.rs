@@ -17,6 +17,7 @@ use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::asset_failure::AssetFailure;
 use crate::bcf_xml::{
     BcfArchive, BcfDocument, BcfProject, BcfTopic, BcfViewpoint, SnapshotFormat, checked_file_name,
     checked_topic, read_archive, referenced_ifc_guids, write_archive,
@@ -30,6 +31,7 @@ use crate::elements::{
 use crate::ion_compat::{AssetReader, IonError};
 use crate::model_versions::base_asset_id_of;
 use crate::upload::write_field;
+use crate::user_storage::{MeasuredFiles, StorageClaim, measure};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, may_modify_asset, may_view_asset, scratch_files, users};
 
@@ -104,11 +106,17 @@ fn write_failure(error: impl std::fmt::Display) -> IonError {
     server_failure("the BCF topics could not be written", error)
 }
 
+pub(crate) fn files_dir(data_dir: &Path, base_asset_id: Uuid) -> PathBuf {
+    data_dir.join(SNAPSHOTS_DIR).join(base_asset_id.to_string())
+}
+
 fn topic_directory(data_dir: &Path, base_asset_id: Uuid, topic_guid: &str) -> PathBuf {
-    data_dir
-        .join(SNAPSHOTS_DIR)
-        .join(base_asset_id.to_string())
-        .join(topic_guid)
+    files_dir(data_dir, base_asset_id).join(topic_guid)
+}
+
+async fn measure_files(state: &AppState, base_asset_id: Uuid) {
+    let files = MeasuredFiles::BcfOfBaseAsset(base_asset_id);
+    measure(&state.db, &state.data_dir, files).await;
 }
 
 fn snapshot_path(
@@ -142,7 +150,7 @@ pub(crate) async fn remove_dir_if_present(path: &Path) -> Result<(), String> {
 }
 
 pub async fn remove_snapshots_of_base(data_dir: &Path, base_asset_id: Uuid) -> Result<(), String> {
-    remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR).join(base_asset_id.to_string())).await
+    remove_dir_if_present(&files_dir(data_dir, base_asset_id)).await
 }
 
 fn parsed_topic(text: &str) -> Result<BcfTopic, sqlx::Error> {
@@ -360,18 +368,26 @@ async fn import_unpacked(
     id: &str,
     base_asset_id: Uuid,
     scratch: &Path,
+    claim: Arc<StorageClaim>,
 ) -> Result<serde_json::Value, IonError> {
     let zip_path = scratch.join(UPLOAD_FILE);
     let unpacked_dir = scratch.join(UNPACKED_DIR);
     let unpack_destination = unpacked_dir.clone();
     let archive = tokio::task::spawn_blocking(move || {
-        let unpacked =
-            unpack_zip(&zip_path, &unpack_destination).map_err(|failure| failure.to_string())?;
+        let unpacked = unpack_zip(&zip_path, &unpack_destination, |bytes| {
+            Ok(claim.make_room_for_more_blocking(bytes)?)
+        })?;
         read_archive(&unpack_destination, &unpacked.relative_paths)
+            .map_err(AssetFailure::UploadedData)
     })
     .await
     .map_err(read_failure)?
-    .map_err(bcf_refusal)?;
+    .map_err(|failure| match failure {
+        AssetFailure::StorageFull(reason) => {
+            element_error(StatusCode::INSUFFICIENT_STORAGE, "STORAGE_LIMIT", reason)
+        }
+        failure => bcf_refusal(failure.to_string()),
+    })?;
 
     let (ids, mut references) = referenced_ifc_guids(&archive.topics);
     {
@@ -444,6 +460,8 @@ async fn import_bcf(
         .await
         .map_err(read_failure)?;
 
+    let owner = asset.owner_id.as_deref().unwrap_or_default();
+    let claim = state.storage.claim_for_body(owner, &headers).await?;
     let scratch = scratch_files::new_scratch_dir(&state.data_dir)
         .await
         .map_err(write_failure)?;
@@ -455,7 +473,7 @@ async fn import_bcf(
             .map_err(|_| bcf_refusal("malformed multipart body"))?
         {
             if field.name() == Some("file") {
-                write_field(&mut field, &scratch.join(UPLOAD_FILE))
+                write_field(&mut field, &scratch.join(UPLOAD_FILE), &claim)
                     .await
                     .map_err(|(status, message)| element_error(status, "INVALID_BCF", message))?;
                 has_file = true;
@@ -464,12 +482,21 @@ async fn import_bcf(
         if !has_file {
             return Err(bcf_refusal("no file field in the upload"));
         }
-        import_unpacked(&state, &headers, &id, base_asset_id, &scratch).await
+        import_unpacked(
+            &state,
+            &headers,
+            &id,
+            base_asset_id,
+            &scratch,
+            claim.clone(),
+        )
+        .await
     }
     .await;
     if let Err(reason) = remove_dir_if_present(&scratch).await {
         tracing::warn!("{reason}");
     }
+    measure_files(&state, base_asset_id).await;
     imported.map(Json)
 }
 
@@ -690,6 +717,7 @@ async fn put_topic(
             tracing::warn!("removing {} failed: {error}", path.display());
         }
     }
+    measure_files(&state, base_asset_id).await;
 
     let status = if previous.is_some() {
         StatusCode::OK
@@ -722,6 +750,7 @@ async fn delete_topic(
     remove_dir_if_present(&topic_directory(&state.data_dir, base_asset_id, &guid))
         .await
         .map_err(write_failure)?;
+    measure_files(&state, base_asset_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -778,6 +807,7 @@ struct UploadedDocument {
 async fn receive_document(
     multipart: &mut Multipart,
     destination: &Path,
+    claim: &StorageClaim,
 ) -> Result<UploadedDocument, IonError> {
     let mut filename = None;
     let mut description = None;
@@ -790,7 +820,7 @@ async fn receive_document(
             Some("file") => {
                 let given = field.file_name().unwrap_or_default();
                 filename = Some(checked_file_name(given).map_err(bcf_refusal)?);
-                write_field(&mut field, destination)
+                write_field(&mut field, destination, claim)
                     .await
                     .map_err(|(status, message)| element_error(status, "INVALID_BCF", message))?;
             }
@@ -823,6 +853,8 @@ async fn attach_document(
         .await
         .map_err(read_failure)?;
 
+    let owner = asset.owner_id.as_deref().unwrap_or_default();
+    let claim = state.storage.claim_for_body(owner, &headers).await?;
     let scratch = scratch_files::UploadDir::new(&state.data_dir)
         .await
         .map_err(write_failure)?;
@@ -830,7 +862,7 @@ async fn attach_document(
     let UploadedDocument {
         filename,
         description,
-    } = receive_document(&mut multipart, &received).await?;
+    } = receive_document(&mut multipart, &received, &claim).await?;
 
     let mut transaction = begin_write(&state).await?;
     let mut topic = stored_topic(&mut *transaction, base_asset_id, &guid)
@@ -860,6 +892,7 @@ async fn attach_document(
         remove_document_file(&stored_at).await;
         return Err(write_failure(error));
     }
+    measure_files(&state, base_asset_id).await;
     Ok((StatusCode::CREATED, Json(topic)))
 }
 
@@ -909,6 +942,7 @@ async fn remove_document(
         &removed.guid,
     ))
     .await;
+    measure_files(&state, base_asset_id).await;
     Ok(Json(topic))
 }
 

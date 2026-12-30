@@ -31,6 +31,7 @@ use crate::elements::{
 };
 use crate::ion_compat::IonError;
 use crate::model_versions::version_of;
+use crate::user_storage::{MeasuredFiles, StorageClaim, file_bytes, measure};
 use crate::{AppState, Asset, may_modify_asset, may_view_asset, users};
 
 const REPORTS_DIR: &str = "change_reports";
@@ -108,7 +109,7 @@ pub struct ChangeReport {
     pub error: Option<String>,
 }
 
-fn report_path(data_dir: &Path, report_id: Uuid) -> PathBuf {
+pub(crate) fn report_path(data_dir: &Path, report_id: Uuid) -> PathBuf {
     data_dir
         .join(REPORTS_DIR)
         .join(format!("{report_id}.sqlite"))
@@ -397,6 +398,8 @@ async fn create_report(
             })?;
     }
 
+    let owner = to_asset.owner_id.clone().unwrap_or_default();
+    state.storage.refuse_when_full(&owner).await?;
     let report_id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO change_reports (id, from_asset_id, to_asset_id, status, created_at) \
@@ -427,6 +430,7 @@ async fn create_report(
         report_id,
         from_store,
         to_store,
+        state.storage.claim(&owner),
     ));
 
     // ion's openapi spec answers this call with 200
@@ -442,8 +446,12 @@ async fn run_comparison(
     report_id: Uuid,
     from_store: PathBuf,
     to_store: PathBuf,
+    claim: Arc<StorageClaim>,
 ) {
-    let Err(reason) = compare_into_report(&state, report_id, &from_store, &to_store).await else {
+    let compared = compare_into_report(&state, report_id, &from_store, &to_store, &claim).await;
+    let files = MeasuredFiles::ChangeReport(report_id);
+    measure(&state.db, &state.data_dir, files).await;
+    let Err(reason) = compared else {
         return;
     };
     tracing::error!("change report {report_id} failed: {reason}");
@@ -461,6 +469,7 @@ async fn compare_into_report(
     report_id: Uuid,
     from_store: &Path,
     to_store: &Path,
+    claim: &StorageClaim,
 ) -> Result<(), String> {
     let _slot = COMPARISON_SLOTS
         .acquire()
@@ -470,6 +479,12 @@ async fn compare_into_report(
         .await
         .map_err(|error| format!("writing the report's progress failed: {error}"))?;
     let counts = write_report(&state.data_dir, report_id, from_store, to_store).await?;
+    let bytes = file_bytes(&report_path(&state.data_dir, report_id))
+        .map_err(|error| format!("reading the size of the report failed: {error}"))?;
+    if let Err(error) = claim.make_room(bytes).await {
+        remove_report_file(&state.data_dir, report_id).await?;
+        return Err(error.to_string());
+    }
     sqlx::query(
         "UPDATE change_reports SET status = ?, added = ?, removed = ?, changed = ?, \
              unchanged = ? WHERE id = ?",

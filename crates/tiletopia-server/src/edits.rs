@@ -35,6 +35,7 @@ use crate::elements::{
 };
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::past_disconnect::run_past_disconnect;
+use crate::user_storage::{MeasuredFiles, measure};
 use crate::{AppState, may_modify_asset, may_view_asset, users};
 
 const MAX_PREVIEW_VERTICES: usize = 200_000;
@@ -273,9 +274,13 @@ async fn post_edit(
     .await
     .map_err(|error| server_failure("the edit could not be written", error))?
     .map_err(|error| refused(&id, &error))?;
+    let claim = state
+        .storage
+        .claim(asset.owner_id.as_deref().unwrap_or_default());
+    claim.make_room(applied.bytes.len() as u64).await?;
 
     run_past_disconnect(async move {
-        let _held = (writes, build_slot);
+        let _held = (writes, build_slot, claim);
         replace_file(&path, &std::mem::take(&mut applied.bytes))
             .await
             .map_err(|error| server_failure("the edit could not be written", error))?;
@@ -300,6 +305,7 @@ async fn post_edit(
             restore_file(&edits_path, previous_edits.as_deref()).await;
             return Err(error);
         }
+        measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
         Ok(Json(EditResponse {
             element_id: applied.element_id,
             drawn,

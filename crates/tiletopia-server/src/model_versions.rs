@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::{
@@ -17,6 +17,7 @@ use crate::auth::Claims;
 use crate::db::Database;
 use crate::elements::{bounded_integer, element_error, permitted_asset, server_failure};
 use crate::ion_compat::{IonError, resolve_asset};
+use crate::user_storage::directory_bytes;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{
     AppState, Asset, AssetStatus, AssetType, bcf, change_reports, element_store, may_modify_asset,
@@ -248,25 +249,6 @@ async fn tileset_revisions(
     Ok(Json(json!({ "items": items, "total": total })))
 }
 
-fn directory_bytes(directory: &Path) -> std::io::Result<u64> {
-    if !directory.exists() {
-        return Ok(0);
-    }
-    let mut total = 0;
-    let mut pending: Vec<PathBuf> = vec![directory.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in std::fs::read_dir(current)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                pending.push(entry.path());
-            } else {
-                total += entry.metadata()?.len();
-            }
-        }
-    }
-    Ok(total)
-}
-
 pub async fn delete_asset(
     db: &Database,
     data_dir: &Path,
@@ -342,7 +324,7 @@ pub async fn apply_retention(
             }
             AssetStatus::Ready => {
                 let asset_dir = data_dir.join(member.id.to_string());
-                let bytes = tokio::task::spawn_blocking(move || directory_bytes(&asset_dir))
+                let bytes = tokio::task::spawn_blocking(move || directory_bytes(&asset_dir, &[]))
                     .await
                     .map_err(|error| format!("version retention failed: {error}"))?
                     .map_err(|error| format!("version retention failed: {error}"))?
@@ -371,6 +353,8 @@ pub async fn recover_after_restart(db: &Database, data_dir: &Path) -> Result<u64
         Err(error) => return Err(format!("clearing the scratch files failed: {error}")),
     }
     crate::archives::recover_after_restart(db, data_dir).await?;
+    // the records of the exports are in memory only
+    crate::ion_upload::remove_dir_if_present(&crate::export::exports_dir(data_dir)).await?;
     crate::asset_exports::fail_interrupted_exports(db).await?;
     crate::clash_tests::fail_interrupted_runs(db).await?;
     change_reports::fail_interrupted_reports(db).await

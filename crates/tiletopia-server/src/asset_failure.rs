@@ -10,6 +10,7 @@ use crate::AssetStatus;
 pub(crate) enum AssetFailure {
     UploadedData(String),
     Server(String),
+    StorageFull(String),
     Cancelled,
 }
 
@@ -17,7 +18,7 @@ impl AssetFailure {
     pub(crate) fn asset_status(&self) -> AssetStatus {
         match self {
             Self::UploadedData(_) => AssetStatus::DataError,
-            Self::Server(_) | Self::Cancelled => AssetStatus::Error,
+            Self::Server(_) | Self::StorageFull(_) | Self::Cancelled => AssetStatus::Error,
         }
     }
 
@@ -25,6 +26,7 @@ impl AssetFailure {
         match self {
             Self::UploadedData(reason) => Self::UploadedData(format!("{prefix}: {reason}")),
             Self::Server(reason) => Self::Server(format!("{prefix}: {reason}")),
+            Self::StorageFull(reason) => Self::StorageFull(reason),
             Self::Cancelled => Self::Cancelled,
         }
     }
@@ -33,7 +35,9 @@ impl AssetFailure {
 impl fmt::Display for AssetFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::UploadedData(reason) | Self::Server(reason) => formatter.write_str(reason),
+            Self::UploadedData(reason) | Self::Server(reason) | Self::StorageFull(reason) => {
+                formatter.write_str(reason)
+            }
             Self::Cancelled => formatter.write_str("the job was cancelled"),
         }
     }

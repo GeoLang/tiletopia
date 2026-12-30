@@ -31,6 +31,7 @@ use crate::ion_account::{ItemList, Page, QueryParameters};
 use crate::ion_compat::{AssetReader, IonError};
 use crate::ion_upload::remove_dir_if_present;
 use crate::tilings::refuse_replaced_tiling;
+use crate::user_storage::StorageClaim;
 use crate::{AppState, Asset, AssetType, users};
 
 const ARCHIVES_DIR: &str = "ion_archives";
@@ -40,8 +41,6 @@ const STAGING_DIR: &str = "staging";
 static ARCHIVE_SLOTS: Semaphore = Semaphore::const_new(1);
 
 const MOST_UNFINISHED_ARCHIVES_PER_OWNER: i64 = 16;
-// 16 archives of an upload at MAX_UPLOAD_BYTES come to 64 GiB
-const MOST_ARCHIVE_BYTES_PER_OWNER: u64 = 64 * 1024 * 1024 * 1024;
 
 const BYTES_BETWEEN_PROGRESS_WRITES: u64 = 64 * 1024 * 1024;
 
@@ -598,16 +597,6 @@ async fn requested_archive(
     })
 }
 
-async fn bytes_archived_by(db: &Database, owner_id: &str) -> Result<u64, sqlx::Error> {
-    let bytes: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes_archived), 0) FROM ion_archives WHERE owner_id = ?",
-    )
-    .bind(owner_id)
-    .fetch_one(&db.pool)
-    .await?;
-    Ok(bytes as u64)
-}
-
 async fn start_archive(
     state: &Arc<AppState>,
     owner_id: String,
@@ -615,18 +604,7 @@ async fn start_archive(
 ) -> Result<Archive, IonError> {
     let create_failed =
         |error: sqlx::Error| server_failure("the archive could not be created", error);
-    let bytes_before = bytes_archived_by(&state.db, &owner_id)
-        .await
-        .map_err(create_failed)?;
-    if bytes_before >= MOST_ARCHIVE_BYTES_PER_OWNER {
-        return Err(element_error(
-            StatusCode::PAYMENT_REQUIRED,
-            "ARCHIVE_QUOTA_EXCEEDED",
-            format!(
-                "your archives take {bytes_before} bytes, and {MOST_ARCHIVE_BYTES_PER_OWNER} is the most: delete one first"
-            ),
-        ));
-    }
+    state.storage.refuse_when_full(&owner_id).await?;
     // sqlite holds its write lock across one statement, so two creates cannot both take the last place
     let row = sqlx::query(
         "INSERT INTO ion_archives (owner_id, name, asset_ids, format, clip, status, date_added) \
@@ -680,6 +658,7 @@ async fn write_archive(
     state: &Arc<AppState>,
     archive: &Archive,
     content: ArchiveContent,
+    claim: &StorageClaim,
 ) -> Result<u64, String> {
     let directory = archive_dir(&state.data_dir, archive.id);
     let staging = directory.join(STAGING_DIR);
@@ -690,21 +669,16 @@ async fn write_archive(
     crate::asset_files::refuse_full_disk(&directory)?;
     write_status(&state.db, archive.id, ArchiveStatus::InProgress, 0, None).await?;
 
-    let other_bytes = bytes_archived_by(&state.db, &archive.owner_id)
-        .await
-        .map_err(|error| format!("reading the archive sizes failed: {error}"))?;
-    let most_bytes = MOST_ARCHIVE_BYTES_PER_OWNER.saturating_sub(other_bytes);
-    let over_quota = || {
-        format!(
-            "your archives would take over {MOST_ARCHIVE_BYTES_PER_OWNER} bytes, delete one first"
-        )
+    let make_room = async |bytes: u64| {
+        claim
+            .make_room(bytes)
+            .await
+            .map_err(|error| error.to_string())
     };
     match content {
         ArchiveContent::Full(asset) => {
             let HostedFiles { files, tiling } = hosted_files(state, &asset, &staging).await?;
-            if files.iter().map(|file| file.bytes).sum::<u64>() > most_bytes {
-                return Err(over_quota());
-            }
+            make_room(files.iter().map(|file| file.bytes).sum()).await?;
             let runtime = tokio::runtime::Handle::current();
             let db = Arc::clone(&state.db);
             let archive_id = archive.id;
@@ -754,24 +728,23 @@ async fn write_archive(
         .await
         .map_err(|error| format!("reading the archive failed: {error}"))?
         .len();
-    if bytes > most_bytes {
-        return Err(over_quota());
-    }
+    make_room(bytes).await?;
     Ok(bytes)
 }
 
 async fn run_archive(state: Arc<AppState>, archive: Archive, content: ArchiveContent) {
+    let claim = state.storage.claim(&archive.owner_id);
     let outcome = match content {
         ArchiveContent::Full(_) => {
             let _slot = ARCHIVE_SLOTS
                 .acquire()
                 .await
                 .expect("the archive semaphore is never closed");
-            write_archive(&state, &archive, content).await
+            write_archive(&state, &archive, content, &claim).await
         }
         ArchiveContent::Clip { .. } => {
             let _place = CutPlace::of_owner(&archive.owner_id).await;
-            write_archive(&state, &archive, content).await
+            write_archive(&state, &archive, content, &claim).await
         }
     };
     let recorded = match outcome {

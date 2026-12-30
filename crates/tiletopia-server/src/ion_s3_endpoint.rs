@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody},
     extract::{Path as RoutePath, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
@@ -26,6 +26,7 @@ use crate::AppState;
 use crate::ion_upload::{IonUpload, UPLOAD_BUCKET, parts_dir, staging_dir, upload_prefix};
 use crate::past_disconnect::run_past_disconnect;
 use crate::upload::{MAX_UPLOAD_BYTES, checked_file_name, slash_separated};
+use crate::user_storage::{MeasuredFiles, StorageClaim, StorageError, record_bytes};
 use crate::users::to_hex;
 use crate::zip_unpack::MOST_ZIP_ENTRIES;
 
@@ -679,6 +680,7 @@ struct StagedUsage {
 }
 
 struct StagedLedger {
+    stored_bytes: AtomicU64,
     staged_bytes: AtomicU64,
     staged_files: AtomicU64,
     open_sessions: AtomicU64,
@@ -689,6 +691,7 @@ struct StagedLedger {
 impl StagedLedger {
     fn new(usage: StagedUsage, caps: StagedCaps) -> Self {
         Self {
+            stored_bytes: AtomicU64::new(usage.bytes),
             staged_bytes: AtomicU64::new(usage.bytes),
             staged_files: AtomicU64::new(usage.files),
             open_sessions: AtomicU64::new(usage.sessions),
@@ -714,13 +717,18 @@ impl StagedLedger {
         self.staged_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
-    fn release_file(&self, bytes: u64) {
+    fn release_stored(&self, bytes: u64) {
         self.release(bytes);
+        self.stored_bytes.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    fn release_file(&self, bytes: u64) {
+        self.release_stored(bytes);
         self.staged_files.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn release_session(&self, session: &StagedUsage) {
-        self.release(session.bytes);
+        self.release_stored(session.bytes);
         self.staged_files.fetch_sub(session.files, Ordering::SeqCst);
         self.open_sessions
             .fetch_sub(session.sessions, Ordering::SeqCst);
@@ -766,6 +774,9 @@ impl Reservation {
     }
 
     fn keep(mut self) {
+        self.ledger
+            .stored_bytes
+            .fetch_add(self.held_bytes, Ordering::SeqCst);
         self.held_bytes = 0;
         self.held_files = 0;
     }
@@ -981,11 +992,32 @@ async fn staged_ledger(
     Ok(Arc::clone(ledger))
 }
 
+impl From<StorageError> for S3Error {
+    fn from(error: StorageError) -> Self {
+        match error {
+            // s3 clients retry answers over 499, and a full storage stays full
+            StorageError::Full { .. } => {
+                s3_error(StatusCode::FORBIDDEN, "QuotaExceeded", error.to_string())
+            }
+            StorageError::Unreadable => internal_error(&error.to_string(), "see the log above"),
+        }
+    }
+}
+
+fn expected_bytes(body: &Body, payload: &PayloadMode) -> u64 {
+    match payload {
+        PayloadMode::AwsChunked { decoded_length } => *decoded_length,
+        // a body without a length has 0 here, and its bytes are counted as they arrive
+        _ => body.size_hint().lower(),
+    }
+}
+
 async fn write_payload(
     body: Body,
     payload: &PayloadMode,
     mut file: tokio::fs::File,
     reservation: &mut Reservation,
+    claim: &StorageClaim,
 ) -> Result<String, S3Error> {
     let write_failed = |error: std::io::Error| internal_error("writing the upload failed", error);
     let mut decoder =
@@ -1024,6 +1056,9 @@ async fn write_payload(
             return Err(too_large());
         }
         hasher.update(data);
+        claim
+            .make_room(written.saturating_sub(reservation.replaced_bytes))
+            .await?;
         file.write_all(data).await.map_err(write_failed)?;
     }
     file.flush().await.map_err(write_failed)?;
@@ -1152,6 +1187,7 @@ async fn put_object(
     payload: &PayloadMode,
     body: Body,
     ledger: &Arc<StagedLedger>,
+    claim: &StorageClaim,
 ) -> Result<Response, S3Error> {
     if headers.contains_key("x-amz-copy-source") {
         return Err(not_implemented("CopyObject"));
@@ -1161,8 +1197,12 @@ async fn put_object(
     if !reservation.try_add_file(u64::from(earlier_copy.is_some())) {
         return Err(too_many_files(ledger));
     }
+    let expected_bytes = expected_bytes(&body, payload);
+    claim
+        .make_room(expected_bytes.saturating_sub(reservation.replaced_bytes))
+        .await?;
     let (incoming, file) = IncomingFile::create(&target.parts).await?;
-    let digest = write_payload(body, payload, file, &mut reservation).await?;
+    let digest = write_payload(body, payload, file, &mut reservation, claim).await?;
 
     let (target, ledger) = (target.clone(), Arc::clone(ledger));
     run_past_disconnect(async move {
@@ -1262,6 +1302,7 @@ async fn upload_part(
     payload: &PayloadMode,
     body: Body,
     ledger: &Arc<StagedLedger>,
+    claim: &StorageClaim,
 ) -> Result<Response, S3Error> {
     let session = multipart_session(target, upload_id).await?;
     let part_number = part_number
@@ -1285,8 +1326,12 @@ async fn upload_part(
     if !reservation.try_add_file(earlier_copies.len() as u64) {
         return Err(too_many_files(ledger));
     }
+    let expected_bytes = expected_bytes(&body, payload);
+    claim
+        .make_room(expected_bytes.saturating_sub(reservation.replaced_bytes))
+        .await?;
     let (incoming, file) = IncomingFile::create(&target.parts).await?;
-    let digest = write_payload(body, payload, file, &mut reservation).await?;
+    let digest = write_payload(body, payload, file, &mut reservation, claim).await?;
 
     let (target, upload_id, ledger) = (target.clone(), upload_id.to_string(), Arc::clone(ledger));
     let part_name = format!("{part_prefix}{}", &digest[..ETAG_HEX_DIGITS]);
@@ -1626,7 +1671,56 @@ async fn serve(
     };
 
     let ledger = staged_ledger(&state, upload.asset_id, &target).await?;
+    let owner = state
+        .db
+        .get_asset(upload.asset_id)
+        .await
+        .map_err(|error| internal_error("reading the asset failed", error))?
+        .and_then(|asset| asset.owner_id)
+        .unwrap_or_default();
+    let claim = state.storage.claim(&owner);
 
+    run_past_disconnect(async move {
+        let request = StagingRequest {
+            method,
+            uri,
+            headers,
+            payload,
+            body,
+        };
+        let answer = answer_request(&state, &target, &ledger, &claim, request).await;
+        let files = MeasuredFiles::Asset(upload.asset_id);
+        record_bytes(&state.db, files, move || {
+            Ok(ledger.stored_bytes.load(Ordering::SeqCst))
+        })
+        .await;
+        answer
+    })
+    .await
+}
+
+struct StagingRequest {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    payload: PayloadMode,
+    body: Body,
+}
+
+async fn answer_request(
+    state: &AppState,
+    target: &ObjectTarget,
+    ledger: &Arc<StagedLedger>,
+    claim: &StorageClaim,
+    request: StagingRequest,
+) -> Result<Response, S3Error> {
+    let StagingRequest {
+        method,
+        uri,
+        headers,
+        payload,
+        body,
+    } = request;
     let parameters = query_parameters(uri.query().unwrap_or(""));
     let parameter = |name: &str| {
         parameters
@@ -1635,34 +1729,35 @@ async fn serve(
             .map(|(_, value)| value.as_str())
     };
     match (&method, parameter("uploadId")) {
-        (&Method::PUT, None) => put_object(&target, &headers, &payload, body, &ledger).await,
+        (&Method::PUT, None) => put_object(target, &headers, &payload, body, ledger, claim).await,
         (&Method::PUT, Some(upload_id)) => {
             upload_part(
-                &target,
+                target,
                 upload_id,
                 parameter("partNumber"),
                 &payload,
                 body,
-                &ledger,
+                ledger,
+                claim,
             )
             .await
         }
         (&Method::POST, None) if parameter("uploads").is_some() => {
-            create_multipart_upload(&target, &payload, body, &ledger).await
+            create_multipart_upload(target, &payload, body, ledger).await
         }
         (&Method::POST, Some(upload_id)) => {
             complete_multipart_upload(
-                &target,
+                target,
                 upload_id,
                 &payload,
                 body,
                 &state.ion_base_url,
-                &ledger,
+                ledger,
             )
             .await
         }
         (&Method::DELETE, Some(upload_id)) => {
-            abort_multipart_upload(&target, upload_id, &ledger).await
+            abort_multipart_upload(target, upload_id, ledger).await
         }
         _ => Err(not_implemented(&format!(
             "{method} with query {}",
@@ -1674,6 +1769,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_storage::claim_in;
 
     // aws cli 2.38, aws-sdk 2.1693 and @aws-sdk/client-s3 3.1160 signed the requests below with this
     const CAPTURED_SECRET: &str = "secret";
@@ -2004,6 +2100,7 @@ mod tests {
         contents: &'static [u8],
         ledger: &Arc<StagedLedger>,
     ) -> String {
+        let claim = claim_in(target.parts.parent().unwrap()).await;
         let response = upload_part(
             target,
             upload_id,
@@ -2011,6 +2108,7 @@ mod tests {
             &PayloadMode::Unsigned,
             Body::from(contents),
             ledger,
+            &claim,
         )
         .await
         .unwrap();
@@ -2139,6 +2237,7 @@ mod tests {
     async fn a_put_dropped_mid_body_leaves_no_incoming_file_and_gives_its_reservation_back() {
         let dir = tempfile::tempdir().unwrap();
         let target = target_in(dir.path());
+        let claim = claim_in(dir.path()).await;
         let ledger = ledger_of(0, 100);
         let PausedBody {
             body,
@@ -2153,6 +2252,7 @@ mod tests {
             &PayloadMode::Unsigned,
             body,
             &ledger,
+            &claim,
         ));
         tokio::select! {
             _ = &mut put => panic!("the put finished with its body still open"),
@@ -2173,6 +2273,7 @@ mod tests {
     async fn an_abort_during_a_part_leaves_no_incoming_file_and_answers_no_such_upload() {
         let dir = tempfile::tempdir().unwrap();
         let target = target_in(dir.path());
+        let claim = claim_in(dir.path()).await;
         let ledger = ledger_of(0, 100);
         let upload_id = opened_session(&target, &ledger).await;
         let PausedBody {
@@ -2188,6 +2289,7 @@ mod tests {
             &PayloadMode::Unsigned,
             body,
             &ledger,
+            &claim,
         ));
         tokio::select! {
             _ = &mut part => panic!("the part finished with its body still open"),
@@ -2211,6 +2313,7 @@ mod tests {
     async fn a_second_complete_and_a_late_part_answer_no_such_upload() {
         let dir = tempfile::tempdir().unwrap();
         let target = target_in(dir.path());
+        let claim = claim_in(dir.path()).await;
         let ledger = ledger_of(0, 100);
         let upload_id = opened_session(&target, &ledger).await;
         let etag = stored_part(&target, &upload_id, "1", b"body", &ledger).await;
@@ -2232,6 +2335,7 @@ mod tests {
             &PayloadMode::Unsigned,
             Body::from("late"),
             &ledger,
+            &claim,
         )
         .await;
         assert_eq!(late_part.unwrap_err().code, "NoSuchUpload");
@@ -2270,6 +2374,7 @@ mod tests {
     async fn file_and_session_caps_refuse_what_is_past_them_and_a_repeat_counts_once() {
         let dir = tempfile::tempdir().unwrap();
         let target = target_in(dir.path());
+        let claim = claim_in(dir.path()).await;
         let ledger = Arc::new(StagedLedger::new(
             StagedUsage::default(),
             StagedCaps {
@@ -2283,7 +2388,7 @@ mod tests {
                 relative_key: file_name.to_string(),
                 ..target.clone()
             };
-            let ledger = Arc::clone(&ledger);
+            let (ledger, claim) = (Arc::clone(&ledger), Arc::clone(&claim));
             async move {
                 put_object(
                     &named,
@@ -2291,6 +2396,7 @@ mod tests {
                     &PayloadMode::Unsigned,
                     Body::empty(),
                     &ledger,
+                    &claim,
                 )
                 .await
             }
@@ -2316,6 +2422,7 @@ mod tests {
             &PayloadMode::Unsigned,
             Body::empty(),
             &ledger,
+            &claim,
         )
         .await;
         assert_eq!(part_past_the_cap.unwrap_err().code, "TooManyFiles");
@@ -2358,6 +2465,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let target = target_in(dir.path());
+        let claim = claim_in(dir.path()).await;
         let ledger = ledger_of(0, 100);
         let upload_id = opened_session(&target, &ledger).await;
         let first_etag = stored_part(&target, &upload_id, "1", b"first", &ledger).await;
@@ -2402,6 +2510,7 @@ mod tests {
             &PayloadMode::Unsigned,
             Body::from("late"),
             &ledger,
+            &claim,
         )
         .await;
         request.abort();

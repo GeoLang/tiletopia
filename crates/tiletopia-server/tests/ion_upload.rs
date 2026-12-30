@@ -172,6 +172,38 @@ async fn put_file(
     send(state, request).await
 }
 
+#[tokio::test]
+async fn files_put_through_the_s3_endpoint_stop_at_the_storage_limit() {
+    let state = common::test_state_with_storage_limit(1000).await;
+    let first = created(&state, "3DTILES", "POINT_CLOUD").await;
+    let second = created(&state, "3DTILES", "POINT_CLOUD").await;
+    assert_eq!(
+        put_file(&state, &first, "a.ply", &[1; 700]).await.0,
+        StatusCode::OK
+    );
+
+    let (refused, xml) = put_file(&state, &second, "b.ply", &[2; 700]).await;
+    let xml = String::from_utf8(xml).unwrap();
+    assert_eq!(refused, StatusCode::FORBIDDEN);
+    assert_eq!(element_text(&xml, "Code"), "QuotaExceeded");
+    assert!(xml.contains("700 bytes of your 1000 bytes"), "{xml}");
+    assert!(!asset_dir(&state, &second).exists());
+
+    // a retried copy replaces the first one
+    assert_eq!(
+        put_file(&state, &first, "a.ply", &[1; 900]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_file(&state, &second, "b.ply", &[2; 101]).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_file(&state, &second, "b.ply", &[2; 100]).await.0,
+        StatusCode::OK
+    );
+}
+
 fn url_path(url: &str) -> String {
     let after_scheme = url.split_once("://").unwrap().1;
     format!("/{}", after_scheme.split_once('/').unwrap().1)

@@ -367,7 +367,6 @@ async fn an_admin_puts_a_user_in_an_org() {
         id: Uuid::new_v4(),
         name: "surveyors".into(),
         created_at: Timestamp::now(),
-        max_storage_bytes: 0,
         max_assets: 0,
         sso_required: false,
     };

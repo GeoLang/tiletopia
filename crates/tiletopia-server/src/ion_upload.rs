@@ -41,6 +41,7 @@ use crate::source_sets::with_geodatabases_as_one_file;
 use crate::story_content::check_length;
 use crate::tilings::{live_tiling, refuse_replaced_tiling};
 use crate::upload::{lowercase_extension, slash_separated};
+use crate::user_storage::{AssetGrowth, MeasuredFiles, StorageClaim, measure};
 use crate::users::to_hex;
 use crate::voxels::{VOXEL_EXTENSIONS, VoxelOptions, check_file};
 use crate::zip_unpack::unpack_zip;
@@ -652,6 +653,12 @@ pub(crate) async fn create_asset(
         None => None,
     };
 
+    let owner_id = model_versions::owner_of_upload(base_asset.as_ref(), claims.sub.clone());
+    state
+        .storage
+        .refuse_when_full(owner_id.as_deref().unwrap_or_default())
+        .await?;
+
     let import = match request.from {
         Some(from) => Some(requested_import(&state, from, &claims).await?),
         None => None,
@@ -667,7 +674,7 @@ pub(crate) async fn create_asset(
         size_bytes: 0,
         description: request.description,
         tags: Vec::new(),
-        owner_id: model_versions::owner_of_upload(base_asset.as_ref(), claims.sub),
+        owner_id,
         tile_access: TileAccess::private(),
         converted_from: None,
     };
@@ -830,6 +837,7 @@ pub(crate) async fn record_failed_upload(state: &AppState, mut asset: Asset, sta
     if let Err(error) = remove_dir_if_present(&state.data_dir.join(asset.id.to_string())).await {
         tracing::error!("{error}");
     }
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
 }
 
 async fn fail_upload(state: &AppState, asset: Asset, answer: IonError) -> IonError {
@@ -839,7 +847,11 @@ async fn fail_upload(state: &AppState, asset: Asset, answer: IonError) -> IonErr
 
 async fn refuse_upload(state: &AppState, asset: Asset, failure: AssetFailure) -> IonError {
     record_failed_upload(state, asset, failure.asset_status()).await;
-    bad_request(failure.to_string())
+    let status = match failure {
+        AssetFailure::StorageFull(_) => StatusCode::INSUFFICIENT_STORAGE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ion_error(status, failure.to_string())
 }
 
 pub(crate) fn named_files<P: AsRef<Path>>(paths: &[P]) -> String {
@@ -869,6 +881,7 @@ async fn gather_source_files(
     staged: &[StoredFile],
     staging: &Path,
     unpack_dir: &Path,
+    claim: Arc<StorageClaim>,
 ) -> Result<SourceFiles, AssetFailure> {
     if let [staged_file] = staged
         && is_zip_archive(&staged_file.path)
@@ -880,10 +893,14 @@ async fn gather_source_files(
             .to_string_lossy();
         let zip_path = staged_file.path.clone();
         let destination = unpack_dir.to_path_buf();
-        let unpacked = tokio::task::spawn_blocking(move || unpack_zip(&zip_path, &destination))
-            .await
-            .expect("zip unpacking task panicked")
-            .map_err(|failure| failure.prefixed(zip_name))?;
+        let unpacked = tokio::task::spawn_blocking(move || {
+            unpack_zip(&zip_path, &destination, |bytes| {
+                Ok(claim.make_room_for_more_blocking(bytes)?)
+            })
+        })
+        .await
+        .expect("zip unpacking task panicked")
+        .map_err(|failure| failure.prefixed(zip_name))?;
         return Ok(SourceFiles {
             directory: unpack_dir.to_path_buf(),
             relative_paths: unpacked.relative_paths,
@@ -1113,7 +1130,12 @@ pub(crate) async fn tile_staged_files(
         Ok(staged) => staged,
         Err(answer) => return Err(fail_upload(state, asset, answer).await),
     };
-    let sources = match gather_source_files(&staged, &staging, &unpack_dir).await {
+    let growth = match AssetGrowth::of(&state.storage, &asset).await {
+        Ok(growth) => growth,
+        Err(error) => return Err(fail_upload(state, asset, error.into()).await),
+    };
+    let gathered = gather_source_files(&staged, &staging, &unpack_dir, growth.claim());
+    let sources = match gathered.await {
         Ok(sources) => sources,
         Err(failure) => return Err(refuse_upload(state, asset, failure).await),
     };
@@ -1216,6 +1238,12 @@ pub(crate) async fn tile_staged_files(
         }
     };
 
+    if let Err(error) = growth.make_room().await {
+        return Err(refuse_upload(state, asset, error.into()).await);
+    }
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
+    drop(growth);
+
     let mut asset = asset;
     asset.asset_type = asset_type;
     asset.size_bytes = sources.total_bytes;
@@ -1285,6 +1313,7 @@ pub async fn expire_abandoned_uploads(
         if let Err(error) = remove_dir_if_present(&data_dir.join(asset_id.to_string())).await {
             failures.push(error);
         }
+        measure(db, data_dir, MeasuredFiles::Asset(*asset_id)).await;
     }
     if !failures.is_empty() {
         return Err(failures.join("; "));

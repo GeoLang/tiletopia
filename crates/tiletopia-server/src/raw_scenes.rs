@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex as BlockingMutex};
 
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use terrano_core::SampleFormat;
 use uuid::Uuid;
 
+use crate::asset_failure::AssetFailure;
 use crate::asset_files::{files_below, refuse_full_disk};
 use crate::audit::AuditedResource;
 use crate::past_disconnect::run_past_disconnect;
@@ -30,6 +31,7 @@ use crate::scratch_files::UploadDir;
 use crate::upload::{
     MAX_UPLOAD_BYTES, UploadMultipart, checked_file_name, lowercase_extension, write_field,
 };
+use crate::user_storage::{StorageClaim, directory_bytes};
 use crate::zip_unpack::unpack_zip;
 use crate::{AppState, users};
 
@@ -230,6 +232,22 @@ fn stored_scenes(data_dir: &Path) -> Result<Vec<StoredScene>, String> {
     Ok(scenes)
 }
 
+pub(crate) fn bytes_by_owner(
+    data_dir: &Path,
+    only_owner: Option<&str>,
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut bytes_by_owner = BTreeMap::new();
+    for scene in stored_scenes(data_dir)? {
+        if only_owner.is_some_and(|owner| owner != scene.owner) {
+            continue;
+        }
+        let bytes = directory_bytes(&scene_directory(data_dir, scene.id), &[])
+            .map_err(|error| error.to_string())?;
+        *bytes_by_owner.entry(scene.owner).or_default() += bytes;
+    }
+    Ok(bytes_by_owner)
+}
+
 fn unreadable(error: impl std::fmt::Display) -> Refusal {
     Refusal::server("the uploaded scenes could not be read", error)
 }
@@ -314,6 +332,7 @@ async fn upload_scene(
     refuse_full_disk(&state.data_dir)
         .map_err(|reason| Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason))?;
 
+    let claim = state.storage.claim_for_body(&claims.sub, &headers).await?;
     let not_stored = |error| Refusal::server("the scene could not be stored", error);
     let upload = UploadDir::new(&state.data_dir).await.map_err(not_stored)?;
     let refused = |(status, reason): (StatusCode, String)| Refusal::new(status, reason);
@@ -329,12 +348,14 @@ async fn upload_scene(
                 format!("{name} is in the upload twice"),
             ));
         }
-        write_field(&mut field, &upload.path().join(FILES_DIRECTORY).join(&name))
+        let path = upload.path().join(FILES_DIRECTORY).join(&name);
+        write_field(&mut field, &path, &claim)
             .await
             .map_err(refused)?;
         file_names.push(name);
     }
-    let stored = run_past_disconnect(store_scene(state, claims.sub, upload, file_names)).await;
+    let stored =
+        run_past_disconnect(store_scene(state, claims.sub, upload, file_names, claim)).await;
     drop(turn);
     let scene = stored?;
     let audited = AuditedResource(scene.id.to_string());
@@ -350,14 +371,18 @@ async fn store_scene(
     owner: String,
     upload: UploadDir,
     file_names: Vec<String>,
+    claim: Arc<StorageClaim>,
 ) -> Result<StoredScene, Refusal> {
     // headers of the images are read into memory
     let _build_slot = state.build_slots.take().await;
     let upload_path = upload.path().to_path_buf();
+    let unpack_claim = Arc::clone(&claim);
     let now = Timestamp::now();
     let scene = tokio::task::spawn_blocking(move || {
         let files = upload_path.join(FILES_DIRECTORY);
-        let name = unpacked_upload(&upload_path, &files, &file_names)?;
+        let name = unpacked_upload(&upload_path, &files, &file_names, |bytes| {
+            Ok(unpack_claim.make_room_for_more_blocking(bytes)?)
+        })?;
         let found = images_in(&files)?;
         let scene = StoredScene {
             id: Uuid::new_v4(),
@@ -386,7 +411,12 @@ async fn store_scene(
     Ok(scene)
 }
 
-fn unpacked_upload(upload: &Path, files: &Path, names: &[String]) -> Result<String, Refusal> {
+fn unpacked_upload(
+    upload: &Path,
+    files: &Path,
+    names: &[String],
+    on_bytes_unpacked: impl FnMut(u64) -> Result<(), AssetFailure>,
+) -> Result<String, Refusal> {
     let is_zip = |name: &String| lowercase_extension(Path::new(name)) == "zip";
     match names {
         [] => Err(Refusal::new(
@@ -397,8 +427,11 @@ fn unpacked_upload(upload: &Path, files: &Path, names: &[String]) -> Result<Stri
             let packed = upload.join("packed.zip");
             std::fs::rename(files.join(zip), &packed)
                 .map_err(|error| Refusal::server("the zip could not be read", error))?;
-            unpack_zip(&packed, files).map_err(|failure| {
-                Refusal::new(StatusCode::BAD_REQUEST, format!("{zip}: {failure}"))
+            unpack_zip(&packed, files, on_bytes_unpacked).map_err(|failure| match failure {
+                AssetFailure::StorageFull(reason) => {
+                    Refusal::new(StatusCode::INSUFFICIENT_STORAGE, reason)
+                }
+                failure => Refusal::new(StatusCode::BAD_REQUEST, format!("{zip}: {failure}")),
             })?;
             std::fs::remove_file(&packed)
                 .map_err(|error| Refusal::server("the zip could not be deleted", error))?;
@@ -686,7 +719,8 @@ mod tests {
             zip.write_all(content).unwrap();
         }
         zip.finish().unwrap();
-        let unpacked = unpacked_upload(directory.path(), &files, &names(&["order.zip"]));
+        let unpacked =
+            unpacked_upload(directory.path(), &files, &names(&["order.zip"]), |_| Ok(()));
         let refusal = unpacked
             .and_then(|_| images_in(&files).map(drop))
             .unwrap_err();

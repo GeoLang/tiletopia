@@ -49,10 +49,12 @@ pub async fn get_stats(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let total_storage_bytes = state
-        .db
-        .total_storage_bytes()
+        .storage
+        .used_bytes_by_owner()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|error| error.status())?
+        .values()
+        .sum();
     let recent_uploads = state
         .db
         .recent_assets(10)

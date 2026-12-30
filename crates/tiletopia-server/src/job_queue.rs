@@ -38,6 +38,7 @@ use crate::terrain_bundle::LAYER_JSON;
 use crate::terrain_mosaic::DemMeaning;
 use crate::tiling_output::{self, JobProgress, TILESET_FILE, has_finished_layer, tiling_dir};
 use crate::upload::{lowercase_extension, slash_separated};
+use crate::user_storage::{AssetGrowth, MeasuredFiles, StorageClaim, UserStorage, measure};
 use crate::vector_files;
 use crate::webhooks::{WebhookEvent, WebhookQueue};
 use crate::{imagery, raster_files, terrain_bundle, terrain_mosaic, tilings};
@@ -99,6 +100,7 @@ impl TiledAsset {
 pub struct JobQueue {
     db: Arc<Database>,
     data_dir: PathBuf,
+    pub(crate) storage: Arc<UserStorage>,
     external_tiler_jar: Option<PathBuf>,
     node_odm: Option<NodeOdm>,
     schedule: Arc<JobSchedule>,
@@ -219,6 +221,7 @@ impl JobQueue {
     pub fn new(
         db: Arc<Database>,
         data_dir: PathBuf,
+        storage: Arc<UserStorage>,
         external_tiler_jar: Option<PathBuf>,
         node_odm: Option<NodeOdm>,
         webhooks: Arc<WebhookQueue>,
@@ -230,6 +233,7 @@ impl JobQueue {
         Self {
             db,
             data_dir,
+            storage,
             external_tiler_jar,
             node_odm,
             schedule: JobSchedule::new(tiling_memory_bytes),
@@ -507,7 +511,7 @@ impl JobQueue {
         let asset_id = job.asset_id;
         // edits check that the asset is ready under this lock before they write its source
         let edits_held_off = crate::edits::lock_asset_writes(asset_id).await;
-        let (asset_type, status_follows_job) = match self.db.get_asset(asset_id).await {
+        let (asset, status_follows_job) = match self.db.get_asset(asset_id).await {
             Ok(Some(mut asset)) => {
                 let status_follows_job = asset_status_follows_job(&asset);
                 if status_follows_job {
@@ -525,7 +529,7 @@ impl JobQueue {
                         return;
                     }
                 }
-                (asset.asset_type, status_follows_job)
+                (asset, status_follows_job)
             }
             Ok(None) => {
                 self.finish(
@@ -556,9 +560,18 @@ impl JobQueue {
                 .await;
             return;
         }
+        let growth = match AssetGrowth::of(&self.storage, &asset).await {
+            Ok(growth) => growth,
+            Err(error) => {
+                self.record_outcome(job, status_follows_job, Err(error.into()))
+                    .await;
+                return;
+            }
+        };
+        let asset_type = asset.asset_type;
         let progress = Arc::new(JobProgress::default());
         if job.output_format == IMAGE_PERIOD_FORMAT && !image_periods::is_downloaded(&asset_dir) {
-            self.download_images(job, &asset_dir, place, &progress)
+            self.download_images(job, &asset_dir, place, &progress, &growth.claim())
                 .await;
             return;
         }
@@ -570,39 +583,43 @@ impl JobQueue {
         }
         let is_cleaned_scan =
             job.output_format == RASTER_OP_FORMAT && asset_type == AssetType::PointCloud;
-        let outcome = if is_op(&job) {
-            let work = self.run_op(&job, &asset_dir, &place, memory_bytes, &progress);
-            self.write_progress_during(job.id, &progress, work).await
-        } else if is_photo_set_job(&asset_type, &job) {
-            let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
-            self.write_progress_during(job.id, &progress, work).await
-        } else {
-            match self
-                .convert_input(&mut job, &asset_dir, &place, memory_bytes)
-                .await
-            {
-                Ok(left_out) => {
-                    let work = self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
-                    let tiled = self.write_progress_during(job.id, &progress, work).await;
-                    tiled.map(|tiled| TiledAsset {
-                        dropped_elements: join_dropped(
-                            &left_out
-                                .into_iter()
-                                .chain(tiled.dropped_elements)
-                                .collect::<Vec<_>>(),
-                        ),
-                        ..tiled
-                    })
+        let work = async {
+            if is_op(&job) {
+                let work = self.run_op(&job, &asset_dir, &place, memory_bytes, &progress);
+                self.write_progress_during(job.id, &progress, work).await
+            } else if is_photo_set_job(&asset_type, &job) {
+                let work = self.reconstruct(&job, asset_dir.clone(), &place, Arc::clone(&progress));
+                self.write_progress_during(job.id, &progress, work).await
+            } else {
+                match self
+                    .convert_input(&mut job, &asset_dir, &place, memory_bytes)
+                    .await
+                {
+                    Ok(left_out) => {
+                        let work =
+                            self.tile_asset(&job, asset_type, &place, memory_bytes, &progress);
+                        let tiled = self.write_progress_during(job.id, &progress, work).await;
+                        tiled.map(|tiled| TiledAsset {
+                            dropped_elements: join_dropped(
+                                &left_out
+                                    .into_iter()
+                                    .chain(tiled.dropped_elements)
+                                    .collect::<Vec<_>>(),
+                            ),
+                            ..tiled
+                        })
+                    }
+                    Err(failure) => Err(failure),
                 }
-                Err(failure) => Err(failure),
             }
         };
+        let outcome = self.within_storage(&growth, &place, work).await;
         let job_id = job.id;
         let outcome = match outcome {
             Ok(_) if is_cleaned_scan && !place.cancellation.is_cancelled() => {
                 match self.store_cleaned_scan(job_id, &asset_dir).await {
                     Ok(()) => {
-                        self.leave_queued(job_id, place).await;
+                        self.leave_queued(&job, place).await;
                         return;
                     }
                     Err(reason) => Err(AssetFailure::Server(reason)),
@@ -610,18 +627,20 @@ impl JobQueue {
             }
             outcome => outcome,
         };
+        let is_cancelled = place.cancellation.is_cancelled()
+            && !matches!(outcome, Err(AssetFailure::StorageFull(_)));
         let outcome = self
             .settled_tiles(
                 &job,
                 asset_dir,
                 outcome.map(TiledAsset::naming_missing_geoids),
-                place.cancellation.is_cancelled(),
+                is_cancelled,
             )
             .await;
         let gave_way =
             matches!(outcome, Err(AssetFailure::Cancelled)) && !place.cancellation.is_cancelled();
         let outcome = if gave_way {
-            match self.queue_again(job_id, place).await {
+            match self.queue_again(&job, place).await {
                 Ok(()) => return,
                 Err(error) => Err(AssetFailure::Server(format!(
                     "queueing the stopped raster op again failed: {error}"
@@ -637,10 +656,34 @@ impl JobQueue {
         tilings::sweep(&self.db, &self.data_dir).await;
     }
 
-    async fn queue_again(&self, job_id: Uuid, place: JobPlace) -> Result<(), sqlx::Error> {
-        self.db.requeue_job_that_gave_way(job_id).await?;
-        tracing::info!("Job {job_id} gave way to another user's job and is queued again");
-        self.leave_queued(job_id, place).await;
+    async fn within_storage(
+        &self,
+        growth: &AssetGrowth,
+        place: &JobPlace,
+        work: impl Future<Output = Result<TiledAsset, AssetFailure>>,
+    ) -> Result<TiledAsset, AssetFailure> {
+        tokio::pin!(work);
+        let full = tokio::select! {
+            outcome = &mut work => {
+                let tiled = outcome?;
+                growth.make_room().await?;
+                return Ok(tiled);
+            }
+            full = growth.outgrown() => full,
+        };
+        place.cancellation.cancel();
+        // the job's files are deleted next, and the work writes them until it has ended
+        let _ = work.await;
+        Err(full.into())
+    }
+
+    async fn queue_again(&self, job: &JobRecord, place: JobPlace) -> Result<(), sqlx::Error> {
+        self.db.requeue_job_that_gave_way(job.id).await?;
+        tracing::info!(
+            "Job {} gave way to another user's job and is queued again",
+            job.id
+        );
+        self.leave_queued(job, place).await;
         Ok(())
     }
 
@@ -656,7 +699,10 @@ impl JobQueue {
             .map_err(|error| format!("queueing the tiling of the cleaned scan failed: {error}"))
     }
 
-    async fn leave_queued(&self, job_id: Uuid, place: JobPlace) {
+    async fn leave_queued(&self, job: &JobRecord, place: JobPlace) {
+        let job_id = job.id;
+        let files = MeasuredFiles::Asset(job.asset_id);
+        measure(&self.db, &self.data_dir, files).await;
         let cancellation = place.cancellation.clone();
         drop(place);
         if cancellation.is_cancelled()
@@ -672,6 +718,7 @@ impl JobQueue {
         asset_dir: &Path,
         place: JobPlace,
         progress: &JobProgress,
+        claim: &StorageClaim,
     ) {
         let request = asset_dir.join(&job.input_path);
         let work = image_periods::download(
@@ -680,6 +727,7 @@ impl JobQueue {
             &request,
             progress,
             &place.cancellation,
+            claim,
         );
         let downloaded = self.write_progress_during(job.id, progress, work).await;
         let failure = match downloaded {
@@ -687,13 +735,7 @@ impl JobQueue {
                 match self.db.requeue_downloaded_job(job.id).await {
                     // the place is given back first, or the queue finds the asset busy
                     Ok(()) => {
-                        let cancellation = place.cancellation.clone();
-                        drop(place);
-                        if cancellation.is_cancelled()
-                            && let Err(error) = self.cancel(job.id).await
-                        {
-                            tracing::error!("Job {}: cancelling it failed: {error}", job.id);
-                        }
+                        self.leave_queued(&job, place).await;
                         return;
                     }
                     Err(error) => {
@@ -1034,6 +1076,8 @@ impl JobQueue {
             let asset_dir = self.data_dir.join(job.asset_id.to_string());
             building_jobs::remove_parts(&asset_dir).await;
         }
+        let files = MeasuredFiles::Asset(job.asset_id);
+        measure(&self.db, &self.data_dir, files).await;
         let (mut settled, mut event) = settled_job(job.clone(), outcome.clone());
         if let Err(write_error) = self.write_end(&settled, asset.as_ref()).await {
             tracing::error!("Job {}: writing its outcome failed: {write_error}", job.id);
@@ -2591,6 +2635,7 @@ mod tiler_overlap {
 pub(crate) mod tests {
     use super::*;
     use crate::elevation::TASK_MEMORY_BYTES;
+    use crate::user_storage::DEFAULT_STORAGE_LIMIT_BYTES;
 
     fn run_into(output_dir: &Path) -> TilingRun<'_> {
         static NO_TERRAIN: TerrainAccess = TerrainAccess {
@@ -2658,6 +2703,11 @@ pub(crate) mod tests {
         JobQueue::new(
             Arc::clone(&db),
             data_dir.to_path_buf(),
+            Arc::new(UserStorage::new(
+                Arc::clone(&db),
+                data_dir.to_path_buf(),
+                DEFAULT_STORAGE_LIMIT_BYTES,
+            )),
             None,
             None,
             Arc::new(WebhookQueue::new(
@@ -2687,7 +2737,7 @@ pub(crate) mod tests {
             .await;
 
         let started = queue.next_startable_job().await.unwrap().unwrap();
-        queue.queue_again(job.id, started.place).await.unwrap();
+        queue.queue_again(&job, started.place).await.unwrap();
         let again = only_queued_job(&queue).await;
         assert!(again.has_given_way);
         assert!(again.job.started_at.is_none());
@@ -2714,7 +2764,7 @@ pub(crate) mod tests {
             queue.cancel(job.id).await.unwrap(),
             Cancellation::Stopping
         ));
-        queue.queue_again(job.id, started.place).await.unwrap();
+        queue.queue_again(&job, started.place).await.unwrap();
         let ended = queue.db.get_job(job.id).await.unwrap().unwrap();
         assert_eq!(ended.status, JobStatus::Cancelled);
     }

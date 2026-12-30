@@ -25,6 +25,7 @@ use crate::ion_compat::IonError;
 use crate::job_queue::job_with_input_in_asset_dir;
 use crate::model_versions;
 use crate::upload::{lowercase_extension, slash_separated, write_field};
+use crate::user_storage::{MeasuredFiles, StorageClaim, measure};
 use crate::{AppState, Asset, AssetStatus, may_modify_asset, may_view_asset, scratch_files, users};
 
 pub const IDS_CHECK_URL_ENV: &str = "TILETOPIA_IDS_CHECK_URL";
@@ -237,7 +238,11 @@ async fn ifc_source_in_data_dir(
     Ok(slash_separated(relative))
 }
 
-async fn receive_ids_file(multipart: &mut Multipart, upload: &Path) -> Result<String, IonError> {
+async fn receive_ids_file(
+    multipart: &mut Multipart,
+    upload: &Path,
+    claim: &StorageClaim,
+) -> Result<String, IonError> {
     let mut ids_file_name = None;
     while let Some(mut field) = multipart
         .next_field()
@@ -255,7 +260,7 @@ async fn receive_ids_file(multipart: &mut Multipart, upload: &Path) -> Result<St
         if lowercase_extension(Path::new(&file_name)) != "ids" {
             return Err(ids_refusal(format!("{file_name} is not an .ids file")));
         }
-        write_field(&mut field, upload)
+        write_field(&mut field, upload, claim)
             .await
             .map_err(|(status, message)| element_error(status, "INVALID_IDS", message))?;
         ids_file_name = Some(file_name);
@@ -330,12 +335,14 @@ async fn start_check(
     };
     let ifc_path = ifc_source_in_data_dir(&state, &asset, &id).await?;
 
+    let owner = asset.owner_id.as_deref().unwrap_or_default();
+    let claim = state.storage.claim_for_body(owner, &headers).await?;
     let scratch = scratch_files::new_scratch_dir(&state.data_dir)
         .await
         .map_err(start_failure)?;
     let started = async {
         let upload = scratch.join(UPLOAD_FILE);
-        let ids_file_name = receive_ids_file(&mut multipart, &upload).await?;
+        let ids_file_name = receive_ids_file(&mut multipart, &upload, &claim).await?;
         if !claim_check(&state.db, asset.id, &ids_file_name)
             .await
             .map_err(start_failure)?
@@ -363,6 +370,7 @@ async fn start_check(
     if let Err(reason) = remove_dir_if_present(&scratch).await {
         tracing::warn!("{reason}");
     }
+    measure(&state.db, &state.data_dir, MeasuredFiles::Asset(asset.id)).await;
     started?;
 
     let request = CheckRequest {
@@ -437,6 +445,7 @@ async fn run_check(
             .map_err(|error| format!("writing the IDS report failed: {error}")),
         Err(reason) => Err(reason),
     };
+    measure(&db, &data_dir, MeasuredFiles::Asset(asset_id)).await;
     if let Err(reason) = &outcome {
         tracing::warn!("IDS check of asset {asset_id} failed: {reason}");
     }

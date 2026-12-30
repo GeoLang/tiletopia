@@ -277,7 +277,16 @@ Several main files in one Ion upload:
 - `POST /api/v1/image-periods` computes vegetation, water, burned land, moisture, built-up land or ground temperature from the clear satellite images of a period, the difference of two periods, the trend over years, a date with its clouds filled, or the growing season (see [Satellite images of a period](#satellite-images-of-a-period))
 - `POST /api/v1/scenes` takes a raw Pleiades, SPOT or WorldView delivery, a GeoTIFF with RPC numbers or a Sentinel-1 GRD product, and `POST /api/v1/scenes/{id}/orthorectify` sets one of its images onto the terrain as a map layer and a GeoTIFF (see [Raw satellite scenes](#raw-satellite-scenes))
 
-Storage is the local filesystem.
+### Storage limit
+
+Files are stored on the local filesystem. Each account stores 10 GiB at most, and `TILETOPIA_STORAGE_LIMIT_GIB` sets another whole number of GiB for every account, admins included. Any other value refuses startup.
+
+- Uploaded files, their tiles, results of raster ops, surfaces, scans and image periods, raw scenes, archives, exports, vector tilesets, change reports, BCF files and story images count. A file belongs to the owner of its asset, so a version that an admin uploads for someone counts for that person. Elevation, terrain and building caches and the database count for nobody
+- An upload that does not fit answers 507 before its bytes are kept, from its `Content-Length` or as it arrives. The S3 endpoint of Ion uploads answers 403 `QuotaExceeded`, because S3 clients retry a 5xx. The answer has the used and the allowed amount
+- An op, a tiling, an import, an archive or an export of an account at its limit answers 507. A job whose files outgrow the limit is stopped, its result is deleted, and its `error` has the same text. A re-tile needs room for the new tiles beside the old ones
+- `GET /api/v1/storage` answers `used_bytes` and `limit_bytes`. Uploads and jobs that are running count with what they have claimed so far
+- Sizes are measured on disk when an upload, an edit or a job ends, and again for all files at startup. Deleting the asset, archive, export, tileset, scene or story frees its space at once
+- With `TILETOPIA_AUTH_DISABLED=true` nothing changes, since every route that stores a file needs a token
 
 ### Webhooks
 
@@ -290,7 +299,7 @@ Storage is the local filesystem.
 
 ### Exports
 
-- `POST /api/v1/exports` takes an `asset_id` and a `format`, answers 202 with a queued job, and encodes in the background. One export runs at a time, and the rest read `Queued`. Editor or admin. `GET /api/v1/exports/{id}` polls it, and `GET /api/v1/exports/download/{id}` returns the file while the job reads `Ready`. Another caller's job id answers 404
+- `POST /api/v1/exports` takes an `asset_id` and a `format`, answers 202 with a queued job, and encodes in the background. One export runs at a time, and the rest read `Queued`. Editor or admin. `GET /api/v1/exports/{id}` polls it, and `GET /api/v1/exports/download/{id}` returns the file while the job reads `Ready`. `DELETE /api/v1/exports/{id}` removes an export that has ended, and a restart removes all of them. Another caller's job id answers 404
 - `GET /api/v1/exports/formats` lists the formats: `3dtiles_zip`, `las`, `laz`, `terrain_bundle`, `obj`, `offline_viewer`. Any other `format` answers 400 with this list. A field other than `asset_id` and `format` answers 422
 - `3dtiles_zip` is the asset's `tileset.json` and the tiles it references. An asset with no tileset, such as terrain or imagery, fails the job. So does an asset that is tiled again during the export, for `offline_viewer` too
 - `terrain_bundle` is the quantized-mesh bundle tiled from the asset's DEM, in EPSG:4326. An asset with no DEM, or whose DEM could not be tiled, fails the job, and so does one that is tiled again during the export
@@ -324,7 +333,7 @@ Storage is the local filesystem.
 - [Access tokens](#access-tokens) are made through Ion's `/v2/tokens` and sent as `Authorization: Bearer`, or as `?access_token=` where CesiumJS sends `Ion.defaultAccessToken`. An app built for Ion sets two values, `Cesium.Ion.defaultServer = 'https://tiles.example.com/'` and `Cesium.Ion.defaultAccessToken = 'ttk_...'`
 - `GET /v1/assets` takes Ion's `limit`, `page`, `search`, `sortBy`, `sortOrder`, `status` and `type`, and answers `Link` headers for the next and previous page. `search` also matches label names. `labelId`, which Ion does not have, keeps the assets with any of the labels named
 - `/v1/labels` and `/v1/assets/{id}/labels` follow Ion. A label belongs to one account and goes only on that account's assets. An empty `labelIds` removes every label from the asset. `stories` is always 0, because stories have no labels here
-- `GET /v1/me` answers `id`, a number derived from the account's id, and `scopes`, plus `username`, `email` and `storage.used` with `profile:read`. There is no storage limit, so `available` and `total` are left out, and so are `emailVerified`, `avatar` and `beta`
+- `GET /v1/me` answers `id`, a number derived from the account's id, and `scopes`, plus `username`, `email` and `storage` with `profile:read`. `storage` has `used`, `available` and `total` of the [storage limit](#storage-limit). `emailVerified`, `avatar` and `beta` are left out
 - `GET /v1/coordinate-reference-system?search=` searches the names, aliases and codes of the EPSG systems projicio knows, without deprecated and vertical ones, and answers 200 of them at most
 - `/v1/geocode/search` and `/v1/geocode/autocomplete`, which `IonGeocoderService` calls, ask the [geokode](https://github.com/GeoLang/geokode) server `TILETOPIA_GEOCODER_URL` names, and answer 404 when it is unset. Each request to it has a 60 second token signed with `TILETOPIA_JWT_SECRET`, so the variable must name a geokode server you run. `geocoder=google` and `geocoder=bing` answer 400
 - `Cesium.Viewer` asks for Ion's world imagery, asset 2, and draws no globe without it. Set [World imagery](#world-imagery), or give the viewer `baseLayer: false` and `baseLayerPicker: false`
@@ -413,7 +422,7 @@ Deleting an asset deletes its archives and export records. Deleting an account d
 - A clip is cut from the uploaded source at full detail. Triangles are cut on the boundary, with their normals and texture coordinates, and points are kept or dropped. An IFC clip has the elements' GlobalIds and no class or storey. A clip of a DXF or DWG drawing has no layer, handle or block properties in a GLB, and has them in a tileset. A Gaussian splat asset, PLY or SPZ, takes `TILESET` only, and its splats are filtered on disk. A photo set, a voxel, KML, GeoJSON or GeoPackage asset and the global buildings answer 400 `ASSET_NOT_CLIPPABLE`. Several merged models, point clouds or DEMs of one asset are clipped as one
 - A GLB clip is y-up in metres around the centre of the area on the WGS84 ellipsoid. `asset.extras` has that centre and `eastNorthUpToEcef`, the column-major matrix from the z-up local frame. Its geometry and textures are limited to a third of 1 GiB
 - A terrain clip is a grid at the DEM's own spacing, up to 1024 cells a side, with the imagery as one texture of up to 4096 pixels a side
-- One `FULL` archive is written at a time, and one clip or clipping polygon. An account with several waiting clips gets its next turn after the accounts that wait for their first. A clip or clipping polygon stops after 10 minutes, and a clip of a mesh at 7,000,000 corners. An account has 16 unfinished archives and 64 GiB of archives at most, and past that answers 429 and 402. Writing stops with `ERROR` under 1 GiB of free disk. A restart puts unfinished archives and exports in `ERROR`. `error` on an archive or export says what failed
+- One `FULL` archive is written at a time, and one clip or clipping polygon. An account with several waiting clips gets its next turn after the accounts that wait for their first. A clip or clipping polygon stops after 10 minutes, and a clip of a mesh at 7,000,000 corners. An account has 16 unfinished archives at most, and past that answers 429. Archives count against the [storage limit](#storage-limit). Writing stops with `ERROR` under 1 GiB of free disk. A restart puts unfinished archives and exports in `ERROR`. `error` on an archive or export says what failed
 - `POST /v1/assets/{id}/exports` takes `type: S3`, `bucket`, `prefix`, `accessKey`, `secretAccessKey` and `sessionToken`. `from` takes `type: S3`, `bucket`, `credentials`, and `keys` or `prefixes`. Azure and Sketchfab answer 400. Two additions, `endpoint` and `region`, name another S3 service. Without `endpoint` the bucket is on AWS, and without `region` it is looked up there. With `endpoint` alone the region is `us-east-1`
 - Credentials are held in memory until the job ends and are not stored, logged or answered. A bucket on a private, loopback or link-local address answers 400, and so does an `endpoint` that is not https. `TILETOPIA_S3_ALLOW_PRIVATE_HOSTS=true` allows both, and then an editor can make the server send requests to those addresses, cloud metadata addresses included
 - Exported objects have a `Content-Type`, and gzipped terrain tiles a `Content-Encoding`. `tileset.json`, `layer.json` and `tilemapresource.xml` are written after the files they name. A browser reads the bucket only if its CORS rules allow the page
@@ -651,6 +660,7 @@ TILETOPIA_ION_BASE_URL=http://localhost:3000 TILETOPIA_JWT_SECRET=$(openssl rand
 
 - `TILETOPIA_MAGO_JAR`: path to the mago-3d-tiler jar, which tiles polygons that have a `height` attribute and KML that places models. The Docker image sets it. Outside the image, download `mago-3d-tiler-1.16.2.jar` from the Gaia3D releases, point this at it, and put a JDK 21 on `PATH`. Unset, those jobs fail naming the variable. Other vector files and meshes never need it.
 - `TILETOPIA_MEMORY_LIMIT_MIB`: the memory limit of the server's container in MiB, 2048 by default and at least 1600, see [Tiling jobs](#tiling-jobs). Any other value refuses startup.
+- `TILETOPIA_STORAGE_LIMIT_GIB`: the most one account stores in GiB, 10 by default, see [Storage limit](#storage-limit).
 - `TILETOPIA_BUILDINGS_MODEL`: path to `panoptes-buildings-v2.onnx` from panoptes' release [weights-buildings-v2](https://github.com/GeoLang/panoptes/releases/tag/weights-buildings-v2), which turns on the raster op [`find_buildings`](#buildings-of-an-aerial-photo). `ORT_DYLIB_PATH` then has to name ONNX Runtime 1.20 or later. The Docker image sets both. A path that is not a file refuses startup. Unset, the op is not listed and answers 501.
 - `TILETOPIA_CESIUM_DIR`: a CesiumJS `Build/Cesium` directory copied into every `offline_viewer` export. The Docker image sets it. Outside the image, unzip `Build/Cesium` from a [CesiumJS release](https://github.com/CesiumGS/cesium/releases), or run `pnpm --dir gui build` and use `gui/dist/cesium`.
 - `TILETOPIA_NODEODM_URL`: base URL of the NodeODM server that reconstructs photo sets, see [Photo sets](#photo-sets). Unset, a zip upload answers 400 naming the variable. A value that is not a URL refuses startup.
@@ -1638,6 +1648,8 @@ On top of the role tier:
 | `GET /api/v1/assets`, `GET /v1/assets` | token required. Lists your own assets, admins see all |
 | `GET /api/v1/assets/{id}`, `/jobs`, `/annotations`, `GET /v1/assets/{id}`, `/endpoint`, `GET /api/v1/jobs/{id}` | owner of the asset, or admin. Anyone else gets the 404 a missing asset gets |
 | `POST /api/v1/exports` | editor and owner of the asset, or admin |
+| `DELETE /api/v1/exports/{id}` | editor who started the export |
+| `GET /api/v1/storage` | any platform token, for its own account |
 | `GET /api/v1/terrain/bundles` | no token lists the bundles not named after an asset id. A token adds the bundles of assets you may view, and a bad token answers 401 |
 | `POST /api/v1/tilesets` | editor or admin |
 | `GET /api/v1/tilesets/{id}` | owner of the tileset, or admin. Anyone else gets the 404 a missing tileset gets |

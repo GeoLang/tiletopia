@@ -320,6 +320,7 @@ pub fn export_routes() -> Router<Arc<AppState>> {
     // tier alongside upload rather than with the reads below
     let write_routes = Router::new()
         .route("/api/v1/exports", post(create_export))
+        .route("/api/v1/exports/{id}", axum::routing::delete(delete_export))
         .layer(middleware::from_fn(users::require_editor));
 
     Router::new()
@@ -423,6 +424,10 @@ async fn create_export(
         Err(error) => tracing::warn!("export of asset {}: {error}", req.asset_id),
         Ok(()) => {}
     }
+    if let Err(error) = state.storage.refuse_when_full(&claims.sub).await {
+        return Err(refuse_as_json(error.status(), error.to_string()));
+    }
+    let claim = state.storage.claim(&claims.sub);
     let job = state
         .export_engine
         .create_export(tenant_id, req.asset_id, format, upload_crs)
@@ -441,7 +446,7 @@ async fn create_export(
         let _build_slot = worker_state.build_slots.take().await;
         if let Err(reason) = worker_state
             .export_engine
-            .execute_export(job_id, &worker_state.db, &worker_state.data_dir)
+            .execute_export(job_id, &worker_state.db, &worker_state.data_dir, claim)
             .await
         {
             tracing::warn!("export {job_id} failed: {reason}");
@@ -461,6 +466,31 @@ async fn get_export(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ExportJob>, StatusCode> {
     Ok(Json(owned_job(&state, &headers, id).await?))
+}
+
+async fn delete_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let job = owned_job(&state, &headers, id)
+        .await
+        .map_err(|status| (status, String::new()))?;
+    if matches!(job.status, ExportStatus::Queued | ExportStatus::Processing) {
+        return Err((
+            StatusCode::CONFLICT,
+            "the export is still being written, delete it when it has ended".to_string(),
+        ));
+    }
+    state
+        .export_engine
+        .delete_export(&state.data_dir, id)
+        .await
+        .map_err(|error| {
+            tracing::error!("deleting export {id} failed: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn download_export(

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::audit::AuditedResource;
 use crate::stories_api::{Story, may_modify};
+use crate::user_storage::{MeasuredFiles, measure};
 use crate::{AppState, users};
 
 const IMAGE_ROOT: &str = "story_images";
@@ -36,7 +37,7 @@ pub(crate) fn story_image_write_routes() -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(MOST_IMAGE_BYTES))
 }
 
-fn images_dir(data_dir: &FilePath, story_id: Uuid) -> PathBuf {
+pub(crate) fn images_dir(data_dir: &FilePath, story_id: Uuid) -> PathBuf {
     data_dir.join(IMAGE_ROOT).join(story_id.to_string())
 }
 
@@ -98,10 +99,15 @@ async fn upload_image(
         ));
     }
 
+    let claim = state
+        .storage
+        .claim(story.author_id.as_deref().unwrap_or(&claims.sub));
+    claim.make_room(bytes.len() as u64).await?;
     let image_id = Uuid::new_v4();
     tokio::fs::write(directory.join(image_id.to_string()), &bytes)
         .await
         .map_err(disk_failure)?;
+    measure(&state.db, &state.data_dir, MeasuredFiles::Story(story_id)).await;
     Ok((
         StatusCode::CREATED,
         Extension(AuditedResource(image_id.to_string())),

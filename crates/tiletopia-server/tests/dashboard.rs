@@ -136,10 +136,16 @@ async fn an_attribution_sent_with_an_ion_upload_is_stored() {
 #[tokio::test]
 async fn storage_is_totalled_per_owner_for_admins_alone() {
     let state = common::test_state().await;
-    seed_imagery(&state, "editor-1", 30).await;
-    seed_imagery(&state, "editor-1", 12).await;
     let admin_id = common::stored_admin(&state).await.to_string();
-    seed_imagery(&state, &admin_id, 100).await;
+    for (owner, bytes) in [("editor-1", 30), ("editor-1", 12), (admin_id.as_str(), 100)] {
+        let (asset, _) = seed_imagery(&state, owner, bytes as u64).await;
+        let input = state.data_dir.join(asset.id.to_string()).join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("before.czml"), vec![b' '; bytes]).unwrap();
+    }
+    tiletopia_server::user_storage::measure_all(&state.db, &state.data_dir)
+        .await
+        .unwrap();
     let uri = "/api/v1/admin/storage";
 
     let editor = common::token("editor-1", "editor");

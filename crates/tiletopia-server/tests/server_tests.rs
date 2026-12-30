@@ -5422,7 +5422,12 @@ f 1 2 4\nf 1 3 2\n";
             .await;
         state
             .export_engine
-            .execute_export(job.id, &state.db, &state.data_dir)
+            .execute_export(
+                job.id,
+                &state.db,
+                &state.data_dir,
+                state.storage.claim("editor"),
+            )
             .await
             .unwrap();
         state

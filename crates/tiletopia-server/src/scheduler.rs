@@ -29,8 +29,9 @@ use uuid::Uuid;
 
 use crate::db::{Database, JobRecord};
 use crate::job_queue::{JobQueue, stored_input_path};
-use crate::may_modify_asset;
+use crate::user_storage::StorageError;
 use crate::users::claims_of_stored_subject;
+use crate::{Asset, may_modify_asset};
 
 /// How often the worker looks for a job that is due, which is also the finest
 /// schedule granularity there is.
@@ -473,18 +474,19 @@ impl Scheduler {
             .await
             .map_err(|error| format!("reading asset {asset_id} failed: {error}"))?
             .filter(|asset| may_modify_asset(&creator_claims, asset.owner_id.as_deref()));
-        if modifiable_asset.is_none() {
+        let Some(asset) = modifiable_asset else {
             return Err(format!(
                 "asset {asset_id} is gone or its job creator may not modify it"
             ));
-        }
+        };
 
-        let job = submit_retile_job(&self.db, &self.data_dir, &self.job_queue, asset_id)
+        let job = submit_retile_job(&self.db, &self.data_dir, &self.job_queue, &asset)
             .await
             .map_err(|error| match error {
                 RetileError::NoUploadedInput => {
                     format!("asset {asset_id} has no uploaded input to tile")
                 }
+                RetileError::Storage(error) => format!("asset {asset_id}: {error}"),
                 RetileError::ReadingJobs(error) => {
                     format!("reading the jobs of asset {asset_id} failed: {error}")
                 }
@@ -514,6 +516,7 @@ async fn input_file(data_dir: &Path, asset_id: Uuid) -> std::io::Result<Option<S
 
 pub(crate) enum RetileError {
     NoUploadedInput,
+    Storage(StorageError),
     ReadingJobs(sqlx::Error),
     ReadingInput(std::io::Error),
     Submitting(sqlx::Error),
@@ -523,8 +526,14 @@ pub(crate) async fn submit_retile_job(
     db: &Database,
     data_dir: &Path,
     job_queue: &JobQueue,
-    asset_id: Uuid,
+    asset: &Asset,
 ) -> Result<JobRecord, RetileError> {
+    let asset_id = asset.id;
+    job_queue
+        .storage
+        .refuse_when_full(asset.owner_id.as_deref().unwrap_or_default())
+        .await
+        .map_err(RetileError::Storage)?;
     let latest_job = db
         .list_jobs_for_asset(asset_id)
         .await
@@ -624,13 +633,13 @@ async fn prune_export_files(
         }
 
         if expired.contains(&job_id) {
-            remove_export_dir(&path).await?;
+            export_engine.remove_files(data_dir, job_id).await?;
             removed_expired += 1;
             continue;
         }
         match newest_file_time(&path).await? {
             Some(written) if written < cutoff => {
-                remove_export_dir(&path).await?;
+                export_engine.remove_files(data_dir, job_id).await?;
                 removed_aged += 1;
             }
             _ => continue,
@@ -640,12 +649,6 @@ async fn prune_export_files(
     Ok(format!(
         "removed {removed_expired} expired and {removed_aged} aged export directories"
     ))
-}
-
-async fn remove_export_dir(path: &Path) -> Result<(), String> {
-    tokio::fs::remove_dir_all(path)
-        .await
-        .map_err(|error| format!("removing {} failed: {error}", path.display()))
 }
 
 /// When the newest file directly in `dir` was written, or `None` when it holds
@@ -678,6 +681,7 @@ async fn newest_file_time(dir: &Path) -> Result<Option<SystemTime>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_storage::claim_in;
 
     fn job(schedule: Schedule, consecutive_failures: u32) -> ScheduledJob {
         ScheduledJob {
@@ -1045,7 +1049,10 @@ mod tests {
                 None,
             )
             .await;
-        let bundle = engine.execute_export(job.id, &db, &dir).await.unwrap();
+        let bundle = engine
+            .execute_export(job.id, &db, &dir, claim_in(&dir).await)
+            .await
+            .unwrap();
 
         let three_days_ago = SystemTime::now() - Duration::from_secs(3 * SECONDS_PER_DAY);
         std::fs::OpenOptions::new()
@@ -1096,7 +1103,10 @@ mod tests {
                 None,
             )
             .await;
-        let export = engine.execute_export(job.id, &db, &dir).await.unwrap();
+        let export = engine
+            .execute_export(job.id, &db, &dir, claim_in(&dir).await)
+            .await
+            .unwrap();
         engine
             .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_mins(1))
             .await;

@@ -24,6 +24,7 @@ use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::map_tiles::martin_backend::MartinTileBackend;
 use crate::past_disconnect::run_past_disconnect;
 use crate::scratch_files::UploadDir;
+use crate::user_storage::{StorageClaim, UserStorage, bytes_below, directory_bytes, file_bytes};
 use crate::{AppState, auth, users};
 
 /// Directory the built archives live in. Unset puts them under
@@ -269,6 +270,7 @@ pub struct TilesetBuilder {
     tileset_dir: PathBuf,
     backend: MartinTileBackend,
     current_build: CurrentBuild,
+    storage: Arc<UserStorage>,
     limits: ProcessLimits,
 }
 
@@ -281,6 +283,7 @@ impl TilesetBuilder {
         tileset_dir: PathBuf,
         backend: MartinTileBackend,
         current_build: CurrentBuild,
+        storage: Arc<UserStorage>,
     ) -> Result<Self, String> {
         Ok(Self {
             db,
@@ -288,6 +291,7 @@ impl TilesetBuilder {
             tileset_dir,
             backend,
             current_build,
+            storage,
             limits: limits_from_env()?,
         })
     }
@@ -313,8 +317,9 @@ impl TilesetBuilder {
         let scratch = build_dir(&self.data_dir, tileset.id);
         let archive = self.tileset_dir.join(&tileset.object_key);
         let cancellation = self.current_build.take(tileset.id);
+        let claim = self.storage.claim(&tileset.owner_id);
         let outcome = self
-            .build_archive(&tileset, &scratch, &archive, &cancellation)
+            .build_archive(&tileset, &scratch, &archive, &cancellation, &claim)
             .await;
         self.current_build.release();
         let _ = tokio::fs::remove_dir_all(&scratch).await;
@@ -333,6 +338,7 @@ impl TilesetBuilder {
             Err(error) => {
                 let _ = tokio::fs::remove_file(&archive).await;
                 tileset.status = TilesetStatus::Failed;
+                tileset.size_bytes = 0;
                 tracing::error!("tileset {} failed: {error}", tileset.id);
                 tileset.error = Some(error);
             }
@@ -357,6 +363,7 @@ impl TilesetBuilder {
         scratch: &Path,
         archive: &Path,
         cancellation: &CancellationToken,
+        claim: &StorageClaim,
     ) -> Result<u64, String> {
         tokio::fs::create_dir_all(temporary_dir(scratch))
             .await
@@ -369,12 +376,34 @@ impl TilesetBuilder {
         // last run was killed in the middle of would never get past this
         let _ = tokio::fs::remove_file(archive).await;
 
-        run_manby(&tileset.argv, self.limits, cancellation).await?;
+        let written = {
+            let (scratch, archive) = (scratch.to_path_buf(), archive.to_path_buf());
+            let input_bytes = tileset.size_bytes;
+            move || {
+                let bytes = directory_bytes(&scratch, &[])? + file_bytes(&archive)?;
+                Ok(bytes.saturating_sub(input_bytes))
+            }
+        };
+        let stop = cancellation.child_token();
+        let mut build = std::pin::pin!(run_manby(&tileset.argv, self.limits, &stop));
+        tokio::select! {
+            built = &mut build => built?,
+            full = claim.outgrown_by(written) => {
+                stop.cancel();
+                // the files are deleted next, and manby writes them until it has ended
+                let _ = build.await;
+                return Err(full.to_string());
+            }
+        }
 
         let size_bytes = tokio::fs::metadata(archive)
             .await
             .map_err(|e| format!("{MANBY} wrote no archive: {e}"))?
             .len();
+        claim
+            .make_room(size_bytes)
+            .await
+            .map_err(|error| error.to_string())?;
 
         self.backend
             .add_pmtiles(&tileset.source_id, archive)
@@ -436,6 +465,7 @@ async fn queue_build(
     state: Arc<AppState>,
     upload_dir: UploadDir,
     tileset: TilesetRecord,
+    _claim: Arc<StorageClaim>,
 ) -> Result<TilesetRecord, RouteError> {
     let not_stored = |error: &dyn std::fmt::Display| {
         tracing::error!("storing tileset {} failed: {error}", tileset.id);
@@ -468,6 +498,7 @@ pub async fn upload_tileset(
     let owner_id = users::claims_from_headers(&headers)
         .map_err(|status| (status, String::new()))?
         .sub;
+    let claim = state.storage.claim_for_body(&owner_id, &headers).await?;
 
     let upload_dir = UploadDir::new(&state.data_dir)
         .await
@@ -490,8 +521,8 @@ pub async fn upload_tileset(
                 // the uploader's filename never becomes a path here, only the
                 // extension manby reads the format from
                 let input_name = format!("source{extension}");
-                crate::upload::write_field(&mut field, &upload_dir.path().join(&input_name))
-                    .await?;
+                let input_path = upload_dir.path().join(&input_name);
+                crate::upload::write_field(&mut field, &input_path, &claim).await?;
                 source = Some((original_filename, extension, input_name));
             }
             _ => {}
@@ -502,6 +533,7 @@ pub async fn upload_tileset(
         return Err(bad_request("no file field in the upload"));
     };
 
+    let input_bytes = bytes_below(upload_dir.path()).await?;
     let id = Uuid::new_v4();
     let scratch = build_dir(&state.data_dir, id);
     let layer_name = layer_name(&original_filename, extension);
@@ -522,7 +554,7 @@ pub async fn upload_tileset(
             &temporary_dir(&scratch),
         ),
         layer_name,
-        size_bytes: 0,
+        size_bytes: input_bytes,
         created_at: jiff::Timestamp::now(),
         started_at: None,
         built_at: None,
@@ -531,7 +563,7 @@ pub async fn upload_tileset(
         tile_key: TileKey::generate(),
     };
 
-    let tileset = run_past_disconnect(queue_build(state, upload_dir, tileset)).await?;
+    let tileset = run_past_disconnect(queue_build(state, upload_dir, tileset, claim)).await?;
 
     Ok((
         StatusCode::ACCEPTED,

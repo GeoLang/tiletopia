@@ -420,9 +420,17 @@ async fn main() -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?,
             );
 
+            let storage = Arc::new(tiletopia_server::user_storage::UserStorage::new(
+                Arc::clone(&db),
+                data_dir.clone(),
+                tiletopia_server::user_storage::storage_limit_from_env()
+                    .map_err(anyhow::Error::msg)?,
+            ));
+
             let job_queue = Arc::new(tiletopia_server::job_queue::JobQueue::new(
                 Arc::clone(&db),
                 data_dir.clone(),
+                Arc::clone(&storage),
                 external_tiler_jar,
                 node_odm,
                 Arc::clone(&webhooks),
@@ -460,6 +468,9 @@ async fn main() -> anyhow::Result<()> {
                     "{interrupted_ids_checks} IDS checks were running when the server stopped, they are now failed"
                 );
             }
+            tiletopia_server::user_storage::measure_all(&db, &data_dir)
+                .await
+                .map_err(anyhow::Error::msg)?;
             Arc::clone(&job_queue).start().await;
 
             let export_engine = Arc::new(tiletopia_server::export::ExportEngine::new());
@@ -503,6 +514,7 @@ async fn main() -> anyhow::Result<()> {
                         tileset_dir.clone(),
                         martin_backend.clone(),
                         current_tileset_build.clone(),
+                        Arc::clone(&storage),
                     )
                     .map_err(anyhow::Error::msg)?,
                 )
@@ -538,6 +550,7 @@ async fn main() -> anyhow::Result<()> {
             let state = Arc::new(tiletopia_server::AppState {
                 db,
                 data_dir,
+                storage,
                 srtm_base_url: tiletopia_terrain::dem_cache::srtm_base_url_from_env(),
                 image_collections: tiletopia_server::image_periods::collections_from_env()
                     .map_err(anyhow::Error::msg)?,
