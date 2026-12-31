@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 2026-12-31: `POST /api/v1/geodatabases/geopackage` converts layers of a zipped file geodatabase of up to 512 MiB into a GeoPackage and stores nothing.
+- 2026-12-31: the `style` field of an imagery upload has the colours of its tiles: a colour for each value or class, a stretch, or three bands with their ranges.
 
 ## [0.10.0] - 2026-12-30
 

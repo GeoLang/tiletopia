@@ -38,7 +38,10 @@ use tiletopia_ingest::crs_detect::{geo_key, geo_keys_epsg, parse_epsg_code};
 use uuid::Uuid;
 
 mod mosaic;
+mod style;
 pub(crate) use mosaic::{MOST_MERGED_RASTERS, merge_rasters};
+use style::CellColors;
+pub(crate) use style::RasterStyle;
 
 use crate::asset_files::refuse_full_disk;
 use crate::asset_tiles::LinkKey;
@@ -203,6 +206,7 @@ pub(crate) enum BandColors {
     // red, green and blue of each sample value
     Table(Vec<[u8; 3]>),
     CutAndFill,
+    Styled(CellColors),
 }
 
 fn mercator_footprint(bounds_degrees: [f64; 4]) -> Bbox {
@@ -276,11 +280,19 @@ pub(crate) struct ImageryForm {
     pub(crate) bounds: Option<String>,
     pub(crate) crs: Option<String>,
     pub(crate) asset_type: Option<String>,
+    pub(crate) style: Option<RasterStyle>,
 }
 
 impl ImageryForm {
     pub(crate) fn places_a_raster(&self) -> bool {
-        self.world_file.is_some() || self.bounds.is_some() || self.asset_type.is_some()
+        self.world_file.is_some()
+            || self.bounds.is_some()
+            || self.asset_type.is_some()
+            || self.style.is_some()
+    }
+
+    fn has_classes(&self) -> bool {
+        self.style.as_ref().is_some_and(RasterStyle::has_classes)
     }
 }
 
@@ -297,6 +309,35 @@ pub(crate) fn takes_imagery_form(extension: &str) -> bool {
 }
 
 pub(crate) fn prepare_upload(
+    input_path: &FilePath,
+    asset_dir: &FilePath,
+    detected_type: AssetType,
+    form: &ImageryForm,
+) -> Result<PreparedUpload, String> {
+    let prepared = prepare_file(input_path, asset_dir, detected_type, form)?;
+    if let Some(style) = &form.style {
+        if prepared.asset_type != AssetType::Imagery {
+            return Err("style applies to imagery: send asset_type imagery with it".to_string());
+        }
+        store_style(asset_dir, style.clone())?;
+    }
+    Ok(prepared)
+}
+
+fn store_style(asset_dir: &FilePath, style: RasterStyle) -> Result<(), String> {
+    let mut manifest = stored_manifest(asset_dir)?;
+    let path = manifest
+        .only_file(asset_dir)
+        .expect("an upload is one file");
+    let reader =
+        CogReader::open(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let base = &reader.levels()[0];
+    let range_of = |band: usize| value_range(&reader, base.sample_format(), &[band]);
+    manifest.colors = BandColors::Styled(style.for_file(base.samples, range_of)?);
+    store_manifest(asset_dir, &manifest)
+}
+
+fn prepare_file(
     input_path: &FilePath,
     asset_dir: &FilePath,
     detected_type: AssetType,
@@ -464,6 +505,7 @@ fn prepare_raster_file(
         georeference,
         band_layout(samples, false, format),
         None,
+        form.has_classes(),
     )
 }
 
@@ -776,7 +818,9 @@ fn prepare_geotiff(
         .map_err(|e| e.to_string())?
         .to_string_lossy()
         .into_owned();
-    if serves_as_is(input_path, tags, &georeference) {
+    // gdal averages overviews by default, and only a colour table says that a file has classes
+    let may_average_classes = form.has_classes() && tags.photometric != TIFF_PALETTE_PHOTOMETRIC;
+    if serves_as_is(input_path, tags, &georeference) && !may_average_classes {
         let cog_file = uploaded_file;
         return write_manifest(asset_dir, cog_file, &georeference, format, bands, None);
     }
@@ -806,7 +850,14 @@ fn prepare_geotiff(
     let is_placed_by_its_tags =
         form.bounds.is_none() && form.world_file.is_none() && tags.epsg == Some(georeference.epsg);
     let readable_file = (is_placed_by_its_tags && samples_stand(tags)).then_some(uploaded_file);
-    write_source_cog(asset_dir, decoded, georeference, bands, readable_file)
+    write_source_cog(
+        asset_dir,
+        decoded,
+        georeference,
+        bands,
+        readable_file,
+        form.has_classes(),
+    )
 }
 
 fn samples_stand(tags: &TiffTags) -> bool {
@@ -1114,7 +1165,14 @@ fn prepare_picture(
         None => decode_whole_picture(open_reader()?, asset_dir, cols, rows)?,
     };
     let bands = band_layout(decoded.samples, alpha_declared, decoded.format);
-    write_source_cog(asset_dir, decoded, georeference, bands, None)
+    write_source_cog(
+        asset_dir,
+        decoded,
+        georeference,
+        bands,
+        None,
+        form.has_classes(),
+    )
 }
 
 fn non_interlaced_png_rows(
@@ -1242,7 +1300,14 @@ fn prepare_jp2(
         bands.opaque_alpha = f64::from((1u32 << layout.precision) - 1);
     }
     let decoded = decode_jp2(&file, asset_dir, format, declared_nodata)?;
-    write_source_cog(asset_dir, decoded, georeference, bands, None)
+    write_source_cog(
+        asset_dir,
+        decoded,
+        georeference,
+        bands,
+        None,
+        form.has_classes(),
+    )
 }
 
 fn decode_jp2(
@@ -1340,15 +1405,8 @@ fn overview_level(
 ) -> Result<ScratchRaster, String> {
     let pixel_bytes = finer.pixel_bytes;
     let sample_bytes = format.bytes() as usize;
-    let cols = finer.cols.div_ceil(2);
-    let rows = finer.rows.div_ceil(2);
-    let coarser = ScratchRaster::create(
-        asset_dir,
-        &format!("overview-{level}.raw"),
-        cols,
-        rows,
-        pixel_bytes,
-    )?;
+    let coarser = overview_scratch(asset_dir, finer, level)?;
+    let (cols, rows) = (coarser.cols, coarser.rows);
     let absent = nodata.unwrap_or(f64::NAN);
     let mut averaged = Vec::with_capacity(cols * pixel_bytes);
     for row in 0..rows {
@@ -1389,6 +1447,41 @@ fn overview_level(
     Ok(coarser)
 }
 
+fn overview_scratch(
+    asset_dir: &FilePath,
+    finer: &ScratchRaster,
+    level: u32,
+) -> Result<ScratchRaster, String> {
+    ScratchRaster::create(
+        asset_dir,
+        &format!("overview-{level}.raw"),
+        finer.cols.div_ceil(2),
+        finer.rows.div_ceil(2),
+        finer.pixel_bytes,
+    )
+}
+
+fn overview_of_classes(
+    asset_dir: &FilePath,
+    finer: &ScratchRaster,
+    level: u32,
+) -> Result<ScratchRaster, String> {
+    let coarser = overview_scratch(asset_dir, finer, level)?;
+    for row in 0..coarser.rows {
+        let source = finer.read_row(2 * row).map_err(|e| e.to_string())?;
+        let every_second: Vec<u8> = source
+            .chunks_exact(finer.pixel_bytes)
+            .step_by(2)
+            .flatten()
+            .copied()
+            .collect();
+        coarser
+            .write_pixels(row, 0, &every_second)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(coarser)
+}
+
 fn cog_tile(
     level: &ScratchRaster,
     tile_col: usize,
@@ -1415,6 +1508,7 @@ fn write_source_cog(
     georeference: Georeference,
     bands: BandLayout,
     uploaded_file: Option<String>,
+    has_classes: bool,
 ) -> Result<(), String> {
     let uploaded_cells = UploadedCells {
         width: georeference.grid.pixel_width,
@@ -1443,7 +1537,10 @@ fn write_source_cog(
     let mut levels = vec![scratch];
     for level in 1..=overview_levels {
         let finer = levels.last().expect("levels start with the full image");
-        let coarser = overview_level(asset_dir, finer, level, format, nodata)?;
+        let coarser = match has_classes {
+            true => overview_of_classes(asset_dir, finer, level)?,
+            false => overview_level(asset_dir, finer, level, format, nodata)?,
+        };
         levels.push(coarser);
     }
 
@@ -2497,13 +2594,15 @@ pub(crate) fn raster_source_for_neighbours(
 fn open_layer(asset_dir: &FilePath, manifest: ImageryManifest) -> geoplumb::Result<ImageryLayer> {
     let mut graph = Graph::new();
     let mut layers = Vec::new();
-    let value_kind = match manifest.colors {
+    let value_kind = match &manifest.colors {
         BandColors::Hues | BandColors::Table(_) => ValueKind::Categorical,
+        BandColors::Styled(colors) if colors.has_classes() => ValueKind::Categorical,
         BandColors::Grey
         | BandColors::Ramp
         | BandColors::Between(_)
         | BandColors::FallAndRise
-        | BandColors::CutAndFill => ValueKind::Continuous,
+        | BandColors::CutAndFill
+        | BandColors::Styled(_) => ValueKind::Continuous,
     };
     for cogs in mosaic::cogs_by_crs(&manifest.cogs) {
         let source = cog_source(asset_dir, &cogs, &manifest.bands, value_kind)?;
@@ -2680,6 +2779,25 @@ fn paint(
         let missing = geoplumb::Error::Kind("raster with the manifest's bands");
         Ok(chunk.bands.band(band).ok_or(missing)?.to_raster()?)
     };
+    if let BandColors::Styled(styled) = colors {
+        let rasters = (0..chunk.bands.bands().len())
+            .map(raster)
+            .collect::<geoplumb::Result<Vec<_>>>()?;
+        let alpha = bands.alpha_band.map(|band| rasters[band].data());
+        let mut image = RgbaImage::new(cols, rows);
+        for (index, pixel) in image.pixels_mut().enumerate() {
+            let Some([red, green, blue, opacity]) =
+                styled.color(|band| rasters[band].data()[index])
+            else {
+                continue;
+            };
+            let covered =
+                alpha.map_or(255, |band| to_channel(band[index], 0.0, bands.opaque_alpha));
+            let opacity = (u16::from(opacity) * u16::from(covered) / 255) as u8;
+            *pixel = Rgba([red, green, blue, opacity]);
+        }
+        return Ok(image);
+    }
     let color_rasters = bands
         .color_bands
         .iter()
@@ -2737,6 +2855,7 @@ fn paint(
                             cut_or_fill_color(share_of_largest.clamp(-1.0, 1.0));
                         [red, green, blue]
                     }
+                    BandColors::Styled(_) => unreachable!("styled rasters are painted above"),
                 };
                 Rgba([red, green, blue, opacity])
             }

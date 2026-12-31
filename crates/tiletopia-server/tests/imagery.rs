@@ -883,6 +883,135 @@ async fn one_band_is_drawn_in_the_colours_of_the_request() {
     }
 }
 
+async fn upload_styled(state: &Arc<AppState>, file: Vec<u8>, style: &str) -> String {
+    let parts: [Part; 3] = [
+        ("file", Some("styled.tif"), file),
+        ("asset_type", None, b"imagery".to_vec()),
+        ("style", None, style.as_bytes().to_vec()),
+    ];
+    asset_id(&upload_created(state, &parts).await)
+}
+
+const QUADRANTS: [(f64, f64); 4] = [(7.1, 46.9), (7.5, 46.9), (7.1, 46.5), (7.5, 46.5)];
+
+#[tokio::test]
+async fn an_upload_is_drawn_in_the_colours_of_its_style() {
+    let state = test_state().await;
+    let data = gray16_quadrants([100, 1100, 600, 7]);
+    let cases = [
+        (
+            r#"{"kind":"values","band":1,"matching":"between","colors":[[1100,"00c800ff"],[100,"64000000"]],"clear":[[7,7]]}"#,
+            [[100, 0, 0, 0], [0, 200, 0, 255], [50, 100, 0, 128], [0; 4]],
+        ),
+        (
+            r#"{"kind":"values","band":1,"matching":"up_to","colors":[[100,"010203ff"],[600.5,"040506ff"]]}"#,
+            [[1, 2, 3, 255], [0; 4], [4, 5, 6, 255], [1, 2, 3, 255]],
+        ),
+        (
+            r#"{"kind":"values","band":1,"matching":"exact","colors":[[600,"040506ff"],[7,"070809ff"]]}"#,
+            [[0; 4], [0; 4], [4, 5, 6, 255], [7, 8, 9, 255]],
+        ),
+        (
+            r#"{"kind":"stretch","band":1,"colors":["ffffffff","000000ff"],"clear":[[7,7]]}"#,
+            [
+                [233, 233, 233, 255],
+                [0, 0, 0, 255],
+                [117, 117, 117, 255],
+                [0; 4],
+            ],
+        ),
+    ];
+    for (style, expected) in cases {
+        let file = stripped_lzw_tiff::<Gray16>(60, &data, Some(&ALPS), None, None);
+        let id = upload_styled(&state, file, style).await;
+        for ((lon, lat), color) in QUADRANTS.into_iter().zip(expected) {
+            let drawn = pixel_at(&state, &id, lon, lat, 12).await;
+            assert_eq!(drawn, color, "{style} at {lon},{lat}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_style_picks_the_bands_and_their_ranges() {
+    let state = test_state().await;
+    let style = r#"{"kind":"rgb","channels":[{"band":3,"low":0,"high":200},{"band":1,"low":0,"high":400},{"band":2}]}"#;
+    let id = upload_styled(&state, GDAL_COG.to_vec(), style).await;
+    // the north west is 200, 10, 10
+    assert_eq!(
+        pixel_at(&state, &id, 7.1, 46.9, 12).await,
+        [13, 128, 10, 255]
+    );
+}
+
+#[tokio::test]
+async fn classes_are_not_mixed_when_zoomed_out() {
+    let state = test_state().await;
+    let side = 1200;
+    let data: Vec<u8> = (0..side * side)
+        .map(|cell| {
+            if (cell / side + cell % side) % 2 == 0 {
+                1
+            } else {
+                3
+            }
+        })
+        .collect();
+    let placement = TiffPlacement {
+        pixel_size: 0.0005,
+        ..ALPS
+    };
+    let file = stripped_lzw_tiff::<Gray8>(side as u32, &data, Some(&placement), None, None);
+    let style =
+        r#"{"kind":"values","band":1,"matching":"exact","colors":[[1,"ff0000ff"],[3,"0000ffff"]]}"#;
+    let id = upload_styled(&state, file, style).await;
+    for zoom in [6, 8, 10] {
+        let drawn = pixel_at(&state, &id, 7.3, 46.7, zoom).await;
+        assert!(
+            [opaque([255, 0, 0]), opaque([0, 0, 255])].contains(&drawn),
+            "z{zoom}: {drawn:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_style_that_does_not_fit_the_upload_is_refused() {
+    let state = test_state().await;
+    let file =
+        stripped_lzw_tiff::<Gray16>(60, &gray16_quadrants([1, 2, 3, 4]), Some(&ALPS), None, None);
+    let refused = async |asset_type: &str, style: &str| {
+        let parts: [Part; 3] = [
+            ("file", Some("styled.tif"), file.clone()),
+            ("asset_type", None, asset_type.as_bytes().to_vec()),
+            ("style", None, style.as_bytes().to_vec()),
+        ];
+        upload_refused(&state, &parts).await
+    };
+    let of_band_two = r#"{"kind":"stretch","band":2,"colors":["000000ff"]}"#;
+    assert!(
+        refused("imagery", of_band_two)
+            .await
+            .contains("band 2 is not one of the 1 bands")
+    );
+    let short_color = r#"{"kind":"stretch","band":1,"colors":["000000"]}"#;
+    assert!(
+        refused("imagery", short_color)
+            .await
+            .contains("expected 8 hex digits")
+    );
+    let without_colors = r#"{"kind":"stretch","band":1,"colors":[]}"#;
+    assert!(
+        refused("imagery", without_colors)
+            .await
+            .contains("has no colour")
+    );
+    let fitting = r#"{"kind":"stretch","band":1,"colors":["000000ff"]}"#;
+    assert!(
+        refused("terrain", fitting)
+            .await
+            .contains("style applies to imagery")
+    );
+}
+
 #[tokio::test]
 async fn a_tile_waits_for_a_render_slot_and_is_refused_without_one() {
     let mut state = test_state().await;
@@ -1332,7 +1461,7 @@ async fn raster_fields_on_other_uploads_are_refused() {
     )
     .await;
     assert!(
-        reason.contains("world_file, bounds and asset_type"),
+        reason.contains("world_file, bounds, style and asset_type"),
         "{reason}"
     );
 

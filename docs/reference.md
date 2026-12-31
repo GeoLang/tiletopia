@@ -759,7 +759,7 @@ cargo install --locked manby@0.2.20
 
 `POST /api/v1/assets` turns a georeferenced GeoTIFF, COG, JPEG, PNG, JPEG 2000, Erdas Imagine (`.img`), Arc/Info ASCII grid (`.asc`) or floating point raster (`.flt` with `.hdr`, zipped) into a tile layer. The last three need `asset_type=imagery` when they have one band, since a single band is a DEM otherwise.
 
-- `GET /api/v1/assets/{id}/imagery/{z}/{x}/{y}.png` answers a 256 px web mercator tile. `?colors=440154,21918c,fde725` draws a layer of one grey or ramp band in 2 to 16 colours, from its lowest value to its highest, and other layers keep theirs. Ground the image does not cover is transparent. Zooms run to 22, and past the image's own detail the tiles enlarge it
+- `GET /api/v1/assets/{id}/imagery/{z}/{x}/{y}.png` answers a 256 px web mercator tile. `?colors=440154,21918c,fde725` draws a layer of one grey or ramp band in 2 to 16 colours, from its lowest value to its highest. Other layers, and those uploaded with a `style`, keep theirs. Ground the image does not cover is transparent. Zooms run to 22, and past the image's own detail the tiles enlarge it
 - `GET /api/v1/assets/{id}/imagery/tilejson.json` answers TileJSON 3.0 with the bounds, `minzoom` 0, a `maxzoom` matching the image's pixel size, and a root-relative tile URL
 - `GET /v1/assets/{id}/endpoint` answers `externalType: URL_TEMPLATE` for an imagery asset, which `IonImageryProvider.fromAssetId` loads with the `Authorization` header described under [Cesium Ion compatibility](#cesium-ion-compatibility). Set `TILETOPIA_ION_BASE_URL` to the address clients reach, since the URL in that answer is absolute
 - `GET /api/v1/assets/{id}/imagery/wmts?SERVICE=WMTS&REQUEST=GetCapabilities` and `GET /api/v1/assets/{id}/imagery/wmts/1.0.0/WMTSCapabilities.xml` answer OGC WMTS 1.0.0 capabilities for QGIS, ArcGIS Pro and other WMTS clients. The one layer is named after the asset id, in the `GoogleMapsCompatible` tile matrix set from zoom 0 to the TileJSON `maxzoom`, with `TileMatrixSetLimits` around the image. `REQUEST=GetTile` on the same URL answers the XYZ tile, and the RESTful `ResourceURL` is the XYZ route itself
@@ -768,6 +768,19 @@ cargo install --locked manby@0.2.20
 The WMTS and TMS documents carry absolute URLs built from `TILETOPIA_ION_BASE_URL` too. A WMTS `GetTile` outside the limits answers 400 with an OWS `TileOutOfRange` exception report, and a TMS tile outside them answers 404 with a `TileMapServerError`. The XYZ route still answers a transparent tile there.
 
 All of these need the asset's key or its owner's token, see [Access](#access). A tiling request on one of these assets still fails, since it asks for 3D Tiles.
+
+The `style` field of the upload is JSON with the colours of the tiles, and `asset_type=imagery` goes with it. Bands are counted from 1 and colours are `rrggbbaa`. A style that does not fit the file answers 400. It has one of these forms:
+
+```json
+{"kind": "values", "band": 1, "matching": "between", "colors": [[0, "73ffd900"], [2, "000050ff"]]}
+{"kind": "stretch", "band": 1, "colors": ["000000ff", "ffffffff"]}
+{"kind": "rgb", "channels": [{"band": 4, "low": 0, "high": 3000}, {"band": 3}, {"band": 2}]}
+```
+
+- `values` has a colour for each value. `matching` is `between` to mix the colours of the values around a cell, `up_to` for classes that end at their value, and `exact` for class numbers. A cell above the last class, or with no number of its own, is transparent. With `up_to` and `exact` the cells are never averaged, so such a file is stored again with overviews of its own unless it has a colour table
+- `stretch` runs from the lowest value of the band to its highest, at equal distances
+- `rgb` draws three bands. One without `low` and `high` runs over the range of its band, which is 0 to 255 for 8 bit samples
+- `clear` with any of them is a list of `[low, high]` ranges that are transparent, such as `[[-9999, -9999]]`
 
 A TIFF is placed by its GeoTIFF tags, and any CRS with an EPSG code that projicio knows is reprojected. A JPEG or PNG carries no georeferencing, so the upload is refused unless it has a `crs` field such as `EPSG:32632` and one of these:
 

@@ -25,7 +25,7 @@ use crate::dgn;
 use crate::elevation::JOB_BUDGET_BYTES;
 use crate::hosted_documents;
 use crate::ids_check::{FILE_NAME_FILE, IDS_DIR, MOST_IDS_UPLOAD_BYTES, STORED_IDS_FILE};
-use crate::imagery::{self, ImageryForm, PreparedUpload};
+use crate::imagery::{self, ImageryForm, PreparedUpload, RasterStyle};
 use crate::job_queue::{Tiler, main_files, stored_input_path, tiler_for};
 use crate::landxml_placement::is_landxml;
 use crate::model_versions;
@@ -241,6 +241,7 @@ async fn store_upload(
         world_file,
         bounds,
         requested_asset_type,
+        style,
         streamed_path,
         longitude,
         latitude,
@@ -317,6 +318,7 @@ async fn store_upload(
         bounds,
         crs: crs.clone(),
         asset_type: requested_asset_type,
+        style,
     };
     let extension = lowercase_extension(Path::new(&source_name));
     if zipped_extension.is_none()
@@ -393,13 +395,14 @@ async fn store_upload(
     }
     let chooses_hosting = hosted_documents::may_host(&extension)
         && imagery_form.world_file.is_none()
-        && imagery_form.bounds.is_none();
+        && imagery_form.bounds.is_none()
+        && imagery_form.style.is_none();
     if imagery_form.places_a_raster()
         && !imagery::takes_imagery_form(&extension)
         && !chooses_hosting
     {
         return Err(bad_request(format!(
-            "{asset_name}: world_file, bounds and asset_type apply to tif, tiff, asc, flt, img, jpg, jpeg, png, jp2 and j2k uploads, and asset_type also to kml, kmz, geojson, json and topojson uploads"
+            "{asset_name}: world_file, bounds, style and asset_type apply to tif, tiff, asc, flt, img, jpg, jpeg, png, jp2 and j2k uploads, and asset_type also to kml, kmz, geojson, json and topojson uploads"
         )));
     }
 
@@ -669,6 +672,7 @@ struct UploadFields {
     world_file: Option<String>,
     bounds: Option<String>,
     requested_asset_type: Option<String>,
+    style: Option<RasterStyle>,
     streamed_path: Option<PathBuf>,
     longitude: Option<f64>,
     latitude: Option<f64>,
@@ -694,6 +698,7 @@ async fn read_fields(
         world_file: None,
         bounds: None,
         requested_asset_type: None,
+        style: None,
         streamed_path: None,
         longitude: None,
         latitude: None,
@@ -727,6 +732,10 @@ async fn read_fields(
             "asset_type" => {
                 fields.requested_asset_type =
                     Some(read_text_field(&mut field, "asset_type", MAX_TEXT_FIELD_BYTES).await?);
+            }
+            "style" => {
+                let text = read_text_field(&mut field, "style", MAX_TEXT_FIELD_BYTES).await?;
+                fields.style = Some(RasterStyle::parse(&text).map_err(bad_request)?);
             }
             "longitude" => fields.longitude = Some(read_degrees(&mut field, "longitude").await?),
             "latitude" => fields.latitude = Some(read_degrees(&mut field, "latitude").await?),
