@@ -135,12 +135,7 @@ pub(crate) fn axis_factors_of_scan(
     source: &[u8],
     scan: &IfcScan,
 ) -> Result<Option<[f64; 3]>, IngestError> {
-    let mut decoder = EntityDecoder::with_arc_index(source, Arc::clone(&scan.index));
-    axis_factors_of(&declared_from_lists(
-        &mut decoder,
-        scan.georef_types.clone(),
-        &scan.representation_contexts,
-    )?)
+    axis_factors_of(&declared_of_scan(source, scan)?)
 }
 
 fn axis_factors_of(declared: &DeclaredGeoreference) -> Result<Option<[f64; 3]>, IngestError> {
@@ -1114,6 +1109,15 @@ fn read_declared_georeference(source: &[u8]) -> Result<DeclaredGeoreference, Ing
     declared_from_lists(&mut decoder, entity_types, &representation_contexts)
 }
 
+fn declared_of_scan(source: &[u8], scan: &IfcScan) -> Result<DeclaredGeoreference, IngestError> {
+    let mut decoder = EntityDecoder::with_arc_index(source, Arc::clone(&scan.index));
+    declared_from_lists(
+        &mut decoder,
+        scan.georef_types.clone(),
+        &scan.representation_contexts,
+    )
+}
+
 fn declared_from_lists(
     decoder: &mut EntityDecoder<'_>,
     entity_types: Vec<(u32, IfcType)>,
@@ -1171,6 +1175,29 @@ fn declared_from_lists(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MapUnit {
+    Degree,
+    Metres(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapCoordinates {
+    pub crs: CrsDef,
+    pub crs_name: Option<String>,
+    pub eastings: f64,
+    pub northings: f64,
+    pub map_unit: MapUnit,
+    pub orthogonal_height_metres: f64,
+    pub x_axis_from_grid_east_radians: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeclaredPlace {
+    Site(SitePlacement),
+    Map(MapCoordinates),
+}
+
 struct MapPosition {
     longitude: f64,
     latitude: f64,
@@ -1183,11 +1210,11 @@ struct MapPosition {
 
 const GRID_NORTH_PROBE_CRS_UNITS: f64 = 1000.0;
 
-fn map_conversion_crs(
-    georef: &GeoReference,
-    details: &GeoReferenceDetails,
+fn map_coordinates(
+    (georef, details): &(GeoReference, GeoReferenceDetails),
+    length_unit_metres: f64,
     upload_crs: Option<&CrsDef>,
-) -> Result<CrsDef, IngestError> {
+) -> Result<MapCoordinates, IngestError> {
     let crs_name = georef.crs_name.as_deref();
     let epsg_in_file = crs_name.and_then(parse_epsg_code);
     let crs = match (upload_crs, epsg_in_file, &details.well_known_text) {
@@ -1196,52 +1223,62 @@ fn map_conversion_crs(
         (None, None, Some(well_known_text)) => CrsDef::Wkt(well_known_text.clone()),
         (None, None, None) => {
             return Err(IngestError::ParseError(format!(
-                "the IFC's map conversion targets the CRS {}, which has no EPSG code or WKT",
+                "the IFC's map coordinates are in the coordinate system {}, which has no EPSG code or WKT, so they cannot be converted",
                 crs_name.unwrap_or("with no name")
             )));
         }
     };
     if georef.eastings == 0.0 && georef.northings == 0.0 {
         return Err(IngestError::ParseError(
-            "the IFC's map conversion has zero eastings and northings".to_string(),
+            "the IFC's map coordinates are zero east and zero north, so its place on the map is unknown"
+                .to_string(),
         ));
     }
-    Ok(crs)
+    let map_unit_metres = georef.map_unit_scale.unwrap_or(length_unit_metres);
+    Ok(MapCoordinates {
+        crs,
+        crs_name: georef.crs_name.clone(),
+        eastings: georef.eastings,
+        northings: georef.northings,
+        map_unit: if georef.map_unit.as_deref() == Some("DEGREE") {
+            MapUnit::Degree
+        } else {
+            MapUnit::Metres(map_unit_metres)
+        },
+        orthogonal_height_metres: georef.orthogonal_height * map_unit_metres,
+        x_axis_from_grid_east_radians: georef.rotation(),
+    })
 }
 
-fn map_position(
-    georef: &GeoReference,
-    crs: CrsDef,
-    length_unit_metres: f64,
-) -> Result<MapPosition, IngestError> {
-    let is_geographic = georef.map_unit.as_deref() == Some("DEGREE");
-    let map_unit_metres = georef.map_unit_scale.unwrap_or(length_unit_metres);
+fn map_position(coordinates: &MapCoordinates) -> Result<MapPosition, IngestError> {
+    let crs = &coordinates.crs;
     let refusal = |reason: String| {
         IngestError::ParseError(format!(
             "the IFC's map CRS {} {reason}, so its map coordinates cannot be converted, \
              upload it with longitude and latitude",
-            georef.crs_name.as_deref().unwrap_or("with no name")
+            coordinates.crs_name.as_deref().unwrap_or("with no name")
         ))
     };
-    let projected_crs_unit_metres = if is_geographic {
-        None
-    } else {
-        let units = crs
-            .axis_units()
-            .map_err(|error| refusal(format!("cannot be read ({error})")))?;
-        let unit_metres = units.metres_per_projected_unit;
-        Some(unit_metres.ok_or_else(|| refusal("is not projected".to_string()))?)
+    let (projected_crs_unit_metres, crs_units_per_map_unit) = match coordinates.map_unit {
+        MapUnit::Degree => (None, 1.0),
+        MapUnit::Metres(map_unit_metres) => {
+            let units = crs
+                .axis_units()
+                .map_err(|error| refusal(format!("cannot be read ({error})")))?;
+            let crs_unit_metres = units
+                .metres_per_projected_unit
+                .ok_or_else(|| refusal("is not projected".to_string()))?;
+            (Some(crs_unit_metres), map_unit_metres / crs_unit_metres)
+        }
     };
-    let crs_units_per_map_unit =
-        projected_crs_unit_metres.map_or(1.0, |crs_unit_metres| map_unit_metres / crs_unit_metres);
-    let x = georef.eastings * crs_units_per_map_unit;
-    let y = georef.northings * crs_units_per_map_unit;
+    let x = coordinates.eastings * crs_units_per_map_unit;
+    let y = coordinates.northings * crs_units_per_map_unit;
     let crs_height_unit_metres = crs.metres_per_height_unit()?;
-    let z = georef.orthogonal_height * map_unit_metres / crs_height_unit_metres;
+    let z = coordinates.orthogonal_height_metres / crs_height_unit_metres;
 
-    let transformer = Transformer::new(crs, CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG));
+    let transformer = Transformer::new(crs.clone(), CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG));
     let origin = transformer.transform(Coord3D { x, y, z })?;
-    let grid_north_from_true_north_radians = if is_geographic {
+    let grid_north_from_true_north_radians = if coordinates.map_unit == MapUnit::Degree {
         0.0
     } else {
         let north_of_origin = transformer.transform(Coord3D {
@@ -1265,13 +1302,48 @@ fn map_position(
     })
 }
 
-fn placement_at(georef: &GeoReference, position: &MapPosition) -> SitePlacement {
+fn placement_at(coordinates: &MapCoordinates, position: &MapPosition) -> SitePlacement {
     SitePlacement {
         longitude: position.longitude,
         latitude: position.latitude,
         elevation: position.elevation,
-        x_axis_from_east_radians: georef.rotation() - position.grid_north_from_true_north_radians,
+        x_axis_from_east_radians: coordinates.x_axis_from_grid_east_radians
+            - position.grid_north_from_true_north_radians,
     }
+}
+
+fn place_of_declared(
+    declared: &DeclaredGeoreference,
+    upload_crs: Option<&CrsDef>,
+) -> Result<Option<DeclaredPlace>, IngestError> {
+    let site_place = |x_axis_from_east_radians: f64| {
+        declared.site.as_ref().map(|site| {
+            DeclaredPlace::Site(SitePlacement {
+                longitude: site.eastings,
+                latitude: site.northings,
+                elevation: site.orthogonal_height * declared.length_unit_metres,
+                x_axis_from_east_radians,
+            })
+        })
+    };
+
+    let Some(map_conversion) = &declared.map_conversion else {
+        return Ok(site_place(declared.true_north_from_y_axis_radians));
+    };
+    match map_coordinates(map_conversion, declared.length_unit_metres, upload_crs) {
+        Ok(coordinates) => Ok(Some(DeclaredPlace::Map(coordinates))),
+        Err(reason) => match site_place(map_conversion.0.rotation()) {
+            Some(place) => {
+                tracing::warn!("placing the IFC by its IfcSite: {reason}");
+                Ok(Some(place))
+            }
+            None => Err(reason),
+        },
+    }
+}
+
+pub fn declared_place(source: &[u8], scan: &IfcScan) -> Result<Option<DeclaredPlace>, IngestError> {
+    place_of_declared(&declared_of_scan(source, scan)?, None)
 }
 
 pub fn site_placement(
@@ -1279,52 +1351,37 @@ pub fn site_placement(
     upload_crs: Option<&CrsDef>,
 ) -> Result<Option<SitePlacement>, IngestError> {
     let declared = read_declared_georeference(source)?;
-    let site_position = |x_axis_from_east_radians: f64| {
-        declared.site.as_ref().map(|site| SitePlacement {
-            longitude: site.eastings,
-            latitude: site.northings,
-            elevation: site.orthogonal_height * declared.length_unit_metres,
-            x_axis_from_east_radians,
-        })
-    };
-
-    let Some((georef, details)) = &declared.map_conversion else {
-        if upload_crs.is_some() {
-            return Err(IngestError::ParseError(
-                "the IFC has no IfcMapConversion, so it has no coordinates in a CRS and the upload's CRS cannot place it: upload it with longitude and latitude"
-                    .to_string(),
-            ));
+    if upload_crs.is_some() && declared.map_conversion.is_none() {
+        return Err(IngestError::ParseError(
+            "the IFC has no IfcMapConversion, so it has no coordinates in a CRS and the upload's CRS cannot place it: upload it with longitude and latitude"
+                .to_string(),
+        ));
+    }
+    match place_of_declared(&declared, upload_crs)? {
+        None => Ok(None),
+        Some(DeclaredPlace::Site(placement)) => Ok(Some(placement)),
+        Some(DeclaredPlace::Map(coordinates)) => {
+            let position = map_position(&coordinates)?;
+            Ok(Some(placement_at(&coordinates, &position)))
         }
-        return Ok(site_position(declared.true_north_from_y_axis_radians));
-    };
-    let crs = match map_conversion_crs(georef, details, upload_crs) {
-        Ok(crs) => crs,
-        Err(reason) => {
-            return match site_position(georef.rotation()) {
-                Some(placement) => {
-                    tracing::warn!("placing the IFC by its IfcSite: {reason}");
-                    Ok(Some(placement))
-                }
-                None => Err(reason),
-            };
-        }
-    };
-    let position = map_position(georef, crs, declared.length_unit_metres)?;
-    Ok(Some(placement_at(georef, &position)))
+    }
 }
 
 pub fn x_axis_from_east_radians(source: &[u8]) -> Result<f64, IngestError> {
     let declared = read_declared_georeference(source)?;
-    let Some((georef, details)) = &declared.map_conversion else {
+    let Some(map_conversion) = &declared.map_conversion else {
         return Ok(declared.true_north_from_y_axis_radians);
     };
-    let position = map_conversion_crs(georef, details, None)
-        .and_then(|crs| map_position(georef, crs, declared.length_unit_metres));
+    let position = map_coordinates(map_conversion, declared.length_unit_metres, None)
+        .and_then(|coordinates| map_position(&coordinates));
+    let x_axis_from_grid_east_radians = map_conversion.0.rotation();
     match position {
-        Ok(position) => Ok(georef.rotation() - position.grid_north_from_true_north_radians),
+        Ok(position) => {
+            Ok(x_axis_from_grid_east_radians - position.grid_north_from_true_north_radians)
+        }
         Err(reason) => {
             tracing::warn!("leaving out the IFC's grid convergence: {reason}");
-            Ok(georef.rotation())
+            Ok(x_axis_from_grid_east_radians)
         }
     }
 }
@@ -1340,17 +1397,18 @@ pub fn map_conversion_source_point(
     upload_crs: Option<&CrsDef>,
 ) -> Result<Option<SourcePoint>, IngestError> {
     let declared = read_declared_georeference(source)?;
-    let Some((georef, details)) = &declared.map_conversion else {
+    let Some(map_conversion) = &declared.map_conversion else {
         return Ok(None);
     };
     // site_placement places a model by its IfcSite when its map CRS has no code or WKT
-    let Ok(crs) = map_conversion_crs(georef, details, upload_crs) else {
+    let Ok(coordinates) = map_coordinates(map_conversion, declared.length_unit_metres, upload_crs)
+    else {
         return Ok(None);
     };
-    let position = map_position(georef, crs.clone(), declared.length_unit_metres)?;
+    let position = map_position(&coordinates)?;
     let [x, y, z] = position.crs_origin;
     Ok(Some(SourcePoint {
-        crs,
+        crs: coordinates.crs,
         position: Coord3D { x, y, z },
     }))
 }
@@ -1370,24 +1428,29 @@ pub fn map_conversion_placement(
     upload_crs: Option<&CrsDef>,
 ) -> Result<Option<MapConversionPlacement>, IngestError> {
     let declared = read_declared_georeference(source)?;
-    let Some((georef, details)) = &declared.map_conversion else {
+    let Some(map_conversion) = &declared.map_conversion else {
         return Ok(None);
     };
     // site_placement places a model by its IfcSite when its map CRS has no code or WKT
-    let Ok(crs) = map_conversion_crs(georef, details, upload_crs) else {
+    let Ok(coordinates) = map_coordinates(map_conversion, declared.length_unit_metres, upload_crs)
+    else {
         return Ok(None);
     };
-    let position = map_position(georef, crs.clone(), declared.length_unit_metres)?;
+    let position = map_position(&coordinates)?;
     let Some(crs_unit_metres) = position.projected_crs_unit_metres else {
         return Ok(None);
     };
-    let origin = placement_at(georef, &position);
+    let origin = placement_at(&coordinates, &position);
     Ok(Some(MapConversionPlacement {
-        to_geodetic: Transformer::new(crs, CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG)).route()?,
+        to_geodetic: Transformer::new(coordinates.crs, CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG))
+            .route()?,
         crs_origin: position.crs_origin,
         crs_unit_metres,
         crs_height_unit_metres: position.crs_height_unit_metres,
-        x_axis: [georef.x_axis_abscissa, georef.x_axis_ordinate],
+        x_axis: [
+            map_conversion.0.x_axis_abscissa,
+            map_conversion.0.x_axis_ordinate,
+        ],
         east_north_up_to_ecef: enu_to_ecef_matrix(
             origin.latitude.to_radians(),
             origin.longitude.to_radians(),

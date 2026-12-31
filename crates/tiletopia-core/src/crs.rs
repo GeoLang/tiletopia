@@ -100,7 +100,7 @@ impl CrsDef {
         Ok(matches!(self.parsed()?, Crs::Geodetic(_)))
     }
 
-    fn definition(&self) -> String {
+    pub fn definition(&self) -> String {
         match self {
             Self::Epsg(code) => format!("EPSG:{code}"),
             Self::Proj(text) | Self::Wkt(text) => text.clone(),

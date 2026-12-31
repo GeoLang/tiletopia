@@ -10,6 +10,7 @@ use tiletopia_core::bounding_volume::Aabb;
 use tiletopia_core::glb_writer::MeshCompression;
 use tiletopia_core::mesh_tiler::{self, MeshTilingConfig, tile_meshes_in_memory};
 use tiletopia_core::spatial::enu_to_ecef_matrix;
+use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_edit::{delete_product, translate_placement};
 use tiletopia_ingest::ifc_elements::{
     ExtractedElement, ModelOrigin, PropertyValue, element_locations, extract_elements_from_scan,
@@ -17,7 +18,9 @@ use tiletopia_ingest::ifc_elements::{
 use tiletopia_ingest::ifc_property_write::{
     PropertyLiteral, SetProperty, rewrite_property, set_property_of_elements,
 };
-use tiletopia_ingest::ifc_reader::{IfcElements, Rooms, read_elements_with_progress};
+use tiletopia_ingest::ifc_reader::{
+    DeclaredPlace, IfcElements, MapUnit, Rooms, declared_place, read_elements_with_progress,
+};
 use wasm_bindgen::prelude::*;
 
 #[cfg(target_family = "wasm")]
@@ -92,6 +95,88 @@ impl Element {
     }
 }
 
+#[derive(Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum FilePlace {
+    Site {
+        longitude_degrees: f64,
+        latitude_degrees: f64,
+        height_metres: f64,
+        x_axis_from_east_radians: f64,
+    },
+    MapConversion {
+        crs: String,
+        eastings: f64,
+        northings: f64,
+        map_unit: FileMapUnit,
+        orthogonal_height_metres: f64,
+        x_axis_from_grid_east_radians: f64,
+    },
+    Unusable {
+        reason: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum FileMapUnit {
+    Degree,
+    Metres(f64),
+}
+
+#[wasm_bindgen(typescript_custom_section)]
+const FILE_PLACE_TYPES: &str = "\
+export type FilePlace =
+  | {
+      kind: 'site';
+      longitudeDegrees: number;
+      latitudeDegrees: number;
+      heightMetres: number;
+      xAxisFromEastRadians: number;
+    }
+  | {
+      kind: 'mapConversion';
+      crs: string;
+      eastings: number;
+      northings: number;
+      mapUnit: 'degree' | { metres: number };
+      orthogonalHeightMetres: number;
+      xAxisFromGridEastRadians: number;
+    }
+  | { kind: 'unusable'; reason: string };
+";
+
+fn file_place_of(
+    declared: Result<Option<DeclaredPlace>, IngestError>,
+) -> Result<Option<FilePlace>, IngestError> {
+    match declared {
+        Ok(None) => Ok(None),
+        Ok(Some(DeclaredPlace::Site(site))) => Ok(Some(FilePlace::Site {
+            longitude_degrees: site.longitude,
+            latitude_degrees: site.latitude,
+            height_metres: site.elevation,
+            x_axis_from_east_radians: site.x_axis_from_east_radians,
+        })),
+        Ok(Some(DeclaredPlace::Map(map))) => Ok(Some(FilePlace::MapConversion {
+            crs: map.crs.definition(),
+            eastings: map.eastings,
+            northings: map.northings,
+            map_unit: match map.map_unit {
+                MapUnit::Degree => FileMapUnit::Degree,
+                MapUnit::Metres(metres) => FileMapUnit::Metres(metres),
+            },
+            orthogonal_height_metres: map.orthogonal_height_metres,
+            x_axis_from_grid_east_radians: map.x_axis_from_grid_east_radians,
+        })),
+        Err(IngestError::ParseError(reason)) => Ok(Some(FilePlace::Unusable { reason })),
+        Err(error) => Err(error),
+    }
+}
+
 #[wasm_bindgen]
 pub struct IfcModel {
     tileset: String,
@@ -99,6 +184,7 @@ pub struct IfcModel {
     glb_by_uri: BTreeMap<String, Vec<u8>>,
     missing_geometry: Option<String>,
     center: [f64; 2],
+    place: Option<FilePlace>,
     solids: PackedSolids,
 }
 
@@ -122,6 +208,15 @@ impl IfcModel {
     #[wasm_bindgen(getter)]
     pub fn center(&self) -> Vec<f64> {
         self.center.to_vec()
+    }
+
+    #[wasm_bindgen(getter, unchecked_return_type = "FilePlace | undefined")]
+    pub fn place(&self) -> Result<JsValue, JsError> {
+        let Some(place) = &self.place else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        Ok(js_sys::JSON::parse(&serde_json::to_string(place)?)
+            .expect("serde_json writes valid JSON"))
     }
 
     #[wasm_bindgen(getter, js_name = solidSizes)]
@@ -303,6 +398,7 @@ fn model_of(
         },
     )
     .map_err(|error| error.to_string())?;
+    let place = file_place_of(declared_place(&source, &scan)).map_err(|error| error.to_string())?;
     drop(scan);
     drop(source);
 
@@ -329,6 +425,7 @@ fn model_of(
         .collect();
     Ok(IfcModel {
         center: [center_x, center_y],
+        place,
         solids: PackedSolids::pack(&meshes, &class_by_element_id),
         tileset: serde_json::to_string(&tiles.tileset).map_err(|error| error.to_string())?,
         elements: serde_json::to_string(&elements).map_err(|error| error.to_string())?,
@@ -340,7 +437,7 @@ fn model_of(
 #[cfg(test)]
 mod tests {
     use super::{IfcModel, Step, model_of};
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     const WALL_FAR_FROM_ZERO_IFC: &str = "\
 ISO-10303-21;
@@ -478,6 +575,112 @@ END-ISO-10303-21;
             .as_f64()
             .unwrap();
         assert!((x - 10.0).abs() < 0.01, "{x}");
+    }
+
+    const SITE_WITHOUT_COORDINATES: &str = "'Plot',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);";
+    const SITE_WITH_COORDINATES: &str = "'Plot',$,$,$,$,$,.ELEMENT.,(51,30,0),(0,7,30),12.5,$,$);";
+
+    fn place_of(source: String) -> Value {
+        let model = model_of(source.into_bytes(), None, |_, _| {}).unwrap();
+        assert!((model.center[0] - 155_000.0).abs() < 0.01);
+        serde_json::to_value(model.place).unwrap()
+    }
+
+    fn wall_with(entities: &str) -> String {
+        WALL_FAR_FROM_ZERO_IFC.replace("ENDSEC;\nEND-ISO", &format!("{entities}\nENDSEC;\nEND-ISO"))
+    }
+
+    #[test]
+    fn a_model_without_coordinates_has_no_place() {
+        assert_eq!(place_of(wall_with("")), Value::Null);
+    }
+
+    #[test]
+    fn a_site_places_a_model_turned_by_true_north() {
+        let source = wall_with("#14=IFCDIRECTION((1.,0.));")
+            .replace("1.E-5,#11,$)", "1.E-5,#11,#14)")
+            .replace(SITE_WITHOUT_COORDINATES, SITE_WITH_COORDINATES);
+
+        assert_eq!(
+            place_of(source),
+            json!({
+                "kind": "site",
+                "longitudeDegrees": 0.125,
+                "latitudeDegrees": 51.5,
+                "heightMetres": 12.5,
+                "xAxisFromEastRadians": std::f64::consts::FRAC_PI_2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_map_conversion_is_returned_as_declared_and_outranks_the_site() {
+        let source = wall_with(
+            "#60=IFCPROJECTEDCRS('epsg:32632',$,$,$,$,$,#62);\n\
+             #61=IFCMAPCONVERSION(#10,#60,600000000.,5000000000.,7000.,0.,1.,1000.);\n\
+             #62=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+        )
+        .replace(SITE_WITHOUT_COORDINATES, SITE_WITH_COORDINATES);
+
+        assert_eq!(
+            place_of(source),
+            json!({
+                "kind": "mapConversion",
+                "crs": "EPSG:32632",
+                "eastings": 600_000_000.0,
+                "northings": 5_000_000_000.0,
+                "mapUnit": { "metres": 0.001 },
+                "orthogonalHeightMetres": 7.0,
+                "xAxisFromGridEastRadians": std::f64::consts::FRAC_PI_2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_map_conversion_in_degrees_has_degrees_as_its_map_unit() {
+        let place = place_of(wall_with(
+            "#60=IFCGEOGRAPHICCRS('EPSG:4326',$,$,$,$,$,$);\n\
+             #61=IFCMAPCONVERSION(#10,#60,10.,20.,5.,1.,0.,1.);",
+        ));
+
+        assert_eq!(place["mapUnit"], "degree");
+        assert_eq!(place["eastings"], 10.0);
+        assert_eq!(place["orthogonalHeightMetres"], 5.0);
+    }
+
+    #[test]
+    fn a_map_crs_given_only_as_well_known_text_is_returned_as_that_text() {
+        let place = place_of(wall_with(
+            "#60=IFCPROJECTEDCRS('LocalGrid',$,$,$,$,$,$);\n\
+             #61=IFCMAPCONVERSION(#10,#60,1000.,2000.,0.,1.,0.,1.);\n\
+             #63=IFCWELLKNOWNTEXT('PROJCRS[\"LocalGrid\"]',#60);",
+        ));
+
+        assert_eq!(place["crs"], "PROJCRS[\"LocalGrid\"]");
+    }
+
+    #[test]
+    fn unusable_map_coordinates_fall_back_to_the_site_or_have_a_reason() {
+        for (crs, eastings, reason) in [
+            ("EPSG:32632", "0.,0.", "zero"),
+            ("LocalGrid", "1000.,2000.", "LocalGrid"),
+        ] {
+            let source = wall_with(&format!(
+                "#60=IFCPROJECTEDCRS('{crs}',$,$,$,$,$,$);\n\
+                 #61=IFCMAPCONVERSION(#10,#60,{eastings},0.,0.,1.,1.);"
+            ));
+
+            let place = place_of(source.clone());
+            assert_eq!(place["kind"], "unusable");
+            let text = place["reason"].as_str().unwrap();
+            assert!(text.contains(reason), "{text}");
+            assert!(!text.contains("upload"), "{text}");
+
+            let place = place_of(source.replace(SITE_WITHOUT_COORDINATES, SITE_WITH_COORDINATES));
+            assert_eq!(place["kind"], "site");
+            assert_eq!(place["latitudeDegrees"], 51.5);
+            assert_eq!(place["xAxisFromEastRadians"], std::f64::consts::FRAC_PI_2);
+        }
     }
 
     #[test]
