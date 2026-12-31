@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
 ### Added
 
 - 2026-12-30: raster ops for culverts and streams cut into a DEM, roads that dam a stream, dikes and walls, flat valley floors, the horizon and the hours of sun at a point, solar energy over a period, the spread, arrival time and path of a surface fire, the patches of a raster of classes with their size and shape, how whole a forest is, and the diversity of classes around a cell.
