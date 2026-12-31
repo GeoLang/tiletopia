@@ -55,6 +55,7 @@ pub mod elevation;
 pub mod export;
 mod external_tiler;
 mod footprint;
+mod geodatabases;
 pub mod global_terrain;
 pub mod groupings;
 mod horizon_occlusion;
@@ -505,6 +506,7 @@ fn rest_router(state: Arc<AppState>) -> Router {
         .merge(surfaces::surface_routes())
         .merge(image_periods::image_period_routes())
         .merge(scan_ops::scan_op_routes())
+        .merge(geodatabases::geodatabase_routes())
         .merge(raw_scenes::raw_scene_routes())
         .merge(stories_api::story_routes())
         .merge(ion_compat::ion_compat_read_routes())

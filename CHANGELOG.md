@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-31: `POST /api/v1/geodatabases/geopackage` converts layers of a zipped file geodatabase of up to 512 MiB into a GeoPackage and stores nothing.
+
 ## [0.10.0] - 2026-12-30
 
 ### Added
