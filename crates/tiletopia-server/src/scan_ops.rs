@@ -489,6 +489,20 @@ fn nothing_kept(cut: Option<&ScanCut>) -> String {
     .to_string()
 }
 
+fn crs_read_from(header: &las::Header, is_extended_format: bool) -> DetectedCrs {
+    // LAS 1.4 takes only WKT for the formats from 6 on, and PDAL reads no GeoTIFF keys there
+    match is_extended_format && header.get_wkt_crs_bytes().is_none() {
+        true => DetectedCrs::Unknown,
+        false => detect_crs_from_las_header(header),
+    }
+}
+
+fn las_header(file: &Path) -> Result<las::Header, String> {
+    las_reader::open(file)
+        .map(|reader| reader.header().clone())
+        .map_err(|error| error.to_string())
+}
+
 impl ScanWork {
     fn steps(&self, cell_size: f64) -> Result<Work, String> {
         self.product.work(cell_size, self.crs.as_deref())
@@ -500,16 +514,11 @@ impl ScanWork {
     }
 
     fn notes_about_cut_scan(&self, data_dir: &Path, laz: &Path) -> Result<Vec<String>, String> {
-        let header_of = |file: &Path| {
-            las_reader::open(file)
-                .map(|reader| reader.header().clone())
-                .map_err(|error| error.to_string())
-        };
-        let written = header_of(laz)?;
+        let written = las_header(laz)?;
         let paths = self.paths(data_dir);
         let sources = paths
             .iter()
-            .map(|path| header_of(path))
+            .map(|path| las_header(path))
             .collect::<Result<Vec<_>, _>>()?;
         let mut notes = self.notes.clone();
         notes.extend(self.warning_about_crs_in(&written)?);
@@ -531,18 +540,55 @@ impl ScanWork {
         Ok(notes)
     }
 
+    fn wkt_for_the_laz(&self, data_dir: &Path) -> Result<Option<String>, String> {
+        let Some(crs) = &self.crs else {
+            return Ok(None);
+        };
+        let paths = self.paths(data_dir);
+        let headers = paths
+            .iter()
+            .map(|path| las_header(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let is_extended_format = headers
+            .iter()
+            .any(|header| header.point_format().is_extended);
+        let definition = parse_crs_definition(crs)?;
+        let used = DetectedCrs::from(definition.clone());
+        let mut is_named_in_all = true;
+        for header in &headers {
+            let in_file = crs_read_from(header, is_extended_format);
+            is_named_in_all &= same_horizontal_system(&used, &in_file)?;
+        }
+        if is_named_in_all {
+            return Ok(None);
+        }
+
+        let has_height_axis = HeightAxis::of(&definition)
+            .map_err(|error| error.to_string())?
+            .is_some();
+        let axis_of_keys = match has_height_axis {
+            true => None,
+            false => height_axis_of_las_keys(&paths[0]).map_err(|error| error.to_string())?,
+        };
+        let written = match axis_of_keys {
+            None => definition.to_wkt1(),
+            // WKT1 has no ellipsoidal heights for a projected system
+            Some(axis) if axis.is_above_ellipsoid() => return Ok(None),
+            Some(axis) => axis
+                .crs_with(&definition)
+                .and_then(|compound| CrsDef::Wkt(compound).to_wkt1()),
+        };
+        Ok(written
+            .inspect_err(|error| tracing::warn!("{crs} is not written to the LAZ file: {error}"))
+            .ok())
+    }
+
     fn warning_about_crs_in(&self, written: &las::Header) -> Result<Option<String>, String> {
         let Some(crs) = &self.crs else {
             return Ok(None);
         };
         let used = DetectedCrs::from(parse_crs_definition(crs)?);
-        // LAS 1.4 takes only WKT for the formats from 6 on, and PDAL reads no GeoTIFF keys there
-        let has_unread_keys =
-            written.point_format().is_extended && written.get_wkt_crs_bytes().is_none();
-        let in_file = match has_unread_keys {
-            true => DetectedCrs::Unknown,
-            false => detect_crs_from_las_header(written),
-        };
+        let in_file = crs_read_from(written, written.point_format().is_extended);
         if same_horizontal_system(&used, &in_file)? {
             return Ok(None);
         }
@@ -618,20 +664,27 @@ impl ScanWork {
                     false => None,
                 };
                 let cleaned = cleaning
-                    .write(&scan, output_dir, colors_at)
+                    .write(
+                        &scan,
+                        output_dir,
+                        colors_at,
+                        self.wkt_for_the_laz(data_dir)?.as_deref(),
+                    )
                     .map_err(failed)?;
-                write_scan_summary(output_dir, &cleaned, &[])
+                let warning = self.warning_about_crs_in(&las_header(&cleaned.files[0])?)?;
+                write_scan_summary(output_dir, &cleaned, warning.as_slice())
             }
             Work::Cutting(cut) => {
                 std::fs::create_dir_all(output_dir).map_err(not_written)?;
                 let file = output_dir.join(CUT_SCAN);
-                let points_written =
-                    scan.write_as_one_laz(&file, cut.as_ref())
-                        .map_err(|error| match error {
-                            nubis_core::Error::EmptyCloud => nothing_kept(cut.as_ref()),
-                            nubis_core::Error::InvalidParameter(reason) => reason,
-                            error => format!("the LAZ file could not be written: {error}"),
-                        })?;
+                let crs_wkt = self.wkt_for_the_laz(data_dir)?;
+                let points_written = scan
+                    .write_as_one_laz(&file, cut.as_ref(), crs_wkt.as_deref())
+                    .map_err(|error| match error {
+                        nubis_core::Error::EmptyCloud => nothing_kept(cut.as_ref()),
+                        nubis_core::Error::InvalidParameter(reason) => reason,
+                        error => format!("the LAZ file could not be written: {error}"),
+                    })?;
                 let written = CleanedScan {
                     files: vec![file],
                     points_read: scan.point_count(),

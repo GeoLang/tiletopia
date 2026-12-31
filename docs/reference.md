@@ -1085,7 +1085,7 @@ curl -fsS -H "Authorization: Bearer $token" -o cleaned.laz "$api/assets/$cleaned
 - `ground` of a cleaned scan replaces the ground class. A point that had it and is not found again gets class 1.
 - `spacing` keeps the first point of each cube with sides of that many metres.
 - `colors_from` is an imagery asset with 8 bit colors that covers the scan. Points outside of it keep their color.
-- The steps run in that order. The other attributes of the points, the scale and the CRS stay. The output is LAS 1.4.
+- The steps run in that order. The other attributes of the points and the scale stay. The output is LAS 1.4.
 - `outline` is the `coordinates` of a GeoJSON MultiPolygon in longitude and latitude, with at most 100,000 corners and at most 60 degrees wide and high. Where a ring crosses itself, a place that it goes around twice, like the middle of a five-pointed star drawn in one line, counts as outside. `keep` is `inside`, the default, or `outside`. A point on the line counts as inside, on the line of a hole too, and one in several polygons is written once.
 - `joined_with` lists up to 49 other scans. Points come in the order of the scans, and a point that is in two scans stays twice.
 - Scans can be joined in one coordinate system, one unit of height and one vertical CRS. When only some of them name a vertical CRS, `notes` in the summary has a warning.
@@ -1093,7 +1093,7 @@ curl -fsS -H "Authorization: Bearer $token" -o cleaned.laz "$api/assets/$cleaned
 - Extra attributes of joined scans are matched by name. The same name with another type or scale is refused, and so are the same name twice in one scan and GPS times that count from different starts. Extra bytes that no file describes are joined only when all scans have the same number of them.
 - Points of class 12, overlap, in the formats 0 to 5 get class 1 and the overlap flag when the result has a format from 6 on.
 - Of the header records only the CRS and the description of the extra attributes are kept, and the lowest and highest value in that description stay those of the whole scan. The creation date is left out, and the name of the program that wrote the file becomes Nubis. Scans with waveform packets are refused.
-- The LAZ file has the CRS that is in the uploaded files. `notes` says so when they have none, when it is another one than the upload was given, and when a point format from 6 on has it only as GeoTIFF keys, which PDAL does not read there. A joined scan has a vertical CRS only when the first scan has one.
+- The LAZ file of a cleaned or cut scan has the CRS of the uploaded files. It gets the CRS typed at the upload when they name none, and WKT when a point format from 6 on has only GeoTIFF keys, which PDAL does not read there. A CRS that cannot be written as WKT 1 is left out, and `notes` says so. A joined scan has a vertical CRS only when the first scan has one.
 - `notes` also names the files without colors, whose points are black beside colored ones, and says when the coordinates are rounded to coarser steps than those of the finest scan.
 - The LAZ file of a cut scan with too many points for its tiles stays stored: the job fails, and `scan.laz` works.
 - Heights are metres in a raster, whatever the unit of the scan. Heights of a scan without a vertical CRS count as the unit of its coordinates.

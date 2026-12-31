@@ -106,6 +106,13 @@ impl Server {
     }
 }
 
+fn assert_names_its_system(laz: &[u8], name: &str) {
+    assert!(laz.starts_with(b"LASF"));
+    let start_of_points = u32::from_le_bytes(laz[96..100].try_into().unwrap());
+    let records = String::from_utf8_lossy(&laz[..start_of_points as usize]);
+    assert!(records.contains("PROJCS[") && records.contains(name));
+}
+
 #[test]
 fn a_scan_gives_rasters_that_the_raster_ops_read() {
     let server = Server::start();
@@ -191,7 +198,8 @@ fn a_cleaned_scan_is_a_point_cloud_that_can_be_downloaded_and_used_again() {
     assert_eq!(summary["ground_points"], 80 * 80 - 20 * 20);
     let download = format!("/api/v1/assets/{}/scan.laz", cleaned.asset);
     let laz = server.get(&download, &owner).bytes().unwrap();
-    assert!(laz.starts_with(b"LASF"));
+    assert_names_its_system(&laz, "UTM zone 32N");
+    assert_eq!(summary["notes"], json!([]));
 
     let terrain = json!({ "kind": "terrain_model" });
     let terrain = StartedOp::of(server.run_scan_op(&owner, &cleaned.asset, terrain));
@@ -323,17 +331,12 @@ fn two_scans_are_cut_to_a_site_and_joined_into_one_laz_file() {
             )
             .bytes()
             .unwrap();
-        assert!(laz.starts_with(b"LASF"));
         let described = server.scan(&owner, &started.asset);
         assert_eq!(described["crs"], UTM_32);
         assert_eq!(described["cleaned"]["points_read"], 2 * 160 * 160);
         assert_eq!(described["cleaned"]["points_written"], described["points"]);
-        // the crs came with the upload, the files have none
-        let note = described["cleaned"]["notes"][0].as_str().unwrap();
-        assert!(
-            note.contains("does not name") && note.contains("zone 32N"),
-            "{note}"
-        );
+        assert_eq!(described["cleaned"]["notes"], json!([]));
+        assert_names_its_system(&laz, "UTM zone 32N");
         let tileset = format!("/api/v1/assets/{}/tileset.json", started.asset);
         assert_eq!(server.get(&tileset, &owner).status(), StatusCode::OK);
         server.assert_hidden_from(&editor("stranger"), &[tileset]);
@@ -425,6 +428,9 @@ fn scans_are_joined_only_when_their_heights_can_start_at_the_same_place() {
     let notes = server.scan(&owner, &started.asset)["cleaned"]["notes"].clone();
     let note = notes[0].as_str().unwrap();
     assert!(note.contains("DHHN2016 height"), "{note}");
+    let download = format!("/api/v1/assets/{}/scan.laz", started.asset);
+    let laz = server.get(&download, &owner).bytes().unwrap();
+    assert_names_its_system(&laz, "DHHN2016 height");
 
     let other_heights = server.upload_scan(&owner, &points, Some("EPSG:25832+5783"));
     let product = json!({ "kind": "cut_scan", "joined_with": [other_heights] });

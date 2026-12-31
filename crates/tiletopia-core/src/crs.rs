@@ -73,6 +73,12 @@ impl CrsDef {
         .map_err(|error| ReprojError::Projicio(error.to_string()))
     }
 
+    pub fn to_wkt1(&self) -> Result<String, ReprojError> {
+        self.parsed()?
+            .to_wkt(WktDialect::Wkt1Gdal, WktLayout::SingleLine)
+            .map_err(|error| ReprojError::Projicio(error.to_string()))
+    }
+
     pub fn name(&self) -> Result<String, ReprojError> {
         Ok(self.parsed()?.name().to_string())
     }

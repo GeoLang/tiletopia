@@ -2454,7 +2454,7 @@ checksum = "8dba84198cf199c11b83f1cb9243eaeb70dc50b719d2835ebf34bf2481bca010"
 [[package]]
 name = "geoplumb"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#dc73f4f2c6f0dd64a9376bc70a4150022c722a01"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#57cc67ebc8927aa75cf7274b9c3abf5cbc7e6c3b"
 dependencies = [
  "base64 0.23.1",
  "blusc",
@@ -2508,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "geoplumb-server"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#dc73f4f2c6f0dd64a9376bc70a4150022c722a01"
+source = "git+https://github.com/GeoLang/geoplumb.git?branch=master#57cc67ebc8927aa75cf7274b9c3abf5cbc7e6c3b"
 dependencies = [
  "axum",
  "clap",
@@ -4772,7 +4772,7 @@ dependencies = [
 [[package]]
 name = "nubis-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/nubis.git?branch=master#c8602486c38bf3919521f69efb14d5ee6ecee4fb"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#872d58ed6467bcca5a68eab1a6cc9be314557a16"
 dependencies = [
  "las 0.11.3",
  "rayon",
@@ -7431,7 +7431,7 @@ dependencies = [
 [[package]]
 name = "terrano-core"
 version = "0.3.0"
-source = "git+https://github.com/GeoLang/terrano.git?branch=master#8319e8c1077e3c1a09cb901a6d576dbc55d529a7"
+source = "git+https://github.com/GeoLang/terrano.git?branch=master#c5489ffaf9c5a0db3dc29e89621099e326b62f4e"
 dependencies = [
  "flate2",
  "geolang-geotiff-reader",
