@@ -7655,6 +7655,7 @@ dependencies = [
  "opendwg",
  "percent-encoding",
  "ply-rs",
+ "projicio-core",
  "quick-xml 0.41.0",
  "rayon",
  "rustc-hash",

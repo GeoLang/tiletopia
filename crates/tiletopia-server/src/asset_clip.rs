@@ -27,7 +27,7 @@ use crate::elevation::JOB_BUDGET_BYTES;
 use crate::imagery::{self, WindowPicture, mercator_x, mercator_y};
 use crate::ion_compat::IonError;
 use crate::job_queue::{
-    MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_crs,
+    MAXIMUM_SPLATS_PER_JOB, job_with_input_in_asset_dir, main_files, point_cloud_upload_reference,
     read_model, turn_z_up, upload_crs,
 };
 use crate::landxml_placement::is_landxml;
@@ -387,10 +387,11 @@ fn clip_point_cloud(
     area: &ClipArea,
     output: &ClipOutput,
 ) -> Result<(), AssetFailure> {
-    let upload_crs = point_cloud_upload_crs(&job.placement).map_err(AssetFailure::UploadedData)?;
+    let upload =
+        point_cloud_upload_reference(&job.placement).map_err(AssetFailure::UploadedData)?;
     let mut located = tiletopia_ingest::read_merged_point_cloud(
         &main_files(Path::new(&job.input_path))?,
-        upload_crs.as_ref(),
+        &upload,
         JOB_BUDGET_BYTES,
         &TilingProgress::unreported(),
     )?;

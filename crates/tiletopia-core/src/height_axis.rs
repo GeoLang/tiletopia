@@ -53,6 +53,11 @@ impl HeightAxis {
         let mut keys = GeoKeyDirectory::geographic(WGS84);
         // the directory starts with a header the size of one key
         for &[id, tag, count, value] in entries.iter().skip(1) {
+            // geotiff 1.0 numbers vertical systems 5101 to 5106 as EPSG numbers their datums
+            let id = match (id, value) {
+                (VERTICAL_CRS, 5101..=5106) => VERTICAL_DATUM,
+                _ => id,
+            };
             let value = match (id, tag) {
                 (VERTICAL_CRS | VERTICAL_DATUM | VERTICAL_UNITS, 0) => GeoKeyValue::Short(value),
                 (VERTICAL_CITATION, ASCII_PARAMETERS_TAG) => {
@@ -256,6 +261,17 @@ mod tests {
         let without_vertical_keys = [1, 1, 0, 1, 2048, 0, 1, 4326];
         let axis = HeightAxis::from_geo_keys(&without_vertical_keys, "").unwrap();
         assert!(axis.is_none());
+    }
+
+    #[test]
+    fn a_vertical_system_numbered_by_geotiff_1_0_has_its_datum_and_unit() {
+        let axis = axis_of_keys(&[[4096, 0, 1, 5103], [4099, 0, 1, 9003]], "");
+        let datum = match axis.vertical_crs.unwrap() {
+            Crs::Vertical(vertical) => vertical.datum.as_reference_frame().name.clone(),
+            other => panic!("{} is no vertical system", other.name()),
+        };
+        assert_eq!(datum, "North American Vertical Datum 1988");
+        assert!((axis.metres_per_unit - US_SURVEY_FOOT_METRES).abs() < 1e-15);
     }
 
     #[test]

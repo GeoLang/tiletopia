@@ -44,6 +44,7 @@ use tiletopia_core::mesh_tiler::TextureCompression;
 use tiletopia_core::point_cloud_tiler::PointCompression;
 use tiletopia_ingest::IngestError;
 use tiletopia_ingest::dxf_reader::{DrawingUnit, is_drawing};
+use tiletopia_ingest::splat_reader;
 
 /// Extensions the upload takes, named back to a caller that sent anything else.
 pub(crate) const ACCEPTED_EXTENSIONS: &str = "las, laz, e57, ply, spz, tif, tiff, hgt, dt0, dt1, dt2, \
@@ -281,14 +282,6 @@ async fn store_upload(
         return Err(bad_request(
             "rotation turns a model at its longitude and latitude, so without them it is refused",
         ));
-    }
-
-    if height_reference == Some(HeightReference::MeanSeaLevel)
-        && let Some(missing) = state.global_terrain.missing_configuration()
-    {
-        return Err(bad_request(format!(
-            "height_reference mean_sea_level takes the geoid of global terrain: {missing}"
-        )));
     }
 
     let Some(streamed_path) = streamed_path else {
@@ -558,10 +551,23 @@ async fn store_upload(
     )
     .await
     .map_err(|reason| bad_request(format!("{asset_name}: {reason}")))?;
-    if height_reference.is_some() && asset_type != AssetType::Terrain {
-        return Err(bad_request(format!(
-            "{asset_name}: height_reference applies to elevation uploads"
-        )));
+    if let Some(height_reference) = height_reference {
+        let is_scan = asset_type == AssetType::PointCloud
+            && !splat_reader::is_splat_capture(&input_path)
+                .map_err(|error| bad_request(format!("{asset_name}: {error}")))?;
+        if asset_type != AssetType::Terrain && !is_scan {
+            return Err(bad_request(format!(
+                "{asset_name}: height_reference applies to elevation and point cloud uploads"
+            )));
+        }
+        if !is_scan
+            && height_reference == HeightReference::MeanSeaLevel
+            && let Some(missing) = state.global_terrain.missing_configuration()
+        {
+            return Err(bad_request(format!(
+                "height_reference mean_sea_level takes the geoid of global terrain: {missing}"
+            )));
+        }
     }
 
     let owner_id = model_versions::owner_of_upload(base_asset.as_ref(), claims.sub);

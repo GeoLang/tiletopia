@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use tiletopia_ingest::{IngestError, PointsForExport, UploadCrs};
+use tiletopia_ingest::{IngestError, PointsForExport, UploadReference};
 
 use crate::asset_files::{files_below, zip_files};
 use crate::db::Database;
@@ -140,7 +140,7 @@ pub struct ExportJob {
     #[serde(serialize_with = "crate::rfc3339::serialize_optional")]
     pub expires_at: Option<Timestamp>,
     #[serde(skip)]
-    pub upload_crs: Option<UploadCrs>,
+    pub upload: UploadReference,
 }
 
 /// Export engine.
@@ -171,7 +171,7 @@ impl ExportEngine {
         tenant_id: Uuid,
         asset_id: Uuid,
         format: ExportFormat,
-        upload_crs: Option<UploadCrs>,
+        upload: UploadReference,
     ) -> ExportJob {
         let job = ExportJob {
             id: Uuid::new_v4(),
@@ -187,7 +187,7 @@ impl ExportEngine {
             expires_at: Some(
                 Timestamp::now() + SignedDuration::from_hours(EXPORT_LIFETIME_DAYS * 24),
             ),
-            upload_crs,
+            upload,
         };
         self.jobs.write().await.push(job.clone());
         job
@@ -476,7 +476,7 @@ fn read_asset_points(
         let bytes_held = std::mem::size_of_val(cloud.points.as_slice()) as u64;
         let read = tiletopia_ingest::read_point_cloud_wgs84(
             input,
-            job.upload_crs.as_ref(),
+            &job.upload,
             BUILD_BUDGET_BYTES - bytes_held,
         )
         .map_err(|e| format!("failed to read point cloud: {e}"))?;
@@ -653,7 +653,12 @@ mod tests {
     async fn test_create_export() {
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), Uuid::new_v4(), ExportFormat::Obj, None)
+            .create_export(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                ExportFormat::Obj,
+                UploadReference::default(),
+            )
             .await;
         assert_eq!(job.status, ExportStatus::Queued);
         assert_eq!(job.progress_percent, 0);
@@ -711,12 +716,12 @@ mod tests {
         data_dir: &std::path::Path,
         asset_id: Uuid,
         format: ExportFormat,
-        upload_crs: Option<UploadCrs>,
+        upload: UploadReference,
     ) -> std::path::PathBuf {
         let db = seeded::database(data_dir).await;
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), asset_id, format, upload_crs)
+            .create_export(Uuid::new_v4(), asset_id, format, upload)
             .await;
         engine
             .execute_export(job.id, &db, data_dir, claim_in(data_dir).await)
@@ -734,7 +739,13 @@ mod tests {
             &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0), (7.0, 8.0, 9.0)],
         );
 
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::Las, None).await;
+        let out = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::Las,
+            UploadReference::default(),
+        )
+        .await;
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(&bytes[0..4], b"LASF", "LAS signature");
 
@@ -749,7 +760,13 @@ mod tests {
         let asset_id = Uuid::new_v4();
         write_input_cloud(tmp.path(), asset_id, &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]);
 
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::Obj, None).await;
+        let out = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::Obj,
+            UploadReference::default(),
+        )
+        .await;
         let body = std::fs::read_to_string(&out).unwrap();
         let vertices: Vec<&str> = body.lines().filter(|l| l.starts_with("v ")).collect();
         assert_eq!(vertices.len(), 2);
@@ -762,7 +779,13 @@ mod tests {
         let asset_id = Uuid::new_v4();
         write_input_cloud(tmp.path(), asset_id, &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]);
 
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::Laz, None).await;
+        let out = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::Laz,
+            UploadReference::default(),
+        )
+        .await;
         assert_eq!(out.extension().unwrap(), "laz");
 
         let mut reader = las::Reader::from_path(&out).unwrap();
@@ -775,6 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cloud_placed_by_the_uploads_crs_is_exported_in_wgs84_with_its_colours() {
+        use tiletopia_ingest::UploadCrs;
         use tiletopia_ingest::crs_detect::{DetectedCrs, detect_crs};
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -807,10 +831,13 @@ mod tests {
             tmp.path(),
             asset_id,
             ExportFormat::Las,
-            Some(UploadCrs {
-                system: DetectedCrs::Epsg(32632),
-                overrides_the_files: false,
-            }),
+            UploadReference {
+                crs: Some(UploadCrs {
+                    system: DetectedCrs::Epsg(32632),
+                    overrides_the_files: false,
+                }),
+                heights: None,
+            },
         )
         .await;
         assert_eq!(detect_crs(&placed), DetectedCrs::Wgs84);
@@ -827,7 +854,13 @@ mod tests {
         }
         assert_eq!(points.len(), 2);
 
-        let unplaced = export_to_file(tmp.path(), asset_id, ExportFormat::Las, None).await;
+        let unplaced = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::Las,
+            UploadReference::default(),
+        )
+        .await;
         assert_eq!(detect_crs(&unplaced), DetectedCrs::Unknown);
     }
 
@@ -839,7 +872,7 @@ mod tests {
         let db = seeded::database(data_dir).await;
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), asset_id, format, None)
+            .create_export(Uuid::new_v4(), asset_id, format, UploadReference::default())
             .await;
         let reason = engine
             .execute_export(job.id, &db, data_dir, claim_in(data_dir).await)
@@ -906,7 +939,13 @@ mod tests {
             std::fs::write(path, contents).unwrap();
         }
 
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::Tiles3DZip, None).await;
+        let out = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::Tiles3DZip,
+            UploadReference::default(),
+        )
+        .await;
 
         let mut names = zip_entries(&out);
         names.sort();
@@ -948,7 +987,13 @@ mod tests {
         let asset_id = Uuid::new_v4();
         write_tiled_asset(tmp.path(), asset_id).await;
 
-        let out = export_to_file(tmp.path(), asset_id, ExportFormat::OfflineViewer, None).await;
+        let out = export_to_file(
+            tmp.path(),
+            asset_id,
+            ExportFormat::OfflineViewer,
+            UploadReference::default(),
+        )
+        .await;
         assert_eq!(out.file_name().unwrap(), "offline_viewer.zip");
 
         let names = zip_entries(&out);
@@ -995,7 +1040,7 @@ mod tests {
                 Uuid::new_v4(),
                 Uuid::new_v4(),
                 ExportFormat::OfflineViewer,
-                None,
+                UploadReference::default(),
             )
             .await;
 
@@ -1013,7 +1058,12 @@ mod tests {
         let asset_id = Uuid::new_v4();
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), asset_id, ExportFormat::Las, None)
+            .create_export(
+                Uuid::new_v4(),
+                asset_id,
+                ExportFormat::Las,
+                UploadReference::default(),
+            )
             .await;
 
         let result = engine
@@ -1036,7 +1086,12 @@ mod tests {
         write_input_cloud(tmp.path(), asset_id, &[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]);
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(tenant, asset_id, ExportFormat::Obj, None)
+            .create_export(
+                tenant,
+                asset_id,
+                ExportFormat::Obj,
+                UploadReference::default(),
+            )
             .await;
         engine
             .execute_export(job.id, &db, tmp.path(), claim_in(tmp.path()).await)
@@ -1066,7 +1121,12 @@ mod tests {
     async fn expiry_leaves_a_job_that_never_finished_alone() {
         let engine = ExportEngine::new();
         let job = engine
-            .create_export(Uuid::new_v4(), Uuid::new_v4(), ExportFormat::Obj, None)
+            .create_export(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                ExportFormat::Obj,
+                UploadReference::default(),
+            )
             .await;
         engine
             .set_expires_at(job.id, Timestamp::now() - SignedDuration::from_hours(24))

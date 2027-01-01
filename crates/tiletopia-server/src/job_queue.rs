@@ -52,7 +52,9 @@ use tiletopia_ingest::IngestError;
 use tiletopia_ingest::ifc_reader::{IfcMeshBatch, MapConversionPlacement, SitePlacement};
 use tiletopia_ingest::landxml_reader;
 use tiletopia_ingest::splat_reader;
-use tiletopia_ingest::{UploadCrs, crs_detect::DetectedCrs, crs_detect::parse_crs_definition};
+use tiletopia_ingest::{
+    UploadCrs, UploadReference, crs_detect::DetectedCrs, crs_detect::parse_crs_definition,
+};
 
 pub(crate) const IFC_PIECE_DIRECTORY: &str = "ifc-pieces";
 
@@ -1410,20 +1412,24 @@ fn tile_point_cloud_upload(
     })
 }
 
-pub(crate) fn point_cloud_upload_crs(
+pub(crate) fn point_cloud_upload_reference(
     placement: &ModelPlacement,
-) -> Result<Option<UploadCrs>, String> {
+) -> Result<UploadReference, String> {
     let system = match (&placement.crs, placement.position()) {
-        (Some(crs), _) => parse_crs_definition(crs)
-            .map_err(|reason| format!("crs {reason}"))?
-            .into(),
-        (None, Some(position)) => DetectedCrs::EastNorthUp(position),
-        (None, None) => return Ok(None),
+        (Some(crs), _) => Some(
+            parse_crs_definition(crs)
+                .map_err(|reason| format!("crs {reason}"))?
+                .into(),
+        ),
+        (None, position) => position.map(DetectedCrs::EastNorthUp),
     };
-    Ok(Some(UploadCrs {
-        system,
-        overrides_the_files: placement.source_options.crs_overrides_the_files,
-    }))
+    Ok(UploadReference {
+        crs: system.map(|system| UploadCrs {
+            system,
+            overrides_the_files: placement.source_options.crs_overrides_the_files,
+        }),
+        heights: placement.source_options.height_reference,
+    })
 }
 
 fn tile_point_cloud(
@@ -1432,10 +1438,10 @@ fn tile_point_cloud(
     compression: PointCompression,
     run: &TilingRun<'_>,
 ) -> Result<TiledAsset, AssetFailure> {
-    let upload_crs = point_cloud_upload_crs(placement).map_err(AssetFailure::UploadedData)?;
+    let upload = point_cloud_upload_reference(placement).map_err(AssetFailure::UploadedData)?;
     let mut scan = tiletopia_ingest::read_merged_point_cloud(
         input_files,
-        upload_crs.as_ref(),
+        &upload,
         run.memory_bytes,
         &run.progress.part(0.0..0.6),
     )?;

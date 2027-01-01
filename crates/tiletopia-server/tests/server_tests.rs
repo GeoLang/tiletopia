@@ -5383,7 +5383,7 @@ f 1 2 4\nf 1 3 2\n";
                 uuid::Uuid::parse_str(&uid).unwrap(),
                 uuid::Uuid::new_v4(),
                 tiletopia_server::export::ExportFormat::Tiles3DZip,
-                None,
+                Default::default(),
             )
             .await;
 
@@ -5417,7 +5417,7 @@ f 1 2 4\nf 1 3 2\n";
                 uuid::Uuid::parse_str(&uid).unwrap(),
                 uuid::Uuid::parse_str(EXPORT_ASSET).unwrap(),
                 tiletopia_server::export::ExportFormat::Tiles3DZip,
-                None,
+                Default::default(),
             )
             .await;
         state

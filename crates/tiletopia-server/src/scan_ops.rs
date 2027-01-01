@@ -30,7 +30,9 @@ use uuid::Uuid;
 use crate::audit::AuditedResource;
 use crate::auth::Claims;
 use crate::db::ModelPlacement;
-use crate::job_queue::{MERGED_FILES_LIST, main_files, point_cloud_upload_crs, stored_input_path};
+use crate::job_queue::{
+    MERGED_FILES_LIST, main_files, point_cloud_upload_reference, stored_input_path,
+};
 use crate::past_disconnect::run_past_disconnect;
 use crate::raster_ops::{
     LONGEST_ESTIMATED_RUN, MOST_REQUEST_BYTES, NewResult, RASTER_FILE, RASTER_OP_FORMAT, Refusal,
@@ -890,10 +892,10 @@ fn readable_scan(data_dir: &Path, scan: &StoredScan) -> Result<ReadableScan, Str
             "lidar tools read LAS and LAZ, and this point cloud is {other}: convert it and upload the result"
         ));
     }
-    let upload_crs = point_cloud_upload_crs(&scan.placement)?;
+    let upload = point_cloud_upload_reference(&scan.placement)?;
     let mut systems = paths
         .iter()
-        .map(|path| tiletopia_ingest::point_cloud_crs(path, upload_crs.as_ref()));
+        .map(|path| tiletopia_ingest::point_cloud_crs(path, upload.crs.as_ref()));
     let crs = systems.next().ok_or("the scan has no files")?;
     if systems.any(|other| other != crs) {
         return Err(

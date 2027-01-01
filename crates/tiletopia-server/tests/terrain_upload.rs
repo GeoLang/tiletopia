@@ -572,7 +572,12 @@ async fn a_height_reference_that_cannot_apply_is_refused() {
             "mean_sea_level",
             "TILETOPIA_GLOBAL_TERRAIN_GEOID_URL",
         ),
-        ("model.obj", obj, "wgs84", "applies to elevation uploads"),
+        (
+            "model.obj",
+            obj,
+            "wgs84",
+            "applies to elevation and point cloud uploads",
+        ),
     ];
     for (file_name, contents, height_reference, reason) in refusals {
         let fields = [("height_reference", height_reference)];

@@ -32,8 +32,12 @@ pub mod texture_image;
 pub mod tiff_reader;
 pub mod usgs_dem_reader;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tiletopia_core::crs::{Coord3D, CrsDef, PointCloudRoute, SourcePoint};
+use tiletopia_core::crs::{
+    Coord3D, CrsDef, HeightsAbove, PointCloudRoute, ReprojError, SourcePoint, Transformer,
+};
+use tiletopia_core::height_axis::HeightAxis;
 use tiletopia_core::mesh_tiler::DrawingProperties;
 use tiletopia_core::point_cloud_tiler::{LocatedPointCloud, PointCloud};
 use tiletopia_core::tiling_progress::{TilingProgress, TilingStopped};
@@ -239,6 +243,19 @@ pub struct UploadCrs {
     pub overrides_the_files: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HeightReference {
+    MeanSeaLevel,
+    Wgs84,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UploadReference {
+    pub crs: Option<UploadCrs>,
+    pub heights: Option<HeightReference>,
+}
+
 pub struct PointsForExport {
     pub points: Vec<Point3D>,
     pub is_wgs84: bool,
@@ -295,33 +312,23 @@ pub fn check_export_point_count(
 /// Read a point cloud file and reproject to WGS84 if needed.
 pub fn read_point_cloud_wgs84(
     path: &std::path::Path,
-    upload_crs: Option<&UploadCrs>,
+    upload: &UploadReference,
     max_bytes_held: u64,
 ) -> Result<PointsForExport, IngestError> {
-    const POINTS_REPROJECTED_AT_ONCE: usize = 65_536;
     check_export_point_count(path, max_bytes_held)?;
     let mut points = read_point_cloud(path)?;
-    let crs = point_cloud_crs(path, upload_crs);
-    if !matches!(
-        crs,
-        crs_detect::DetectedCrs::Wgs84
-            | crs_detect::DetectedCrs::EastNorthUp(_)
-            | crs_detect::DetectedCrs::Unknown
-    ) {
-        for points in points.chunks_mut(POINTS_REPROJECTED_AT_ONCE) {
-            let mut coords: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-            crs_detect::reproject_to_wgs84(&mut coords, &crs)?;
-            for (point, coord) in points.iter_mut().zip(coords) {
-                [point.x, point.y, point.z] = coord;
-            }
+    let system = ScanSystem::of(path, upload)?;
+    let to_wgs84 = system
+        .route_to(CrsDef::Epsg(crs_detect::WGS84_GEOGRAPHIC_3D_EPSG))
+        .transpose()?;
+    if let Some(to_wgs84) = &to_wgs84 {
+        for point in &mut points {
+            [point.x, point.y, point.z] = to_wgs84.apply([point.x, point.y, point.z])?;
         }
     }
     Ok(PointsForExport {
         points,
-        is_wgs84: !matches!(
-            crs,
-            crs_detect::DetectedCrs::EastNorthUp(_) | crs_detect::DetectedCrs::Unknown
-        ),
+        is_wgs84: to_wgs84.is_some(),
     })
 }
 
@@ -361,13 +368,16 @@ pub fn read_located_point_cloud(
     fallback_source_epsg: Option<u32>,
     max_bytes_held: u64,
 ) -> Result<LocatedPointCloud, IngestError> {
-    let upload_crs = fallback_source_epsg.map(|code| UploadCrs {
-        system: CrsDef::Epsg(code).into(),
-        overrides_the_files: false,
-    });
+    let upload = UploadReference {
+        crs: fallback_source_epsg.map(|code| UploadCrs {
+            system: CrsDef::Epsg(code).into(),
+            overrides_the_files: false,
+        }),
+        heights: None,
+    };
     read_merged_point_cloud(
         &[path.to_path_buf()],
-        upload_crs.as_ref(),
+        &upload,
         max_bytes_held,
         &TilingProgress::unreported(),
     )
@@ -377,7 +387,7 @@ const POINTS_PER_PROGRESS_REPORT: usize = 65_536;
 
 pub fn read_merged_point_cloud(
     paths: &[std::path::PathBuf],
-    upload_crs: Option<&UploadCrs>,
+    upload: &UploadReference,
     max_bytes_held: u64,
     progress: &TilingProgress<'_>,
 ) -> Result<LocatedPointCloud, IngestError> {
@@ -398,14 +408,14 @@ pub fn read_merged_point_cloud(
         )?;
     }
 
-    let systems: Vec<crs_detect::DetectedCrs> = paths
+    let systems: Vec<ScanSystem> = paths
         .iter()
-        .map(|path| point_cloud_crs(path, upload_crs))
-        .collect();
+        .map(|path| ScanSystem::of(path, upload))
+        .collect::<Result<_, IngestError>>()?;
     let routes = paths
         .iter()
         .zip(&systems)
-        .map(|(path, system)| route_to_ecef(path, system))
+        .map(|(path, system)| system.route_to_ecef(path))
         .collect::<Result<Vec<PointCloudRoute>, IngestError>>()?;
     let share_a_system = systems.windows(2).all(|pair| pair[0] == pair[1]);
 
@@ -416,17 +426,16 @@ pub fn read_merged_point_cloud(
     let read_points = progress.steps(point_count.max(1) as usize);
     let mut source_points: Vec<SourcePoint> = Vec::new();
     for ((path, route), system) in paths.iter().zip(&routes).zip(&systems) {
-        let mut crs_without_point = system
-            .definition()
-            .filter(|crs| source_points.iter().all(|known| known.crs != *crs));
+        let mut is_first_point = true;
         let mut points_in_file = 0;
         let mut keep = |mut point: Point3D| -> Result<(), IngestError> {
-            if let Some(crs) = crs_without_point.take() {
-                let Point3D { x, y, z, .. } = point;
-                source_points.push(SourcePoint {
-                    crs,
-                    position: Coord3D { x, y, z },
-                });
+            if std::mem::take(&mut is_first_point)
+                && let Some(source_point) = system.source_point([point.x, point.y, point.z])?
+                && source_points
+                    .iter()
+                    .all(|known| known.crs != source_point.crs)
+            {
+                source_points.push(source_point);
             }
             if !share_a_system {
                 [point.x, point.y, point.z] = route.apply([point.x, point.y, point.z])?;
@@ -489,18 +498,135 @@ pub fn point_cloud_crs(
     in_file
 }
 
-fn route_to_ecef(
-    path: &std::path::Path,
-    system: &crs_detect::DetectedCrs,
-) -> Result<PointCloudRoute, IngestError> {
-    let route = crs_detect::route_to_ecef(system).ok_or_else(|| {
-        IngestError::PointCloudRefused(format!(
-            "{} names no coordinate reference system, so its place on the earth is unknown: \
-             upload it with crs, or run tiletopia tile with --crs, such as EPSG:32632",
-            path.display()
-        ))
-    })?;
-    Ok(route?)
+#[derive(Debug, Clone, PartialEq)]
+enum ScanHeights {
+    OfTheSystem,
+    Above {
+        reference: HeightsAbove,
+        metres_per_unit: f64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ScanSystem {
+    crs: crs_detect::DetectedCrs,
+    heights: ScanHeights,
+}
+
+impl ScanSystem {
+    fn of(path: &std::path::Path, upload: &UploadReference) -> Result<Self, IngestError> {
+        let crs = point_cloud_crs(path, upload.crs.as_ref());
+        let with_its_heights = |crs| Self {
+            crs,
+            heights: ScanHeights::OfTheSystem,
+        };
+        let Some(definition) = crs.definition() else {
+            return Ok(with_its_heights(crs));
+        };
+        let in_system = HeightAxis::of(&definition)?;
+        if definition.is_geocentric()? || (in_system.is_some() && upload.heights.is_none()) {
+            return Ok(with_its_heights(crs));
+        }
+        let cannot_read_heights = |error: ReprojError| {
+            IngestError::PointCloudRefused(format!(
+                "the heights of {} cannot be converted: {error}",
+                path.display()
+            ))
+        };
+        let named = match in_system {
+            Some(axis) => Some(axis),
+            None if is_las(path) => {
+                crs_detect::height_axis_of_las_keys(path).map_err(|error| match error {
+                    IngestError::Reprojection(error) => cannot_read_heights(error),
+                    other => other,
+                })?
+            }
+            None => None,
+        };
+        let coordinate_unit = definition.axis_units()?.metres_per_projected_unit;
+        let metres_per_unit = named
+            .as_ref()
+            .map(|axis| axis.metres_per_unit)
+            .or(coordinate_unit)
+            .unwrap_or(1.0);
+        let reference = match (upload.heights, named.filter(|axis| axis.names_a_datum)) {
+            (Some(HeightReference::Wgs84), _) => HeightsAbove::Ellipsoid,
+            (Some(HeightReference::MeanSeaLevel), _) => HeightsAbove::SeaLevel,
+            (None, Some(axis)) if axis.is_above_ellipsoid() => HeightsAbove::Ellipsoid,
+            (None, Some(axis)) => {
+                let compound = axis.crs_with(&definition).map_err(cannot_read_heights)?;
+                return Ok(with_its_heights(crs_detect::DetectedCrs::WellKnownText(
+                    compound,
+                )));
+            }
+            // surveys in map coordinates give heights above sea level, and GNSS gives longitude and latitude with ellipsoidal ones
+            (None, None) if coordinate_unit.is_some() => HeightsAbove::SeaLevel,
+            (None, None) => HeightsAbove::Ellipsoid,
+        };
+        Ok(Self {
+            crs: definition.horizontal()?.into(),
+            heights: ScanHeights::Above {
+                reference,
+                metres_per_unit,
+            },
+        })
+    }
+
+    fn route_to(&self, target: CrsDef) -> Option<Result<PointCloudRoute, ReprojError>> {
+        let source = self.crs.definition()?;
+        Some(match self.heights {
+            ScanHeights::OfTheSystem => PointCloudRoute::new(source, target),
+            ScanHeights::Above {
+                reference,
+                metres_per_unit,
+            } => PointCloudRoute::with_heights_above(reference, metres_per_unit, source, target),
+        })
+    }
+
+    fn route_to_ecef(&self, path: &std::path::Path) -> Result<PointCloudRoute, IngestError> {
+        if let crs_detect::DetectedCrs::EastNorthUp(origin) = &self.crs {
+            return Ok(PointCloudRoute::from_east_north_up(origin));
+        }
+        let route = self
+            .route_to(CrsDef::Epsg(crs_detect::EARTH_CENTERED_EARTH_FIXED_EPSG))
+            .ok_or_else(|| {
+                IngestError::PointCloudRefused(format!(
+                    "{} names no coordinate reference system, so its place on the earth is unknown: \
+                     upload it with crs, or run tiletopia tile with --crs, such as EPSG:32632",
+                    path.display()
+                ))
+            })?;
+        Ok(route?)
+    }
+
+    fn source_point(&self, position: [f64; 3]) -> Result<Option<SourcePoint>, IngestError> {
+        let Some(definition) = self.crs.definition() else {
+            return Ok(None);
+        };
+        let [x, y, z] = position;
+        let position = Coord3D { x, y, z };
+        let is_above_sea_level = matches!(
+            self.heights,
+            ScanHeights::Above {
+                reference: HeightsAbove::SeaLevel,
+                ..
+            }
+        );
+        if !is_above_sea_level {
+            return Ok(Some(SourcePoint {
+                crs: definition,
+                position,
+            }));
+        }
+        let to_wgs84 = Transformer::new(
+            definition,
+            CrsDef::Epsg(crs_detect::WGS84_GEOGRAPHIC_3D_EPSG),
+        );
+        Ok(Some(SourcePoint {
+            crs: CrsDef::wgs84_above_sea_level(),
+            position: to_wgs84.transform(position)?,
+        }))
+    }
 }
 
 /// Read a heightmap from a GeoTIFF, DTED, or HGT file.

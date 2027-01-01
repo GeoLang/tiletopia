@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use tiletopia_ingest::HeightReference;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceOptions {
@@ -19,11 +21,4 @@ pub struct SourceOptions {
 pub enum BaseTerrain {
     Global,
     Asset(Uuid),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum HeightReference {
-    MeanSeaLevel,
-    Wgs84,
 }

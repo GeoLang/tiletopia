@@ -339,6 +339,11 @@ async fn main() -> anyhow::Result<()> {
             let scan =
                 tiletopia_ingest::read_located_point_cloud(&input, fallback_source_epsg, u64::MAX)?;
             tracing::info!("Read {} points", scan.cloud.points().len());
+            for point in &scan.source_points {
+                if let Some(reason) = point.missing_geoid()? {
+                    tracing::warn!("heights are taken as heights above the ellipsoid: {reason}");
+                }
+            }
             let tiles = tiletopia_core::point_cloud_tiler::tile_point_cloud(
                 scan,
                 &output,

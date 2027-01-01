@@ -73,6 +73,21 @@ impl CrsDef {
         .map_err(|error| ReprojError::Projicio(error.to_string()))
     }
 
+    pub fn wgs84_above_sea_level() -> Self {
+        // 3855 is EGM2008
+        Self::Proj("EPSG:4326+3855".to_string())
+    }
+
+    pub fn horizontal(&self) -> Result<Self, ReprojError> {
+        match self.parsed()? {
+            Crs::Compound(compound) => compound.components[0]
+                .to_wkt(WktDialect::Wkt2_2019, WktLayout::SingleLine)
+                .map(Self::Wkt)
+                .map_err(|error| ReprojError::Projicio(error.to_string())),
+            _ => Ok(self.clone()),
+        }
+    }
+
     pub fn to_wkt1(&self) -> Result<String, ReprojError> {
         self.parsed()?
             .to_wkt(WktDialect::Wkt1Gdal, WktLayout::SingleLine)
@@ -174,12 +189,19 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeightsAbove {
+    Ellipsoid,
+    SeaLevel,
+}
+
 pub struct PointCloudRoute(PointCloudFrame);
 
 enum PointCloudFrame {
     ReferenceSystem {
         route: Route,
         route_heights_per_file_height: f64,
+        from_sea_level: Option<Route>,
     },
     EastNorthUp {
         to_ecef: [f64; 16],
@@ -196,6 +218,29 @@ impl PointCloudRoute {
                 None => units.metres_per_projected_unit.unwrap_or(1.0),
             },
             route: Transformer::new(source, target).route()?,
+            from_sea_level: None,
+        }))
+    }
+
+    pub fn with_heights_above(
+        reference: HeightsAbove,
+        metres_per_height_unit: f64,
+        horizontal: CrsDef,
+        target: CrsDef,
+    ) -> Result<Self, ReprojError> {
+        const WGS84_WITH_ELLIPSOIDAL_HEIGHTS: CrsDef = CrsDef::Epsg(4979);
+        // projicio can choose another datum shift for a system that is joined with EGM2008, so the geoid is a step of its own
+        let (route, from_sea_level) = match reference {
+            HeightsAbove::Ellipsoid => (Transformer::new(horizontal, target), None),
+            HeightsAbove::SeaLevel => (
+                Transformer::new(horizontal, WGS84_WITH_ELLIPSOIDAL_HEIGHTS),
+                Some(Transformer::new(CrsDef::wgs84_above_sea_level(), target).route()?),
+            ),
+        };
+        Ok(Self(PointCloudFrame::ReferenceSystem {
+            route: route.route()?,
+            route_heights_per_file_height: metres_per_height_unit,
+            from_sea_level,
         }))
     }
 
@@ -210,10 +255,14 @@ impl PointCloudRoute {
             PointCloudFrame::ReferenceSystem {
                 route,
                 route_heights_per_file_height,
+                from_sea_level,
             } => {
                 let z = z * route_heights_per_file_height;
-                let Coord3D { x, y, z } = route.apply(Coord3D { x, y, z })?;
-                Ok([x, y, z])
+                let mut point = route.apply(Coord3D { x, y, z })?;
+                if let Some(from_sea_level) = from_sea_level {
+                    point = from_sea_level.apply(point)?;
+                }
+                Ok([point.x, point.y, point.z])
             }
             PointCloudFrame::EastNorthUp { to_ecef } => Ok([0, 1, 2].map(|row| {
                 to_ecef[row] * x + to_ecef[row + 4] * y + to_ecef[row + 8] * z + to_ecef[row + 12]

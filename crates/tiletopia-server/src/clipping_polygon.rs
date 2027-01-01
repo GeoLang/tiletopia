@@ -30,7 +30,7 @@ use crate::footprint::FootprintGrid;
 use crate::hosted_documents::{DOCUMENT_DIRECTORY, GEOJSON_DOCUMENT};
 use crate::ion_compat::{AssetReader, IonAsset, IonError, to_ion_asset};
 use crate::ion_upload::refuse_limited_token;
-use crate::job_queue::{main_files, point_cloud_upload_crs};
+use crate::job_queue::{main_files, point_cloud_upload_reference};
 use crate::photogrammetry::placement::to_east_north_up;
 use crate::tilings::refuse_replaced_tiling;
 use crate::user_storage::{MeasuredFiles, measure};
@@ -213,10 +213,11 @@ fn point_footprint(
     job: &JobRecord,
     options: ClippingPolygonOptions,
 ) -> Result<Footprint, AssetFailure> {
-    let upload_crs = point_cloud_upload_crs(&job.placement).map_err(AssetFailure::UploadedData)?;
+    let upload =
+        point_cloud_upload_reference(&job.placement).map_err(AssetFailure::UploadedData)?;
     let located = tiletopia_ingest::read_merged_point_cloud(
         &main_files(Path::new(&job.input_path))?,
-        upload_crs.as_ref(),
+        &upload,
         JOB_BUDGET_BYTES,
         &TilingProgress::unreported(),
     )?;

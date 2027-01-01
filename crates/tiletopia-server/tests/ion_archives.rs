@@ -957,7 +957,12 @@ async fn an_export_of_an_asset_that_is_tiled_again_meanwhile_fails() {
         let fifo = fifo_among_the_tiles(&state, asset_id).await;
         let engine = Arc::clone(&state.export_engine);
         let job = engine
-            .create_export(uuid::Uuid::new_v4(), asset_id, format.clone(), None)
+            .create_export(
+                uuid::Uuid::new_v4(),
+                asset_id,
+                format.clone(),
+                Default::default(),
+            )
             .await;
         let (db, data_dir) = (Arc::clone(&state.db), state.data_dir.clone());
         let claim = state.storage.claim("editor");

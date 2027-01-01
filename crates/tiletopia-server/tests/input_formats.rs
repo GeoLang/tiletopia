@@ -374,6 +374,64 @@ async fn a_landxml_with_an_unused_vertical_datum_says_so_beside_the_surfaces_lef
     }
 }
 
+fn cloud_in_utm_zone_32() -> String {
+    PLY_FIXTURE
+        .replace("property float", "property double")
+        .replace("\n0.0 ", "\n300000.0 ")
+        .replace("\n1.0 ", "\n300001.0 ")
+        .replace("0.0 0.0 0.0 255", "0.0 5000000.0 0.0 255")
+        .replace("1.0 0.0 0.0 0 255", "1.0 5000000.0 0.0 0 255")
+        .replace("0.0 1.0 0.0", "0.0 5000001.0 0.0")
+        .replace("1.0 1.0 1.0 255", "1.0 5000001.0 1.0 255")
+}
+
+#[tokio::test]
+async fn a_height_reference_says_what_the_heights_of_a_scan_are_above() {
+    common::register_flat_egm2008();
+    let state = test_state().await;
+    let cloud = cloud_in_utm_zone_32();
+    let mut places = Vec::new();
+    for fields in [
+        &[("crs", "EPSG:32632"), ("height_reference", "wgs84")][..],
+        &[
+            ("crs", "EPSG:32632"),
+            ("height_reference", "mean_sea_level"),
+        ],
+        &[("crs", "EPSG:32632+3855")],
+        &[("crs", "EPSG:32632")],
+        &[("crs", "EPSG:32632+3855"), ("height_reference", "wgs84")],
+    ] {
+        let (status, asset) = upload(&state, "scan.ply", cloud.as_bytes(), fields).await;
+        assert_eq!(status, StatusCode::CREATED, "{fields:?}: {asset}");
+        let job = settled_job(&state, &asset).await;
+        assert_eq!(job.status, JobStatus::Done, "{fields:?}: {:?}", job.error);
+        assert_eq!(job.error, None, "{fields:?}");
+        let tileset = tileset_dir(&state, &asset).await.join("tileset.json");
+        let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+        let bounds: Vec<f64> =
+            serde_json::from_value(tileset["root"]["boundingVolume"]["box"].clone()).unwrap();
+        places.push([bounds[0], bounds[1], bounds[2]]);
+    }
+    // easting 300000 and northing 5000000 of zone 32 are at 6.5 degrees east and 45.1 north
+    let (latitude, longitude) = (45.1f64.to_radians(), 6.5f64.to_radians());
+    let up = [
+        latitude.cos() * longitude.cos(),
+        latitude.cos() * longitude.sin(),
+        latitude.sin(),
+    ];
+    let above_ellipsoid = places[0];
+    let geoid = f64::from(common::EGM2008_METRES);
+    for (place, expected) in places.iter().zip([0.0, geoid, geoid, geoid, 0.0]) {
+        let raised: f64 = (0..3)
+            .map(|axis| (place[axis] - above_ellipsoid[axis]) * up[axis])
+            .sum();
+        assert!(
+            (raised - expected).abs() < 0.01,
+            "{raised} is not {expected}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn every_format_in_a_compound_crs_names_the_geoid_grid_this_server_lacks() {
     common::register_flat_egm2008();
@@ -390,14 +448,7 @@ async fn every_format_in_a_compound_crs_names_the_geoid_grid_this_server_lacks()
     let city = "<CityModel xmlns:gml=\"http://www.opengis.net/gml\"><cityObjectMember><Building><boundedBy><RoofSurface>\
         <lod2MultiSurface><gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>300000 5000000 3 300010 5000000 3 300000 5000010 3 300000 5000000 3\
         </gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></lod2MultiSurface></RoofSurface></boundedBy></Building></cityObjectMember></CityModel>";
-    let cloud = PLY_FIXTURE
-        .replace("property float", "property double")
-        .replace("\n0.0 ", "\n300000.0 ")
-        .replace("\n1.0 ", "\n300001.0 ")
-        .replace("0.0 0.0 0.0 255", "0.0 5000000.0 0.0 255")
-        .replace("1.0 0.0 0.0 0 255", "1.0 5000000.0 0.0 0 255")
-        .replace("0.0 1.0 0.0", "0.0 5000001.0 0.0")
-        .replace("1.0 1.0 1.0 255", "1.0 5000001.0 1.0 255");
+    let cloud = cloud_in_utm_zone_32();
 
     for (file_name, contents) in [
         ("site.obj", triangle_obj),

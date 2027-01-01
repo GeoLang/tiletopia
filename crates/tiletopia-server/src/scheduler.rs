@@ -1046,7 +1046,7 @@ mod tests {
                 Uuid::new_v4(),
                 asset_id,
                 crate::export::ExportFormat::OfflineViewer,
-                None,
+                Default::default(),
             )
             .await;
         let bundle = engine
@@ -1100,7 +1100,7 @@ mod tests {
                 Uuid::new_v4(),
                 asset_id,
                 crate::export::ExportFormat::Tiles3DZip,
-                None,
+                Default::default(),
             )
             .await;
         let export = engine

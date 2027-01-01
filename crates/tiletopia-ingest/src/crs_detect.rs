@@ -389,19 +389,6 @@ pub fn detect_crs(path: &Path) -> DetectedCrs {
     }
 }
 
-/// Reproject the points of a point cloud from source CRS to WGS84 (lon, lat, height).
-pub fn reproject_to_wgs84(points: &mut [[f64; 3]], from: &DetectedCrs) -> Result<(), ReprojError> {
-    let Some(source) = from.definition() else {
-        return Ok(());
-    };
-
-    let route = PointCloudRoute::new(source, CrsDef::Epsg(WGS84_GEODETIC_EPSG))?;
-    for point in points {
-        *point = route.apply(*point)?;
-    }
-    Ok(())
-}
-
 pub fn reproject_to_ecef(points: &mut [[f64; 3]], source: CrsDef) -> Result<(), ReprojError> {
     // projicio takes the z of a 2D source CRS as the ellipsoidal height
     let route = Transformer::new(source, CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG)).route()?;
@@ -657,35 +644,6 @@ mod tests {
         assert_eq!(detect_crs_from_geotiff(&path), DetectedCrs::Epsg(26918));
     }
 
-    #[test]
-    fn reproject_utm_to_wgs84() {
-        // Zurich is roughly at UTM 32N: easting=465000, northing=5248000
-        let mut points = [[465_000.0, 5_248_000.0, 400.0]];
-        reproject_to_wgs84(
-            &mut points,
-            &DetectedCrs::Utm {
-                zone: 32,
-                north: true,
-            },
-        )
-        .unwrap();
-
-        // Should be roughly lon=8.5, lat=47.4
-        assert!((points[0][0] - 8.5).abs() < 0.5, "lon={}", points[0][0]);
-        assert!((points[0][1] - 47.4).abs() < 0.5, "lat={}", points[0][1]);
-    }
-
-    #[test]
-    fn reproject_ecef_to_wgs84() {
-        // ECEF for roughly (lat=0, lon=0, h=0) → (WGS84_A, 0, 0)
-        let a = 6_378_137.0;
-        let mut points = [[a, 0.0, 0.0]];
-        reproject_to_wgs84(&mut points, &DetectedCrs::Ecef).unwrap();
-
-        assert!((points[0][0]).abs() < 0.001, "lon={}", points[0][0]);
-        assert!((points[0][1]).abs() < 0.001, "lat={}", points[0][1]);
-    }
-
     const ECEF_TOLERANCE_METRES: f64 = 1e-3;
 
     fn assert_ecef_near(got: [f64; 3], expected: [f64; 3]) {
@@ -820,10 +778,146 @@ mod tests {
             ],
         );
 
-        let exported = crate::read_point_cloud_wgs84(&path, None, u64::MAX)
+        let exported = crate::read_point_cloud_wgs84(&path, &Default::default(), u64::MAX)
             .unwrap()
             .points;
         assert!((exported[0].z - 304.8).abs() < 1e-6, "{}", exported[0].z);
+    }
+
+    const GEOID_METRES: f64 = 47.0;
+
+    fn register_flat_egm2008_over_the_alps() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            const NODES: i32 = 3;
+            // gtx files start with the south west node, the steps in degrees, and the rows and columns
+            let mut gtx: Vec<u8> = [44.0f64, 6.0, 1.0, 1.0].map(f64::to_be_bytes).concat();
+            gtx.extend([NODES, NODES].map(i32::to_be_bytes).concat());
+            gtx.extend((GEOID_METRES as f32).to_be_bytes().repeat(9));
+            projicio_core::horizontal_shift_grid::register_bytes("egm08_25.gtx", &gtx).unwrap();
+        });
+    }
+
+    fn write_las_with_geo_keys(path: &Path, keys: &[[u16; 4]], [x, y, z]: [f64; 3]) {
+        let mut builder = las::Builder::from((1, 2));
+        let scaled = |scale, offset| las::Transform { scale, offset };
+        builder.transforms = las::Vector {
+            x: scaled(1e-7, x),
+            y: scaled(1e-7, y),
+            z: scaled(0.001, 0.0),
+        };
+        let header = [[1, 1, 0, keys.len() as u16]];
+        builder.vlrs.push(las::Vlr {
+            user_id: "LASF_Projection".to_string(),
+            record_id: 34735,
+            description: String::new(),
+            data: [&header, keys]
+                .concat()
+                .concat()
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        });
+        let mut writer = las::Writer::from_path(path, builder.into_header().unwrap()).unwrap();
+        let point = las::Point {
+            x,
+            y,
+            z,
+            ..Default::default()
+        };
+        writer.write_point(point).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn heights_on_tiles_and_in_exports(path: &Path, upload: &crate::UploadReference) -> [f64; 2] {
+        let scan = crate::read_merged_point_cloud(
+            &[path.to_path_buf()],
+            upload,
+            u64::MAX,
+            &tiletopia_core::tiling_progress::TilingProgress::unreported(),
+        )
+        .unwrap();
+        let [x, y, z] = scan.earth_position(&scan.cloud.points()[0]).unwrap();
+        let on_tiles = Transformer::new(
+            CrsDef::Epsg(EARTH_CENTERED_EARTH_FIXED_EPSG),
+            CrsDef::Epsg(WGS84_GEOGRAPHIC_3D_EPSG),
+        )
+        .transform(Coord3D { x, y, z })
+        .unwrap()
+        .z;
+        let exported = crate::read_point_cloud_wgs84(path, upload, u64::MAX).unwrap();
+        [on_tiles, exported.points[0].z]
+    }
+
+    #[test]
+    fn scan_heights_are_above_sea_level_unless_the_file_or_the_upload_says_otherwise() {
+        use crate::HeightReference::{MeanSeaLevel, Wgs84};
+        const FOOT: f64 = 0.3048;
+        const US_SURVEY_FOOT: f64 = 0.304_800_609_601_219;
+        const UTM_32: [u16; 4] = [3072, 0, 1, 32632];
+        const LONGITUDE_AND_LATITUDE: [u16; 4] = [2048, 0, 1, 4326];
+        // 5103 is NAVD88 in geotiff 1.0, 9003 the US survey foot and 9002 the foot
+        const NAVD88_IN_US_FEET: [[u16; 4]; 2] = [[4096, 0, 1, 5103], [4099, 0, 1, 9003]];
+        const ELLIPSOIDAL_FEET: [[u16; 4]; 2] = [[4096, 0, 1, 5030], [4099, 0, 1, 9002]];
+        const ON_THE_MAP: [f64; 2] = [300_050.0, 5_000_050.0];
+        const IN_DEGREES: [f64; 2] = [6.46, 45.1];
+
+        register_flat_egm2008_over_the_alps();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        let without_grid = 100.0 * US_SURVEY_FOOT;
+        for (horizontal, [x, y], vertical, heights, expected) in [
+            (UTM_32, ON_THE_MAP, &[][..], None, 100.0 + GEOID_METRES),
+            (UTM_32, ON_THE_MAP, &[], Some(Wgs84), 100.0),
+            (UTM_32, ON_THE_MAP, &NAVD88_IN_US_FEET, None, without_grid),
+            (
+                UTM_32,
+                ON_THE_MAP,
+                &NAVD88_IN_US_FEET,
+                Some(MeanSeaLevel),
+                without_grid + GEOID_METRES,
+            ),
+            (
+                UTM_32,
+                ON_THE_MAP,
+                &NAVD88_IN_US_FEET,
+                Some(Wgs84),
+                without_grid,
+            ),
+            (UTM_32, ON_THE_MAP, &ELLIPSOIDAL_FEET, None, 100.0 * FOOT),
+            (LONGITUDE_AND_LATITUDE, IN_DEGREES, &[], None, 100.0),
+            (
+                LONGITUDE_AND_LATITUDE,
+                IN_DEGREES,
+                &[],
+                Some(MeanSeaLevel),
+                100.0 + GEOID_METRES,
+            ),
+        ] {
+            let keys = [&[horizontal], vertical].concat();
+            write_las_with_geo_keys(&path, &keys, [x, y, 100.0]);
+            let upload = crate::UploadReference { crs: None, heights };
+            for height in heights_on_tiles_and_in_exports(&path, &upload) {
+                assert!(
+                    (height - expected).abs() < 1e-3,
+                    "{height} is not {expected} with {keys:?} and {heights:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn heights_above_sea_level_of_a_scan_in_feet_are_in_feet() {
+        const UTM_32_IN_FEET: &str = r#"PROJCS["UTM 32N (ft)",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",1640419.94750656],PARAMETER["false_northing",-16076115.4855643],UNIT["foot",0.3048]]"#;
+        register_flat_egm2008_over_the_alps();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.las");
+        let [x, y] = [300_050.0, 100_050.0].map(|metres: f64| metres / 0.3048);
+        write_las_with_well_known_text(&path, UTM_32_IN_FEET, [x, y, 1000.0]);
+
+        for height in heights_on_tiles_and_in_exports(&path, &Default::default()) {
+            assert!((height - 304.8 - GEOID_METRES).abs() < 1e-3, "{height}");
+        }
     }
 
     #[test]

@@ -14,7 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2027-01-01: Heights of a point cloud in map coordinates that names no vertical CRS are taken as above sea level, EGM2008, no longer as above the ellipsoid. Such scans stood above or below the ground by the height of the geoid, 23 m too high in Oregon. `height_reference` on the upload says otherwise. Scans uploaded before have to be tiled again.
 - 2026-12-31: Surfaces from points are computed by the crate `nubis-surfaces`, which the browser uses too. The route and its answers are the same. A spline of more than 600 points can differ from before far from all points.
+
+### Fixed
+
+- 2027-01-01: The vertical GeoKeys of a LAS file give the unit and the datum of its heights. They were not read, so heights in feet beside coordinates in metres were drawn in metres.
+- 2027-01-01: `las`, `laz` and `obj` exports of a scan have the same heights above the ellipsoid as its tiles. Heights of a compound CRS were exported without the geoid.
+- 2027-01-01: The vertical systems 5101 to 5106 of GeoTIFF 1.0, such as 5103 for NAVD88, are read in scans and DEMs.
 
 ## [0.11.0] - 2026-12-31
 

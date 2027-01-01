@@ -408,7 +408,7 @@ async fn create_export(
         .next()
         .map(|tiling| tiling.placement)
         .unwrap_or_default();
-    let upload_crs = crate::job_queue::point_cloud_upload_crs(&placement)
+    let upload = crate::job_queue::point_cloud_upload_reference(&placement)
         .map_err(|reason| refuse_as_json(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
     let data_dir = state.data_dir.clone();
     let size_check = tokio::task::spawn_blocking({
@@ -430,7 +430,7 @@ async fn create_export(
     let claim = state.storage.claim(&claims.sub);
     let job = state
         .export_engine
-        .create_export(tenant_id, req.asset_id, format, upload_crs)
+        .create_export(tenant_id, req.asset_id, format, upload)
         .await;
 
     // encoding runs off the request so the caller can poll the job it just got
