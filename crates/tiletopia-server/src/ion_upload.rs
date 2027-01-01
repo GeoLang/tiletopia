@@ -554,6 +554,7 @@ fn tiling_settings(source: &IonSource, options: IonSourceOptions) -> Result<IonT
                 crs_overrides_the_files: options.input_crs.is_some(),
                 ignores_colors: options.disable_colors,
                 ignores_textures: options.disable_textures,
+                x_axis_from_east_degrees: None,
             },
             crs: options.input_crs,
         },

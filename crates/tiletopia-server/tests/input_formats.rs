@@ -239,6 +239,55 @@ async fn a_mesh_stands_at_the_height_sent_with_its_place() {
 }
 
 #[tokio::test]
+async fn an_ifc_is_turned_by_the_rotation_sent_with_its_place_and_so_is_its_next_version() {
+    let state = test_state().await;
+    let boxes = include_bytes!("../../tiletopia-ingest/tests/fixtures/twin_boxes.ifc");
+    let place = [("longitude", "7"), ("latitude", "47"), ("height", "812.5")];
+    let with_rotation = |degrees| [&place[..], &[("rotation", degrees)]].concat();
+    for (name, fields, named) in [
+        (
+            "a.ifc",
+            vec![("rotation", "30")],
+            "its longitude and latitude",
+        ),
+        ("a.ifc", with_rotation("NaN"), "counter-clockwise"),
+        ("a.obj", with_rotation("30"), "ifc and ifczip"),
+    ] {
+        let (status, message) = upload(&state, name, boxes, &fields).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.as_str().unwrap().contains(named), "{message}");
+    }
+
+    let (status, asset) = upload(&state, "a.ifc", boxes, &with_rotation("30")).await;
+    assert_eq!(status, StatusCode::CREATED, "{asset}");
+    let job = settled_job(&state, &asset).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+    let base = [("base_asset_id", asset["id"].as_str().unwrap())];
+    let (status, next_version) = upload(&state, "a.ifc", boxes, &base).await;
+    assert_eq!(status, StatusCode::CREATED, "{next_version}");
+    let job = settled_job(&state, &next_version).await;
+    assert_eq!(job.status, JobStatus::Done, "{:?}", job.error);
+
+    let (longitude, latitude) = (7f64.to_radians(), 47f64.to_radians());
+    let east_north_up = tiletopia_core::spatial::enu_to_ecef_matrix(latitude, longitude, 812.5);
+    let (sine, cosine) = 30f64.to_radians().sin_cos();
+    for asset in [&asset, &next_version] {
+        let tileset = tileset_dir(&state, asset).await.join("tileset.json");
+        let tileset: Value = serde_json::from_slice(&std::fs::read(tileset).unwrap()).unwrap();
+        let transform: Vec<f64> =
+            serde_json::from_value(tileset["root"]["transform"].clone()).unwrap();
+        for row in 0..3 {
+            let x_axis = cosine * east_north_up[row] + sine * east_north_up[4 + row];
+            assert!((transform[row] - x_axis).abs() < 1e-9, "{transform:?}");
+            assert!(
+                (transform[12 + row] - east_north_up[12 + row]).abs() < 1e-6,
+                "{transform:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_drawing_lands_in_one_place_in_a_grid_in_feet_and_the_same_grid_in_metres() {
     let state = test_state().await;
     let triangle_in_survey_feet = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n21\n0\nENDSEC\n\

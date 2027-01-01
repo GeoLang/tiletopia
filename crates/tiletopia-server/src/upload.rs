@@ -246,6 +246,7 @@ async fn store_upload(
         longitude,
         latitude,
         height,
+        rotation,
         crs,
         mesh_compression,
         texture_compression,
@@ -273,6 +274,12 @@ async fn store_upload(
     if height.is_some() && longitude.is_none() {
         return Err(bad_request(
             "height is the height of the longitude and latitude, so without them it is refused",
+        ));
+    }
+
+    if rotation.is_some() && longitude.is_none() {
+        return Err(bad_request(
+            "rotation turns a model at its longitude and latitude, so without them it is refused",
         ));
     }
 
@@ -373,6 +380,11 @@ async fn store_upload(
     if detected_type == AssetType::PointCloud {
         PointCompression::try_from(mesh_compression)
             .map_err(|reason| bad_request(format!("{asset_name}: mesh_compression: {reason}")))?;
+    }
+    if rotation.is_some() && extension != "ifc" && extension != "ifczip" {
+        return Err(bad_request(format!(
+            "{asset_name}: rotation applies to ifc and ifczip uploads"
+        )));
     }
     if carries_ids && extension != "ifc" && extension != "ifczip" {
         return Err(bad_request(format!(
@@ -499,14 +511,15 @@ async fn store_upload(
         .map(|job| job.placement)
         .find(|earlier| earlier.position().is_some() || (takes_crs && earlier.crs.is_some()))
         .filter(|_| longitude.is_none() && crs.is_none());
-    let (longitude, latitude, ellipsoid_height, crs) = match earlier_place {
+    let (longitude, latitude, ellipsoid_height, rotation, crs) = match earlier_place {
         Some(earlier) => (
             earlier.longitude,
             earlier.latitude,
             earlier.ellipsoid_height,
+            earlier.source_options.x_axis_from_east_degrees,
             earlier.crs,
         ),
-        None => (longitude, latitude, height, crs),
+        None => (longitude, latitude, height, rotation, crs),
     };
     let placement = ModelPlacement {
         longitude,
@@ -516,6 +529,7 @@ async fn store_upload(
         units: unit_name,
         source_options: SourceOptions {
             height_reference,
+            x_axis_from_east_degrees: rotation,
             ..SourceOptions::default()
         },
     };
@@ -677,6 +691,7 @@ struct UploadFields {
     longitude: Option<f64>,
     latitude: Option<f64>,
     height: Option<f64>,
+    rotation: Option<f64>,
     crs: Option<String>,
     mesh_compression: MeshCompression,
     texture_compression: TextureCompression,
@@ -703,6 +718,7 @@ async fn read_fields(
         longitude: None,
         latitude: None,
         height: None,
+        rotation: None,
         crs: None,
         mesh_compression: MeshCompression::Meshopt,
         texture_compression: TextureCompression::None,
@@ -751,6 +767,15 @@ async fn read_fields(
                         "height {text}: expected metres above the WGS84 ellipsoid"
                     ))
                 })?);
+            }
+            "rotation" => {
+                let degrees = read_degrees(&mut field, "rotation").await?;
+                if !degrees.is_finite() {
+                    return Err(bad_request(
+                        "rotation: expected degrees counter-clockwise from east to the x axis",
+                    ));
+                }
+                fields.rotation = Some(degrees);
             }
             "crs" => {
                 fields.crs = Some(read_text_field(&mut field, "crs", MAX_TEXT_FIELD_BYTES).await?);

@@ -12,6 +12,7 @@ pub struct SourceOptions {
     pub crs_overrides_the_files: bool,
     pub ignores_colors: bool,
     pub ignores_textures: bool,
+    pub x_axis_from_east_degrees: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

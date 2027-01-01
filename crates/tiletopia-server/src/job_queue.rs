@@ -2556,10 +2556,14 @@ fn mesh_origin(
     placement: &ModelPlacement,
 ) -> Result<SitePlacement, AssetFailure> {
     if let Some(position) = placement.position() {
-        let x_axis_from_east_radians = ifc_source
-            .map(tiletopia_ingest::ifc_reader::x_axis_from_east_radians)
-            .transpose()?
-            .unwrap_or(0.0);
+        let x_axis_from_east_radians = match (
+            placement.source_options.x_axis_from_east_degrees,
+            ifc_source,
+        ) {
+            (Some(degrees), _) => degrees.to_radians(),
+            (None, Some(source)) => tiletopia_ingest::ifc_reader::x_axis_from_east_radians(source)?,
+            (None, None) => 0.0,
+        };
         return Ok(SitePlacement {
             longitude: position.longitude_degrees,
             latitude: position.latitude_degrees,
