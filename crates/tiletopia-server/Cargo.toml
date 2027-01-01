@@ -27,6 +27,7 @@ terrano-core = { workspace = true }
 geoplumb = { workspace = true }
 geoplumb-server = { workspace = true }
 nubis-core = { workspace = true }
+nubis-surfaces = { workspace = true }
 projicio-core = { workspace = true }
 platform-auth = { workspace = true }
 platform-webhook = { workspace = true }

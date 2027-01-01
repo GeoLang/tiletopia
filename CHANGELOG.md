@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-31: The browser's IFC reader returns the place in the file: that of its `IfcSite`, its map conversion, or why its coordinates cannot be used.
 - 2026-12-31: An IFC upload takes `rotation` beside `longitude`, `latitude` and `height`, in degrees counter-clockwise from east to the x axis of the model. New versions and re-tiles keep it.
 
+### Changed
+
+- 2026-12-31: Surfaces from points are computed by the crate `nubis-surfaces`, which the browser uses too. The route and its answers are the same. A spline of more than 600 points can differ from before far from all points.
+
 ## [0.11.0] - 2026-12-31
 
 ### Added

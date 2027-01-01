@@ -4772,11 +4772,22 @@ dependencies = [
 [[package]]
 name = "nubis-core"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/nubis.git?branch=master#872d58ed6467bcca5a68eab1a6cc9be314557a16"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#681fed493f904a1e2580a67c73aa088f495686e2"
 dependencies = [
  "las 0.11.3",
  "rayon",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nubis-surfaces"
+version = "0.1.0"
+source = "git+https://github.com/GeoLang/nubis.git?branch=master#681fed493f904a1e2580a67c73aa088f495686e2"
+dependencies = [
+ "nubis-core",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7721,6 +7732,7 @@ dependencies = [
  "netcdf-reader",
  "netcdf-writer",
  "nubis-core",
+ "nubis-surfaces",
  "object_store",
  "opendwg",
  "osmpbf",

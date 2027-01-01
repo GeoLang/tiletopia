@@ -75,7 +75,6 @@ pub mod job_schedule;
 mod jp2;
 pub mod key_usage;
 mod kml_ground;
-mod kriging;
 pub(crate) mod labels;
 mod landxml_placement;
 mod limited_process;

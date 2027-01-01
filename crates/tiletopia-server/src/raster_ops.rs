@@ -52,7 +52,7 @@ use crate::limited_process::{ProcessFailure, ProcessLimits, run_limited};
 use crate::past_disconnect::run_past_disconnect;
 use crate::raw_scenes::{self, SCENE_FORMAT, SceneWork};
 use crate::scan_ops::ScanWork;
-use crate::surfaces::Surface;
+use crate::surfaces;
 use crate::tiling_output::JobProgress;
 use crate::upload::lowercase_extension;
 use crate::{AppState, Asset, AssetStatus, AssetType, users, viewable_asset};
@@ -221,7 +221,7 @@ pub(crate) enum StoredWork {
         rasters: StoredRasters,
         request: RasterOpRequest,
     },
-    Surface(Surface),
+    Surface(nubis_surfaces::Surface),
     ImagePeriod(Box<PeriodPlan>),
     Scan(ScanWork),
     Scene(Box<SceneWork>),
@@ -997,8 +997,15 @@ pub async fn run_request(
         StoredWork::Surface(surface) => {
             let file = output_dir.join(RASTER_FILE);
             create_directory_of(&file)?;
-            let summary = surface.write(&file)?;
-            describe_raster(&file, output_dir, Some(surface.crs()), false, None, summary)
+            let summary = surfaces::write(&surface, &file)?;
+            describe_raster(
+                &file,
+                output_dir,
+                Some(surfaces::crs_of(&surface)),
+                false,
+                None,
+                summary,
+            )
         }
         StoredWork::Scan(work) => work.run(data_dir, output_dir),
         StoredWork::ImagePeriod(plan) => {
