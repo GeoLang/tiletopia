@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
 ### Added
 
 - 2026-12-31: The browser's IFC reader returns the place in the file: that of its `IfcSite`, its map conversion, or why its coordinates cannot be used.
